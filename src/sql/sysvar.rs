@@ -1592,7 +1592,6 @@ impl SysVar {
                     .to_string(),
             ),
             Self::PartialRevokes => SysVarValue::Bool(false),
-            Self::Port => SysVarValue::Uint(3307),
             Self::ProtocolVersion => SysVarValue::Uint(10),
             Self::RangeOptimizerMaxMemSize => SysVarValue::Uint(8_388_608),
             Self::RegexpStackLimit => SysVarValue::Uint(8_000_000),

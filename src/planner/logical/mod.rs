@@ -1225,6 +1225,8 @@ pub enum ResolvedStatement {
         replace: bool,
         /// ON DUPLICATE KEY UPDATE assignments: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        /// Optional view security boundary when inserting through a simple single-table view.
+        view_security: Option<ViewSecurity>,
     },
     /// INSERT (or REPLACE) ... SELECT with resolved source query
     InsertSelect {
@@ -1238,6 +1240,8 @@ pub enum ResolvedStatement {
         replace: bool,
         /// ON DUPLICATE KEY UPDATE assignments: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        /// Optional view security boundary when inserting through a simple single-table view.
+        view_security: Option<ViewSecurity>,
     },
     /// UPDATE with resolved assignments
     Update {

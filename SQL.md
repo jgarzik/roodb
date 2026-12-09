@@ -280,8 +280,9 @@ A view stores its query text (`mysql.views`) and is expanded when used in
 `FROM`; it survives restarts. Views can be queried, joined, and defined on
 other views. Simple single-table views (no `DISTINCT`, `GROUP BY`, `HAVING`,
 aggregates, windows, `UNION`, joins, or `LIMIT`) are updatable in `INSERT`,
-`UPDATE`, and `DELETE` (preserving the view's column order/aliases, `WHERE`
-predicate, and `DEFINER`/`INVOKER` security); updating or deleting through a
+`UPDATE`, and `DELETE` (preserving the view's column order/aliases and
+`DEFINER`/`INVOKER` security, plus the view's `WHERE` predicate on `UPDATE`
+and `DELETE`); updating or deleting through a
 non-updatable view or derived table returns error 1288, inserting into a
 non-insertable view returns error 1471, and writing to a computed view column
 returns error 1348. The query is only
@@ -944,7 +945,7 @@ last two check only the schema's `type`)
 `ST_GeomFromText` / `ST_GeometryFromText`, `ST_GeometryFromWKB`,
 `ST_PointFromWKB`, `ST_LineStringFromWKB`, `ST_PolyFromWKB` /
 `ST_PolygonFromWKB`, `ST_X`, `ST_Y`, `ST_NumPoints`, `ST_Length`,
-`ST_Area`. There is no `ST_AsText`, `ST_Distance` or `POINT()`.
+`ST_Area`, `POINT(x, y)`. There is no `ST_AsText` or `ST_Distance`.
 
 ### Session and information
 
@@ -972,6 +973,7 @@ last two check only the schema's `type`)
 | `BIT_AND`, `BIT_OR`, `BIT_XOR` | |
 | `STD` / `STDDEV` / `STDDEV_SAMP`, `STDDEV_POP`, `VARIANCE` / `VAR_POP`, `VAR_SAMP` | `STD` and `STDDEV` compute the sample deviation |
 | `ANY_VALUE(expr)` | |
+| `GROUPING(expr [, expr ...])` | Returns a bitmask identifying super-aggregate `NULL`s produced by `GROUP BY ... WITH ROLLUP`; arguments not in `GROUP BY` fail with MySQL error 3580 |
 | `JSON_ARRAYAGG(expr)`, `JSON_OBJECTAGG(key, value)` | Returns `NULL` on empty input; `JSON_OBJECTAGG` rejects `NULL` keys with MySQL error 3158 (`SQLSTATE 22032`) |
 
 ### Window
@@ -1547,8 +1549,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
   `1822`–`1830`, `3730`, `3734`, `3780`, `3812`–`3823`, `3940`, `3959`).
 - Strict and non-strict type coercion enforces signed/unsigned integer bounds,
   `MEDIUMINT`, `DECIMAL(p,s)` precision/scale, `VARCHAR`/`CHAR`/`BINARY`/
-  `VARBINARY` lengths, `YEAR`, `BIT(m)`, and temporal validation; `ENUM` and
-  `SET` remain plain text without member-list validation.
+  `VARBINARY` lengths, `YEAR`, `BIT(m)`, `ENUM`/`SET` member lists (1-based
+  index, 64-bit bitmask, canonical order, error `1265`), and temporal validation.
 - Secondary indexes are maintained on writes, verified by `CHECK TABLE`,
   enforce `UNIQUE` constraints, and accelerate `SELECT`, `UPDATE`, and `DELETE`
   point, `IN`, range, composite, `DESC`, prefix, `LIKE 'prefix%'`, and

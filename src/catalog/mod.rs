@@ -398,10 +398,10 @@ impl EnumSetDef {
             }
             out.push('\'');
             for ch in m.chars() {
-                if ch == '\'' {
-                    out.push_str("''");
-                } else {
-                    out.push(ch);
+                match ch {
+                    '\'' => out.push_str("''"),
+                    '\\' => out.push_str("\\\\"),
+                    _ => out.push(ch),
                 }
             }
             out.push('\'');

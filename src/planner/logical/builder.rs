@@ -34,6 +34,7 @@ impl LogicalPlanBuilder {
                 ignore,
                 replace,
                 on_duplicate,
+                ..
             } => Ok(LogicalPlan::Insert {
                 table,
                 columns,
@@ -50,6 +51,7 @@ impl LogicalPlanBuilder {
                 ignore,
                 replace,
                 on_duplicate,
+                ..
             } => {
                 let source_plan = Self::build(*source)?;
                 Ok(LogicalPlan::InsertSelect {
@@ -398,10 +400,12 @@ impl LogicalPlanBuilder {
                 &select.columns,
                 select.having.as_ref(),
             );
-            if has_windows {
+            let sort_agg_before_project = !select.distinct && !select.order_by.is_empty();
+            if has_windows || sort_agg_before_project {
                 let next_idx = select.columns.len() + 1;
                 for item in &select.order_by {
                     Self::collect_aggregates(&item.expr, next_idx, None, &mut all_aggs);
+                    Self::collect_implicit_first_rows(&item.expr, &select.group_by, &mut all_aggs);
                 }
             }
 
@@ -454,6 +458,27 @@ impl LogicalPlanBuilder {
                     }
                 }
             } else {
+                // Sort over [group_by..., all_aggs...] before post-aggregate projection
+                // when DISTINCT is absent so ORDER BY expressions such as `GROUPING(...)`
+                // or aggregates omitted from the SELECT list are evaluated directly.
+                if sort_agg_before_project {
+                    let order_by: Vec<_> = select
+                        .order_by
+                        .iter()
+                        .map(|item| {
+                            (
+                                Self::rewrite_agg_refs(&item.expr, &select.group_by, &all_aggs),
+                                item.ascending,
+                            )
+                        })
+                        .collect();
+                    plan = LogicalPlan::Sort {
+                        input: Box::new(plan),
+                        order_by,
+                    };
+                    agg_sorted_before_project = true;
+                }
+
                 // After aggregation, apply LIMIT/OFFSET before post-aggregate projection
                 // when there are no window functions, DISTINCT, or ORDER BY, so projection
                 // expressions are not evaluated past LIMIT.

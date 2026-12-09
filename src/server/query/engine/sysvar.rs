@@ -194,7 +194,7 @@ impl QueryEngine {
                 }
             }
             SysVar::ServerUuid => {
-                let id = self.raft_node.id();
+                let id = self.raft_node.id() & 0xffff_ffff_ffff;
                 Datum::String(format!("00000000-0000-0000-0000-{id:012x}"))
             }
             SysVar::SqlMode => Datum::String(if global {

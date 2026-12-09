@@ -334,6 +334,11 @@ class RooDbWorker:
                 "SET GLOBAL character_set_results = DEFAULT;\n"
                 "SET GLOBAL collation_connection = DEFAULT;\n"
                 "SET GLOBAL time_zone = DEFAULT;\n"
+                "SET GLOBAL group_concat_max_len = DEFAULT;\n"
+                "SET GLOBAL div_precision_increment = DEFAULT;\n"
+                "SET GLOBAL optimizer_switch = DEFAULT;\n"
+                "SET GLOBAL innodb_stats_transient_sample_pages = DEFAULT;\n"
+                "SET GLOBAL low_priority_updates = DEFAULT;\n"
                 "DROP DATABASE IF EXISTS test;\n"
                 "CREATE DATABASE test;\n"
             )

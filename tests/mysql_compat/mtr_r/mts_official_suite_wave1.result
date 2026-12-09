@@ -54,6 +54,11 @@ id	extra
 SELECT DISTINCT SUBSTRING(name, 1, 3) AS prefix FROM w1_a HAVING prefix LIKE 'A%';
 prefix
 Alp
+SELECT REPEAT('x', '-5'), SPACE('-5'), REPEAT('x', '999999999999999999999999999999');
+REPEAT('x', '-5')	SPACE('-5')	REPEAT('x', '999999999999999999999999999999')
+		NULL
+CREATE TABLE w1_bin_cs (a VARCHAR(10) CHARACTER SET binary CHECK (a <> '')) CHARACTER SET binary ENGINE=InnoDB;
+DROP TABLE w1_bin_cs;
 SELECT RPAD('a', 9223372036854775807, 'x'), LPAD('a', 9223372036854775807, 'x'), RPAD('a', 5, ''), REPEAT('x', 999999999999);
 RPAD('a', 9223372036854775807, 'x')	LPAD('a', 9223372036854775807, 'x')	RPAD('a', 5, '')	REPEAT('x', 999999999999)
 NULL	NULL		NULL
@@ -86,7 +91,24 @@ y	prods	total
 ALL	2	150
 SELECT yr, SUM(amt) FROM w1_sales WHERE yr = 1900 GROUP BY yr WITH ROLLUP;
 yr	SUM(amt)
+SELECT yr, SUM(amt) FROM w1_sales GROUP BY yr WITH ROLLUP ORDER BY GROUPING(yr), yr;
+yr	SUM(amt)
+2024	60
+2025	90
+NULL	150
+(SELECT yr, SUM(amt), GROUPING(yr) FROM w1_sales WHERE yr = 2024 GROUP BY yr WITH ROLLUP)
+UNION ALL
+(SELECT yr, SUM(amt), GROUPING(yr) FROM w1_sales WHERE yr = 2025 GROUP BY yr WITH ROLLUP);
+yr	SUM(amt)	GROUPING(yr)
+2024	60	0
+NULL	60	1
+2025	90	0
+NULL	90	1
 SELECT yr, GROUPING(region) FROM w1_sales GROUP BY yr WITH ROLLUP;
+ERROR HY000: Argument 1 of GROUPING function is not in GROUP BY
+SELECT yr, GROUPING(region) FROM w1_sales GROUP BY yr WITH ROLLUP
+UNION ALL
+SELECT yr, 0 FROM w1_sales GROUP BY yr;
 ERROR HY000: Argument 1 of GROUPING function is not in GROUP BY
 CREATE TABLE w1_es (id INT PRIMARY KEY, e ENUM('small','medium','large'), s SET('a','b','c'));
 INSERT INTO w1_es VALUES (1, 1, 7), (2, 2, 5), (3, 'LARGE', 'c,a,c'), (4, '3', 0), (5, NULL, NULL);
@@ -101,12 +123,19 @@ UPDATE w1_es SET e = 3, s = 6 WHERE id = 1;
 SELECT id, e, s FROM w1_es WHERE id = 1;
 id	e	s
 1	large	b,c
+DESCRIBE w1_es;
+Field	Type	Null	Key	Default	Extra
+id	INT	NO	PRI	NULL	
+e	enum('small','medium','large')	YES		NULL	
+s	set('a','b','c')	YES		NULL	
 SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
 WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'w1_es' ORDER BY ORDINAL_POSITION;
 COLUMN_NAME	DATA_TYPE	COLUMN_TYPE
 id	int	int
 e	enum	enum('small','medium','large')
 s	set	set('a','b','c')
+INSERT INTO w1_es VALUES (6, 18446744073709551616, 'a');
+ERROR 01000: Data truncated for column 'e' at row 1
 INSERT INTO w1_es VALUES (6, 'huge', 'a');
 ERROR 01000: Data truncated for column 'e' at row 1
 INSERT INTO w1_es VALUES (6, 4, 'a');
@@ -125,9 +154,18 @@ SHOW WARNINGS;
 Level	Code	Message
 Warning	1265	Data truncated for column 'e' at row 1
 Warning	1265	Data truncated for column 's' at row 1
-SELECT id, e, s FROM w1_es WHERE id = 6;
+INSERT INTO w1_es VALUES (7, 0, -1);
+Warnings:
+Warning	1265	Data truncated for column 'e' at row 1
+Warning	1265	Data truncated for column 's' at row 1
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1265	Data truncated for column 'e' at row 1
+Warning	1265	Data truncated for column 's' at row 1
+SELECT id, e, s FROM w1_es WHERE id IN (6, 7) ORDER BY id;
 id	e	s
 6		a
+7		
 SET sql_mode = @save_mode;
 CREATE TABLE w1_base (id INT PRIMARY KEY, name VARCHAR(20), val INT DEFAULT 99);
 CREATE VIEW w1_v_reord AS SELECT name AS n, id AS k FROM w1_base;
@@ -137,12 +175,15 @@ INSERT INTO w1_v_reord VALUES ('one', 1);
 INSERT INTO w1_v_reord (k, n) VALUES (2, 'two');
 INSERT INTO w1_v_reord SET k = 3, n = 'three';
 INSERT INTO w1_v_reord SELECT 'four', 4;
+INSERT INTO w1_v_reord (k, n) VALUES (2, 'two_upd') ON DUPLICATE KEY UPDATE n = VALUES(n);
 SELECT id, name, val FROM w1_base ORDER BY id;
 id	name	val
 1	one	99
-2	two	99
+2	two_upd	99
 3	three	99
 4	four	99
+INSERT INTO w1_v_reord (k, k) VALUES (5, 6);
+ERROR 42000: Column 'k' specified twice
 INSERT INTO w1_v_expr (id, plus1) VALUES (5, 6);
 ERROR HY000: Column 'plus1' is not updatable
 INSERT INTO w1_v_expr VALUES (5, 6);
@@ -185,9 +226,81 @@ EXPLAIN
     }
   }
 }
+EXPLAIN FORMAT=JSON SELECT id FROM w1_base WHERE id = 1 UNION ALL SELECT id FROM w1_base WHERE id = 2;
+EXPLAIN
+{
+  "query_block": {
+    "cost_info": {
+      "query_cost": "12.20"
+    },
+    "select_id": 1,
+    "union_result": {
+      "access_type": "ALL",
+      "query_specifications": [
+        {
+          "cacheable": true,
+          "dependent": false,
+          "query_block": {
+            "cost_info": {
+              "query_cost": "6.10"
+            },
+            "select_id": 1,
+            "table": {
+              "access_type": "const",
+              "filtered": "100.00",
+              "key": "PRIMARY",
+              "key_length": "4",
+              "possible_keys": [
+                "PRIMARY"
+              ],
+              "ref": [
+                "const"
+              ],
+              "rows_examined_per_scan": 1,
+              "rows_produced_per_join": 1,
+              "table_name": "w1_base"
+            }
+          }
+        },
+        {
+          "cacheable": true,
+          "dependent": false,
+          "query_block": {
+            "cost_info": {
+              "query_cost": "6.10"
+            },
+            "select_id": 2,
+            "table": {
+              "access_type": "const",
+              "filtered": "100.00",
+              "key": "PRIMARY",
+              "key_length": "4",
+              "possible_keys": [
+                "PRIMARY"
+              ],
+              "ref": [
+                "const"
+              ],
+              "rows_examined_per_scan": 1,
+              "rows_produced_per_join": 1,
+              "table_name": "w1_base"
+            }
+          }
+        }
+      ],
+      "table_name": "<union1,2>",
+      "using_temporary_table": false
+    }
+  }
+}
 SELECT COUNT(test.w1_base.name) FROM w1_base;
 COUNT(test.w1_base.name)
 4
+SELECT COUNT(test.w1_v_reord.n) FROM test.w1_v_reord;
+COUNT(test.w1_v_reord.n)
+4
+SELECT wrong_db.w1_base.name FROM test.w1_base;
+ERROR 42S22: Column 'wrong_db.w1_base.name' not found
 SELECT ST_X(POINT(3.5, 4.5)), ST_Y(POINT(3.5, 4.5));
 ST_X(POINT(3.5, 4.5))	ST_Y(POINT(3.5, 4.5))
 3.5	4.5

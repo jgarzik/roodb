@@ -188,7 +188,9 @@ fn datum_to_exact_i128_opt(datum: &Datum) -> Option<i128> {
         Datum::UnsignedInt(v) => Some(i128::from(*v)),
         Datum::Bool(b) => Some(i128::from(*b)),
         Datum::Decimal { value, scale } => {
-            let div = 10_i128.checked_pow(u32::from(*scale)).unwrap_or(1);
+            let Some(div) = 10_i128.checked_pow(u32::from(*scale)) else {
+                return Some(0);
+            };
             let q = *value / div;
             let r = *value % div;
             if r.abs().saturating_mul(2) >= div {
@@ -211,10 +213,12 @@ fn coerce_enum_set(
     match def {
         EnumSetDef::Enum(members) => {
             if let Some(n) = datum_to_exact_i128_opt(&datum) {
-                if n >= 1 && (n as usize) <= members.len() {
-                    return Ok(CoercionOutcome::clean(Datum::String(
-                        members[(n as usize) - 1].clone(),
-                    )));
+                if let Ok(idx) = usize::try_from(n) {
+                    if (1..=members.len()).contains(&idx) {
+                        return Ok(CoercionOutcome::clean(Datum::String(
+                            members[idx - 1].clone(),
+                        )));
+                    }
                 }
                 return enum_set_truncated(ctx, String::new());
             }
@@ -257,7 +261,7 @@ fn coerce_enum_set(
 
             if let Some(n) = datum_to_exact_i128_opt(&datum) {
                 if n < 0 || n > i128::from(max_mask) {
-                    let masked = (n as u64) & max_mask;
+                    let masked = if n < 0 { 0 } else { (n as u64) & max_mask };
                     return enum_set_truncated(ctx, format_mask(masked));
                 }
                 return Ok(CoercionOutcome::clean(Datum::String(format_mask(n as u64))));
@@ -1785,6 +1789,38 @@ mod tests {
         assert!(matches!(err, ExecutorError::Mysql { code: 1265, .. }));
         let ns = coerce_for_column_def(Datum::Int(9), &set_col, non_strict_ctx()).unwrap();
         assert_eq!(ns.value, Datum::String("a".into()));
+        assert_eq!(ns.diagnostics[0].code, 1265);
+
+        // Huge i128 DECIMAL values must not wrap or panic on usize conversion
+        for huge in [1_i128 << 64, (1_i128 << 64) + 1] {
+            let err = coerce_for_column_def(
+                Datum::Decimal {
+                    value: huge,
+                    scale: 0,
+                },
+                &enum_col,
+                strict_ctx(),
+            )
+            .unwrap_err();
+            assert!(matches!(err, ExecutorError::Mysql { code: 1265, .. }));
+        }
+        // Scale > 38 rounds cleanly to 0 (not raw unscaled value)
+        let err = coerce_for_column_def(
+            Datum::Decimal {
+                value: 2,
+                scale: 40,
+            },
+            &enum_col,
+            strict_ctx(),
+        )
+        .unwrap_err();
+        assert!(matches!(err, ExecutorError::Mysql { code: 1265, .. }));
+
+        // Negative integer into SET in non-strict mode yields "" (not all members)
+        let err = coerce_for_column_def(Datum::Int(-1), &set_col, strict_ctx()).unwrap_err();
+        assert!(matches!(err, ExecutorError::Mysql { code: 1265, .. }));
+        let ns = coerce_for_column_def(Datum::Int(-1), &set_col, non_strict_ctx()).unwrap();
+        assert_eq!(ns.value, Datum::String(String::new()));
         assert_eq!(ns.diagnostics[0].code, 1265);
     }
 }

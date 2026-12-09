@@ -138,17 +138,21 @@ fn replace_0b_literals_outside_quotes(sql: &str) -> Cow<'_, str> {
         }
         if b == b'0' && i + 2 < bytes.len() && bytes[i + 1] == b'b' {
             let prev_ok = i == 0
-                || !(bytes[i - 1].is_ascii_alphanumeric()
-                    || bytes[i - 1] == b'_'
-                    || bytes[i - 1] == b'$'
-                    || bytes[i - 1] == b'.');
+                || (bytes[i - 1] < 0x80
+                    && !(bytes[i - 1].is_ascii_alphanumeric()
+                        || bytes[i - 1] == b'_'
+                        || bytes[i - 1] == b'$'
+                        || bytes[i - 1] == b'.'));
             if prev_ok && matches!(bytes[i + 2], b'0' | b'1') {
                 let mut j = i + 2;
                 while j < bytes.len() && matches!(bytes[j], b'0' | b'1') {
                     j += 1;
                 }
                 let next_ok = j == bytes.len()
-                    || !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$');
+                    || (bytes[j] < 0x80
+                        && !(bytes[j].is_ascii_alphanumeric()
+                            || bytes[j] == b'_'
+                            || bytes[j] == b'$'));
                 if next_ok {
                     let buf = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
                     buf.push_str(&sql[last..i]);
@@ -234,7 +238,9 @@ fn unwrap_odbc_oj_outside_quotes(sql: &str) -> Cow<'_, str> {
             }
             if j + 2 <= bytes.len()
                 && bytes[j..j + 2].eq_ignore_ascii_case(b"OJ")
-                && (j + 2 == bytes.len() || bytes[j + 2].is_ascii_whitespace())
+                && (j + 2 == bytes.len()
+                    || bytes[j + 2].is_ascii_whitespace()
+                    || bytes[j + 2] == b'(')
             {
                 let buf = out.get_or_insert_with(|| String::with_capacity(sql.len()));
                 buf.push_str(&sql[last..i]);
@@ -1393,10 +1399,12 @@ impl Parser {
             if word_eq(p, "TABLE") && is_ident_tok(p + 1) {
                 p += 1;
                 let mut tables: Vec<String> = Vec::new();
+                let mut trailing_comma = false;
                 loop {
                     if !is_ident_tok(p) {
                         break;
                     }
+                    trailing_comma = false;
                     let first = quote_backtick(&unquote_ident(&toks[p]));
                     p += 1;
                     if toks
@@ -1411,6 +1419,7 @@ impl Parser {
                         tables.push(first);
                     }
                     if toks.get(p).is_some_and(|t| t.kind == TokKind::Comma) {
+                        trailing_comma = true;
                         p += 1;
                         continue;
                     }
@@ -1418,7 +1427,7 @@ impl Parser {
                 }
                 let at_end = p == toks.len()
                     || (p + 1 == toks.len() && &sql[toks[p].start..toks[p].end] == ";");
-                if at_end && !tables.is_empty() {
+                if at_end && !tables.is_empty() && !trailing_comma {
                     return Cow::Owned(format!(
                         "DROP TABLE {}, {}",
                         ANALYZE_TABLE_SENTINEL,
@@ -1828,7 +1837,11 @@ impl Parser {
                     {
                         k += 1;
                     }
-                    if toks.get(k).is_some_and(|t| t.kind == TokKind::SingleQuote) {
+                    if toks.get(k).is_some_and(|t| {
+                        t.kind == TokKind::SingleQuote
+                            || (t.kind == TokKind::Other
+                                && sql.as_bytes().get(t.start) == Some(&b'"'))
+                    }) {
                         let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
                         edits.push((
                             toks[idx].start,
@@ -2238,6 +2251,7 @@ impl Parser {
             match tok {
                 Token::SingleQuotedString(_)
                 | Token::DoubleQuotedString(_)
+                | Token::SingleQuotedByteStringLiteral(_)
                 | Token::HexStringLiteral(_)
                 | Token::NationalStringLiteral(_)
                 | Token::Number(_, _)
@@ -2270,20 +2284,24 @@ impl Parser {
                             | "COLLATE"
                             | "CHARACTER"
                             | "CHARSET"
+                            | "BINARY"
                     )
                 }
                 _ => false,
             }
+        };
+        let is_unquoted_word = |idx: usize, kw: &str| -> bool {
+            matches!(
+                sig.get(idx).map(|t| &t.token),
+                Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw)
+            )
         };
 
         let offset = crate::executor::procedure::byte_offsets(sql);
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
         let mut i = 0;
         while i + 1 < sig.len() {
-            let is_binary_kw = matches!(
-                &sig[i].token,
-                Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("BINARY")
-            );
+            let is_binary_kw = is_unquoted_word(i, "BINARY");
             if !is_binary_kw {
                 i += 1;
                 continue;
@@ -2292,13 +2310,39 @@ impl Parser {
                 i += 1;
                 continue;
             }
-            // Do not touch `BINARY(n)` type / function calls
-            if matches!(sig[i + 1].token, Token::LParen) {
-                // Only rewrite `BINARY (expr)` when followed by whitespace before `(`
-                // or inside SELECT/WHERE/etc.; `BINARY(n)` in DDL is already guarded by prev token.
-                // Check if this is `CAST(... AS BINARY)` — `AS` is NOT in `is_expr_prefix_prev`.
+            // Do not rewrite charset/collation clauses such as
+            // `CHARACTER SET [=] binary`, `CHARSET = binary`, or `COLLATE = binary`.
+            let is_charset_or_collate = (is_unquoted_word(i - 1, "SET")
+                && i >= 2
+                && (is_unquoted_word(i - 2, "CHARACTER") || is_unquoted_word(i - 2, "CHAR")))
+                || (matches!(sig[i - 1].token, Token::Eq)
+                    && i >= 2
+                    && (is_unquoted_word(i - 2, "CHARSET")
+                        || is_unquoted_word(i - 2, "COLLATE")
+                        || (is_unquoted_word(i - 2, "SET")
+                            && i >= 3
+                            && (is_unquoted_word(i - 3, "CHARACTER")
+                                || is_unquoted_word(i - 3, "CHAR")))));
+            if is_charset_or_collate {
+                i += 1;
+                continue;
             }
-            if !is_valid_operand_start(&sig[i + 1].token) {
+            // Skip any chained `BINARY BINARY ...` prefixes, then consume optional
+            // leading unary signs (`+`, `-`, `~`) before the primary operand.
+            let mut op_start_idx = i + 1;
+            while op_start_idx + 1 < sig.len() && is_unquoted_word(op_start_idx, "BINARY") {
+                op_start_idx += 1;
+            }
+            let mut primary_idx = op_start_idx;
+            while primary_idx + 1 < sig.len()
+                && matches!(
+                    sig[primary_idx].token,
+                    Token::Plus | Token::Minus | Token::Tilde
+                )
+            {
+                primary_idx += 1;
+            }
+            if !is_valid_operand_start(&sig[primary_idx].token) {
                 i += 1;
                 continue;
             }
@@ -2306,11 +2350,10 @@ impl Parser {
             // - `( ... )` balanced parens
             // - `ident(.ident)*` optionally followed by `( ... )` function call
             // - literal / placeholder
-            let op_start_idx = i + 1;
-            let mut end_idx = op_start_idx;
-            if matches!(sig[op_start_idx].token, Token::LParen) {
+            let mut end_idx = primary_idx;
+            if matches!(sig[primary_idx].token, Token::LParen) {
                 let mut depth = 1usize;
-                let mut p = op_start_idx + 1;
+                let mut p = primary_idx + 1;
                 while p < sig.len() && depth > 0 {
                     match sig[p].token {
                         Token::LParen => depth += 1,
@@ -2465,7 +2508,7 @@ impl Parser {
                             (start_off, exprs_end_off, rollup_end_off)
                         {
                             if s < ee && ee < re && re <= sql.len() {
-                                let inner = sql[s..ee].trim();
+                                let inner = Self::rewrite_group_by_with_rollup(sql[s..ee].trim());
                                 edits.push((s, re, format!("ROLLUP({inner})")));
                                 i = with_idx + 2;
                                 continue;
@@ -3201,6 +3244,27 @@ mod tests {
         // ALTER TABLE parenthesized ADD COLUMN, COMMENT, and ORDER BY
         assert!(Parser::parse_one("ALTER TABLE t1 ADD COLUMN (a INT, b VARCHAR(10))").is_ok());
         assert!(Parser::parse_one("ALTER TABLE t1 COMMENT 'hello'").is_ok());
+        assert!(Parser::parse_one("ALTER TABLE t1 COMMENT \"hello\"").is_ok());
         assert!(Parser::parse_one("ALTER TABLE t1 ADD COLUMN c INT, ORDER BY a DESC, b").is_ok());
+        // DDL CHARACTER SET binary must NOT be corrupted by unary BINARY rewrite
+        assert!(
+            Parser::parse_one("CREATE TABLE t (a INT) CHARACTER SET binary ENGINE=InnoDB").is_ok()
+        );
+        assert!(
+            Parser::parse_one("CREATE TABLE t (a INT) CHARACTER SET = binary ENGINE=InnoDB")
+                .is_ok()
+        );
+        assert!(Parser::parse_one(
+            "CREATE TABLE t (a VARCHAR(10) CHARACTER SET binary CHECK (a <> ''))"
+        )
+        .is_ok());
+        // Unary BINARY with byte string literal, negative number, and chained BINARY
+        assert!(Parser::parse_one("SELECT BINARY b'101', BINARY -1, BINARY BINARY 'a'").is_ok());
+        // ODBC { oj(...) } without space before paren
+        assert!(
+            Parser::parse_one("SELECT * FROM { oj(t1 LEFT OUTER JOIN t2 ON t1.a = t2.a) }").is_ok()
+        );
+        // Trailing comma in ANALYZE TABLE must fail cleanly
+        assert!(Parser::parse_one("ANALYZE TABLE t1,").is_err());
     }
 }

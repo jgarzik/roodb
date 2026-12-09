@@ -14,25 +14,50 @@ use super::error::{ExecutorError, ExecutorResult};
 /// instead of hanging or exhausting memory.
 const MAX_STRING_ALLOC_BYTES: usize = 67_108_864;
 
-/// Parse a non-negative string length/repeat count bounded by [`MAX_STRING_ALLOC_BYTES`].
-/// Returns `None` when the value is negative, non-finite, or exceeds the bound.
-fn parse_bounded_string_len(d: &Datum) -> Option<usize> {
+/// Classification of a string length / repeat count against [`MAX_STRING_ALLOC_BYTES`].
+enum BoundedStringLen {
+    Negative,
+    Bounded(usize),
+    Overflow,
+}
+
+/// Parse a string length/repeat count bounded by [`MAX_STRING_ALLOC_BYTES`],
+/// distinguishing negative counts (which return `""` for `REPEAT`/`SPACE` and
+/// `NULL` for `LPAD`/`RPAD`) from overflows (which return `NULL`).
+fn parse_bounded_string_len(d: &Datum) -> BoundedStringLen {
     let max = MAX_STRING_ALLOC_BYTES as i128;
-    let val: i128 = match d {
-        Datum::Int(v) => i128::from(*v),
-        Datum::UnsignedInt(v) => i128::from(*v),
-        Datum::Bool(b) => i128::from(*b),
-        Datum::Float(f) => {
-            if !f.is_finite() || *f < 0.0 || *f > max as f64 {
-                return None;
-            }
-            f.round() as i128
+    let classify_i128 = |val: i128| {
+        if val < 0 {
+            BoundedStringLen::Negative
+        } else if val > max {
+            BoundedStringLen::Overflow
+        } else {
+            BoundedStringLen::Bounded(val as usize)
         }
+    };
+    let classify_f64 = |f: f64| {
+        if f.is_nan() {
+            BoundedStringLen::Overflow
+        } else if f < 0.0 {
+            BoundedStringLen::Negative
+        } else if !f.is_finite() || f > max as f64 {
+            BoundedStringLen::Overflow
+        } else {
+            BoundedStringLen::Bounded(f.round() as usize)
+        }
+    };
+    match d {
+        Datum::Int(v) => classify_i128(i128::from(*v)),
+        Datum::UnsignedInt(v) => classify_i128(i128::from(*v)),
+        Datum::Bool(b) => BoundedStringLen::Bounded(usize::from(*b)),
+        Datum::Float(f) => classify_f64(*f),
         Datum::Decimal { value, scale } => {
-            let divisor = 10_i128.checked_pow(u32::from(*scale)).unwrap_or(1);
+            let Some(divisor) = 10_i128.checked_pow(u32::from(*scale)) else {
+                return BoundedStringLen::Bounded(0);
+            };
             let q = *value / divisor;
             let r = *value % divisor;
-            if r.abs().saturating_mul(2) >= divisor {
+            let rounded = if r.abs().saturating_mul(2) >= divisor {
                 if *value >= 0 {
                     q + 1
                 } else {
@@ -40,15 +65,20 @@ fn parse_bounded_string_len(d: &Datum) -> Option<usize> {
                 }
             } else {
                 q
+            };
+            classify_i128(rounded)
+        }
+        Datum::String(s) => {
+            let t = s.trim();
+            if let Ok(v) = t.parse::<i128>() {
+                classify_i128(v)
+            } else if let Ok(f) = t.parse::<f64>() {
+                classify_f64(f)
+            } else {
+                classify_i128(i128::from(d.as_int().unwrap_or(0)))
             }
         }
-        Datum::String(s) => s.trim().parse::<i128>().unwrap_or(0),
-        other => i128::from(other.as_int().unwrap_or(0)),
-    };
-    if val < 0 || val > max {
-        None
-    } else {
-        Some(val as usize)
+        other => classify_i128(i128::from(other.as_int().unwrap_or(0))),
     }
 }
 
@@ -2462,7 +2492,7 @@ pub(crate) fn eval_function_upper(
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Datum::Null);
             }
-            let Some(len) = parse_bounded_string_len(&args[1]) else {
+            let BoundedStringLen::Bounded(len) = parse_bounded_string_len(&args[1]) else {
                 return Ok(Datum::Null);
             };
             let s = args[0].to_display_string();
@@ -2509,7 +2539,7 @@ pub(crate) fn eval_function_upper(
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Datum::Null);
             }
-            let Some(len) = parse_bounded_string_len(&args[1]) else {
+            let BoundedStringLen::Bounded(len) = parse_bounded_string_len(&args[1]) else {
                 return Ok(Datum::Null);
             };
             let s = args[0].to_display_string();
@@ -2616,22 +2646,18 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             let s = args[0].to_display_string();
-            let n = match &args[1] {
-                Datum::Int(v) if *v <= 0 => return Ok(Datum::String(String::new())),
-                Datum::Decimal { value, .. } if *value <= 0 => {
-                    return Ok(Datum::String(String::new()))
+            let n = match parse_bounded_string_len(&args[1]) {
+                BoundedStringLen::Negative | BoundedStringLen::Bounded(0) => {
+                    return Ok(Datum::String(String::new()));
                 }
-                Datum::Float(f) if *f <= 0.0 => return Ok(Datum::String(String::new())),
-                other => match parse_bounded_string_len(other) {
-                    Some(v) => v,
-                    None => {
-                        return Ok(if s.is_empty() {
-                            Datum::String(String::new())
-                        } else {
-                            Datum::Null
-                        })
-                    }
-                },
+                BoundedStringLen::Overflow => {
+                    return Ok(if s.is_empty() {
+                        Datum::String(String::new())
+                    } else {
+                        Datum::Null
+                    });
+                }
+                BoundedStringLen::Bounded(v) => v,
             };
             if s.len().saturating_mul(n) > MAX_STRING_ALLOC_BYTES {
                 return Ok(Datum::Null);
@@ -2648,16 +2674,12 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            let n = match &args[0] {
-                Datum::Int(v) if *v <= 0 => return Ok(Datum::String(String::new())),
-                Datum::Decimal { value, .. } if *value <= 0 => {
-                    return Ok(Datum::String(String::new()))
+            let n = match parse_bounded_string_len(&args[0]) {
+                BoundedStringLen::Negative | BoundedStringLen::Bounded(0) => {
+                    return Ok(Datum::String(String::new()));
                 }
-                Datum::Float(f) if *f <= 0.0 => return Ok(Datum::String(String::new())),
-                other => match parse_bounded_string_len(other) {
-                    Some(v) => v,
-                    None => return Ok(Datum::Null),
-                },
+                BoundedStringLen::Overflow => return Ok(Datum::Null),
+                BoundedStringLen::Bounded(v) => v,
             };
             Ok(Datum::String(" ".repeat(n)))
         }

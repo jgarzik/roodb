@@ -37,6 +37,9 @@ ALTER TABLE w1_a COMMENT 'wave1 table';
 ALTER TABLE w1_a ORDER BY id DESC;
 SELECT id, extra FROM w1_a ORDER BY id;
 SELECT DISTINCT SUBSTRING(name, 1, 3) AS prefix FROM w1_a HAVING prefix LIKE 'A%';
+SELECT REPEAT('x', '-5'), SPACE('-5'), REPEAT('x', '999999999999999999999999999999');
+CREATE TABLE w1_bin_cs (a VARCHAR(10) CHARACTER SET binary CHECK (a <> '')) CHARACTER SET binary ENGINE=InnoDB;
+DROP TABLE w1_bin_cs;
 SELECT RPAD('a', 9223372036854775807, 'x'), LPAD('a', 9223372036854775807, 'x'), RPAD('a', 5, ''), REPEAT('x', 999999999999);
 
 # 4. GROUP BY ... WITH ROLLUP and GROUPING()
@@ -52,8 +55,16 @@ FROM w1_sales GROUP BY yr, region, prod WITH ROLLUP;
 SELECT IF(GROUPING(yr), 'ALL', CAST(yr AS CHAR)) AS y, COUNT(DISTINCT prod) AS prods, SUM(amt) AS total
 FROM w1_sales GROUP BY yr WITH ROLLUP HAVING SUM(amt) >= 60;
 SELECT yr, SUM(amt) FROM w1_sales WHERE yr = 1900 GROUP BY yr WITH ROLLUP;
+SELECT yr, SUM(amt) FROM w1_sales GROUP BY yr WITH ROLLUP ORDER BY GROUPING(yr), yr;
+(SELECT yr, SUM(amt), GROUPING(yr) FROM w1_sales WHERE yr = 2024 GROUP BY yr WITH ROLLUP)
+UNION ALL
+(SELECT yr, SUM(amt), GROUPING(yr) FROM w1_sales WHERE yr = 2025 GROUP BY yr WITH ROLLUP);
 --error 3580
 SELECT yr, GROUPING(region) FROM w1_sales GROUP BY yr WITH ROLLUP;
+--error 3580
+SELECT yr, GROUPING(region) FROM w1_sales GROUP BY yr WITH ROLLUP
+UNION ALL
+SELECT yr, 0 FROM w1_sales GROUP BY yr;
 
 # 5. Typed ENUM / SET (schema v11) index, bitmask, canonical ordering, strict vs non-strict 1265
 CREATE TABLE w1_es (id INT PRIMARY KEY, e ENUM('small','medium','large'), s SET('a','b','c'));
@@ -61,8 +72,11 @@ INSERT INTO w1_es VALUES (1, 1, 7), (2, 2, 5), (3, 'LARGE', 'c,a,c'), (4, '3', 0
 SELECT id, e, s FROM w1_es ORDER BY id;
 UPDATE w1_es SET e = 3, s = 6 WHERE id = 1;
 SELECT id, e, s FROM w1_es WHERE id = 1;
+DESCRIBE w1_es;
 SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS
 WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'w1_es' ORDER BY ORDINAL_POSITION;
+--error 1265
+INSERT INTO w1_es VALUES (6, 18446744073709551616, 'a');
 --error 1265
 INSERT INTO w1_es VALUES (6, 'huge', 'a');
 --error 1265
@@ -75,7 +89,9 @@ SET @save_mode = @@session.sql_mode;
 SET sql_mode = '';
 INSERT INTO w1_es VALUES (6, 'huge', 9);
 SHOW WARNINGS;
-SELECT id, e, s FROM w1_es WHERE id = 6;
+INSERT INTO w1_es VALUES (7, 0, -1);
+SHOW WARNINGS;
+SELECT id, e, s FROM w1_es WHERE id IN (6, 7) ORDER BY id;
 SET sql_mode = @save_mode;
 
 # 6. Updatable-view INSERT and EXPLAIN FORMAT=JSON
@@ -87,7 +103,10 @@ INSERT INTO w1_v_reord VALUES ('one', 1);
 INSERT INTO w1_v_reord (k, n) VALUES (2, 'two');
 INSERT INTO w1_v_reord SET k = 3, n = 'three';
 INSERT INTO w1_v_reord SELECT 'four', 4;
+INSERT INTO w1_v_reord (k, n) VALUES (2, 'two_upd') ON DUPLICATE KEY UPDATE n = VALUES(n);
 SELECT id, name, val FROM w1_base ORDER BY id;
+--error 1110
+INSERT INTO w1_v_reord (k, k) VALUES (5, 6);
 --error 1348
 INSERT INTO w1_v_expr (id, plus1) VALUES (5, 6);
 --error 1471
@@ -96,9 +115,13 @@ INSERT INTO w1_v_expr VALUES (5, 6);
 INSERT INTO w1_v_agg VALUES (1);
 EXPLAIN FORMAT=JSON SELECT 1;
 EXPLAIN FORMAT=JSON SELECT id, name FROM w1_base WHERE id = 1;
+EXPLAIN FORMAT=JSON SELECT id FROM w1_base WHERE id = 1 UNION ALL SELECT id FROM w1_base WHERE id = 2;
 
 # 7. 3-part db.table.col, POINT(x,y), and typed error codes (1111/1235/1241/1381/1690/3141/3146/3152)
 SELECT COUNT(test.w1_base.name) FROM w1_base;
+SELECT COUNT(test.w1_v_reord.n) FROM test.w1_v_reord;
+--error 1054
+SELECT wrong_db.w1_base.name FROM test.w1_base;
 SELECT ST_X(POINT(3.5, 4.5)), ST_Y(POINT(3.5, 4.5));
 --error 1111
 SELECT 1 FROM (SELECT 1) AS a GROUP BY SUM(1);
