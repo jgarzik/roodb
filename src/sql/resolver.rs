@@ -544,6 +544,7 @@ impl<'a> Resolver<'a> {
                         default_collation.as_deref(),
                         crate::catalog::DEFAULT_SCHEMA_COLLATION,
                     )?;
+                    check_ident_len(&raw_name)?;
                     Ok(ResolvedStatement::CreateDatabase {
                         name: raw_name,
                         if_not_exists,
@@ -571,6 +572,7 @@ impl<'a> Resolver<'a> {
                     collation_name.as_deref(),
                     crate::catalog::DEFAULT_SCHEMA_COLLATION,
                 )?;
+                check_ident_len(&raw_name)?;
                 Ok(ResolvedStatement::CreateDatabase {
                     name: raw_name,
                     if_not_exists,
@@ -642,6 +644,7 @@ impl<'a> Resolver<'a> {
     /// Resolve CREATE TABLE
     fn resolve_create_table(&self, create: &sp::CreateTable) -> SqlResult<ResolvedStatement> {
         let name = self.canonical(&create.name)?;
+        check_ident_len(&name.table)?;
         if crate::catalog::info_schema::is_info_schema_db(&name.database) {
             return Err(SqlError::mysql(
                 1044,
@@ -4060,6 +4063,15 @@ impl<'a> Resolver<'a> {
                             }
                         }
                     }
+                    if let Some(tbl) = first_compound_table_qualifier(&item.expr) {
+                        return Err(SqlError::mysql(
+                            1250,
+                            "42000",
+                            format!(
+                                "Table '{tbl}' from one of the SELECTs cannot be used in global ORDER clause"
+                            ),
+                        ));
+                    }
                     let resolved = match self.resolve_expr(&item.expr, &scope) {
                         Ok(expr) => expr,
                         Err(SqlError::ColumnNotFound(name)) => {
@@ -6990,7 +7002,7 @@ impl<'a> Resolver<'a> {
             let table_info = scope
                 .tables
                 .get(&table_key)
-                .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
+                .ok_or_else(|| SqlError::ColumnNotFound(format!("{table_name}.{name}")))?;
             let (local_idx, col_info) = table_info
                 .columns
                 .iter()
@@ -7805,6 +7817,11 @@ impl<'a> Resolver<'a> {
                     "Window frame bound offset must be a non-negative integer",
                 )),
             },
+            sp::Expr::Interval(_) => Err(SqlError::mysql(
+                3589,
+                "HY000",
+                "Window '<unnamed>' with RANGE N PRECEDING/FOLLOWING frame requires order by expression of temporal type",
+            )),
             _ => Err(SqlError::mysql(
                 3586,
                 "HY000",
@@ -9238,6 +9255,7 @@ fn validate_index_spec_with_binary_bounds(
 ) -> SqlResult<()> {
     if !spec.is_primary {
         if let Some(ref n) = spec.name {
+            check_ident_len(n)?;
             if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
                 return Err(SqlError::mysql(
                     1280,
@@ -9297,6 +9315,16 @@ fn validate_index_spec_with_binary_bounds(
                     format!("Key column '{}' doesn't exist in table", part.column),
                 )
             })?;
+        if matches!(col_def.data_type, DataType::Varchar(0)) {
+            return Err(SqlError::mysql(
+                1167,
+                "42000",
+                format!(
+                    "The used storage engine can't index column '{}'",
+                    col_def.name
+                ),
+            ));
+        }
 
         let lower = col_def.name.to_ascii_lowercase();
         if !seen_part_cols.insert(lower) {
@@ -10532,6 +10560,39 @@ fn normalize_temporal_comparison_pair(
         normalize_date_lit(&mut left);
     }
     (left, right)
+}
+
+/// Enforce MySQL's 64-character identifier limit (error 1059).
+fn check_ident_len(name: &str) -> SqlResult<()> {
+    if name.chars().count() > 64 {
+        return Err(SqlError::mysql(
+            1059,
+            "42000",
+            format!("Identifier name '{name}' is too long"),
+        ));
+    }
+    Ok(())
+}
+
+/// Find the first table qualifier in a `CompoundIdentifier` inside an expression
+/// (used to reject `ORDER BY t1.col` on global `UNION`/`INTERSECT`/`EXCEPT` with 1250).
+fn first_compound_table_qualifier(expr: &sp::Expr) -> Option<String> {
+    match expr {
+        sp::Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            if parts[0].value.starts_with("@@") {
+                None
+            } else {
+                Some(parts[parts.len() - 2].value.clone())
+            }
+        }
+        sp::Expr::Nested(inner) | sp::Expr::UnaryOp { expr: inner, .. } => {
+            first_compound_table_qualifier(inner)
+        }
+        sp::Expr::BinaryOp { left, right, .. } => {
+            first_compound_table_qualifier(left).or_else(|| first_compound_table_qualifier(right))
+        }
+        _ => None,
+    }
 }
 
 /// Extract elements from a row-value constructor `(e1, e2, ...)` or `ROW(e1, e2, ...)`.

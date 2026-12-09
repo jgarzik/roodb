@@ -305,12 +305,20 @@ impl TypeChecker {
         }
 
         // Forbid aggregate functions directly inside GROUP BY (MySQL 1111)
+        // and window functions inside GROUP BY (MySQL 1056).
         for g in &select.group_by {
             if Self::expr_has_aggregate(g) {
                 return Err(SqlError::mysql(
                     1111,
                     "HY000",
                     "Invalid use of group function",
+                ));
+            }
+            if Self::expr_has_window(g) {
+                return Err(SqlError::mysql(
+                    1056,
+                    "42000",
+                    "Can't group on window function",
                 ));
             }
         }
@@ -410,6 +418,44 @@ impl TypeChecker {
             }
         }
         determined
+    }
+
+    fn expr_has_window(expr: &ResolvedExpr) -> bool {
+        match expr {
+            ResolvedExpr::WindowFunction { .. } => true,
+            ResolvedExpr::BinaryOp { left, right, .. } => {
+                Self::expr_has_window(left) || Self::expr_has_window(right)
+            }
+            ResolvedExpr::UnaryOp { expr, .. }
+            | ResolvedExpr::Cast { expr, .. }
+            | ResolvedExpr::IsNull { expr, .. }
+            | ResolvedExpr::BooleanTest { expr, .. }
+            | ResolvedExpr::Collate { expr, .. } => Self::expr_has_window(expr),
+            ResolvedExpr::Function { args, .. } => args.iter().any(Self::expr_has_window),
+            ResolvedExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                operand.as_deref().is_some_and(Self::expr_has_window)
+                    || conditions.iter().any(Self::expr_has_window)
+                    || results.iter().any(Self::expr_has_window)
+                    || else_result.as_deref().is_some_and(Self::expr_has_window)
+            }
+            ResolvedExpr::Between {
+                expr, low, high, ..
+            } => {
+                Self::expr_has_window(expr)
+                    || Self::expr_has_window(low)
+                    || Self::expr_has_window(high)
+            }
+            ResolvedExpr::InList { expr, list, .. } => {
+                Self::expr_has_window(expr) || list.iter().any(Self::expr_has_window)
+            }
+            _ => false,
+        }
     }
 
     fn format_col_for_ofgb(select: &ResolvedSelect, col: &ResolvedColumn) -> String {

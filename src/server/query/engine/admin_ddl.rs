@@ -181,6 +181,28 @@ impl QueryEngine {
             return Ok(Some(Ok(())));
         }
 
+        // 3b. RESET {QUERY CACHE | PERSIST [IF EXISTS] [var] | MASTER | SLAVE [ALL] | REPLICA [ALL]}
+        if is_kw(t0, "RESET")
+            && (is_kw(t1, "QUERY")
+                || is_kw(t1, "PERSIST")
+                || is_kw(t1, "MASTER")
+                || is_kw(t1, "SLAVE")
+                || is_kw(t1, "REPLICA"))
+        {
+            if let Err(e) =
+                self.authorize_requirements(&[RequiredPrivilege::global(Privilege::Reload).into()])
+            {
+                if !silent {
+                    self.send_authz_error(&e).await?;
+                }
+                return Ok(Some(Err(QueryError::new(e.code, e.sql_state, e.message))));
+            }
+            if !silent {
+                self.send_ok().await?;
+            }
+            return Ok(Some(Ok(())));
+        }
+
         // 4. CREATE TABLESPACE / DROP TABLESPACE
         if is_kw(t0, "CREATE") && is_kw(t1, "TABLESPACE") {
             let res = self.handle_create_tablespace(sql, &toks, silent).await;

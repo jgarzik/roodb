@@ -363,7 +363,7 @@ fn sql_query_error(e: &crate::sql::SqlError) -> QueryError {
         SqlError::NoDatabaseSelected => (1046, "3D000"),
         SqlError::UnknownDatabase(_) => (codes::ER_BAD_DB_ERROR, "42000"),
         SqlError::ColumnNotFound(_) => (codes::ER_BAD_FIELD_ERROR, "42S22"),
-        SqlError::AmbiguousColumn(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
+        SqlError::AmbiguousColumn(_) => (1052, "23000"),
         SqlError::TypeMismatch { .. } => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
         SqlError::InvalidOperation(msg) => {
             if msg.contains("cannot be NULL") {
@@ -7950,6 +7950,26 @@ impl QueryEngine {
                 )
                 .await;
         }
+        if view_name.table.chars().count() > 64 {
+            return self
+                .send_error(
+                    1059,
+                    "42000",
+                    &format!("Identifier name '{}' is too long", view_name.table),
+                )
+                .await;
+        }
+        // MySQL 8.0 error 1351: a view's SELECT cannot reference user variables (@v)
+        // or system variables (@@v) when parsed as a bare variable reference.
+        if query_sql_contains_variable_ref(query_sql) {
+            return self
+                .send_error(
+                    1351,
+                    states::GENERAL_ERROR,
+                    "View's SELECT contains a variable or parameter",
+                )
+                .await;
+        }
         let definer = match self.resolve_and_check_definer(opt_definer) {
             Ok(d) => d,
             Err(e) => return self.send_authz_error(&e).await,
@@ -10108,6 +10128,18 @@ fn extract_show_where_eq(sql_trimmed: &str, col_name: &str) -> Option<String> {
     } else {
         None
     }
+}
+
+/// Return `true` if a view's SELECT query contains an unquoted user variable
+/// (`@var`) or system variable (`@@var`), which MySQL rejects with error 1351.
+fn query_sql_contains_variable_ref(sql: &str) -> bool {
+    let Ok(toks) = crate::sql::routine::tokenize_with_byte_spans(sql) else {
+        return false;
+    };
+    toks.iter().any(|(tok, _, _)| match tok {
+        sqlparser::tokenizer::Token::Word(w) => w.quote_style.is_none() && w.value.starts_with('@'),
+        _ => false,
+    })
 }
 
 /// Generate DESCRIBE output rows from a TableDef
