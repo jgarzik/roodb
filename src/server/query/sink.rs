@@ -74,10 +74,15 @@ pub enum OkCommand {
 /// front-end flushes once the request is complete.
 #[async_trait]
 pub trait ResponseSink: Send + Sync + 'static {
-    /// Whether the client can receive more than one result per request.
-    /// When it cannot, statements nested in a stored procedure do not send
-    /// their result sets.
+    /// Whether the client can receive more than one result per request
+    /// (text protocol `CLIENT_MULTI_RESULTS`).
     fn accepts_multiple_results(&self) -> bool;
+
+    /// Whether the client can receive more than one result per binary
+    /// prepared statement execution (`CLIENT_PS_MULTI_RESULTS`).
+    fn accepts_ps_multiple_results(&self) -> bool {
+        self.accepts_multiple_results()
+    }
 
     /// Start a result set with the given columns. `schema` is the current
     /// database, for protocols that report it in column metadata.

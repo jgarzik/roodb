@@ -99,11 +99,10 @@ impl HandshakeV10 {
             | capabilities::CLIENT_SECURE_CONNECTION
             | capabilities::CLIENT_PLUGIN_AUTH
             | capabilities::CLIENT_PLUGIN_AUTH_LENENC_CLIENT_DATA
-            // A CALL's result sets, then its OK, in one reply: connectors
-            // that use only what the server offers see a procedure's
-            // SELECTs only with this. (CLIENT_PS_MULTI_RESULTS waits for
-            // CALL as a prepared statement.)
+            // A CALL's result sets, then its OK, in one reply (both text COM_QUERY
+            // and binary COM_STMT_EXECUTE prepared CALL).
             | capabilities::CLIENT_MULTI_RESULTS
+            | capabilities::CLIENT_PS_MULTI_RESULTS
             | capabilities::CLIENT_DEPRECATE_EOF;
 
         HandshakeV10 {

@@ -82,6 +82,38 @@ fn last_part(name: &sp::ObjectName) -> String {
         .unwrap_or_default()
 }
 
+/// Collect all function call names (`name` or `db.name`) referenced in expressions
+/// anywhere inside `stmt` (including subqueries and derived tables).
+fn function_calls_in_stmt(stmt: &sp::Statement) -> Vec<String> {
+    struct CollectFns(Vec<String>);
+    impl Visitor for CollectFns {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &sp::Expr) -> ControlFlow<()> {
+            if let sp::Expr::Function(f) = expr {
+                let name = match f.name.0.as_slice() {
+                    [db, func] => {
+                        let d = match db.as_ident() {
+                            Some(id) => id.value.clone(),
+                            None => db.to_string(),
+                        };
+                        let fn_name = match func.as_ident() {
+                            Some(id) => id.value.clone(),
+                            None => func.to_string(),
+                        };
+                        format!("{d}.{fn_name}")
+                    }
+                    _ => last_part(&f.name),
+                };
+                self.0.push(name);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut c = CollectFns(Vec::new());
+    let _ = stmt.visit(&mut c);
+    c.0
+}
+
 /// The tables `stmt` names, in the order they appear (a statement's
 /// target first), with those it writes marked: the target of `INSERT` and
 /// `REPLACE`, the tables `UPDATE` assigns to and `DELETE` deletes from,
@@ -478,40 +510,63 @@ impl QueryEngine {
             // A view locked WRITE writes only what its query joins; the
             // tables it reads elsewhere are locked READ, as in MySQL.
             let mut main: Vec<TableName> = Vec::new();
+            let mut view_fn_tables: Vec<(TableName, bool)> = Vec::new();
             if !temporary {
-                let catalog = self.catalog.read();
-                if let Some(view) = catalog.get_view(&table) {
-                    // What the view reads, with the views it reads.
-                    let stmt = crate::sql::Parser::parse_one(&view.query_sql).map_err(|e| {
-                        QueryError::new(
-                            codes::ER_UNKNOWN_ERROR,
-                            states::GENERAL_ERROR,
-                            e.to_string(),
-                        )
-                    })?;
-                    let resolver = crate::sql::Resolver::new(&catalog)
-                        .for_session(None, Some(table.database.clone()));
-                    resolver.resolve(stmt).map_err(|e| {
-                        QueryError::new(
-                            codes::ER_UNKNOWN_ERROR,
-                            states::GENERAL_ERROR,
-                            e.to_string(),
-                        )
-                    })?;
-                    covers = resolver
-                        .used_tables()
-                        .into_iter()
-                        .filter(|name| *name != table)
-                        .collect();
-                    if spec.write {
-                        view_main_tables(&catalog, &view.query_sql, &table.database, 0, &mut main);
+                let mut view_stmts: Vec<(sp::Statement, String)> = Vec::new();
+                {
+                    let catalog = self.catalog.read();
+                    if let Some(view) = catalog.get_view(&table) {
+                        // What the view reads, with the views it reads.
+                        let stmt = crate::sql::Parser::parse_one(&view.query_sql).map_err(|e| {
+                            QueryError::new(
+                                codes::ER_UNKNOWN_ERROR,
+                                states::GENERAL_ERROR,
+                                e.to_string(),
+                            )
+                        })?;
+                        let resolver = crate::sql::Resolver::new(&catalog)
+                            .for_session(None, Some(table.database.clone()));
+                        resolver.resolve(stmt.clone()).map_err(|e| {
+                            QueryError::new(
+                                codes::ER_UNKNOWN_ERROR,
+                                states::GENERAL_ERROR,
+                                e.to_string(),
+                            )
+                        })?;
+                        view_stmts.push((stmt, table.database.clone()));
+                        covers = resolver
+                            .used_tables()
+                            .into_iter()
+                            .filter(|name| *name != table)
+                            .collect();
+                        for covered in &covers {
+                            if let Some(nested_view) = catalog.get_view(covered) {
+                                if let Ok(nested_stmt) =
+                                    crate::sql::Parser::parse_one(&nested_view.query_sql)
+                                {
+                                    view_stmts.push((nested_stmt, covered.database.clone()));
+                                }
+                            }
+                        }
+                        if spec.write {
+                            view_main_tables(
+                                &catalog,
+                                &view.query_sql,
+                                &table.database,
+                                0,
+                                &mut main,
+                            );
+                        }
+                    } else if !catalog.table_exists(&table) {
+                        return Err(QueryError::new(
+                            codes::ER_NO_SUCH_TABLE,
+                            states::NO_SUCH_TABLE,
+                            format!("Table '{}.{}' doesn't exist", table.database, table.table),
+                        ));
                     }
-                } else if !catalog.table_exists(&table) {
-                    return Err(QueryError::new(
-                        codes::ER_NO_SUCH_TABLE,
-                        states::NO_SUCH_TABLE,
-                        format!("Table '{}.{}' doesn't exist", table.database, table.table),
-                    ));
+                }
+                if !view_stmts.is_empty() {
+                    view_fn_tables = self.stored_function_tables(&view_stmts);
                 }
             }
             for covered in &covers {
@@ -523,6 +578,23 @@ impl QueryEngine {
                     covers: Vec::new(),
                     temporary: false,
                 });
+            }
+            for (fn_table, fn_write) in view_fn_tables {
+                if fn_table == table || self.temp.is_temp_table(&fn_table) {
+                    continue;
+                }
+                if let Some(existing) = implicit.iter_mut().find(|l| l.table == fn_table) {
+                    existing.write |= fn_write;
+                } else {
+                    implicit.push(TableLock {
+                        alias: fn_table.table.clone(),
+                        table: fn_table,
+                        write: fn_write,
+                        implicit: true,
+                        covers: Vec::new(),
+                        temporary: false,
+                    });
+                }
             }
             if spec.write && !temporary {
                 let trigger_roots: Vec<TableName> = if covers.is_empty() {
@@ -674,6 +746,169 @@ impl QueryEngine {
                         if u.write && visited.insert(name.clone()) {
                             queue.push_back((name, None));
                         }
+                    }
+                    // Also prelock any tables accessed by stored functions called from
+                    // inside this trigger statement.
+                    for (name, req_write) in
+                        self.stored_function_tables(&[(stmt.clone(), cur_table.database.clone())])
+                    {
+                        if name == *table || self.temp.is_temp_table(&name) {
+                            continue;
+                        }
+                        match tables.iter_mut().find(|(t, _)| *t == name) {
+                            Some((_, write)) => *write |= req_write,
+                            None => tables.push((name.clone(), req_write)),
+                        }
+                        if req_write && visited.insert(name.clone()) {
+                            queue.push_back((name, None));
+                        }
+                    }
+                }
+            }
+        }
+        tables
+    }
+
+    /// Transitively collect all permanent tables read or written by any stored
+    /// functions (and nested procedures/triggers they invoke) called from
+    /// `root_stmts`, each paired with its default database.
+    fn stored_function_tables(
+        &self,
+        root_stmts: &[(sp::Statement, String)],
+    ) -> Vec<(TableName, bool)> {
+        if !self.catalog.read().has_stored_functions() {
+            return Vec::new();
+        }
+        let mut tables: Vec<(TableName, bool)> = Vec::new();
+        let mut visited_routines: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<(String, String, bool)> =
+            std::collections::VecDeque::new();
+
+        let enqueue_fn_calls =
+            |stmt: &sp::Statement,
+             default_db: &str,
+             catalog: &crate::catalog::Catalog,
+             visited: &mut std::collections::HashSet<(String, String)>,
+             queue: &mut std::collections::VecDeque<(String, String, bool)>| {
+                for raw_name in function_calls_in_stmt(stmt) {
+                    let def = if let Some((db, func)) = raw_name.rsplit_once('.') {
+                        catalog.get_stored_function(
+                            db.trim().trim_matches('`'),
+                            func.trim().trim_matches('`'),
+                        )
+                    } else if !default_db.is_empty() {
+                        catalog.get_stored_function(default_db, raw_name.trim().trim_matches('`'))
+                    } else {
+                        None
+                    };
+                    if let Some(d) = def {
+                        let key = (d.database.clone(), d.name.clone());
+                        if visited.insert(key.clone()) {
+                            queue.push_back((key.0, key.1, true));
+                        }
+                    }
+                }
+            };
+
+        {
+            let catalog = self.catalog.read();
+            for (stmt, db) in root_stmts {
+                enqueue_fn_calls(stmt, db, &catalog, &mut visited_routines, &mut queue);
+            }
+        }
+
+        while let Some((routine_db, routine_name, is_fn)) = queue.pop_front() {
+            let body_sql = {
+                let catalog = self.catalog.read();
+                let def = if is_fn {
+                    catalog.get_stored_function(&routine_db, &routine_name)
+                } else {
+                    catalog.get_procedure(&routine_db, &routine_name)
+                };
+                def.map(|d| d.body_sql.clone())
+            };
+            let Some(body_sql) = body_sql else {
+                continue;
+            };
+            let Ok(ast) = crate::sql::routine::parse_routine_body(&body_sql) else {
+                continue;
+            };
+            let mut frags = Vec::new();
+            crate::sql::routine::collect_routine_sql_fragments(&ast, &mut frags);
+            let mut written_tables: Vec<TableName> = Vec::new();
+            for frag in frags {
+                let trimmed = frag.trim().trim_end_matches(';').trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                // Check for nested CALL proc(...) inside a stored function/procedure.
+                if trimmed.len() > 4
+                    && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"CALL")
+                    && trimmed.as_bytes()[4].is_ascii_whitespace()
+                {
+                    if let Some(Ok((raw_proc, _))) = super::routine::parse_call_statement(trimmed) {
+                        let (pdb, pname) = match raw_proc.rsplit_once('.') {
+                            Some((d, n)) => (
+                                d.trim().trim_matches('`').to_string(),
+                                n.trim().trim_matches('`').to_ascii_lowercase(),
+                            ),
+                            None => (
+                                routine_db.clone(),
+                                raw_proc.trim().trim_matches('`').to_ascii_lowercase(),
+                            ),
+                        };
+                        let catalog = self.catalog.read();
+                        if let Some(d) = catalog.get_procedure(&pdb, &pname) {
+                            let key = (d.database.clone(), d.name.clone());
+                            if visited_routines.insert(key.clone()) {
+                                queue.push_back((key.0, key.1, false));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let parsed = crate::sql::Parser::parse_one(trimmed)
+                    .or_else(|_| crate::sql::Parser::parse_one(&format!("SELECT ({trimmed})")));
+                let Ok(parsed_stmt) = parsed else {
+                    continue;
+                };
+                for u in uses_of(&parsed_stmt) {
+                    let Some(name) = self.canonical_in(&u.name, Some(&routine_db)) else {
+                        continue;
+                    };
+                    if needs_no_lock(&name) || self.temp.is_temp_table(&name) {
+                        continue;
+                    }
+                    match tables.iter_mut().find(|(t, _)| *t == name) {
+                        Some((_, write)) => *write |= u.write,
+                        None => tables.push((name.clone(), u.write)),
+                    }
+                    if u.write {
+                        written_tables.push(name);
+                    }
+                }
+                {
+                    let catalog = self.catalog.read();
+                    enqueue_fn_calls(
+                        &parsed_stmt,
+                        &routine_db,
+                        &catalog,
+                        &mut visited_routines,
+                        &mut queue,
+                    );
+                }
+            }
+            // If the stored function writes a table that has triggers, include those
+            // triggers' tables as well.
+            for wt in written_tables {
+                for (tt, tw) in self.trigger_tables(&wt, None) {
+                    if needs_no_lock(&tt) || self.temp.is_temp_table(&tt) {
+                        continue;
+                    }
+                    match tables.iter_mut().find(|(t, _)| *t == tt) {
+                        Some((_, write)) => *write |= tw,
+                        None => tables.push((tt, tw)),
                     }
                 }
             }
@@ -949,6 +1184,20 @@ impl QueryEngine {
                         trigger_writes.push(name);
                     }
                 }
+            }
+        }
+        // Check tables accessed by any stored functions called directly in `stmt`.
+        let stmt_db = self.session.database.clone().unwrap_or_default();
+        for (name, req_write) in self.stored_function_tables(&[(stmt.clone(), stmt_db)]) {
+            if !locked
+                .locks
+                .iter()
+                .any(|lock| !lock.temporary && lock.table == name)
+            {
+                return Err(not_locked(&name.table));
+            }
+            if req_write {
+                trigger_writes.push(name);
             }
         }
         for (i, known_as) in &written {

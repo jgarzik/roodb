@@ -1760,7 +1760,12 @@ impl QueryEngine {
                     )
                     .await;
             }
-            if !self.out.accepts_multiple_results() {
+            let accepts_multi = if self.in_prepared_call {
+                self.out.accepts_ps_multiple_results()
+            } else {
+                self.out.accepts_multiple_results()
+            };
+            if !accepts_multi {
                 return self
                     .dispatch_condition(
                         ConditionInfo {

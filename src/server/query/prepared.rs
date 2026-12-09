@@ -136,8 +136,26 @@ impl PreparedStatementManager {
     /// Parse `sql`, count placeholders, store, and return the metadata.
     pub fn prepare(&mut self, sql: &str) -> ProtocolResult<&PreparedStatement> {
         refuse_unpreparable(sql)?;
-        let mut ast = crate::sql::parser::parse_statements(sql)
-            .map_err(|e| ProtocolError::Sql(crate::sql::SqlError::Parse(e.to_string())))?;
+        let mut ast = match crate::sql::parser::parse_statements(sql) {
+            Ok(a) => a,
+            Err(first_err) => {
+                // Allow zero-arg `CALL proc_name` (without parentheses) in prepared statements.
+                let trimmed = sql.trim().trim_end_matches(';').trim();
+                let is_bare_call = trimmed.len() > 4
+                    && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"CALL")
+                    && trimmed.as_bytes()[4].is_ascii_whitespace()
+                    && !trimmed.contains('(');
+                if is_bare_call {
+                    crate::sql::parser::parse_statements(&format!("{trimmed}()")).map_err(|e| {
+                        ProtocolError::Sql(crate::sql::SqlError::Parse(e.to_string()))
+                    })?
+                } else {
+                    return Err(ProtocolError::Sql(crate::sql::SqlError::Parse(
+                        first_err.to_string(),
+                    )));
+                }
+            }
+        };
         if ast.len() != 1 {
             return Err(ProtocolError::Sql(crate::sql::SqlError::Parse(
                 "Expected exactly one statement".to_string(),

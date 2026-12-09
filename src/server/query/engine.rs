@@ -104,6 +104,9 @@ pub struct QueryEngine {
     trigger_depth: u32,
     /// Nested stored-routine call depth (guards unbounded recursion).
     routine_depth: u32,
+    /// True while executing a `CALL` via binary `COM_STMT_EXECUTE` so multi-result
+    /// checks enforce `CLIENT_PS_MULTI_RESULTS` rather than `CLIENT_MULTI_RESULTS`.
+    in_prepared_call: bool,
     /// How many times the statement now being run has been planned again
     /// (see `MAX_REPLANS`).
     replans: u8,
@@ -553,6 +556,7 @@ impl QueryEngine {
             close_after_reply: false,
             trigger_depth: 0,
             routine_depth: 0,
+            in_prepared_call: false,
             replans: 0,
             ran_as_transaction: false,
             catalog_version: ctx.catalog.read().version_cell(),
@@ -885,6 +889,27 @@ impl QueryEngine {
                         .await;
                 };
                 return self.handle_query(&bound).await;
+            }
+            sqlparser::ast::Statement::Call(_) => {
+                let text = self
+                    .prepared_stmts
+                    .get(statement_id)
+                    .map(|ps| ps.sql.clone())
+                    .unwrap_or_else(|| parsed_stmt.to_string());
+                let Some(bound) = bind_placeholders(&text, params) else {
+                    return self
+                        .send_error(
+                            codes::ER_UNSUPPORTED_PS,
+                            states::GENERAL_ERROR,
+                            "Cannot bind parameters for prepared CALL statement",
+                        )
+                        .await;
+                };
+                let prev = self.in_prepared_call;
+                self.in_prepared_call = true;
+                let res = self.handle_call_sql(&bound).await;
+                self.in_prepared_call = prev;
+                return res;
             }
             _ => {}
         }
@@ -6199,13 +6224,71 @@ impl QueryEngine {
                         return Ok(Some(()));
                     };
                     // Bind the USING variables' values to the ? placeholders.
-                    let values: Vec<_> = {
-                        let user_vars = self.session.user_variables();
-                        let user_vars = user_vars.read();
-                        vars.iter().map(|var| user_vars.get(var).cloned()).collect()
+                    // For prepared `CALL proc(?, ...)` with OUT/INOUT parameters,
+                    // preserve `@var` references so OUT values propagate back.
+                    let final_sql = if let Some(Ok((raw_proc, raw_args))) =
+                        routine::parse_call_statement(&sql_text)
+                    {
+                        let out_mask: Vec<bool> = self
+                            .routine_name(&raw_proc)
+                            .ok()
+                            .and_then(|(db, pname)| {
+                                self.catalog.read().get_procedure(&db, &pname).map(|p| {
+                                    p.params
+                                        .iter()
+                                        .map(|pm| {
+                                            matches!(
+                                                pm.mode,
+                                                crate::catalog::ParamMode::Out
+                                                    | crate::catalog::ParamMode::InOut
+                                            )
+                                        })
+                                        .collect()
+                                })
+                            })
+                            .unwrap_or_default();
+                        let user_vars_arc = self.session.user_variables();
+                        let user_vars = user_vars_arc.read();
+                        let mut param_idx = 0usize;
+                        let mut bound_args = Vec::with_capacity(raw_args.len());
+                        for (arg_i, arg_sql) in raw_args.iter().enumerate() {
+                            if arg_sql.trim() == "?" {
+                                let var_name = vars.get(param_idx);
+                                param_idx += 1;
+                                if out_mask.get(arg_i).copied().unwrap_or(false) {
+                                    if let Some(vname) = var_name {
+                                        bound_args.push(format!("@`{}`", vname.replace('`', "``")));
+                                        continue;
+                                    }
+                                }
+                                let val = var_name.and_then(|v| user_vars.get(v).cloned());
+                                bound_args.push(crate::executor::procedure::bind_placeholders(
+                                    "?",
+                                    &[val],
+                                ));
+                            } else {
+                                // Substitute any `?` embedded inside a compound arg expression
+                                let mut sub_vals = Vec::new();
+                                for _ in arg_sql.matches('?') {
+                                    let val =
+                                        vars.get(param_idx).and_then(|v| user_vars.get(v).cloned());
+                                    param_idx += 1;
+                                    sub_vals.push(val);
+                                }
+                                bound_args.push(crate::executor::procedure::bind_placeholders(
+                                    arg_sql, &sub_vals,
+                                ));
+                            }
+                        }
+                        format!("CALL {raw_proc}({})", bound_args.join(", "))
+                    } else {
+                        let values: Vec<_> = {
+                            let user_vars = self.session.user_variables();
+                            let user_vars = user_vars.read();
+                            vars.iter().map(|var| user_vars.get(var).cloned()).collect()
+                        };
+                        crate::executor::procedure::bind_placeholders(&sql_text, &values)
                     };
-                    let final_sql =
-                        crate::executor::procedure::bind_placeholders(&sql_text, &values);
                     return self.handle_query(&final_sql).await.map(|_| Some(()));
                 }
                 Some(Ok(SqlPsCommand::Deallocate(name))) => {
