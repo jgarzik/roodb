@@ -126,6 +126,9 @@ pub struct QueryEngine {
     secure_file_priv: Option<String>,
     /// Replicated primary-driven online DDL / rebuild job runner
     ddl_jobs: Arc<crate::server::ddl_jobs::DdlJobRunner>,
+    /// Active stored-routine local variables/parameters for native `Resolver`
+    /// binding (shadows unqualified columns and avoids ordinal misparsing).
+    routine_locals: Option<std::collections::HashMap<String, Datum>>,
 }
 
 /// How a statement uses the tables of its plan, for their metadata
@@ -563,6 +566,7 @@ impl QueryEngine {
             out,
             secure_file_priv: ctx.secure_file_priv.clone(),
             ddl_jobs: ctx.ddl_jobs.clone(),
+            routine_locals: None,
         }
     }
 
@@ -1244,6 +1248,26 @@ impl QueryEngine {
                 && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
         };
 
+        // Handle top-level `SELECT ... INTO @a, @b` (multi-variable, quoted names,
+        // pre-FROM or trailing position) before sqlparser sees it.
+        if starts_with_ci("SELECT ") || starts_with_ci("WITH ") {
+            match crate::sql::routine::extract_select_into(trimmed) {
+                Ok(Some(parts)) => {
+                    return match self
+                        .execute_select_into(&parts.select_sql, &parts.targets, false)
+                        .await
+                    {
+                        Ok(_) => self.send_ok().await,
+                        Err(e) => self.send_error(e.code, &e.sqlstate, &e.message).await,
+                    };
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return self.send_error(e.code, e.sqlstate, &e.message).await;
+                }
+            }
+        }
+
         // Handle DO statement — evaluate expression(s), discard result, send OK.
         // Errors propagate with their exact MySQL error code, SQLSTATE, and diagnostics.
         if starts_with_ci("DO ") {
@@ -1634,7 +1658,8 @@ impl QueryEngine {
 
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
-                .with_connection_collation(self.session.collation_connection);
+                .with_connection_collation(self.session.collation_connection)
+                .with_routine_locals(self.routine_locals.as_ref());
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
@@ -8259,7 +8284,8 @@ impl QueryEngine {
 
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
-                .with_connection_collation(self.session.collation_connection);
+                .with_connection_collation(self.session.collation_connection)
+                .with_routine_locals(self.routine_locals.as_ref());
             let mut compiled_sets = Vec::with_capacity(stmt.set_clauses.len());
             for (col_name, raw_expr) in &stmt.set_clauses {
                 let col_idx = table_def.get_column_index(col_name).ok_or_else(|| {
@@ -9536,13 +9562,225 @@ impl QueryEngine {
         Ok(Some(crate::executor::procedure::ProcControlFlow::Continue))
     }
 
+    /// Execute a `SELECT ... INTO target1, target2, ...` statement with exact
+    /// MySQL row-count and column-count semantics:
+    /// - Error 1327 if a local target is used outside a routine (or undeclared)
+    /// - Error 1222 if selected column count != target count
+    /// - Error 1172 if the query produces > 1 row
+    /// - Warning 1329 (`SQLSTATE 02000`) and returns `Ok(false)` (without modifying
+    ///   targets) if 0 rows are returned so routine `NOT FOUND` handlers fire
+    /// - Assigns all targets and returns `Ok(true)` if 1 row is returned.
+    async fn execute_select_into(
+        &mut self,
+        select_sql: &str,
+        targets: &[crate::sql::routine::IntoTarget],
+        allow_locals: bool,
+    ) -> Result<bool, QueryError> {
+        use crate::sql::routine::IntoTarget;
+
+        // Validate targets up front
+        for t in targets {
+            if let IntoTarget::Local(name) = t {
+                let declared = allow_locals
+                    && self
+                        .routine_locals
+                        .as_ref()
+                        .is_some_and(|m| m.contains_key(name));
+                if !declared {
+                    return Err(QueryError::new(
+                        1327,
+                        "42000",
+                        format!("Undeclared variable: {name}"),
+                    ));
+                }
+            }
+        }
+
+        let (columns, rows) = self.execute_select_buffered_typed(select_sql).await?;
+        if columns.len() != targets.len() {
+            return Err(QueryError::new(
+                1222,
+                "21000",
+                "The used SELECT statements have a different number of columns",
+            ));
+        }
+        if rows.len() > 1 {
+            return Err(QueryError::new(
+                1172,
+                "42000",
+                "Result consisted of more than one row",
+            ));
+        }
+        if rows.is_empty() {
+            self.session.add_warning(
+                "Warning",
+                1329,
+                "No data - zero rows fetched, selected, or processed".to_string(),
+            );
+            return Ok(false);
+        }
+
+        let row = &rows[0];
+        for (i, target) in targets.iter().enumerate() {
+            let val = row.get_opt(i).cloned().unwrap_or(Datum::Null);
+            match target {
+                IntoTarget::UserVar(name) => {
+                    self.session.set_user_variable(name, val);
+                }
+                IntoTarget::Local(name) => {
+                    if let Some(ref mut locals) = self.routine_locals {
+                        locals.insert(name.clone(), val);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Execute a SELECT/UNION query and buffer all result rows, preserving exact
+    /// MySQL error codes and SQLSTATEs in [`QueryError`].
+    async fn execute_select_buffered_typed(
+        &mut self,
+        sql: &str,
+    ) -> Result<
+        (
+            Vec<crate::planner::logical::OutputColumn>,
+            Vec<crate::executor::row::Row>,
+        ),
+        QueryError,
+    > {
+        let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| sql_query_error(&e))?;
+        self.check_locked_tables(&stmt)?;
+
+        let (plan, plan_use, reqs) = {
+            let temp_map = self.temp.table_defs_snapshot();
+            let catalog_guard = self.catalog.read();
+            let resolver = crate::sql::Resolver::new(&catalog_guard)
+                .for_session(temp_map.as_ref(), self.session.database.clone())
+                .with_connection_collation(self.session.collation_connection)
+                .with_routine_locals(self.routine_locals.as_ref());
+            let resolved = resolver.resolve(stmt).map_err(|e| sql_query_error(&e))?;
+            let plan_use = PlanUse::of(&resolver, &catalog_guard);
+            let reqs = self.extract_required_privileges(&resolved, &catalog_guard);
+            crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
+                .map_err(|e| sql_query_error(&e))?;
+            let logical = LogicalPlanBuilder::build(resolved).map_err(|e| {
+                QueryError::new(
+                    codes::ER_UNKNOWN_ERROR,
+                    states::GENERAL_ERROR,
+                    e.to_string(),
+                )
+            })?;
+            let optimized =
+                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
+            let plan =
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(|e| {
+                        QueryError::new(
+                            codes::ER_UNKNOWN_ERROR,
+                            states::GENERAL_ERROR,
+                            e.to_string(),
+                        )
+                    })?;
+            (plan, plan_use, reqs)
+        };
+        if self.writes_in_read_only(&plan) {
+            return Err(read_only_transaction_error());
+        }
+        let locking_read = plan.has_locking_read();
+        if locking_read && self.read_only() {
+            return Err(QueryError::new(1290, states::GENERAL_ERROR, NOT_PRIMARY));
+        }
+        let auth = self
+            .authorize_requirements(&reqs)
+            .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
+        self.lock_used_now(&auth, &plan_use, &[], TableUse::of(&plan))
+            .await
+            .map_err(|e| protocol_error_to_query_error(&e))?;
+
+        let start = self.statement_start();
+        let (mut txn_context, implicit_txn_id) = self
+            .begin_statement(false, locking_read)
+            .map_err(|e| protocol_error_to_query_error(&e))?;
+        if !locking_read || plan.has_unlocked_scan() {
+            self.consistent_read(&mut txn_context, &plan_use)
+                .await
+                .map_err(|e| protocol_error_to_query_error(&e))?;
+        }
+        let columns = plan.output_columns_with_collation(self.session.collation_connection);
+        let privs = self.info_schema_privileges(&plan_use);
+        let procs = self.process_list_for(&plan_use);
+        let result = self
+            .run_select_buffered_typed(plan, txn_context, privs, procs)
+            .await;
+        match (&result, implicit_txn_id) {
+            (Ok(_), Some(txn_id)) => self
+                .end_implicit_txn(txn_id, false)
+                .await
+                .map_err(|e| protocol_error_to_query_error(&e))?,
+            (Err(e), _) => {
+                self.abandon_statement(start).await;
+                if e.code == 1213 {
+                    self.roll_back_open_transaction().await;
+                }
+            }
+            (Ok(_), None) => {}
+        }
+        Ok((columns, result?))
+    }
+
+    async fn run_select_buffered_typed(
+        &mut self,
+        plan: PhysicalPlan,
+        txn_context: TransactionContext,
+        privs: Option<Arc<crate::sql::EffectivePrivileges>>,
+        procs: Option<crate::server::connections::ProcessList>,
+    ) -> Result<Vec<crate::executor::row::Row>, QueryError> {
+        let mvcc = self.mvcc.clone();
+        let compiled = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+            plan,
+            self.session.collation_connection,
+        );
+        self.populate_plan_sysvars(&compiled);
+        let engine = ExecutorEngine::with_raft(
+            mvcc,
+            self.catalog.clone(),
+            Some(txn_context),
+            self.raft_node.clone(),
+            self.session.user_variables(),
+        )
+        .with_temp_storage(self.temp.clone())
+        .with_processes(procs)
+        .with_privileges(privs)
+        .with_collation(self.session.collation_connection);
+        let exec_err = |e: crate::executor::ExecutorError| {
+            let (code, state, msg) = executor_error_code_and_state(&e);
+            QueryError::new(code, state, msg)
+        };
+        let mut executor = engine
+            .build_compiled_async(&compiled, Arc::from([]))
+            .await
+            .map_err(exec_err)?;
+
+        executor.open().await.map_err(exec_err)?;
+        let rows = crate::executor::collect_rows(executor.as_mut())
+            .await
+            .map_err(exec_err)?;
+        executor.close().await.map_err(exec_err)?;
+        Ok(rows)
+    }
+
     /// Execute a SELECT statement and buffer all result rows.
     /// Used for OPEN cursor to materialize the query result.
     async fn execute_select_buffered(
         &mut self,
         sql: &str,
     ) -> Result<Vec<crate::executor::row::Row>, String> {
-        Ok(self.execute_select_buffered_with_columns(sql).await?.1)
+        Ok(self
+            .execute_select_buffered_typed(sql)
+            .await
+            .map_err(|e| e.message)?
+            .1)
     }
 
     /// `execute_select_buffered`, with the query's output columns.
@@ -9556,98 +9794,9 @@ impl QueryEngine {
         ),
         String,
     > {
-        let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
-        self.check_locked_tables(&stmt).map_err(|e| e.message)?;
-
-        let (plan, plan_use, reqs) = {
-            let temp_map = self.temp.table_defs_snapshot();
-            let catalog_guard = self.catalog.read();
-            let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
-            let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
-            let plan_use = PlanUse::of(&resolver, &catalog_guard);
-            let reqs = self.extract_required_privileges(&resolved, &catalog_guard);
-            crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
-                .map_err(|e| e.to_string())?;
-            let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
-            let optimized =
-                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
-            let plan =
-                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
-                    .map_err(|e| e.to_string())?;
-            (plan, plan_use, reqs)
-        };
-        let locking_read = plan.has_locking_read();
-        let auth = self.authorize_requirements(&reqs).map_err(|e| e.message)?;
-        self.lock_used_now(&auth, &plan_use, &[], TableUse::of(&plan))
+        self.execute_select_buffered_typed(sql)
             .await
-            .map_err(|e| e.to_string())?;
-
-        let start = self.statement_start();
-        let (mut txn_context, implicit_txn_id) = self
-            .begin_statement(false, locking_read)
-            .map_err(|e| e.to_string())?;
-        if !locking_read || plan.has_unlocked_scan() {
-            self.consistent_read(&mut txn_context, &plan_use)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        let columns = plan.output_columns_with_collation(self.session.collation_connection);
-        let privs = self.info_schema_privileges(&plan_use);
-        let procs = self.process_list_for(&plan_use);
-        let result = self
-            .run_select_buffered(plan, txn_context, privs, procs)
-            .await;
-        match (&result, implicit_txn_id) {
-            (Ok(_), Some(txn_id)) => self
-                .end_implicit_txn(txn_id, false)
-                .await
-                .map_err(|e| e.to_string())?,
-            (Err(_), _) => self.abandon_statement(start).await,
-            (Ok(_), None) => {}
-        }
-        Ok((columns, result?))
-    }
-
-    /// Run a planned query of `execute_select_buffered` in `txn_context`
-    /// and collect its rows.
-    async fn run_select_buffered(
-        &mut self,
-        plan: PhysicalPlan,
-        txn_context: TransactionContext,
-        privs: Option<Arc<crate::sql::EffectivePrivileges>>,
-        procs: Option<crate::server::connections::ProcessList>,
-    ) -> Result<Vec<crate::executor::row::Row>, String> {
-        let mvcc = self.mvcc.clone();
-        let txn_context = Some(txn_context);
-
-        let compiled = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
-            plan,
-            self.session.collation_connection,
-        );
-        self.populate_plan_sysvars(&compiled);
-        let engine = ExecutorEngine::with_raft(
-            mvcc,
-            self.catalog.clone(),
-            txn_context,
-            self.raft_node.clone(),
-            self.session.user_variables(),
-        )
-        .with_temp_storage(self.temp.clone())
-        .with_processes(procs)
-        .with_privileges(privs)
-        .with_collation(self.session.collation_connection);
-        let mut executor = engine
-            .build_compiled_async(&compiled, Arc::from([]))
-            .await
-            .map_err(|e| e.to_string())?;
-
-        executor.open().await.map_err(|e| e.to_string())?;
-        let rows = crate::executor::collect_rows(executor.as_mut())
-            .await
-            .map_err(|e| e.to_string())?;
-        executor.close().await.map_err(|e| e.to_string())?;
-        Ok(rows)
+            .map_err(|e| e.message)
     }
 
     /// Execute a SQL statement silently (no client response packets).
@@ -10088,41 +10237,37 @@ impl QueryEngine {
         &mut self,
         e: &ProtocolError,
     ) -> ProtocolResult<()> {
-        let (code, state, msg) = match e {
-            ProtocolError::Sql(sql_err) => {
-                return self.send_sql_error(sql_err).await;
-            }
-            ProtocolError::Planner(plan_err) => {
-                return self.send_planner_error(plan_err).await;
-            }
-            ProtocolError::Executor(exec_err) => executor_error_code_and_state(exec_err),
-            _ => {
-                let msg = e.to_string();
-                if msg.contains("Duplicate key") || msg.contains("Duplicate entry") {
-                    (codes::ER_DUP_ENTRY, "23000", msg)
-                } else if msg.contains("Write conflict") {
-                    // Another transaction changed a row this one read
-                    // without locking it: it has lost, and must be retried.
-                    (
-                        codes::ER_LOCK_DEADLOCK,
-                        "40001",
-                        COMMIT_CONFLICT.to_string(),
-                    )
-                } else if msg.contains(crate::raft::TABLE_CHANGED) {
-                    // The table was changed between the making of these
-                    // rows and their commit.
-                    (
-                        1412,
-                        states::GENERAL_ERROR,
-                        crate::raft::TABLE_CHANGED.to_string(),
-                    )
-                } else {
-                    (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
-                }
-            }
-        };
+        let qe = protocol_error_to_query_error(e);
+        self.send_error(qe.code, &qe.sqlstate, &qe.message).await
+    }
+}
 
-        self.send_error(code, state, &msg).await
+/// Losslessly convert a [`ProtocolError`] to a MySQL [`QueryError`] preserving
+/// exact error codes and SQLSTATEs.
+pub(super) fn protocol_error_to_query_error(e: &ProtocolError) -> QueryError {
+    match e {
+        ProtocolError::Sql(sql_err) => sql_query_error(sql_err),
+        ProtocolError::Planner(plan_err) => QueryError::new(
+            codes::ER_UNKNOWN_ERROR,
+            states::GENERAL_ERROR,
+            plan_err.to_string(),
+        ),
+        ProtocolError::Executor(exec_err) => {
+            let (code, state, msg) = executor_error_code_and_state(exec_err);
+            QueryError::new(code, state, msg)
+        }
+        _ => {
+            let msg = e.to_string();
+            if msg.contains("Duplicate key") || msg.contains("Duplicate entry") {
+                QueryError::new(codes::ER_DUP_ENTRY, "23000", msg)
+            } else if msg.contains("Write conflict") {
+                QueryError::new(codes::ER_LOCK_DEADLOCK, "40001", COMMIT_CONFLICT)
+            } else if msg.contains(crate::raft::TABLE_CHANGED) {
+                QueryError::new(1412, states::GENERAL_ERROR, crate::raft::TABLE_CHANGED)
+            } else {
+                QueryError::new(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
+            }
+        }
     }
 }
 

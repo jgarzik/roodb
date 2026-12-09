@@ -373,3 +373,34 @@ fn test_view_order_by_limit_preserved() {
         panic!("Expected ResolvedStatement::Select");
     }
 }
+
+#[test]
+fn test_resolve_routine_local_order_and_group_by_constant() {
+    use roodb::executor::datum::Datum;
+    use roodb::planner::logical::Literal;
+    use std::collections::HashMap;
+
+    let catalog = test_catalog();
+    let mut locals = HashMap::new();
+    locals.insert("a".to_string(), Datum::Int(5));
+
+    // Routine local `a = 5` in ORDER BY / GROUP BY must resolve as constant 5,
+    // NEVER as column position 5 ("Unknown column '5'").
+    let stmt = Parser::parse_one("SELECT id FROM users GROUP BY a ORDER BY a").unwrap();
+    let resolver = Resolver::new(&catalog).with_routine_locals(Some(&locals));
+    let resolved = resolver.resolve(stmt).unwrap();
+    if let ResolvedStatement::Select(select) = resolved {
+        assert_eq!(select.group_by.len(), 1);
+        assert!(matches!(
+            select.group_by[0],
+            roodb::planner::logical::ResolvedExpr::Literal(Literal::Integer(5))
+        ));
+        assert_eq!(select.order_by.len(), 1);
+        assert!(matches!(
+            select.order_by[0].expr,
+            roodb::planner::logical::ResolvedExpr::Literal(Literal::Integer(5))
+        ));
+    } else {
+        panic!("Expected ResolvedStatement::Select");
+    }
+}

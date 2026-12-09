@@ -6982,7 +6982,7 @@ fn substitute_outer_refs(expr: &mut ResolvedExpr, row: &super::row::Row) {
 }
 
 /// Convert a Datum to a Literal for substitution
-fn datum_to_literal(datum: &Datum) -> Literal {
+pub fn datum_to_literal(datum: &Datum) -> Literal {
     match datum {
         Datum::Null => Literal::Null,
         Datum::Bool(b) => Literal::Boolean(*b),
