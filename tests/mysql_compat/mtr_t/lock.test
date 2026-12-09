@@ -54,7 +54,8 @@ drop table t2,t1;
 #
 create table t1 (a int);
 lock table t1 write;
-# [RooDB-skip] FLUSH TABLES WITH READ LOCK (MTS list)
+--error ER_LOCK_OR_ACTIVE_TRANSACTION
+flush tables with read lock;
 unlock tables;
 drop table t1;
 
@@ -64,8 +65,35 @@ drop table t1;
 # mysql.time_zone_name to be locked.
 #
 
-# [RooDB-skip] the mysql.time_zone tables do not exist, nor the rule for
-#   locking system tables (1428)
+CREATE TABLE t1 (i INT);
+
+LOCK TABLES mysql.time_zone READ, mysql.time_zone_name READ, t1 READ;
+UNLOCK TABLES;
+
+LOCK TABLES mysql.time_zone READ, mysql.time_zone_name READ, t1 WRITE;
+UNLOCK TABLES;
+
+LOCK TABLES mysql.time_zone READ, mysql.time_zone_name READ;
+UNLOCK TABLES;
+
+LOCK TABLES mysql.time_zone WRITE, mysql.time_zone_name WRITE;
+UNLOCK TABLES;
+
+# If at least one system table is locked for WRITE, then all other
+# tables should be system tables locked also for WRITE.
+--error ER_WRONG_LOCK_OF_SYSTEM_TABLE
+LOCK TABLES mysql.time_zone READ, mysql.time_zone_name WRITE, t1 READ;
+
+--error ER_WRONG_LOCK_OF_SYSTEM_TABLE
+LOCK TABLES mysql.time_zone WRITE, mysql.time_zone_name WRITE, t1 READ;
+
+--error ER_WRONG_LOCK_OF_SYSTEM_TABLE
+LOCK TABLES mysql.time_zone WRITE, mysql.time_zone_name WRITE, t1 WRITE;
+
+--error ER_WRONG_LOCK_OF_SYSTEM_TABLE
+LOCK TABLES mysql.time_zone READ, mysql.time_zone_name WRITE;
+
+DROP TABLE t1;
 
 
 --echo
@@ -254,7 +282,7 @@ lock tables t1 write, v1 write;
 flush table t2;
 alter table t2 add column k int;
 create trigger t2_bi before insert on t2 for each row set @a:=1;
-# [RooDB-skip] repair table t2 (REPAIR TABLE is not parsed)
+repair table t2;
 drop table t2;
 unlock tables;
 drop view v1;
@@ -267,7 +295,7 @@ create table t2 (j int);
 lock tables t1 write;
 alter table t2 add column k int;
 create trigger t2_bi before insert on t2 for each row set @a:=1;
-# [RooDB-skip] repair table t2 (REPAIR TABLE is not parsed)
+repair table t2;
 flush table t2;
 drop table t2;
 unlock tables;
@@ -333,7 +361,13 @@ FLUSH TABLES;
 --echo #
 --echo # If you allow the next combination, you reintroduce bug Bug#45066
 --echo # 
-# [RooDB-skip] FLUSH TABLES WITH READ LOCK (MTS list)
+LOCK TABLE t1 READ;
+--error ER_LOCK_OR_ACTIVE_TRANSACTION
+FLUSH TABLES WITH READ LOCK;
+
+LOCK TABLE t1 WRITE;
+--error ER_LOCK_OR_ACTIVE_TRANSACTION
+FLUSH TABLES WITH READ LOCK;
 
 UNLOCK TABLES;
 DROP TABLE t1;

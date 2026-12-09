@@ -1,0 +1,124 @@
+# Tier 49: MTS Pillar 5 — FLUSH TABLES WITH READ LOCK (FTWRL) & XA Transactions
+
+CREATE DATABASE mts_p5_db;
+USE mts_p5_db;
+
+CREATE TABLE t1 (id INT PRIMARY KEY, v VARCHAR(32));
+INSERT INTO t1 VALUES (1, 'init');
+
+--echo # 1. FLUSH TABLES WITH READ LOCK (self-conflict 1223, LOCK TABLES 1192, READ allowed)
+LOCK TABLE t1 WRITE;
+--error ER_LOCK_OR_ACTIVE_TRANSACTION
+FLUSH TABLES WITH READ LOCK;
+UNLOCK TABLES;
+
+FLUSH TABLES WITH READ LOCK;
+SELECT * FROM t1;
+--error ER_CANT_UPDATE_WITH_READLOCK
+INSERT INTO t1 VALUES (2, 'blocked');
+--error ER_CANT_UPDATE_WITH_READLOCK
+CREATE TABLE t2 (a INT);
+--error ER_CANT_UPDATE_WITH_READLOCK
+LOCK TABLE t1 WRITE;
+LOCK TABLE t1 READ;
+--error ER_CANT_UPDATE_WITH_READLOCK
+LOCK TABLE t1 WRITE;
+UNLOCK TABLES;
+
+INSERT INTO t1 VALUES (2, 'after_unlock');
+SELECT * FROM t1 ORDER BY id;
+
+--echo # 2. Multi-connection FTWRL blocks concurrent write & COMMIT until UNLOCK TABLES
+connect (con1,127.0.0.1,root,,mts_p5_db);
+connect (con2,127.0.0.1,root,,mts_p5_db);
+
+connection con1;
+FLUSH TABLES WITH READ LOCK;
+
+connection con2;
+--send INSERT INTO t1 VALUES (3, 'waited_for_ftwrl')
+
+connection con1;
+let $wait_condition=
+  SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST
+  WHERE STATE = 'Waiting for global read lock';
+--source include/wait_condition.inc
+UNLOCK TABLES;
+
+connection con2;
+--reap
+SELECT * FROM t1 ORDER BY id;
+
+# FTWRL blocks COMMIT of an already-open write transaction
+connection con2;
+BEGIN;
+INSERT INTO t1 VALUES (4, 'open_txn');
+
+connection con1;
+FLUSH TABLES WITH READ LOCK;
+
+connection con2;
+--send COMMIT
+
+connection con1;
+let $wait_condition=
+  SELECT COUNT(*) = 1 FROM INFORMATION_SCHEMA.PROCESSLIST
+  WHERE STATE = 'Waiting for global read lock';
+--source include/wait_condition.inc
+UNLOCK TABLES;
+
+connection con2;
+--reap
+SELECT * FROM t1 ORDER BY id;
+
+--echo # 3. XA full lifecycle: START, END, PREPARE, RECOVER, COMMIT, ROLLBACK, ONE PHASE
+connection con1;
+XA START 'tx1';
+INSERT INTO t1 VALUES (10, 'xa_rollback');
+--error ER_XAER_RMFAIL
+COMMIT;
+--error ER_XAER_RMFAIL
+XA PREPARE 'tx1';
+XA END 'tx1';
+--error ER_XAER_RMFAIL
+SELECT * FROM t1;
+--error ER_XAER_RMFAIL
+XA COMMIT 'tx1';
+XA PREPARE 'tx1';
+XA RECOVER;
+XA RECOVER CONVERT XID;
+XA ROLLBACK 'tx1';
+SELECT * FROM t1 WHERE id = 10;
+
+# XA ONE PHASE commit
+XA START 'tx_1p';
+INSERT INTO t1 VALUES (11, 'xa_one_phase');
+XA END 'tx_1p';
+XA COMMIT 'tx_1p' ONE PHASE;
+SELECT * FROM t1 WHERE id = 11;
+
+# Cross-connection recovery after preparing session disconnects + hex XID + DUPID
+XA START 0x7465737462, 0x2030405060, 0xb;
+INSERT INTO t1 VALUES (12, 'xa_prepared_hex');
+XA END 'testb', ' 0@P`', 11;
+
+connection con2;
+--error ER_XAER_DUPID
+XA START 'testb', ' 0@P`', 99;
+
+connection con1;
+XA PREPARE 'testb', 0x2030405060, 11;
+disconnect con1;
+
+connection con2;
+XA RECOVER;
+XA COMMIT 'testb', 0x2030405060, 11;
+--error ER_XAER_NOTA
+XA COMMIT 'testb', 0x2030405060, 11;
+SELECT * FROM t1 ORDER BY id;
+
+disconnect con2;
+
+connection default;
+USE test;
+DROP DATABASE mts_p5_db;

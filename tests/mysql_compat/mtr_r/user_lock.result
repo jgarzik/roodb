@@ -437,6 +437,35 @@ SELECT RELEASE_ALL_LOCKS();
 RELEASE_ALL_LOCKS()
 1
 DROP TRIGGER trig_t1_ins;
+# FT-12.4: User locks and violation of uniqueness.
+CREATE TABLE t2 (col1 INT, col2 INT, PRIMARY KEY(col1));
+DELETE FROM t1;
+INSERT INTO t1 VALUES(1),(2),(1);
+INSERT INTO t2 SELECT id, GET_LOCK(id,0) FROM t1;
+ERROR 23000: Duplicate entry '1' for key 't2.PRIMARY'
+SELECT RELEASE_ALL_LOCKS();
+RELEASE_ALL_LOCKS()
+3
+SELECT * FROM t2;
+col1	col2
+DELETE FROM t1;
+DELETE FROM t2;
+INSERT INTO t1 VALUES(1),(1),(2);
+INSERT INTO t2 SELECT id, GET_LOCK(id,0) FROM t1;
+ERROR 23000: Duplicate entry '1' for key 't2.PRIMARY'
+SELECT RELEASE_ALL_LOCKS();
+RELEASE_ALL_LOCKS()
+2
+SELECT * FROM t2;
+col1	col2
+DROP TABLE t2;
+# FT-12.5: GET_LOCK in a statement having wrong syntax anyway.
+#          We get no lock because full syntax check comes first.
+SELECT GET_LOCK('test', 0) ORDER BY oscar;
+ERROR 42S22: Unknown column 'oscar' in 'order clause'
+SELECT RELEASE_ALL_LOCKS() = 0 AS expect_1;
+expect_1
+1
 # Cleanup.
 DROP TABLE t1;
 # FT-12.6: Mix of GET_LOCK and RELEASE*LOCK*
@@ -463,6 +492,18 @@ GET_LOCK('test',0)	GET_LOCK('test1',0)	RELEASE_ALL_LOCKS()	GET_LOCK('test',0)
 SELECT RELEASE_ALL_LOCKS() = 1 AS expect_1;
 expect_1
 1
+# FT-13: Check types of function results. 
+CREATE TABLE t1 AS SELECT GET_LOCK('test', 0) AS g, RELEASE_LOCK('test') AS r,
+RELEASE_ALL_LOCKS() AS ra, IS_USED_LOCK('test') AS isu,
+IS_FREE_LOCK('test') AS isf;
+DESCRIBE t1;
+Field	Type	Null	Key	Default	Extra
+g	INT	YES		NULL	
+r	INT	YES		NULL	
+ra	BIGINT UNSIGNED	NO		0	
+isu	BIGINT UNSIGNED	YES		NULL	
+isf	INT	YES		NULL	
+DROP TABLE t1;
 # FT-14: Check the handling of user-level lock related function parameters.
 # FT-14.1: Lock names with NULL or "" assigned.
 SELECT GET_LOCK(NULL,0);

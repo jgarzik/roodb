@@ -1,0 +1,143 @@
+CREATE DATABASE mts_p4_db;
+USE mts_p4_db;
+# 1. Projection headers & COUNT(*) vs COUNT(NULL)
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT);
+INSERT INTO t1 VALUES (1, 10), (2, NULL);
+SELECT COUNT(*), COUNT(NULL), COUNT(b) FROM t1;
+COUNT(*)	COUNT(NULL)	COUNT(b)
+2	0	1
+SELECT GET_LOCK('mts_p4_hdr', 0), RELEASE_LOCK('mts_p4_hdr');
+GET_LOCK('mts_p4_hdr', 0)	RELEASE_LOCK('mts_p4_hdr')
+1	1
+SELECT a FROM t1 ORDER BY nonexistent_col;
+ERROR 42S22: Unknown column 'nonexistent_col' in 'order clause'
+# 2. CREATE TABLE / CTAS refuses collision with existing VIEW (1050)
+CREATE VIEW v1 AS SELECT 1 AS c;
+CREATE TABLE v1 (a INT);
+ERROR 42S01: Table 'v1' already exists
+CREATE TABLE v1 AS SELECT 1 AS c;
+ERROR 42S01: Table 'v1' already exists
+DROP VIEW v1;
+# 3. Temp-table reopen refusal (1137)
+CREATE TEMPORARY TABLE tmp1 (id INT);
+INSERT INTO tmp1 VALUES (1), (2);
+SELECT * FROM tmp1 AS a JOIN tmp1 AS b ON a.id = b.id;
+ERROR HY000: Can't reopen table: 'b'
+SELECT * FROM tmp1 WHERE id IN (SELECT id FROM tmp1);
+ERROR HY000: Can't reopen table: 'tmp1'
+DROP TEMPORARY TABLE tmp1;
+# 4. Native function arity checks (1582)
+SELECT ABS();
+ERROR 42000: Incorrect parameter count in the call to native function 'ABS'
+SELECT ABS(1, 2);
+ERROR 42000: Incorrect parameter count in the call to native function 'ABS'
+SELECT CONCAT_WS(',');
+ERROR 42000: Incorrect parameter count in the call to native function 'CONCAT_WS'
+SELECT SUBSTRING();
+ERROR 42000: Incorrect parameter count in the call to native function 'SUBSTRING'
+# 5. READ ONLY transaction PREPARE refusal (1792) + temp table allowed
+CREATE TEMPORARY TABLE tmp_ro (x INT);
+START TRANSACTION READ ONLY;
+PREPARE ps_ro FROM 'INSERT INTO t1 VALUES (99, 99)';
+ERROR 25006: Cannot execute statement in a READ ONLY transaction.
+PREPARE ps_tmp FROM 'INSERT INTO tmp_ro VALUES (42)';
+EXECUTE ps_tmp;
+DEALLOCATE PREPARE ps_tmp;
+COMMIT;
+SELECT * FROM tmp_ro;
+x
+42
+DROP TEMPORARY TABLE tmp_ro;
+# 6. KILL with expressions (KILL QUERY CONNECTION_ID() harmless on idle/self or @id)
+SET @self_id = CONNECTION_ID();
+SELECT @self_id > 0 AS has_id;
+has_id
+1
+# 7. Admin DDL, ALTER VIEW/PROCEDURE/FUNCTION, SHOW metadata
+REPAIR TABLE t1;
+Table	Op	Msg_type	Msg_text
+mts_p4_db.t1	repair	note	The storage engine for the table doesn't support repair
+OPTIMIZE TABLE t1;
+Table	Op	Msg_type	Msg_text
+mts_p4_db.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+mts_p4_db.t1	optimize	status	OK
+CACHE INDEX t1 IN default;
+Table	Op	Msg_type	Msg_text
+mts_p4_db.t1	assign_to_keycache	note	The storage engine for the table doesn't support assign_to_keycache
+LOAD INDEX INTO CACHE t1;
+Table	Op	Msg_type	Msg_text
+mts_p4_db.t1	preload_keys	note	The storage engine for the table doesn't support preload_keys
+HELP 'select';
+name	is_it_category
+CREATE VIEW v2 AS SELECT 1 AS x;
+ALTER VIEW v2 AS SELECT 2 AS x;
+SELECT * FROM v2;
+x
+2
+DROP VIEW v2;
+CREATE PROCEDURE p_alt() SELECT 1;
+ALTER PROCEDURE p_alt COMMENT 'updated proc';
+DROP PROCEDURE p_alt;
+CREATE FUNCTION f_alt() RETURNS INT RETURN 7;
+ALTER FUNCTION f_alt COMMENT 'updated func';
+SELECT f_alt();
+f_alt()
+7
+DROP FUNCTION f_alt;
+CREATE TRIGGER trg_t1 BEFORE INSERT ON t1 FOR EACH ROW SET @tr = NEW.a;
+SHOW TRIGGERS;
+Trigger	Event	Table	Statement	Timing	Created	sql_mode	Definer	character_set_client	collation_connection	Database Collation
+trg_t1	INSERT	t1	SET @tr = NEW.a	BEFORE	NULL	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION	root@%	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
+SHOW CREATE TRIGGER trg_t1;
+Trigger	sql_mode	SQL Original Statement	character_set_client	collation_connection	Database Collation	Created
+trg_t1	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION	CREATE DEFINER=`root`@`%` TRIGGER `trg_t1` BEFORE INSERT ON `t1` FOR EACH ROW SET @tr = NEW.a	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci	NULL
+DROP TRIGGER trg_t1;
+SHOW OPEN TABLES FROM mts_p4_db;
+Database	Table	In_use	Name_locked
+mts_p4_db	t1	0	0
+SHOW ENGINE INNODB STATUS;
+Type	Name	Status
+INNODB		RooDB InnoDB-compatible LSM storage engine
+SHOW ENGINE ALL MUTEX;
+Type	Name	Status
+SHOW ENGINE ALL LOGS;
+Type	Name	Status
+SHOW PROFILE;
+Status	Duration
+SHOW PROFILES;
+Query_ID	Duration	Query
+SHOW MASTER STATUS;
+File	Position	Binlog_Do_DB	Binlog_Ignore_DB	Executed_Gtid_Set
+SHOW SLAVE STATUS;
+Slave_IO_State	Master_Host	Master_User	Master_Port	Slave_IO_Running	Slave_SQL_Running
+SHOW SLAVE HOSTS;
+Server_id	Host	Port	Master_id	Replica_UUID
+SHOW BINLOG EVENTS;
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
+# 8. Raft-persisted Events & Tablespaces + event_scheduler sysvar
+SELECT @@GLOBAL.event_scheduler;
+@@global.event_scheduler
+0
+SET GLOBAL event_scheduler = OFF;
+CREATE EVENT ev_a ON SCHEDULE EVERY 5 SECOND DO INSERT INTO t1 VALUES (10, 100);
+ALTER EVENT ev_a RENAME TO ev_b DISABLE;
+SHOW EVENTS;
+Db	Name	Definer	Time zone	Type	Execute at	Interval value	Interval field	Starts	Ends	Status	Originator	character_set_client	collation_connection	Database Collation
+mts_p4_db	ev_b	root@%	SYSTEM	RECURRING	NULL	NULL	NULL	NULL	NULL	DISABLED	1	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
+SHOW CREATE EVENT ev_b;
+Event	sql_mode	time_zone	Create Event	character_set_client	collation_connection	Database Collation
+ev_b	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION	SYSTEM	CREATE DEFINER=`root`@`%` EVENT `ev_b` ON SCHEDULE EVERY 5 SECOND DISABLED DO INSERT INTO t1 VALUES (10, 100)	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
+DROP EVENT ev_b;
+SHOW EVENTS;
+Db	Name	Definer	Time zone	Type	Execute at	Interval value	Interval field	Starts	Ends	Status	Originator	character_set_client	collation_connection	Database Collation
+CREATE TABLESPACE ts_p4 ADD DATAFILE 'ts_p4.ibd' ENGINE=InnoDB;
+DROP TABLESPACE ts_p4 ENGINE=InnoDB;
+# 9. mysql.time_zone* LOCK TABLES rule 1428
+LOCK TABLES mysql.time_zone READ, t1 WRITE;
+UNLOCK TABLES;
+LOCK TABLES mysql.time_zone WRITE, t1 READ;
+ERROR HY000: You can't combine write-locking of system tables with other tables or lock types
+LOCK TABLES mysql.time_zone READ, mysql.time_zone_name WRITE;
+ERROR HY000: You can't combine write-locking of system tables with other tables or lock types
+USE test;
+DROP DATABASE mts_p4_db;

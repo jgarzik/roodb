@@ -1,8 +1,8 @@
 {
   "suite": "curated",
   "summary": {
-    "total": 206,
-    "pass": 206,
+    "total": 208,
+    "pass": 208,
     "xfail": 0,
     "pass_pct": 100.0
   },
@@ -126,11 +126,13 @@
     "mts_diagnostics_sysvars": "pass",
     "mts_locking_reads": "pass",
     "mts_select_into_signal": "pass",
+    "mts_statements_metadata": "pass",
     "mts_stored_functions": "pass",
     "mts_stored_routines": "pass",
     "mts_strict_mode": "pass",
     "mts_union_subquery": "pass",
     "mts_window_agg": "pass",
+    "mts_xa_ftwrl": "pass",
     "multi_column_orderby": "pass",
     "multi_table_delete": "pass",
     "multi_update": "pass",

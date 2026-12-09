@@ -1319,7 +1319,7 @@ impl QueryEngine {
                 return self.send_error(e.code, &e.sqlstate, &e.message).await;
             }
         }
-        let triggers: Vec<crate::catalog::TriggerDef> = {
+        let mut triggers: Vec<crate::catalog::TriggerDef> = {
             let cat = self.catalog.read();
             cat.list_triggers()
                 .into_iter()
@@ -1327,6 +1327,7 @@ impl QueryEngine {
                 .cloned()
                 .collect()
         };
+        triggers.sort_by(|a, b| a.name.cmp(&b.name));
         let mut rows = Vec::new();
         for t in triggers {
             if let Some(ref pat) = like_pat {
@@ -1456,7 +1457,7 @@ impl QueryEngine {
             .as_ref()
             .map(|lt| lt.locks.iter().map(|l| l.table.clone()).collect())
             .unwrap_or_default();
-        let tables: Vec<TableName> = {
+        let mut tables: Vec<TableName> = {
             let cat = self.catalog.read();
             cat.list_tables()
                 .into_iter()
@@ -1464,6 +1465,7 @@ impl QueryEngine {
                 .cloned()
                 .collect()
         };
+        tables.sort_by(|a, b| (&a.database, &a.table).cmp(&(&b.database, &b.table)));
         let mut rows = Vec::new();
         for t in tables {
             if let Some(ref pat) = like_pat {
@@ -1531,13 +1533,14 @@ impl QueryEngine {
                 return self.send_error(e.code, &e.sqlstate, &e.message).await;
             }
         }
-        let events: Vec<EventDef> = self
+        let mut events: Vec<EventDef> = self
             .catalog
             .read()
             .get_events_in_database(&db)
             .into_iter()
             .cloned()
             .collect();
+        events.sort_by(|a, b| a.name.cmp(&b.name));
         let mut rows = Vec::new();
         for ev in events {
             if let Some(ref pat) = like_pat {

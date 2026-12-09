@@ -7,7 +7,7 @@
 #
 # [RooDB-skip] source include/have_profiling.inc;
 
-# [RooDB-skip] SET GLOBAL EVENT_SCHEDULER = OFF;
+SET GLOBAL EVENT_SCHEDULER = OFF;
 
 LET $OLD_DB= `SELECT DATABASE()`;
 
@@ -208,7 +208,7 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_SHOW_ENGINE_MUTEX
 --echo #
 
-# [RooDB-skip] show engine all mutex;
+show engine all mutex;
 
 --echo #
 --echo # SQLCOM_SHOW_PROCESSLIST
@@ -222,13 +222,13 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_SHOW_ENGINE_LOGS
 --echo #
 
-# [RooDB-skip] show engine all logs;
+show engine all logs;
 
 --echo #
 --echo # SQLCOM_SHOW_ENGINE_STATUS
 --echo #
 
-# [RooDB-skip] show engine all status;
+show engine all status;
 
 --echo #
 --echo # SQLCOM_SHOW_CHARSETS
@@ -258,13 +258,13 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_SHOW_TRIGGERS
 --echo #
 
-# [RooDB-skip] show triggers where (1) in (select * from t1);
+show triggers where (1) in (select * from t1);
 
 --echo #
 --echo # SQLCOM_SHOW_OPEN_TABLES
 --echo #
 
-# [RooDB-skip] show open tables where (1) in (select * from t1);
+show open tables where (1) in (select * from t1);
 
 --echo #
 --echo # SQLCOM_SHOW_STATUS_PROC
@@ -304,7 +304,7 @@ source include/implicit_commit_helper.inc;
 
 create procedure p1(a int) begin end;
 
-# [RooDB-skip] call p1((1) in (select * from t1));
+call p1((1) in (select * from t1));
 
 drop procedure p1;
 
@@ -320,7 +320,7 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_ALTER_VIEW
 --echo #
 
-# [RooDB-skip] alter view v1 as select 2;
+alter view v1 as select 2;
 
 --echo #
 --echo # SQLCOM_DROP_VIEW
@@ -406,13 +406,13 @@ drop temporary table t4;
 --echo # SQLCOM_SHOW_MASTER_STAT
 --echo #
 
-# [RooDB-skip] show master status;
+show master status;
 
 --echo #
 --echo # SQLCOM_SHOW_SLAVE_STAT
 --echo #
 
-# [RooDB-skip] show slave status;
+show slave status;
 
 --echo #
 --echo # SQLCOM_GRANT
@@ -496,7 +496,7 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_SHOW_CREATE_DB
 --echo #
 
-# [RooDB-skip] show create database db2;
+show create database db2;
 
 --echo #
 --echo # SQLCOM_ALTER_DB
@@ -524,15 +524,15 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_REPAIR
 --echo #
 
-# [RooDB-skip] repair table t2;
+repair table t2;
 
-# [RooDB-skip] repair table t2 use_frm;
+repair table t2 use_frm;
 
 --echo #
 --echo # SQLCOM_OPTIMIZE
 --echo #
 
-# [RooDB-skip] optimize table t1;
+optimize table t1;
 
 --echo #
 --echo # SQLCOM_CHECK
@@ -552,7 +552,7 @@ source include/implicit_commit_helper.inc;
 
 # [RooDB-skip] set global keycache.key_buffer_size=128*1024;
 
-# [RooDB-skip] cache index t3 in keycache;
+cache index t3 in keycache;
 
 # [RooDB-skip] set global keycache.key_buffer_size=0;
 
@@ -560,7 +560,7 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_PRELOAD_KEYS
 --echo #
 
-# [RooDB-skip] load index into cache t3;
+load index into cache t3;
 
 --echo #
 --echo # SQLCOM_FLUSH
@@ -685,13 +685,13 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_SHOW_SLAVE_HOSTS
 --echo #
 
-# [RooDB-skip] show slave hosts;
+show slave hosts;
 
 --echo #
 --echo # SQLCOM_SHOW_BINLOG_EVENTS
 --echo #
 
-# [RooDB-skip] show binlog events;
+show binlog events;
 
 --echo #
 --echo # SQLCOM_SHOW_NEW_MASTER
@@ -737,7 +737,7 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_HELP
 --echo #
 
-# [RooDB-skip] help 'foo';
+help 'foo';
 
 --echo #
 --echo # SQLCOM_CREATE_USER
@@ -783,7 +783,7 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_ALTER_PROCEDURE
 --echo #
 
-# [RooDB-skip] alter procedure p1 comment 'foobar';
+alter procedure p1 comment 'foobar';
 
 --echo #
 --echo # SQLCOM_SHOW_CREATE_PROC
@@ -835,19 +835,19 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_CREATE_SPFUNCTION
 --echo #
 
-# [RooDB-skip] create function f1() returns int return 69;
+create function f1() returns int return 69;
 
 --echo #
 --echo # SQLCOM_ALTER_FUNCTION
 --echo #
 
-# [RooDB-skip] alter function f1 comment 'comment';
+alter function f1 comment 'comment';
 
 --echo #
 --echo # SQLCOM_SHOW_CREATE_FUNC
 --echo #
 
-# [RooDB-skip] show create function f1;
+show create function f1;
 
 --echo #
 --echo # SQLCOM_SHOW_STATUS_FUNC
@@ -907,7 +907,7 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_SHOW_CREATE_TRIGGER
 --echo #
 
-# [RooDB-skip] show create trigger trg1;
+show create trigger trg1;
 
 --echo #
 --echo # SQLCOM_DROP_TRIGGER
@@ -945,9 +945,9 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_ALTER_TABLESPACE
 --echo #
 
-# [RooDB-skip] CREATE TABLESPACE ts1 ADD DATAFILE './ts1.ibd' ENGINE=INNODB;
+CREATE TABLESPACE ts1 ADD DATAFILE './ts1.ibd' ENGINE=INNODB;
 
-# [RooDB-skip] DROP TABLESPACE ts1  ENGINE=INNODB;
+DROP TABLESPACE ts1  ENGINE=INNODB;
 
 
 --echo #
@@ -982,31 +982,31 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_CREATE_EVENT
 --echo #
 
-# [RooDB-skip] create event ev1 on schedule every 1 second do insert into t1 values (6);
+create event ev1 on schedule every 1 second do insert into t1 values (6);
 
 --echo #
 --echo # SQLCOM_ALTER_EVENT
 --echo #
 
-# [RooDB-skip] alter event ev1 rename to ev2 disable;
+alter event ev1 rename to ev2 disable;
 
 --echo #
 --echo # SQLCOM_SHOW_CREATE_EVENT
 --echo #
 
-# [RooDB-skip] show create event ev2;
+show create event ev2;
 
 --echo #
 --echo # SQLCOM_SHOW_EVENTS
 --echo #
 
-# [RooDB-skip] show events;
+show events;
 
 --echo #
 --echo # SQLCOM_DROP_EVENT
 --echo #
 
-# [RooDB-skip] drop event ev2;
+drop event ev2;
 
 --echo #
 --echo # SQLCOM_BACKUP
@@ -1052,13 +1052,13 @@ source include/implicit_commit_helper.inc;
 --echo # SQLCOM_SHOW_PROFILE
 --echo #
 
-# [RooDB-skip] show profile memory;
+show profile memory;
 
 --echo #
 --echo # SQLCOM_SHOW_PROFILES
 --echo #
 
-# [RooDB-skip] show profiles;
+show profiles;
 
 DROP TABLE t1;
 DROP TABLE t2;
