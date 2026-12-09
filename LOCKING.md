@@ -99,7 +99,10 @@ Always acquired alone (never nested with other locks).
 | `MetadataLocks::state` | parking_lot::Mutex | Metadata lock table |
 | `MetadataLocks::gates` | parking_lot::RwLock | Each name's gate (fast side); read to find one, written to add or drop one |
 | `MetadataLocks::sessions` | parking_lot::Mutex | The sessions that may hold fast-side locks |
-| `SessionState::held` | parking_lot::Mutex | One session's fast-side locks; taken by the session, and by whoever closes a gate |
+| `SessionState::held` | parking_lot::Mutex | One session's fast-side locks; taken by the session, and by whoever closes a gate (and by `detach_owner` on `XA PREPARE`) |
+| `XaRegistry::branches` | parking_lot::Mutex | Node-wide active, idle, and Raft-persisted prepared XA branches (`xa:*` keys); leaf lock, never held across `.await` |
+
+`FLUSH TABLE[S] WITH READ LOCK` reuses `MetadataLocks` in the reserved `\0global` namespace: writers, DDL, `LOCK TABLES ... WRITE`, and write commits take `MdlMode::SharedWrite` on the lock-free `NameGate` fast path, while FTWRL takes `MdlMode::SharedReadOnly` under `owner::global_read_lock(connection_id)` (reporting `"Waiting for global read lock"` in `SHOW PROCESSLIST`). `XA PREPARE` promotes fast-side MDL via `MdlSession::detach_owner` (strict lock order: `MetadataLocks::state` then `SessionState::held`) so row locks and MDL survive client disconnect until `XA COMMIT`/`XA ROLLBACK`.
 
 Multiple RwLocks but NEVER nested - each acquired/released independently.
 The two lock tables are the exception, in one fixed order (see Metadata

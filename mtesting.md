@@ -103,32 +103,32 @@ Curated runs check results against `tests/mysql_compat/mtr_baseline.json`:
 | 46 | mts_strict_mode, mts_diagnostics_sysvars, mts_autoinc_group_by | MTS Pillar 1: typed `SqlMode`, `ColumnTypeMeta` (schema v10) strict/non-strict coercion, `ZEROFILL` + warning 1681, `DiagnosticsArea` (`SHOW WARNINGS/ERRORS/COUNT`, `max_error_count`, lossless `DO`), typed `SysVar` registry + `@@var` expressions + strict `SET`, `AUTO_INCREMENT` bounds/increment/offset/unsigned/1467, `DEFAULT CURRENT_TIMESTAMP` + `SET timestamp`, `ONLY_FULL_GROUP_BY` (1055/1140) + PK functional dependency + first-row mode |
 | 47 | mts_locking_reads, mts_union_subquery, mts_window_agg | MTS Pillar 2: per-scan 2-byte `ScanLock` (subqueries, derived tables, views, mixed `FOR UPDATE OF`/`FOR SHARE OF`, error 3568), unified `ResolvedQuery` `UNION`/`UNION DISTINCT`/`UNION ALL` (derived tables, CTEs, views, `IN`/`EXISTS`/scalar subqueries, left-associative chains, per-branch/global `ORDER BY`/`LIMIT`, error 1222), correlated `IN`/`NOT IN` with 3VL `NULL` semantics, `GROUP_CONCAT(DISTINCT ... ORDER BY ...)`, `JSON_OBJECTAGG` + error 3158, O(N) `ROWS`/`RANGE` window frames + `PERCENT_RANK`/`CUME_DIST`/`NTH_VALUE` + nested window expressions, statement-fixed `NOW()` vs `SYSDATE()`, `LIMIT` skipping projection evaluation |
 | 48 | mts_stored_routines, mts_stored_functions, mts_select_into_signal | MTS Pillar 3: tokenizer-driven `RoutineStmt` compound parser + `RoutineRunner` (lossless error codes, `CONTINUE`/`EXIT` handlers with compound `BEGIN ... END` bodies and exact MySQL precedence, `LOOP`/`REPEAT`/`WHILE`/`LEAVE`/`ITERATE`/labels, `SIGNAL`/`RESIGNAL`, single-statement DDL bodies, subquery `CALL` args, prepared `CALL` + `CLIENT_PS_MULTI_RESULTS`/1312), native `Resolver` `routine_locals` constant binding, multi-var `SELECT ... INTO` (1172/1222/1327/1329), async `StoredFunctionHost` + `ExecExpr::StoredFunction` (compound functions, return coercion, autocommit DML commit, 1321/1415/1422/1442, `DROP FUNCTION` 1305), compound triggers, and `LOCK TABLES` stored-function prelocking |
+| 49 | mts_statements_metadata, mts_xa_ftwrl | MTS Pillars 4 & 5: exact MySQL projection headers & `COUNT(*)`, `1062` `table.key` & `1054` `in 'order clause'`, CTAS user-lock column types, streaming `INSERT ... SELECT` short-circuit, `CREATE TABLE` vs view `1050`, `KILL <expr>`, temp-table reopen `1137`, full 261-fn `1582` arity table, `READ ONLY` `PREPARE` `1792`, `mysql.time_zone*` + `LOCK TABLES` `1428`, `REPAIR`/`OPTIMIZE`, `ALTER VIEW/PROCEDURE/FUNCTION`, `CACHE`/`LOAD INDEX`, `HELP`, `SHOW TRIGGERS/CREATE TRIGGER/OPEN TABLES/ENGINE/PROFILE/EVENTS/MASTER/SLAVE/BINLOG`, Raft-persisted Events & Tablespaces, `COM_STMT_PREPARE` `SELECT *` metadata, `COM_STMT_SEND_LONG_DATA`, unknown-command `1047`, `LOAD DATA LOCAL INFILE` (`0xFB`), `FLUSH TABLES WITH READ LOCK` (FTWRL), and crash-durable Raft-persisted `XA` transactions |
 
 ## Current Status
 
-**206 curated MySQL test extracts across 48 tiers: 196 match their
-recorded result (95.1%), 10 are expected xfails** (`run_mtr_tests.py` gates regressions
+**208 curated MySQL test extracts across 49 tiers: 208 match their
+recorded result (100.0%, 0 xfail)** (`run_mtr_tests.py` gates regressions
 against `tests/mysql_compat/mtr_baseline.json`). **23/23 custom tests pass.**
 
 Extracts from tier 44 on are checked against MySQL 8.0.46 itself: their
-recorded result is MySQL's output, line for line. Where RooDB cannot run a
-part yet, the extract drops it with a `# [RooDB-skip]` note, or adjusts it
-with a `# [RooDB-changed]` note, naming the reason and its roadmap item
-(MTS). Tier 44's known differences:
+recorded result is MySQL's output, line for line. Where an extract skips a
+legacy MyISAM/MTR-fixture-only section, it marks it with `# [RooDB-skip]`.
+Tier 44–45's remaining differences:
 
 | Test | Known differences |
 |------|-------------------|
 | consistent_snapshot, lock_tables_lost_commit | No session counting (`count_sessions.inc`) |
 | trans_read_only | No `wait_until_disconnected.inc` |
-| commit | No `ALTER TABLE ... COMMENT`, `HANDLER`; a write in a `READ ONLY` transaction is refused at `EXECUTE`, not `PREPARE` |
-| user_lock | `INSERT ... SELECT` duplicate key naming; `CREATE TABLE ... SELECT` column types |
+| commit | No `ALTER TABLE ... COMMENT`, `HANDLER` |
+| user_lock | Skips `FT-12.3` trigger-deadlock timing and `FT-14.5` legacy cp1251/koi8r byte transcoding (`FT-12.4`, `FT-12.5`, `FT-13` all active and passing) |
 | innodb_consistent | `innodb_lock_wait_timeout` set by the session |
-| temp_table_savepoint | `INTO OUTFILE`, `LOAD DATA` |
-| lock | `FLUSH TABLES WITH READ LOCK`, `REPAIR`, `HANDLER`, time zone tables |
-| implicit_commit | Statements not parsed yet: events, tablespaces, key caches, `HANDLER`, profiling, replication `SHOW`s, `ALTER VIEW/PROCEDURE/FUNCTION` |
-| sp_trans | Trimmed extract from `sp_trans.test` (stored functions with DML and `SQLEXCEPTION` handlers now verified in Tier 48) |
-| lock_multi | MyISAM `READ LOCAL` concurrent inserts; expression labels keep their parsed form (`GET_LOCK('l',100)`) |
-| deadlock_detect | A row lock wait is awaited by `Innodb_row_lock_current_waits`, not `DEBUG_SYNC`; no `SHOW ENGINE INNODB STATUS` |
+| temp_table_savepoint | `INTO OUTFILE`, external `LOAD DATA` fixture |
+| lock | `HANDLER` only (`FLUSH TABLES WITH READ LOCK`, `REPAIR TABLE`, and `mysql.time_zone*` `1428` all active and passing) |
+| implicit_commit | Skips `HANDLER`, `keycache.key_buffer_size`, and external `../../std_data/words.dat` fixture (Events, Tablespaces, `REPAIR`/`OPTIMIZE`, `CACHE`/`LOAD INDEX`, `HELP`, `ALTER VIEW/PROCEDURE/FUNCTION`, and all `SHOW` metadata statements active and passing) |
+| sp_trans | Trimmed extract from `sp_trans.test` (stored functions with DML and `SQLEXCEPTION` handlers verified in Tier 48) |
+| lock_multi | MyISAM `READ LOCAL` concurrent inserts |
+| deadlock_detect | A row lock wait is awaited by `Innodb_row_lock_current_waits`, not `DEBUG_SYNC` |
 | check_constraints (T45) | Curated extract from `check_constraints.test`; skips `SHOW CREATE TABLE` charset/engine formatting diffs, generated-column CHECKs, stored functions/views/partitioning, and `ALGORITHM=INSTANT/INPLACE` distinctions |
 | foreign_key, innodb_foreign_key (T45) | Curated extracts from `foreign_key.test` and `suite/innodb/t/foreign_key.test`; skips `SHOW CREATE TABLE` formatting, `GEOMETRY`/`FULLTEXT`/`SPATIAL`/virtual-column FKs, `INNODB_FOREIGN` system views, and `restart_mysqld.inc` (restart durability is tested in `tests/roodb_suite/fkc.rs`) |
 
@@ -362,6 +362,7 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 | MTS Pillar 1 (strict mode, diagnostics, sysvars, coercion, AUTO_INCREMENT, ONLY_FULL_GROUP_BY) | Typed `SqlMode` bitflags, unified `DiagnosticsArea` (`SHOW WARNINGS/ERRORS [LIMIT]`, typed `BIGINT` `SHOW COUNT(*) WARNINGS\|ERRORS`, `@@warning_count`/`@@error_count`, `max_error_count`, error recording across queries and `COM_STMT_PREPARE`, lossless `DO`), typed `SysVar` registry + general `@@var` expression evaluation + strict `SET` (1193/1228/1229/1231/1232/1238), `ColumnTypeMeta` (`CURRENT_SCHEMA_VERSION = 10`) + unified strict/non-strict coercion engine + `ZEROFILL` + warning 1681, `AUTO_INCREMENT` bounds/increment/offset/unsigned/1467 + `DEFAULT CURRENT_TIMESTAMP` + `SET timestamp`, `ONLY_FULL_GROUP_BY` (1055/1140) + PK functional dependency + deterministic first-row non-grouped column capture |
 | MTS Pillar 2 (query / planner / executor core correctness) | Per-scan 2-byte `Copy` `ScanLock` replacing global `ReadLock` (locking reads in subqueries, derived tables, views, `UNION` branches, and mixed `FOR UPDATE OF`/`FOR SHARE OF`), unified `ResolvedQuery` `UNION`/`UNION DISTINCT`/`UNION ALL` (deleting `try_handle_union`; supporting derived tables, CTEs, views, `IN`/`EXISTS`/scalar subqueries, left-associative chains, per-branch + global `ORDER BY`/`LIMIT`, error 1222), correlated `IN`/`NOT IN` with exact 3VL `NULL` semantics, `GROUP_CONCAT(DISTINCT ... ORDER BY ...)` multi-arg + collation sorting, `JSON_OBJECTAGG(k, v)` + error 3158, O(N) `ROWS`/`RANGE` window frames (default running `RANGE` with `ORDER BY`, prefix sums, monotonic deque `MIN`/`MAX`) + `PERCENT_RANK`/`CUME_DIST`/`NTH_VALUE` + nested window expressions, statement-fixed `NOW()` vs live `SYSDATE()`, and `LIMIT` pushed beneath `Project` so skipped/past-LIMIT projections are not evaluated |
 | MTS Pillar 3 (typed stored routines, stored functions, compound triggers, `SELECT ... INTO`) | Tokenizer-driven `RoutineStmt` compound parser (`src/sql/routine.rs`) shared by stored procedures, stored functions, and compound triggers (deleting legacy `normalize_declare_in_body`, `WHILE`/`FETCH` regexes, `set_transaction_rewrite`, `__udf_*` session vars, and `try_eval_udf`); lexical `RoutineRunner` with lossless MySQL error codes, compound `BEGIN ... END` handler bodies, exact handler precedence (errno > SQLSTATE/named > NOT FOUND/SQLWARNING/SQLEXCEPTION), `LOOP`/`REPEAT`/`WHILE`/`LEAVE`/`ITERATE`/labels, `SIGNAL`/`RESIGNAL`, single-DDL procedure bodies, subquery `CALL` args, binary & SQL prepared `CALL`, `CLIENT_PS_MULTI_RESULTS` + error 1312; native `Resolver` `routine_locals` constant binding (never column ordinals in `ORDER BY`/`GROUP BY`, preserving identifier headers); top-level and routine multi-var `SELECT ... INTO` (1172/1222/1327/1329); async `StoredFunctionHost` + `ExecExpr::StoredFunction` with parameter/return-type coercion, autocommit DML Raft commit, 1321/1415/1422/1442, `DROP FUNCTION` 1305 message; compound triggers; and `LOCK TABLES` stored-function prelocking for views, triggers, and direct queries |
+| MTS Pillars 4 & 5 (statements, metadata, protocol, FTWRL, crash-durable XA, 100% curated MTR) | Raw SQL projection headers + `COUNT(*)` distinction, 1062 `table.key` & 1054 `in 'order clause'`, user-lock CTAS types, streaming `INSERT ... SELECT` short-circuit; `CREATE TABLE` vs view 1050, `KILL <expr>`, temp-table reopen 1137, 261-fn native arity 1582, `READ ONLY` `PREPARE` 1792, `mysql.time_zone*` + `LOCK TABLES` 1428; `REPAIR`/`OPTIMIZE`, `ALTER VIEW/PROCEDURE/FUNCTION`, `CACHE`/`LOAD INDEX`, `HELP`, `SHOW TRIGGERS/CREATE TRIGGER/OPEN TABLES/ENGINE/PROFILE/EVENTS/MASTER/SLAVE/BINLOG`, Raft-persisted Events & Tablespaces; `COM_STMT_PREPARE` `SELECT *` column metadata, `COM_STMT_SEND_LONG_DATA` (no reply), unknown-command 1047, `LOAD DATA LOCAL INFILE` (`0xFB` + `local_infile` 3948 / `CLIENT_LOCAL_FILES` 1148); fast-path MDL `FLUSH TABLES WITH READ LOCK` (1192/1223/`Waiting for global read lock`); crash-durable Raft-persisted `XA` transactions (`xa:*` keys, detached MDL/row locks, 1397/1398/1399/1400/1440); and all 10 remaining curated MTR XFAILs resolved (208/208 = 100.0%) |
 
 ## Remaining Parser/Type Gaps (discovered by testing)
 - `0b` prefix binary literals (sqlparser limitation)
@@ -377,6 +378,6 @@ with a `# [RooDB-changed]` note, naming the reason and its roadmap item
 5. `mysqltest` exit code 62 (unsupported feature/plugin `--skip`) is classified as `skip`; `.reject` diffs are saved under `target/mtr-rejects/`
 6. All workers are stopped in parallel after tests complete
 
-Column names: MySQL uses original SQL text; RooDB reconstructs from resolved expression trees via `expr_to_sql()`. We record RooDB's output as our baseline rather than comparing against MySQL's expected results.
+Column names: RooDB preserves the original SQL projection text (including `COUNT(*)` and stored-function casing) matching MySQL 8.0.
 
-Trimmed tests: Some official tests use features not yet supported (e.g. `FLUSH TABLES WITH READ LOCK`, `XA`, `HANDLER`, events). Trimmed versions live in `tests/mysql_compat/mtr_t/` and are preferred by the runner.
+Trimmed tests: Some official tests use features not supported in InnoDB-only RooDB (e.g. `HANDLER`, MyISAM `READ LOCAL`, external `std_data` fixtures). Trimmed versions live in `tests/mysql_compat/mtr_t/` and are preferred by the runner.
