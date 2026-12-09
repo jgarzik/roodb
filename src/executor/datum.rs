@@ -426,6 +426,10 @@ impl ExactNum {
 
     pub(crate) fn from_datum(datum: &Datum) -> Option<Self> {
         match datum {
+            Datum::Bool(b) => Some(ExactNum::Exact {
+                value: i128::from(*b),
+                scale: 0,
+            }),
             Datum::Int(i) => Some(ExactNum::Exact {
                 value: i128::from(*i),
                 scale: 0,
@@ -910,6 +914,7 @@ impl Datum {
     /// Convert strictly numeric datums (Int, UnsignedInt, Bit, Float, Decimal) to `f64`.
     pub(crate) fn numeric_as_f64(&self) -> Option<f64> {
         match self {
+            Datum::Bool(b) => Some(if *b { 1.0 } else { 0.0 }),
             Datum::Int(i) => Some(*i as f64),
             Datum::UnsignedInt(u) | Datum::Bit { value: u, .. } => Some(*u as f64),
             Datum::Float(f) => Some(*f),
@@ -1110,9 +1115,15 @@ mod tests {
         // Different values must not be equal
         assert_ne!(Datum::Int(1), Datum::Float(2.0));
 
+        // In MySQL BOOL is TINYINT(1), so TRUE == 1 and FALSE == 0 must hash identically
+        assert_eq!(Datum::Bool(true), Datum::Int(1));
+        assert_eq!(
+            compute_hash(&Datum::Bool(true)),
+            compute_hash(&Datum::Int(1))
+        );
         // Non-numeric types must still hash distinctly from numerics
         assert_ne!(
-            compute_hash(&Datum::Bool(true)),
+            compute_hash(&Datum::String("1".to_string())),
             compute_hash(&Datum::Int(1))
         );
     }

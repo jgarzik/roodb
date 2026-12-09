@@ -195,6 +195,7 @@ fn rewrite_paren_comma_joins_outside_quotes(sql: &str) -> Cow<'_, str> {
     // True ONLY immediately after `FROM`, `JOIN`, `STRAIGHT_JOIN`, or immediately
     // after `(` / `,` while directly inside a table-factor paren group.
     let mut allow_table_paren = false;
+    let mut in_from_clause = false;
     // Stack of paren frames: `true` = table-factor paren group (`FROM (...)` / `JOIN (...)`)
     let mut paren_stack: Vec<bool> = Vec::new();
     let mut comma_positions: Vec<usize> = Vec::new();
@@ -272,9 +273,36 @@ fn rewrite_paren_comma_joins_outside_quotes(sql: &str) -> Cow<'_, str> {
                 i += 1;
             }
             let word = &sql[start..i];
+            if paren_stack.is_empty() {
+                if word.eq_ignore_ascii_case("FROM") {
+                    in_from_clause = true;
+                } else if word.eq_ignore_ascii_case("WHERE")
+                    || word.eq_ignore_ascii_case("GROUP")
+                    || word.eq_ignore_ascii_case("HAVING")
+                    || word.eq_ignore_ascii_case("ORDER")
+                    || word.eq_ignore_ascii_case("LIMIT")
+                    || word.eq_ignore_ascii_case("WINDOW")
+                    || word.eq_ignore_ascii_case("UNION")
+                    || word.eq_ignore_ascii_case("INTERSECT")
+                    || word.eq_ignore_ascii_case("EXCEPT")
+                    || word.eq_ignore_ascii_case("INTO")
+                    || word.eq_ignore_ascii_case("FOR")
+                    || word.eq_ignore_ascii_case("LOCK")
+                    || word.eq_ignore_ascii_case("SET")
+                    || word.eq_ignore_ascii_case("SELECT")
+                {
+                    in_from_clause = false;
+                }
+            }
             allow_table_paren = word.eq_ignore_ascii_case("JOIN")
                 || word.eq_ignore_ascii_case("STRAIGHT_JOIN")
                 || word.eq_ignore_ascii_case("FROM");
+            continue;
+        }
+        if b == b';' {
+            in_from_clause = false;
+            allow_table_paren = false;
+            i += 1;
             continue;
         }
         if b == b'(' {
@@ -303,7 +331,7 @@ fn rewrite_paren_comma_joins_outside_quotes(sql: &str) -> Cow<'_, str> {
             if in_table_group {
                 comma_positions.push(i);
             }
-            allow_table_paren = in_table_group;
+            allow_table_paren = in_table_group || (paren_stack.is_empty() && in_from_clause);
             i += 1;
             continue;
         }

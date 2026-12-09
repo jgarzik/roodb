@@ -1381,6 +1381,16 @@ impl<'a> Resolver<'a> {
                         table = Some(self.canonical(extra)?);
                     }
                 }
+                if name.eq_ignore_ascii_case("PRIMARY") {
+                    if let Some(table_name) = table {
+                        return Ok(ResolvedStatement::AlterTable {
+                            table: table_name,
+                            ops: vec![crate::planner::logical::AlterTableOp::DropPrimaryKey],
+                            algorithm,
+                            lock,
+                        });
+                    }
+                }
                 Ok(ResolvedStatement::DropIndex {
                     name,
                     table,
@@ -7871,11 +7881,11 @@ impl<'a> Resolver<'a> {
                 sp::WindowFrameBound::Preceding(None) => Ok(WindowFrameBound::UnboundedPreceding),
                 sp::WindowFrameBound::Following(None) => Ok(WindowFrameBound::UnboundedFollowing),
                 sp::WindowFrameBound::Preceding(Some(expr)) => {
-                    let n = Self::parse_frame_offset(expr)?;
+                    let n = Self::parse_frame_offset(expr, units)?;
                     Ok(WindowFrameBound::Preceding(n))
                 }
                 sp::WindowFrameBound::Following(Some(expr)) => {
-                    let n = Self::parse_frame_offset(expr)?;
+                    let n = Self::parse_frame_offset(expr, units)?;
                     Ok(WindowFrameBound::Following(n))
                 }
             }
@@ -7916,20 +7926,34 @@ impl<'a> Resolver<'a> {
         Ok(WindowFrame { units, start, end })
     }
 
-    fn parse_frame_offset(expr: &sp::Expr) -> SqlResult<u64> {
+    fn parse_frame_offset(
+        expr: &sp::Expr,
+        units: WindowFrameUnits,
+    ) -> SqlResult<crate::planner::logical::WindowFrameOffset> {
+        use crate::planner::logical::WindowFrameOffset;
         match expr {
             sp::Expr::Value(v) => match &v.value {
-                sp::Value::Number(s, _) => s.parse::<u64>().map_err(|_| {
-                    SqlError::mysql(
+                sp::Value::Number(s, _) => {
+                    if let Ok(n) = s.parse::<u64>() {
+                        return Ok(WindowFrameOffset::from_int(n));
+                    }
+                    if units == WindowFrameUnits::Range {
+                        if let Ok(f) = s.parse::<f64>() {
+                            if f.is_finite() && f >= 0.0 {
+                                return Ok(WindowFrameOffset::from_f64(f));
+                            }
+                        }
+                    }
+                    Err(SqlError::mysql(
                         3586,
                         "HY000",
                         format!("Invalid window frame bound offset '{s}'"),
-                    )
-                }),
+                    ))
+                }
                 _ => Err(SqlError::mysql(
                     3586,
                     "HY000",
-                    "Window frame bound offset must be a non-negative integer",
+                    "Window frame bound offset must be a non-negative number",
                 )),
             },
             sp::Expr::Interval(_) => Err(SqlError::mysql(
@@ -7940,7 +7964,7 @@ impl<'a> Resolver<'a> {
             _ => Err(SqlError::mysql(
                 3586,
                 "HY000",
-                "Window frame bound offset must be a non-negative integer",
+                "Window frame bound offset must be a non-negative number",
             )),
         }
     }

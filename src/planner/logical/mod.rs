@@ -29,14 +29,51 @@ pub enum WindowFrameUnits {
     Range,
 }
 
+/// Non-negative offset for a window frame bound (`N PRECEDING` / `N FOLLOWING`).
+/// `ROWS` frames require an integer count; `RANGE` frames allow decimal/float offsets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowFrameOffset {
+    Int(u64),
+    /// Non-negative finite `f64` stored via `f64::to_bits()` to preserve `Eq`.
+    Float(u64),
+}
+
+impl WindowFrameOffset {
+    #[inline]
+    pub const fn from_int(v: u64) -> Self {
+        Self::Int(v)
+    }
+
+    #[inline]
+    pub fn from_f64(v: f64) -> Self {
+        Self::Float(v.to_bits())
+    }
+
+    #[inline]
+    pub fn as_u64(self) -> Option<u64> {
+        match self {
+            Self::Int(v) => Some(v),
+            Self::Float(_) => None,
+        }
+    }
+
+    #[inline]
+    pub fn as_f64(self) -> f64 {
+        match self {
+            Self::Int(v) => v as f64,
+            Self::Float(bits) => f64::from_bits(bits),
+        }
+    }
+}
+
 /// Window frame boundary (`UNBOUNDED PRECEDING`, `N PRECEDING`, `CURRENT ROW`,
 /// `N FOLLOWING`, `UNBOUNDED FOLLOWING`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowFrameBound {
     UnboundedPreceding,
-    Preceding(u64),
+    Preceding(WindowFrameOffset),
     CurrentRow,
-    Following(u64),
+    Following(WindowFrameOffset),
     UnboundedFollowing,
 }
 

@@ -1137,6 +1137,14 @@ impl QueryEngine {
                 if global {
                     self.global_sysvars.write().compat.insert(compat, new_val);
                 } else {
+                    if compat == SysVar::DivPrecisionIncrement {
+                        if let SysVarValue::Uint(v) = new_val {
+                            self.session.set_user_variable(
+                                crate::executor::eval::DIV_PRECISION_INCREMENT_VAR,
+                                Datum::UnsignedInt(v),
+                            );
+                        }
+                    }
                     self.session.compat_sysvars.insert(compat, new_val);
                 }
                 Ok(())

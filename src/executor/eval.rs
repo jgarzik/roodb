@@ -309,20 +309,41 @@ impl Drop for StrictDmlGuard {
     }
 }
 
+/// Internal variable name for `div_precision_increment` (0..=30, default 4).
+pub const DIV_PRECISION_INCREMENT_VAR: &str = "__sys_div_precision_increment";
+
 /// Session sql_mode flags hoisted once per batch/statement so hot-path
 /// binary evaluation does not lock `UserVariables` on every operator.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct StrictFlags {
     pub strict_trans_tables: bool,
     pub strict_dml: bool,
     pub no_unsigned_subtraction: bool,
     pub error_for_division_by_zero: bool,
+    pub div_precision_increment: u8,
+}
+
+impl Default for StrictFlags {
+    fn default() -> Self {
+        Self {
+            strict_trans_tables: false,
+            strict_dml: false,
+            no_unsigned_subtraction: false,
+            error_for_division_by_zero: false,
+            div_precision_increment: 4,
+        }
+    }
 }
 
 impl StrictFlags {
     /// Snapshot all strict/sql_mode flags under a single read lock.
     pub fn from_vars(vars: &UserVariables) -> Self {
         let r = vars.read();
+        let div_inc = match r.get(DIV_PRECISION_INCREMENT_VAR) {
+            Some(Datum::Int(v)) => (*v).clamp(0, 30) as u8,
+            Some(Datum::UnsignedInt(v)) => (*v).min(30) as u8,
+            _ => 4,
+        };
         Self {
             strict_trans_tables: matches!(r.get(STRICT_TRANS_VAR), Some(Datum::Bool(true))),
             strict_dml: matches!(r.get(STRICT_DML_CONTEXT_VAR), Some(Datum::Bool(true))),
@@ -331,6 +352,7 @@ impl StrictFlags {
                 r.get(ERROR_DIV_ZERO_VAR),
                 Some(Datum::Bool(true))
             ),
+            div_precision_increment: div_inc,
         }
     }
 
@@ -523,7 +545,7 @@ pub(crate) fn eval_binary_op_with_flags(
         BinaryOp::Add => eval_add(left, right),
         BinaryOp::Sub => eval_sub(left, right, flags.no_unsigned_subtraction),
         BinaryOp::Mul => eval_mul(left, right),
-        BinaryOp::Div => eval_div(left, right),
+        BinaryOp::Div => eval_div(left, right, flags.div_precision_increment),
         BinaryOp::Mod => eval_mod(left, right),
 
         // Comparison
@@ -1108,7 +1130,7 @@ fn eval_mul(left: &Datum, right: &Datum) -> ExecutorResult<Datum> {
     }
 }
 
-fn eval_div(left: &Datum, right: &Datum) -> ExecutorResult<Datum> {
+fn eval_div(left: &Datum, right: &Datum, div_precision_increment: u8) -> ExecutorResult<Datum> {
     let left = promote_to_numeric(left);
     let right = promote_to_numeric(right);
     // Division by zero returns NULL (MySQL semantics)
@@ -1120,47 +1142,60 @@ fn eval_div(left: &Datum, right: &Datum) -> ExecutorResult<Datum> {
         _ => {}
     }
 
-    match (left.as_ref(), right.as_ref()) {
-        // MySQL: integer / integer returns DECIMAL (float), not integer
-        (Datum::Int(a), Datum::Int(b)) => check_float_overflow(*a as f64 / *b as f64),
-        (Datum::UnsignedInt(a), Datum::UnsignedInt(b)) => {
-            check_float_overflow(*a as f64 / *b as f64)
+    let as_exact_decimal = |d: &Datum| -> Option<(i128, u8)> {
+        match d {
+            Datum::Int(v) => Some((i128::from(*v), 0)),
+            Datum::UnsignedInt(v) | Datum::Bit { value: v, .. } => Some((i128::from(*v), 0)),
+            Datum::Bool(b) => Some((i128::from(*b), 0)),
+            Datum::Decimal { value, scale } => Some((*value, *scale)),
+            _ => None,
         }
-        (Datum::Int(a), Datum::UnsignedInt(b)) => check_float_overflow(*a as f64 / *b as f64),
-        (Datum::UnsignedInt(a), Datum::Int(b)) => check_float_overflow(*a as f64 / *b as f64),
+    };
+
+    if let (Some((a, sa)), Some((b, sb))) = (
+        as_exact_decimal(left.as_ref()),
+        as_exact_decimal(right.as_ref()),
+    ) {
+        // MySQL 8.0 exact DECIMAL division:
+        // result_scale = min(30, left_scale + @@div_precision_increment), rounded half-away-from-zero.
+        let result_scale = sa.saturating_add(div_precision_increment).min(30);
+        let scale_diff = i32::from(result_scale) + i32::from(sb) - i32::from(sa);
+        if (0..=38).contains(&scale_diff) {
+            if let Some(factor) = 10_i128.checked_pow(scale_diff as u32) {
+                if let Some(scaled_a) = a.checked_mul(factor) {
+                    let q = scaled_a / b;
+                    let rem = scaled_a % b;
+                    let round_up = rem
+                        .unsigned_abs()
+                        .checked_mul(2)
+                        .is_some_and(|r2| r2 >= b.unsigned_abs());
+                    let rounded = if round_up {
+                        if (scaled_a >= 0) == (b >= 0) {
+                            q.saturating_add(1)
+                        } else {
+                            q.saturating_sub(1)
+                        }
+                    } else {
+                        q
+                    };
+                    return Ok(Datum::Decimal {
+                        value: rounded,
+                        scale: result_scale,
+                    });
+                }
+            }
+        }
+        let fa = left.as_float().unwrap();
+        let fb = right.as_float().unwrap();
+        return check_float_overflow(fa / fb);
+    }
+
+    match (left.as_ref(), right.as_ref()) {
         (Datum::Float(a), Datum::Float(b)) => check_float_overflow(a / b),
         (Datum::Int(a), Datum::Float(b)) => check_float_overflow(*a as f64 / b),
         (Datum::Float(a), Datum::Int(b)) => check_float_overflow(a / *b as f64),
         (Datum::UnsignedInt(a), Datum::Float(b)) => check_float_overflow(*a as f64 / b),
         (Datum::Float(a), Datum::UnsignedInt(b)) => check_float_overflow(a / *b as f64),
-        // Decimal division — MySQL adds 4 extra scale digits for division
-        (
-            Datum::Decimal {
-                value: a,
-                scale: sa,
-            },
-            Datum::Decimal {
-                value: b,
-                scale: sb,
-            },
-        ) => {
-            let extra = 4u8;
-            let result_scale = sa.saturating_add(extra);
-            let scale_diff = result_scale.saturating_add(*sb).saturating_sub(*sa);
-            let factor = 10i128.pow(scale_diff as u32);
-            match a.checked_mul(factor) {
-                Some(scaled_a) => Ok(Datum::Decimal {
-                    value: scaled_a / b,
-                    scale: result_scale,
-                }),
-                None => {
-                    // Fall back to float
-                    let fa = left.as_float().unwrap();
-                    let fb = right.as_float().unwrap();
-                    check_float_overflow(fa / fb)
-                }
-            }
-        }
         (Datum::Decimal { .. }, _) | (_, Datum::Decimal { .. }) => {
             let a = left.as_float().unwrap();
             let b = right.as_float().unwrap();

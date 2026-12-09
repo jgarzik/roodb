@@ -130,6 +130,13 @@ impl SqlMode {
         ))
     }
 
+    /// Return a copy of `self` with `NO_ZERO_DATE` and `NO_ZERO_IN_DATE` cleared
+    /// (used for `WHERE col = '0000-00-00'` temporal literal comparison validation).
+    #[inline]
+    pub const fn without_zero_date_flags(self) -> Self {
+        Self(self.0 & !(Self::NO_ZERO_DATE.0 | Self::NO_ZERO_IN_DATE.0))
+    }
+
     /// Enable all bits in `other`.
     #[inline]
     pub fn insert(&mut self, other: Self) {

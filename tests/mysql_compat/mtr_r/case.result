@@ -129,6 +129,10 @@ INSERT INTO t VALUES ( 6,    6.0,  10.0/3),
 ( null, 9.0,  10.0/3),
 ( 1,    null, 10.0/3),
 ( 2,    2.0,  null  );
+Warnings:
+Note	1265	Data truncated for column 'e2' at row 1
+Note	1265	Data truncated for column 'e2' at row 2
+Note	1265	Data truncated for column 'e2' at row 3
 SELECT IFNULL(e2,i1) nullif_c,
 IF(e2 IS NULL,i1,e2) if_c,
 SUM(d1) FROM t

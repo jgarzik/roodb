@@ -1456,7 +1456,7 @@ fn coerce_timestamp(
     }
 }
 
-fn is_plausible_temporal_string(s: &str, sql_mode: SqlMode) -> bool {
+pub(crate) fn is_plausible_temporal_string(s: &str, sql_mode: SqlMode) -> bool {
     if s.is_empty() {
         return false;
     }
