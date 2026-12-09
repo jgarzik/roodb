@@ -1692,6 +1692,44 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
     })
 }
 
+/// Implicit MySQL zero value used when non-strict `ALTER TABLE` converts a `NULL`
+/// row value into a `NOT NULL` column without an explicit `DEFAULT`.
+fn non_strict_zero_datum(col: &crate::catalog::ColumnDef) -> Datum {
+    use crate::catalog::{DataType, TemporalKind, TextKind};
+    match &col.data_type {
+        DataType::Boolean => Datum::Bool(false),
+        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => Datum::Int(0),
+        DataType::BigIntUnsigned => Datum::UnsignedInt(0),
+        DataType::Float | DataType::Double => Datum::Float(0.0),
+        DataType::Decimal { scale, .. } => Datum::Decimal {
+            value: 0,
+            scale: *scale,
+        },
+        DataType::Varchar(_) => Datum::String(String::new()),
+        DataType::Text => match col.type_meta.text_kind {
+            TextKind::Time => Datum::String("00:00:00".to_string()),
+            _ => Datum::String(String::new()),
+        },
+        DataType::Blob => {
+            if col.type_meta.fixed_binary {
+                Datum::Bytes(vec![0u8; col.type_meta.binary_len.unwrap_or(0) as usize])
+            } else {
+                Datum::Bytes(Vec::new())
+            }
+        }
+        DataType::Bit(w) => Datum::Bit {
+            value: 0,
+            width: *w,
+        },
+        DataType::Timestamp => match col.type_meta.temporal_kind {
+            TemporalKind::Date => Datum::String("0000-00-00".to_string()),
+            _ => Datum::String("0000-00-00 00:00:00".to_string()),
+        },
+        DataType::Json => Datum::Json(serde_json::Value::Null),
+        DataType::Geometry => Datum::Geometry(Vec::new()),
+    }
+}
+
 /// Strictly convert a datum into `col`'s target type during a table rebuild,
 /// enforcing NOT NULL (1138), integer bounds (1264), string parse (1366), and
 /// VARCHAR length (1406) when `strict` is enabled.
@@ -1703,6 +1741,23 @@ pub(crate) fn convert_datum_for_rebuild(
 ) -> ExecutorResult<Datum> {
     if val.is_null() {
         if !col.nullable {
+            if !strict {
+                if let Some(ref def_s) = col.default {
+                    if let Ok(outcome) = super::coerce::coerce_for_column_def(
+                        Datum::String(def_s.trim_matches('\'').to_string()),
+                        col,
+                        super::coerce::CoerceContext {
+                            col_name: &col.name,
+                            row_num,
+                            sql_mode: crate::sql::SqlMode::EMPTY,
+                            ignore: false,
+                        },
+                    ) {
+                        return Ok(outcome.value);
+                    }
+                }
+                return Ok(non_strict_zero_datum(col));
+            }
             return Err(ExecutorError::mysql(
                 1138,
                 "22004",
@@ -2582,6 +2637,7 @@ pub struct AlterTable {
     mvcc: Arc<crate::txn::MvccStorage>,
     raft_node: Option<Arc<RaftNode>>,
     foreign_key_checks: bool,
+    strict: bool,
     done: bool,
 }
 
@@ -2595,6 +2651,7 @@ pub struct AlterTableParams {
     pub mvcc: Arc<crate::txn::MvccStorage>,
     pub raft_node: Option<Arc<RaftNode>>,
     pub foreign_key_checks: bool,
+    pub strict: bool,
 }
 
 impl AlterTable {
@@ -2608,6 +2665,7 @@ impl AlterTable {
             mvcc: params.mvcc,
             raft_node: params.raft_node,
             foreign_key_checks: params.foreign_key_checks,
+            strict: params.strict,
             done: false,
         }
     }
@@ -2745,6 +2803,11 @@ impl AlterTable {
             && table_columns_have_null(&old_def, &tightened_not_null, self.mvcc.inner().as_ref())
                 .await?
         {
+            if !self.strict {
+                return Err(needs_rebuild(
+                    "converting NULL values to NOT NULL defaults in non-strict mode",
+                ));
+            }
             return Err(ExecutorError::mysql(
                 1138,
                 "22004",

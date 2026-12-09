@@ -4668,6 +4668,59 @@ pub(crate) fn eval_function_upper(
             Ok(Datum::Float(0.0))
         }
 
+        "TIMESTAMP" => {
+            if args.is_empty() || args.len() > 2 {
+                return Err(ExecutorError::InvalidOperation(
+                    "TIMESTAMP requires 1 or 2 arguments".to_string(),
+                ));
+            }
+            if args.iter().any(Datum::is_null) {
+                return Ok(Datum::Null);
+            }
+            let Some(mut base) = parse_to_parts(&args[0].to_display_string()) else {
+                return Ok(Datum::Null);
+            };
+            if args.len() == 2 {
+                let time_s = args[1].to_display_string();
+                let time_trimmed = time_s.trim();
+                let (neg, rest) = if let Some(r) = time_trimmed.strip_prefix('-') {
+                    (true, r)
+                } else {
+                    (false, time_trimmed)
+                };
+                let Some(tp) = parse_time_parts(rest) else {
+                    return Ok(Datum::Null);
+                };
+                let delta_us: i64 =
+                    (tp.hour as i64 * 3600 + tp.minute as i64 * 60 + tp.second as i64) * 1_000_000
+                        + tp.microsecond as i64;
+                let signed_delta = if neg { -delta_us } else { delta_us };
+                let base_us = base.to_unix_seconds() * 1_000_000 + base.microsecond as i64;
+                let total_us = base_us + signed_delta;
+                let secs = total_us.div_euclid(1_000_000);
+                let micros = total_us.rem_euclid(1_000_000) as u32;
+                base = DateTimeParts::from_unix_seconds(secs);
+                base.microsecond = micros;
+                let want_frac = args[0].to_display_string().contains('.')
+                    || time_trimmed.contains('.')
+                    || base.microsecond != 0;
+                if want_frac {
+                    return Ok(Datum::String(format!(
+                        "{}.{:06}",
+                        base.format_datetime(),
+                        base.microsecond
+                    )));
+                }
+            } else if base.microsecond != 0 || args[0].to_display_string().contains('.') {
+                return Ok(Datum::String(format!(
+                    "{}.{:06}",
+                    base.format_datetime(),
+                    base.microsecond
+                )));
+            }
+            Ok(Datum::String(base.format_datetime()))
+        }
+
         "REGEXP" => {
             if args.len() != 2 {
                 return Err(ExecutorError::InvalidOperation(
@@ -4682,6 +4735,160 @@ pub(crate) fn eval_function_upper(
             match regex::Regex::new(&pattern) {
                 Ok(re) => Ok(Datum::Bool(re.is_match(&s))),
                 Err(_) => Ok(Datum::Null),
+            }
+        }
+
+        "REGEXP_LIKE" => {
+            if args.len() < 2 || args.len() > 3 {
+                return Err(ExecutorError::InvalidOperation(
+                    "REGEXP_LIKE requires 2 or 3 arguments".to_string(),
+                ));
+            }
+            if args.iter().any(Datum::is_null) {
+                return Ok(Datum::Null);
+            }
+            let s = args[0].to_display_string();
+            let pat = args[1].to_display_string();
+            let match_type = args.get(2).map(Datum::to_display_string);
+            let default_ci = collation != crate::collation::CollationId::Binary
+                && !collation.sql_name().ends_with("_bin")
+                && !collation.sql_name().ends_with("_cs");
+            let re = build_mysql_regex(&pat, match_type.as_deref(), default_ci, "regexp_like")?;
+            Ok(Datum::Int(i64::from(re.is_match(&s))))
+        }
+
+        "REGEXP_INSTR" => {
+            if args.len() < 2 || args.len() > 6 {
+                return Err(ExecutorError::InvalidOperation(
+                    "REGEXP_INSTR requires 2 to 6 arguments".to_string(),
+                ));
+            }
+            if args.iter().any(Datum::is_null) {
+                return Ok(Datum::Null);
+            }
+            let s = args[0].to_display_string();
+            let pat = args[1].to_display_string();
+            let pos = args.get(2).and_then(Datum::as_int).unwrap_or(1);
+            let occ = args.get(3).and_then(Datum::as_int).unwrap_or(1);
+            let ret_opt = args.get(4).and_then(Datum::as_int).unwrap_or(0);
+            let match_type = args.get(5).map(Datum::to_display_string);
+            if pos < 1 || occ < 1 || !(0..=1).contains(&ret_opt) {
+                return Err(ExecutorError::mysql(
+                    1210,
+                    "HY000",
+                    "Incorrect arguments to regexp_instr",
+                ));
+            }
+            let default_ci = collation != crate::collation::CollationId::Binary
+                && !collation.sql_name().ends_with("_bin")
+                && !collation.sql_name().ends_with("_cs");
+            let re = build_mysql_regex(&pat, match_type.as_deref(), default_ci, "regexp_instr")?;
+            let Some(start_byte) = char_pos_to_byte_index(&s, (pos - 1) as usize) else {
+                return Ok(Datum::Int(0));
+            };
+            let target_idx = (occ - 1) as usize;
+            let hit = re
+                .find_iter(&s[start_byte..])
+                .nth(target_idx)
+                .map(|m| start_byte + if ret_opt == 0 { m.start() } else { m.end() });
+            if let Some(abs_byte) = hit {
+                let char_idx = s[..abs_byte].chars().count() as i64 + 1;
+                Ok(Datum::Int(char_idx))
+            } else {
+                Ok(Datum::Int(0))
+            }
+        }
+
+        "REGEXP_SUBSTR" => {
+            if args.len() < 2 || args.len() > 5 {
+                return Err(ExecutorError::InvalidOperation(
+                    "REGEXP_SUBSTR requires 2 to 5 arguments".to_string(),
+                ));
+            }
+            if args.iter().any(Datum::is_null) {
+                return Ok(Datum::Null);
+            }
+            let s = args[0].to_display_string();
+            let pat = args[1].to_display_string();
+            let pos = args.get(2).and_then(Datum::as_int).unwrap_or(1);
+            let occ = args.get(3).and_then(Datum::as_int).unwrap_or(1);
+            let match_type = args.get(4).map(Datum::to_display_string);
+            if pos < 1 || occ < 1 {
+                return Err(ExecutorError::mysql(
+                    1210,
+                    "HY000",
+                    "Incorrect arguments to regexp_substr",
+                ));
+            }
+            let default_ci = collation != crate::collation::CollationId::Binary
+                && !collation.sql_name().ends_with("_bin")
+                && !collation.sql_name().ends_with("_cs");
+            let re = build_mysql_regex(&pat, match_type.as_deref(), default_ci, "regexp_substr")?;
+            let Some(start_byte) = char_pos_to_byte_index(&s, (pos - 1) as usize) else {
+                return Ok(Datum::Null);
+            };
+            let target_idx = (occ - 1) as usize;
+            let found = re
+                .find_iter(&s[start_byte..])
+                .nth(target_idx)
+                .map(|m| m.as_str().to_string());
+            match found {
+                Some(matched) => Ok(Datum::String(matched)),
+                None => Ok(Datum::Null),
+            }
+        }
+
+        "REGEXP_REPLACE" => {
+            if args.len() < 3 || args.len() > 6 {
+                return Err(ExecutorError::InvalidOperation(
+                    "REGEXP_REPLACE requires 3 to 6 arguments".to_string(),
+                ));
+            }
+            if args.iter().any(Datum::is_null) {
+                return Ok(Datum::Null);
+            }
+            let s = args[0].to_display_string();
+            let pat = args[1].to_display_string();
+            let repl_raw = args[2].to_display_string();
+            let pos = args.get(3).and_then(Datum::as_int).unwrap_or(1);
+            let occ = args.get(4).and_then(Datum::as_int).unwrap_or(0);
+            let match_type = args.get(5).map(Datum::to_display_string);
+            if pos < 1 || occ < 0 {
+                return Err(ExecutorError::mysql(
+                    1210,
+                    "HY000",
+                    "Incorrect arguments to regexp_replace",
+                ));
+            }
+            let default_ci = collation != crate::collation::CollationId::Binary
+                && !collation.sql_name().ends_with("_bin")
+                && !collation.sql_name().ends_with("_cs");
+            let re = build_mysql_regex(&pat, match_type.as_deref(), default_ci, "regexp_replace")?;
+            let Some(start_byte) = char_pos_to_byte_index(&s, (pos - 1) as usize) else {
+                return Ok(Datum::String(s));
+            };
+            let repl = translate_mysql_regex_replacement(&repl_raw);
+            let prefix = &s[..start_byte];
+            let tail = &s[start_byte..];
+            if occ == 0 {
+                let replaced = re.replace_all(tail, repl.as_str());
+                Ok(Datum::String(format!("{prefix}{replaced}")))
+            } else {
+                let target_idx = (occ - 1) as usize;
+                let mut out = String::with_capacity(s.len());
+                out.push_str(prefix);
+                let mut last = 0usize;
+                for (i, caps) in re.captures_iter(tail).enumerate() {
+                    if i == target_idx {
+                        let m = caps.get(0).unwrap();
+                        out.push_str(&tail[last..m.start()]);
+                        caps.expand(&repl, &mut out);
+                        last = m.end();
+                        break;
+                    }
+                }
+                out.push_str(&tail[last..]);
+                Ok(Datum::String(out))
             }
         }
 
@@ -6058,6 +6265,10 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "RANDOM_BYTES",
     "RANK",
     "REGEXP",
+    "REGEXP_INSTR",
+    "REGEXP_LIKE",
+    "REGEXP_REPLACE",
+    "REGEXP_SUBSTR",
     "RELEASE_ALL_LOCKS",
     "RELEASE_LOCK",
     "REPEAT",
@@ -6111,6 +6322,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "TAN",
     "TIME",
     "TIMEDIFF",
+    "TIMESTAMP",
     "TIMESTAMPADD",
     "TIMESTAMPDIFF",
     "TIME_FORMAT",
@@ -6523,6 +6735,94 @@ fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
         }
     }
     None
+}
+
+/// Compile a MySQL 8.0 regex pattern with optional `match_type` flags (`c`, `i`, `m`, `n`, `u`).
+fn build_mysql_regex(
+    pattern: &str,
+    match_type: Option<&str>,
+    default_ci: bool,
+    fn_name: &str,
+) -> ExecutorResult<regex::Regex> {
+    let mut case_insensitive = default_ci;
+    let mut multi_line = false;
+    let mut dot_matches_new_line = false;
+    if let Some(flags) = match_type {
+        for ch in flags.chars() {
+            match ch {
+                'c' => case_insensitive = false,
+                'i' => case_insensitive = true,
+                'm' => multi_line = true,
+                'n' => dot_matches_new_line = true,
+                'u' => {}
+                _ => {
+                    return Err(ExecutorError::mysql(
+                        1210,
+                        "HY000",
+                        format!("Incorrect arguments to {fn_name}"),
+                    ));
+                }
+            }
+        }
+    }
+    regex::RegexBuilder::new(pattern)
+        .case_insensitive(case_insensitive)
+        .multi_line(multi_line)
+        .dot_matches_new_line(dot_matches_new_line)
+        .build()
+        .map_err(|e| {
+            ExecutorError::mysql(
+                3685,
+                "HY000",
+                format!("Illegal argument to a regular expression: {e}"),
+            )
+        })
+}
+
+/// Convert a 0-based Unicode character offset to a byte offset in `s`.
+fn char_pos_to_byte_index(s: &str, char_pos: usize) -> Option<usize> {
+    if char_pos == 0 {
+        return Some(0);
+    }
+    let mut count = 0usize;
+    for (byte_idx, _) in s.char_indices() {
+        if count == char_pos {
+            return Some(byte_idx);
+        }
+        count += 1;
+    }
+    if count == char_pos {
+        Some(s.len())
+    } else {
+        None
+    }
+}
+
+/// Translate MySQL `REGEXP_REPLACE` backreferences (`\1`..`\9`, `\\`) into Rust `regex`
+/// replacement syntax (`${1}`..`${9}`, literal `$` escaped as `$$`).
+fn translate_mysql_regex_replacement(repl: &str) -> String {
+    let mut out = String::with_capacity(repl.len());
+    let mut chars = repl.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '$' => out.push_str("$$"),
+            '\\' => match chars.peek().copied() {
+                Some('\\') => {
+                    chars.next();
+                    out.push('\\');
+                }
+                Some(d) if d.is_ascii_digit() => {
+                    chars.next();
+                    out.push_str("${");
+                    out.push(d);
+                    out.push('}');
+                }
+                _ => out.push('\\'),
+            },
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Split `"YYYY-M-D[ H:M:S[.fff]]"` into `(date_part, Option<time_part>)`.

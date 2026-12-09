@@ -1083,10 +1083,12 @@ impl Parser {
                     kind: TokKind::Comma,
                 });
                 i += 1;
-            } else if b.is_ascii_alphabetic() || b == b'_' {
+            } else if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
                 let start = i;
                 i += 1;
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
                     i += 1;
                 }
                 toks.push(Tok {
@@ -1989,6 +1991,65 @@ impl Parser {
                             idx = p + 1;
                             continue;
                         }
+                    }
+                }
+                if at_alter_clause_start
+                    && (text.eq_ignore_ascii_case("DISABLE") || text.eq_ignore_ascii_case("ENABLE"))
+                    && word_eq(idx + 1, "KEYS")
+                {
+                    let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                    edits.push((
+                        toks[idx].start,
+                        toks[idx + 1].end,
+                        format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                    ));
+                    idx += 2;
+                    continue;
+                }
+                if at_alter_clause_start && text.eq_ignore_ascii_case("FORCE") {
+                    let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                    edits.push((
+                        toks[idx].start,
+                        toks[idx].end,
+                        format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                    ));
+                    idx += 1;
+                    continue;
+                }
+                if at_alter_clause_start
+                    && matches!(
+                        text.to_ascii_uppercase().as_str(),
+                        "PACK_KEYS"
+                            | "ROW_FORMAT"
+                            | "STATS_PERSISTENT"
+                            | "STATS_AUTO_RECALC"
+                            | "STATS_SAMPLE_PAGES"
+                            | "DELAY_KEY_WRITE"
+                            | "CHECKSUM"
+                            | "COMPRESSION"
+                            | "KEY_BLOCK_SIZE"
+                            | "AVG_ROW_LENGTH"
+                            | "MAX_ROWS"
+                            | "MIN_ROWS"
+                            | "INSERT_METHOD"
+                    )
+                {
+                    let mut k = idx + 1;
+                    if toks
+                        .get(k)
+                        .is_some_and(|t| t.kind == TokKind::Other && &sql[t.start..t.end] == "=")
+                    {
+                        k += 1;
+                    }
+                    if let Some(val_tok) = toks.get(k) {
+                        let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                        edits.push((
+                            toks[idx].start,
+                            val_tok.end,
+                            format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                        ));
+                        idx = k + 1;
+                        continue;
                     }
                 }
                 if at_alter_clause_start && text.eq_ignore_ascii_case("COMMENT") {

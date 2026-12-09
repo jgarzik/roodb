@@ -463,6 +463,52 @@ impl ExecutorEngine {
                     collation,
                 } => {
                     let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
+                    if let ExecExpr::Function {
+                        ref name_upper,
+                        ref args,
+                        ..
+                    } = mat_inner
+                    {
+                        if name_upper == "__ROW" {
+                            let rows = env
+                                .engine
+                                .execute_tuple_in_subquery(query, &env.params)
+                                .await?;
+                            if rows.is_empty() {
+                                return Ok(ExecExpr::Literal(Datum::Bool(*negated)));
+                            }
+                            let mut or_terms = Vec::with_capacity(rows.len());
+                            for r in rows {
+                                let mut and_terms = Vec::with_capacity(args.len());
+                                for (lhs_el, rhs_val) in args.iter().zip(r) {
+                                    and_terms.push(ExecExpr::BinaryOp {
+                                        left: Box::new(lhs_el.clone()),
+                                        op: crate::planner::logical::BinaryOp::Eq,
+                                        right: Box::new(ExecExpr::Literal(rhs_val)),
+                                        collation: *collation,
+                                    });
+                                }
+                                or_terms.push(if and_terms.len() == 1 {
+                                    and_terms.pop().unwrap()
+                                } else {
+                                    ExecExpr::And(and_terms)
+                                });
+                            }
+                            let disj = if or_terms.len() == 1 {
+                                or_terms.pop().unwrap()
+                            } else {
+                                ExecExpr::Or(or_terms)
+                            };
+                            return Ok(if *negated {
+                                ExecExpr::UnaryOp {
+                                    op: crate::planner::logical::UnaryOp::Not,
+                                    expr: Box::new(disj),
+                                }
+                            } else {
+                                disj
+                            });
+                        }
+                    }
                     if query_has_outer_refs(query) {
                         return Ok(ExecExpr::Correlated {
                             test: SubqueryTest::In {
@@ -823,6 +869,35 @@ impl ExecutorEngine {
 
         executor.close().await?;
         Ok(values)
+    }
+
+    async fn execute_tuple_in_subquery(
+        &self,
+        query: &crate::planner::logical::ResolvedQuery,
+        params: &Arc<[Datum]>,
+    ) -> ExecutorResult<Vec<Vec<Datum>>> {
+        let physical = self.plan_subquery(query)?;
+        let compiled = CompiledPlan::compile_with_collation(physical, self.connection_collation);
+        let mut executor = self
+            .build_compiled_async(&compiled, Arc::clone(params))
+            .await?;
+        executor.open().await?;
+
+        let mut rows = Vec::new();
+        let mut batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        loop {
+            batch.clear();
+            executor.next_batch(&mut batch).await?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in batch.drain(..) {
+                rows.push(row.values().to_vec());
+            }
+        }
+
+        executor.close().await?;
+        Ok(rows)
     }
 
     /// Execute an EXISTS subquery and return whether any rows exist.
@@ -1996,6 +2071,8 @@ impl ExecutorEngine {
                 mvcc: self.mvcc.clone(),
                 raft_node: self.raft_node.clone(),
                 foreign_key_checks: self.foreign_key_checks,
+                strict: super::eval::StrictFlags::from_vars(&self.user_variables)
+                    .strict_trans_tables,
             }))),
 
             PhysicalPlan::RenameTable { pairs } => Ok(Box::new(

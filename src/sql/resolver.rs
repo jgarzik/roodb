@@ -5628,19 +5628,12 @@ impl<'a> Resolver<'a> {
                     Ok(extract)
                 }
             }
-            // Row-value constructor comparisons: (a, b) <op> (c, d)
+            // Row-value constructor comparisons: (a, b) <op> (c, d) or ROW(a, b) <op> ROW(c, d)
             sp::Expr::BinaryOp { left, op, right }
-                if matches!(left.as_ref(), sp::Expr::Tuple(_))
-                    || matches!(right.as_ref(), sp::Expr::Tuple(_)) =>
+                if extract_tuple_items(left).is_some() || extract_tuple_items(right).is_some() =>
             {
-                let lhs_items = match left.as_ref() {
-                    sp::Expr::Tuple(v) => v.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
-                let rhs_items = match right.as_ref() {
-                    sp::Expr::Tuple(v) => v.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
+                let lhs_items = extract_tuple_items(left).unwrap_or_else(|| vec![left.as_ref()]);
+                let rhs_items = extract_tuple_items(right).unwrap_or_else(|| vec![right.as_ref()]);
                 if lhs_items.len() != rhs_items.len() {
                     return Err(SqlError::mysql(
                         1241,
@@ -5913,19 +5906,12 @@ impl<'a> Resolver<'a> {
                     Ok(extract)
                 }
             }
-            // Row-value constructor comparisons: (a, b) <op> (c, d)
+            // Row-value constructor comparisons: (a, b) <op> (c, d) or ROW(a, b) <op> ROW(c, d)
             sp::Expr::BinaryOp { left, op, right }
-                if matches!(left.as_ref(), sp::Expr::Tuple(_))
-                    || matches!(right.as_ref(), sp::Expr::Tuple(_)) =>
+                if extract_tuple_items(left).is_some() || extract_tuple_items(right).is_some() =>
             {
-                let lhs_items = match left.as_ref() {
-                    sp::Expr::Tuple(v) => v.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
-                let rhs_items = match right.as_ref() {
-                    sp::Expr::Tuple(v) => v.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
+                let lhs_items = extract_tuple_items(left).unwrap_or_else(|| vec![left.as_ref()]);
+                let rhs_items = extract_tuple_items(right).unwrap_or_else(|| vec![right.as_ref()]);
                 if lhs_items.len() != rhs_items.len() {
                     return Err(SqlError::mysql(
                         1241,
@@ -6329,28 +6315,31 @@ impl<'a> Resolver<'a> {
                 expr: Box::new(self.resolve_expr(expr, scope)?),
                 negated: true,
             }),
-            // Multi-column IN: (a, b) IN ((1,2), (3,4)) → (a=1 AND b=2) OR (a=3 AND b=4)
+            // Multi-column IN: (a, b) IN ((1,2), (3,4)) or ROW(a, b) IN (ROW(1,2), ...)
             sp::Expr::InList {
                 expr,
                 list,
                 negated,
-            } if matches!(expr.as_ref(), sp::Expr::Tuple(_)) => {
-                let cols = match expr.as_ref() {
-                    sp::Expr::Tuple(exprs) => exprs
-                        .iter()
-                        .map(|e| self.resolve_expr(e, scope))
-                        .collect::<SqlResult<Vec<_>>>()?,
-                    _ => unreachable!(),
-                };
+            } if extract_tuple_items(expr).is_some() => {
+                let lhs_exprs = extract_tuple_items(expr).expect("checked is_some");
+                let cols = lhs_exprs
+                    .iter()
+                    .map(|e| self.resolve_expr(e, scope))
+                    .collect::<SqlResult<Vec<_>>>()?;
                 let mut or_parts: Vec<ResolvedExpr> = Vec::new();
                 for item in list {
-                    let vals = match item {
-                        sp::Expr::Tuple(exprs) => exprs
-                            .iter()
-                            .map(|e| self.resolve_expr(e, scope))
-                            .collect::<SqlResult<Vec<_>>>()?,
-                        other => vec![self.resolve_expr(other, scope)?],
-                    };
+                    let rhs_exprs = extract_tuple_items(item).unwrap_or_else(|| vec![item]);
+                    if rhs_exprs.len() != cols.len() {
+                        return Err(SqlError::mysql(
+                            1241,
+                            "21000",
+                            format!("Operand should contain {} column(s)", cols.len()),
+                        ));
+                    }
+                    let vals = rhs_exprs
+                        .iter()
+                        .map(|e| self.resolve_expr(e, scope))
+                        .collect::<SqlResult<Vec<_>>>()?;
                     // Build AND chain: col[0]=val[0] AND col[1]=val[1] ...
                     let mut and_expr: Option<ResolvedExpr> = None;
                     for (col, val) in cols.iter().zip(vals.iter()) {
@@ -6619,15 +6608,48 @@ impl<'a> Resolver<'a> {
                 })
             }
 
-            // IN subquery: expr [NOT] IN (SELECT ...)
+            // IN subquery: expr [NOT] IN (SELECT ...) or (e1, e2, ...) [NOT] IN (SELECT ...)
             // Pass outer scope for correlated IN subquery support
             sp::Expr::InSubquery {
                 expr,
                 subquery,
                 negated,
             } => {
-                let resolved_expr = self.resolve_expr(expr, scope)?;
                 let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                if let Some(lhs_exprs) = extract_tuple_items(expr) {
+                    if inner_query.output_column_count() != lhs_exprs.len() {
+                        return Err(SqlError::mysql(
+                            1241,
+                            "21000",
+                            format!("Operand should contain {} column(s)", lhs_exprs.len()),
+                        ));
+                    }
+                    let resolved_elems = lhs_exprs
+                        .iter()
+                        .map(|e| self.resolve_expr(e, scope))
+                        .collect::<SqlResult<Vec<_>>>()?;
+                    let row_expr = ResolvedExpr::Function {
+                        name: "__ROW".to_string(),
+                        args: resolved_elems,
+                        distinct: false,
+                        result_type: DataType::Text,
+                        separator: None,
+                        order_by: Vec::new(),
+                    };
+                    return Ok(ResolvedExpr::InSubquery {
+                        expr: Box::new(row_expr),
+                        query: Box::new(inner_query),
+                        negated: *negated,
+                    });
+                }
+                if inner_query.output_column_count() != 1 {
+                    return Err(SqlError::mysql(
+                        1241,
+                        "21000",
+                        "Operand should contain 1 column(s)",
+                    ));
+                }
+                let resolved_expr = self.resolve_expr(expr, scope)?;
                 Ok(ResolvedExpr::InSubquery {
                     expr: Box::new(resolved_expr),
                     query: Box::new(inner_query),
@@ -10512,6 +10534,30 @@ fn normalize_temporal_comparison_pair(
     (left, right)
 }
 
+/// Extract elements from a row-value constructor `(e1, e2, ...)` or `ROW(e1, e2, ...)`.
+fn extract_tuple_items(expr: &sp::Expr) -> Option<Vec<&sp::Expr>> {
+    match expr {
+        sp::Expr::Tuple(items) => Some(items.iter().collect()),
+        sp::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("ROW") => {
+            if let sp::FunctionArguments::List(ref arg_list) = f.args {
+                let mut out = Vec::with_capacity(arg_list.args.len());
+                for arg in &arg_list.args {
+                    if let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) = arg {
+                        out.push(e);
+                    } else {
+                        return None;
+                    }
+                }
+                if !out.is_empty() {
+                    return Some(out);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Convert binary operator
 fn convert_binary_op(op: &sp::BinaryOperator) -> SqlResult<BinaryOp> {
     match op {
@@ -10793,7 +10839,8 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
         | "ST_POINTFROMWKB"
         | "ST_LINESTRINGFROMWKB"
         | "ST_POLYGONFROMWKB"
-        | "ST_POLYFROMWKB" => (1, 2),
+        | "ST_POLYFROMWKB"
+        | "TIMESTAMP" => (1, 2),
 
         // 1..=3 arguments
         "TRIM" | "LEAD" | "LAG" => (1, 3),
@@ -11018,7 +11065,9 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         "SLEEP" => Ok(DataType::BigInt),
         "FOUND_ROWS" | "ROW_COUNT" => Ok(DataType::BigInt),
         "BIT_COUNT" => Ok(DataType::BigInt),
-        "REGEXP" => Ok(DataType::Boolean),
+        "REGEXP" | "REGEXP_LIKE" => Ok(DataType::Boolean),
+        "REGEXP_INSTR" => Ok(DataType::BigInt),
+        "REGEXP_SUBSTR" | "REGEXP_REPLACE" | "TIMESTAMP" => Ok(DataType::Text),
         "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "STD" | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => {
             Ok(DataType::Double)
         }
