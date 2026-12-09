@@ -1773,10 +1773,7 @@ impl<'a> Resolver<'a> {
             for (value_idx, expr) in row.iter().enumerate() {
                 let (col_idx, nullable, col_name) = &column_indices[value_idx];
                 let target_col_def = &table_def.columns[*col_idx];
-                let is_default_kw = matches!(
-                    expr,
-                    sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-                );
+                let is_default_kw = is_default_keyword(expr);
                 if target_col_def.generated.is_some() {
                     if !is_default_kw {
                         return Err(SqlError::mysql(
@@ -2016,10 +2013,7 @@ impl<'a> Resolver<'a> {
                     .get_column_index(&col_name)
                     .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
             };
-            let is_default_kw = matches!(
-                &assign.value,
-                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-            );
+            let is_default_kw = is_default_keyword(&assign.value);
             let col_def = &table_def.columns[col_idx];
             if col_def.generated.is_some() {
                 if !is_default_kw {
@@ -2114,10 +2108,7 @@ impl<'a> Resolver<'a> {
                     format!("Column '{}' specified twice", col_name),
                 ));
             }
-            let is_default_kw = matches!(
-                &assign.value,
-                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-            );
+            let is_default_kw = is_default_keyword(&assign.value);
             let col_def = &table_def.columns[idx];
             if col_def.generated.is_some() {
                 if !is_default_kw {
@@ -2567,10 +2558,7 @@ impl<'a> Resolver<'a> {
                     .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
             };
             let col_def = &table_def.columns[idx];
-            let is_default_kw = matches!(
-                &assign.value,
-                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-            );
+            let is_default_kw = is_default_keyword(&assign.value);
             if col_def.generated.is_some() {
                 if !is_default_kw {
                     return Err(SqlError::mysql(
@@ -3125,10 +3113,7 @@ impl<'a> Resolver<'a> {
                     .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
             };
             let col_def = &base_def.columns[idx];
-            let is_default_kw = matches!(
-                &assign.value,
-                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-            );
+            let is_default_kw = is_default_keyword(&assign.value);
             if col_def.generated.is_some() {
                 if !is_default_kw {
                     return Err(SqlError::mysql(
@@ -3154,7 +3139,11 @@ impl<'a> Resolver<'a> {
                 type_meta: col_def.type_meta,
                 enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             };
-            let value = self.resolve_expr(&assign.value, &scope)?;
+            let value = if is_default_kw {
+                resolve_column_default_expr(col_def)
+            } else {
+                self.resolve_expr(&assign.value, &scope)?
+            };
             check_target_not_in_subqueries(&target_base_vec, &value)?;
             let target_pos = target_factor_indices
                 .iter()
@@ -10675,6 +10664,19 @@ fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Return `true` when `expr` is the SQL `DEFAULT` keyword (either normalized
+/// `__ROODB_DEFAULT__` from `VALUES (...)` or an unquoted `DEFAULT` identifier
+/// from `UPDATE ... SET col = DEFAULT`, `INSERT ... SET`, or `ON DUPLICATE KEY UPDATE`).
+#[inline]
+fn is_default_keyword(expr: &sp::Expr) -> bool {
+    matches!(
+        expr,
+        sp::Expr::Identifier(ident)
+            if ident.value == "__ROODB_DEFAULT__"
+                || (ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("DEFAULT"))
+    )
 }
 
 /// Resolve a column's `DEFAULT` (literal, temporal keyword, or MySQL 8.0

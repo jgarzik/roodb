@@ -771,6 +771,10 @@ impl Parser {
         static RE_LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bLONG\b").unwrap());
         static RE_CHARSET: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\)\s+charset\s+(\w+)").unwrap());
+        static RE_SERIAL_DEFAULT_VALUE: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bSERIAL\s+DEFAULT\s+VALUE\b").unwrap());
+        static RE_COL_CHARSET: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bCHARSET\s+([A-Za-z0-9_]+)\b").unwrap());
         static RE_EXPLAIN_TRADITIONAL: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)^(\s*(?:EXPLAIN|DESC|DESCRIBE)\s+)FORMAT\s*(?:=\s*|\s+)TRADITIONAL\b")
                 .unwrap()
@@ -915,10 +919,24 @@ impl Parser {
             }
         }
 
-        // Replace bare `) charset <name>`
+        // MySQL `SERIAL DEFAULT VALUE` column attribute = `NOT NULL AUTO_INCREMENT UNIQUE`
+        if contains_ascii_ci(&cur, "SERIAL") && contains_ascii_ci(&cur, "DEFAULT") {
+            if let Cow::Owned(s) =
+                RE_SERIAL_DEFAULT_VALUE.replace_all(&cur, "NOT NULL AUTO_INCREMENT UNIQUE")
+            {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // Replace bare `) charset <name>` and column-level `charset <name>`
         if contains_ascii_ci(&cur, "CHARSET") {
             if let Cow::Owned(s) = RE_CHARSET.replace_all(&cur, ") DEFAULT CHARSET=$1") {
                 cur = Cow::Owned(s);
+            }
+            if contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER") {
+                if let Cow::Owned(s) = RE_COL_CHARSET.replace_all(&cur, "CHARACTER SET $1") {
+                    cur = Cow::Owned(s);
+                }
             }
         }
 

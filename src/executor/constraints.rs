@@ -1386,6 +1386,7 @@ const DISALLOWED_CHECK_FUNCTIONS: &[&str] = &[
     "GET_LOCK",
     "IS_FREE_LOCK",
     "IS_USED_LOCK",
+    "JSON_MERGE",
     "LAST_INSERT_ID",
     "LOAD_FILE",
     "LOCALTIME",
@@ -2167,9 +2168,11 @@ pub fn validate_and_compile_check(
 }
 
 /// Validate and compile all generated columns on `table` in column order.
-/// Enforces MySQL 8.0 errors 3102 (disallowed function/subquery), 3108
-/// (DEFAULT/AUTO_INCREMENT conflict or forward/self generated reference),
-/// 3109 (auto-increment column reference), and 1054 (unknown column).
+/// Enforces MySQL 8.0 errors 1221 (`DEFAULT`/`AUTO_INCREMENT` conflict),
+/// 3102 (disallowed subquery/`NAME_CONST`), 3106 (virtual PK), 3107
+/// (self/forward generated reference), 3109 (auto-increment column reference),
+/// 3763 (named disallowed function), 3765 (user/system variables), 1111
+/// (aggregate functions), and 1054 (unknown column).
 pub fn validate_and_compile_generated_columns(
     table: &TableDef,
     catalog: &Catalog,
@@ -2177,12 +2180,20 @@ pub fn validate_and_compile_generated_columns(
     if !table.columns.iter().any(|c| c.generated.is_some()) {
         return Ok(Vec::new());
     }
+    let pk_cols = table.primary_key().unwrap_or_default();
     let resolver = Resolver::new(catalog).for_session(None, Some(table.name.database.clone()));
     let mut compiled = Vec::new();
     for (idx, col) in table.columns.iter().enumerate() {
         let Some(ref gen_def) = col.generated else {
             continue;
         };
+        if !gen_def.stored && pk_cols.iter().any(|pk| pk.eq_ignore_ascii_case(&col.name)) {
+            return Err(ExecutorError::mysql(
+                3106,
+                "HY000",
+                "'Defining a virtual generated column as primary key' is not supported for generated columns.",
+            ));
+        }
         if col.default.is_some() {
             return Err(ExecutorError::mysql(
                 1221,
@@ -2195,6 +2206,13 @@ pub fn validate_and_compile_generated_columns(
                 1221,
                 "HY000",
                 "Incorrect usage of AUTO_INCREMENT and generated column",
+            ));
+        }
+        if col.on_update_current_timestamp {
+            return Err(ExecutorError::mysql(
+                1221,
+                "HY000",
+                "Incorrect usage of ON UPDATE and generated column",
             ));
         }
         let ast = parse_check_expr(&gen_def.expr_sql).map_err(|_| {
@@ -2227,6 +2245,75 @@ pub fn validate_and_compile_generated_columns(
     Ok(compiled)
 }
 
+/// Named SQL functions disallowed in generated column expressions (MySQL 3763).
+const DISALLOWED_GENERATED_NAMED_FUNCTIONS: &[&str] = &[
+    "BENCHMARK",
+    "CONNECTION_ID",
+    "CURDATE",
+    "CURRENT_DATE",
+    "CURRENT_ROLE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "CURTIME",
+    "DATABASE",
+    "ENCRYPT",
+    "FOUND_ROWS",
+    "GET_LOCK",
+    "IS_FREE_LOCK",
+    "IS_USED_LOCK",
+    "JSON_MERGE",
+    "LAST_INSERT_ID",
+    "LOAD_FILE",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "MASTER_POS_WAIT",
+    "MATCH",
+    "NOW",
+    "RAND",
+    "RELEASE_ALL_LOCKS",
+    "RELEASE_LOCK",
+    "ROLES_GRAPHML",
+    "ROW_COUNT",
+    "SCHEMA",
+    "SESSION_USER",
+    "SLEEP",
+    "SOURCE_POS_WAIT",
+    "STATEMENT_DIGEST",
+    "STATEMENT_DIGEST_TEXT",
+    "SYSDATE",
+    "SYSTEM_USER",
+    "USER",
+    "UTC_DATE",
+    "UTC_TIME",
+    "UTC_TIMESTAMP",
+    "UUID",
+    "UUID_SHORT",
+    "VALUES",
+    "VERSION",
+];
+
+const GENERATED_AGGREGATE_FUNCTIONS: &[&str] = &[
+    "AVG",
+    "BIT_AND",
+    "BIT_OR",
+    "BIT_XOR",
+    "COUNT",
+    "GROUP_CONCAT",
+    "JSON_ARRAYAGG",
+    "JSON_OBJECTAGG",
+    "MAX",
+    "MIN",
+    "STD",
+    "STDDEV",
+    "STDDEV_POP",
+    "STDDEV_SAMP",
+    "SUM",
+    "VAR_POP",
+    "VAR_SAMP",
+    "VARIANCE",
+];
+
 fn validate_generated_ast(
     expr: &sp::Expr,
     table: &TableDef,
@@ -2239,19 +2326,52 @@ fn validate_generated_ast(
                 3102,
                 "HY000",
                 format!(
-                    "Expression of generated column '{gen_col_name}' contains a disallowed function: subquery."
+                    "Expression of generated column '{gen_col_name}' contains a disallowed function."
                 ),
             ));
         }
         sp::Expr::Identifier(ident) => {
             if ident.value.starts_with('@') {
                 return Err(ExecutorError::mysql(
-                    3102,
+                    3765,
                     "HY000",
                     format!(
-                        "Expression of generated column '{gen_col_name}' contains a disallowed function: variable."
+                        "Expression of generated column '{gen_col_name}' cannot refer user or system variables."
                     ),
                 ));
+            }
+            if ident.quote_style.is_none() {
+                let upper = ident.value.to_ascii_uppercase();
+                if matches!(
+                    upper.as_str(),
+                    "CURRENT_DATE"
+                        | "CURRENT_TIME"
+                        | "CURRENT_TIMESTAMP"
+                        | "CURRENT_USER"
+                        | "LOCALTIME"
+                        | "LOCALTIMESTAMP"
+                        | "UTC_DATE"
+                        | "UTC_TIME"
+                        | "UTC_TIMESTAMP"
+                ) {
+                    let canonical = match upper.as_str() {
+                        "CURRENT_DATE" => "curdate",
+                        "CURRENT_TIME" => "curtime",
+                        "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => "now",
+                        "CURRENT_USER" => "current_user",
+                        "UTC_DATE" => "utc_date",
+                        "UTC_TIME" => "utc_time",
+                        "UTC_TIMESTAMP" => "utc_timestamp",
+                        _ => unreachable!(),
+                    };
+                    return Err(ExecutorError::mysql(
+                        3763,
+                        "HY000",
+                        format!(
+                            "Expression of generated column '{gen_col_name}' contains a disallowed function: {canonical}."
+                        ),
+                    ));
+                }
             }
             let Some(ref_idx) = table.get_column_index(&ident.value) else {
                 return Err(ExecutorError::mysql(
@@ -2308,19 +2428,68 @@ fn validate_generated_ast(
                 }
             }
         }
+        sp::Expr::MatchAgainst { .. } => {
+            return Err(ExecutorError::mysql(
+                3763,
+                "HY000",
+                format!(
+                    "Expression of generated column '{gen_col_name}' contains a disallowed function: match."
+                ),
+            ));
+        }
         sp::Expr::Function(f) => {
-            let fname = f
+            let raw_name = f
                 .name
                 .0
                 .last()
-                .map(|p| p.to_string().trim_matches('`').to_ascii_uppercase())
+                .map(|p| p.to_string().trim_matches('`').to_string())
                 .unwrap_or_default();
-            if DISALLOWED_CHECK_FUNCTIONS.contains(&fname.as_str()) {
+            let fname = raw_name.to_ascii_uppercase();
+            if GENERATED_AGGREGATE_FUNCTIONS.contains(&fname.as_str()) {
+                return Err(ExecutorError::mysql(
+                    1111,
+                    "HY000",
+                    "Invalid use of group function",
+                ));
+            }
+            if fname == "NAME_CONST" {
                 return Err(ExecutorError::mysql(
                     3102,
                     "HY000",
                     format!(
-                        "Expression of generated column '{gen_col_name}' contains a disallowed function: {fname}."
+                        "Expression of generated column '{gen_col_name}' contains a disallowed function."
+                    ),
+                ));
+            }
+            let arg_count = match &f.args {
+                sp::FunctionArguments::List(list) => list.args.len(),
+                _ => 0,
+            };
+            let is_unix_ts_no_args = fname == "UNIX_TIMESTAMP" && arg_count == 0;
+            let is_known_builtin = crate::executor::eval::is_builtin_function(&fname);
+            if DISALLOWED_GENERATED_NAMED_FUNCTIONS.contains(&fname.as_str())
+                || DISALLOWED_CHECK_FUNCTIONS.contains(&fname.as_str())
+                || is_unix_ts_no_args
+                || !is_known_builtin
+            {
+                let display = match fname.as_str() {
+                    "CURRENT_DATE" => "curdate".to_string(),
+                    "CURRENT_TIME" => "curtime".to_string(),
+                    "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" => "now".to_string(),
+                    "SCHEMA" => "database".to_string(),
+                    "SESSION_USER" | "SYSTEM_USER" => "user".to_string(),
+                    "VERSION" => "version()".to_string(),
+                    "JSON_MERGE" => "json_merge_preserve".to_string(),
+                    _ if !is_known_builtin || fname == "ENCRYPT" => {
+                        format!("`{}`", raw_name.to_ascii_lowercase())
+                    }
+                    _ => raw_name.to_ascii_lowercase(),
+                };
+                return Err(ExecutorError::mysql(
+                    3763,
+                    "HY000",
+                    format!(
+                        "Expression of generated column '{gen_col_name}' contains a disallowed function: {display}."
                     ),
                 ));
             }
@@ -3287,6 +3456,72 @@ pub fn check_drop_index_fk_protection(
 /// (child side: 1828; parent side: 1829) or multi-column CHECK constraint (3959).
 /// Single-column CHECK constraints referencing ONLY `col_id` are permitted and
 /// automatically dropped alongside the column (matching MySQL 8.0).
+fn expr_references_column(expr: &sp::Expr, col_name: &str) -> bool {
+    match expr {
+        sp::Expr::Identifier(ident) => ident.value.eq_ignore_ascii_case(col_name),
+        sp::Expr::CompoundIdentifier(parts) => parts
+            .last()
+            .is_some_and(|p| p.value.eq_ignore_ascii_case(col_name)),
+        sp::Expr::Nested(e)
+        | sp::Expr::UnaryOp { expr: e, .. }
+        | sp::Expr::IsNull(e)
+        | sp::Expr::IsNotNull(e)
+        | sp::Expr::IsTrue(e)
+        | sp::Expr::IsFalse(e)
+        | sp::Expr::IsUnknown(e)
+        | sp::Expr::IsNotTrue(e)
+        | sp::Expr::IsNotFalse(e)
+        | sp::Expr::IsNotUnknown(e)
+        | sp::Expr::Cast { expr: e, .. } => expr_references_column(e, col_name),
+        sp::Expr::BinaryOp { left, right, .. } => {
+            expr_references_column(left, col_name) || expr_references_column(right, col_name)
+        }
+        sp::Expr::Between {
+            expr, low, high, ..
+        } => {
+            expr_references_column(expr, col_name)
+                || expr_references_column(low, col_name)
+                || expr_references_column(high, col_name)
+        }
+        sp::Expr::InList { expr, list, .. } => {
+            expr_references_column(expr, col_name)
+                || list.iter().any(|e| expr_references_column(e, col_name))
+        }
+        sp::Expr::Function(f) => {
+            if let sp::FunctionArguments::List(list) = &f.args {
+                list.args.iter().any(|arg| match arg {
+                    sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e))
+                    | sp::FunctionArg::Named {
+                        arg: sp::FunctionArgExpr::Expr(e),
+                        ..
+                    } => expr_references_column(e, col_name),
+                    _ => false,
+                })
+            } else {
+                false
+            }
+        }
+        sp::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|e| expr_references_column(e, col_name))
+                || conditions.iter().any(|c| {
+                    expr_references_column(&c.condition, col_name)
+                        || expr_references_column(&c.result, col_name)
+                })
+                || else_result
+                    .as_ref()
+                    .is_some_and(|e| expr_references_column(e, col_name))
+        }
+        _ => false,
+    }
+}
+
 pub fn check_drop_column_constraints(
     table: &TableDef,
     col_id: u32,
@@ -3294,6 +3529,23 @@ pub fn check_drop_column_constraints(
     catalog: &Catalog,
     foreign_key_checks: bool,
 ) -> ExecutorResult<()> {
+    // Generated column dependency check (MySQL error 3108)
+    for col in &table.columns {
+        if col.id == col_id {
+            continue;
+        }
+        if let Some(ref gen_def) = col.generated {
+            if let Ok(ast) = parse_check_expr(&gen_def.expr_sql) {
+                if expr_references_column(&ast, col_name) {
+                    return Err(ExecutorError::mysql(
+                        3108,
+                        "HY000",
+                        format!("Column '{col_name}' has a generated column dependency."),
+                    ));
+                }
+            }
+        }
+    }
     // Child-side FK check (error 1828)
     for fk in &table.foreign_keys {
         if fk.column_ids.contains(&col_id) {

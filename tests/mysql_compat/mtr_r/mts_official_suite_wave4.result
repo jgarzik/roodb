@@ -216,7 +216,7 @@ ERROR HY000: 'Changing the storage type of generated column' is not supported fo
 CREATE TABLE w4_gcol_bad1 (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL DEFAULT 0);
 ERROR HY000: Incorrect usage of DEFAULT and generated column
 CREATE TABLE w4_gcol_bad2 (a INT, b DOUBLE GENERATED ALWAYS AS (RAND()) VIRTUAL);
-ERROR HY000: Expression of generated column 'b' contains a disallowed function: RAND.
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: rand.
 CREATE TABLE w4_gcol_bad3 (a INT GENERATED ALWAYS AS (b + 1) VIRTUAL, b INT GENERATED ALWAYS AS (c + 1) VIRTUAL, c INT);
 ERROR HY000: Generated column 'a' cannot refer to itself or a later generated column.
 CREATE TABLE w4_gcol_bad4 (id INT AUTO_INCREMENT PRIMARY KEY, g INT GENERATED ALWAYS AS (id + 1) STORED);
