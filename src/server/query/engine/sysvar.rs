@@ -181,7 +181,14 @@ impl QueryEngine {
             SysVar::Port => Datum::UnsignedInt(u64::from(self.server_port)),
             SysVar::PseudoThreadId => Datum::UnsignedInt(u64::from(self.connection_id)),
             SysVar::RandSeed1 | SysVar::RandSeed2 => Datum::UnsignedInt(0),
-            SysVar::ReadOnly | SysVar::SuperReadOnly => bool_datum(self.session.is_read_only),
+            SysVar::ReadOnly => bool_datum(
+                self.session.is_read_only
+                    || matches!(g.get_compat(SysVar::ReadOnly), SysVarValue::Bool(true)),
+            ),
+            SysVar::SuperReadOnly => bool_datum(
+                self.session.is_read_only
+                    || matches!(g.get_compat(SysVar::SuperReadOnly), SysVarValue::Bool(true)),
+            ),
             SysVar::SecureFilePriv => match &self.secure_file_priv {
                 Some(dir) => Datum::String(dir.clone()),
                 None => Datum::Null,
@@ -1051,6 +1058,21 @@ impl QueryEngine {
             }
             SysVar::RandSeed1 | SysVar::RandSeed2 | SysVar::PseudoThreadId => {
                 let _v = parse_uint_rhs(var.sql_name(), rhs, 0, 0, u64::MAX, &mut self.session)?;
+                Ok(())
+            }
+            SysVar::ReadOnly | SysVar::SuperReadOnly => {
+                let b = match rhs {
+                    RhsValue::Default => false,
+                    other => parse_bool_rhs(var.sql_name(), other)?,
+                };
+                let mut g = self.global_sysvars.write();
+                g.compat.insert(var, SysVarValue::Bool(b));
+                if var == SysVar::SuperReadOnly && b {
+                    g.compat.insert(SysVar::ReadOnly, SysVarValue::Bool(true));
+                } else if var == SysVar::ReadOnly && !b {
+                    g.compat
+                        .insert(SysVar::SuperReadOnly, SysVarValue::Bool(false));
+                }
                 Ok(())
             }
             // Compatibility variables: validate type/range & store in global or session map

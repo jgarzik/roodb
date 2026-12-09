@@ -262,15 +262,27 @@ bitflags! {
     /// MySQL 8.0 dynamic global privileges.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
     pub struct DynamicPrivs: u64 {
-        const CONNECTION_ADMIN       = 1 << 0;
-        const SYSTEM_VARIABLES_ADMIN = 1 << 1;
-        const SESSION_VARIABLES_ADMIN = 1 << 2;
-        const ROLE_ADMIN             = 1 << 3;
-        const SET_USER_ID            = 1 << 4;
-        const FLUSH_OPTIMIZER_COSTS  = 1 << 5;
-        const FLUSH_STATUS           = 1 << 6;
-        const FLUSH_TABLES           = 1 << 7;
-        const FLUSH_USER_RESOURCES   = 1 << 8;
+        const CONNECTION_ADMIN           = 1 << 0;
+        const SYSTEM_VARIABLES_ADMIN     = 1 << 1;
+        const SESSION_VARIABLES_ADMIN    = 1 << 2;
+        const ROLE_ADMIN                 = 1 << 3;
+        const SET_USER_ID                = 1 << 4;
+        const FLUSH_OPTIMIZER_COSTS      = 1 << 5;
+        const FLUSH_STATUS               = 1 << 6;
+        const FLUSH_TABLES               = 1 << 7;
+        const FLUSH_USER_RESOURCES       = 1 << 8;
+        const BACKUP_ADMIN               = 1 << 9;
+        const BINLOG_ADMIN               = 1 << 10;
+        const ENCRYPTION_KEY_ADMIN       = 1 << 11;
+        const GROUP_REPLICATION_ADMIN    = 1 << 12;
+        const PERSIST_RO_VARIABLES_ADMIN = 1 << 13;
+        const REPLICATION_SLAVE_ADMIN    = 1 << 14;
+        const RESOURCE_GROUP_ADMIN       = 1 << 15;
+        const RESOURCE_GROUP_USER        = 1 << 16;
+        const SERVICE_CONNECTION_ADMIN   = 1 << 17;
+        const SHOW_ROUTINE               = 1 << 18;
+        const SYSTEM_USER                = 1 << 19;
+        const XA_RECOVER_ADMIN           = 1 << 20;
 
         const ALL_DYNAMIC = Self::CONNECTION_ADMIN.bits()
             | Self::SYSTEM_VARIABLES_ADMIN.bits()
@@ -280,7 +292,19 @@ bitflags! {
             | Self::FLUSH_OPTIMIZER_COSTS.bits()
             | Self::FLUSH_STATUS.bits()
             | Self::FLUSH_TABLES.bits()
-            | Self::FLUSH_USER_RESOURCES.bits();
+            | Self::FLUSH_USER_RESOURCES.bits()
+            | Self::BACKUP_ADMIN.bits()
+            | Self::BINLOG_ADMIN.bits()
+            | Self::ENCRYPTION_KEY_ADMIN.bits()
+            | Self::GROUP_REPLICATION_ADMIN.bits()
+            | Self::PERSIST_RO_VARIABLES_ADMIN.bits()
+            | Self::REPLICATION_SLAVE_ADMIN.bits()
+            | Self::RESOURCE_GROUP_ADMIN.bits()
+            | Self::RESOURCE_GROUP_USER.bits()
+            | Self::SERVICE_CONNECTION_ADMIN.bits()
+            | Self::SHOW_ROUTINE.bits()
+            | Self::SYSTEM_USER.bits()
+            | Self::XA_RECOVER_ADMIN.bits();
     }
 }
 
@@ -331,6 +355,18 @@ pub enum Privilege {
     FlushStatus,
     FlushTables,
     FlushUserResources,
+    BackupAdmin,
+    BinlogAdmin,
+    EncryptionKeyAdmin,
+    GroupReplicationAdmin,
+    PersistRoVariablesAdmin,
+    ReplicationSlaveAdmin,
+    ResourceGroupAdmin,
+    ResourceGroupUser,
+    ServiceConnectionAdmin,
+    ShowRoutine,
+    SystemUser,
+    XaRecoverAdmin,
 }
 
 impl Privilege {
@@ -368,15 +404,27 @@ impl Privilege {
 
     /// All dynamic privileges in canonical display order.
     pub const ALL_DYNAMIC: &'static [Privilege] = &[
+        Privilege::BackupAdmin,
+        Privilege::BinlogAdmin,
         Privilege::ConnectionAdmin,
+        Privilege::EncryptionKeyAdmin,
         Privilege::FlushOptimizerCosts,
         Privilege::FlushStatus,
         Privilege::FlushTables,
         Privilege::FlushUserResources,
+        Privilege::GroupReplicationAdmin,
+        Privilege::PersistRoVariablesAdmin,
+        Privilege::ReplicationSlaveAdmin,
+        Privilege::ResourceGroupAdmin,
+        Privilege::ResourceGroupUser,
         Privilege::RoleAdmin,
+        Privilege::ServiceConnectionAdmin,
         Privilege::SessionVariablesAdmin,
         Privilege::SetUserId,
+        Privilege::ShowRoutine,
+        Privilege::SystemUser,
         Privilege::SystemVariablesAdmin,
+        Privilege::XaRecoverAdmin,
     ];
 
     /// Parse privilege name from SQL string (case-insensitive, collapses whitespace).
@@ -427,6 +475,18 @@ impl Privilege {
             "FLUSH_STATUS" => Some(Privilege::FlushStatus),
             "FLUSH_TABLES" => Some(Privilege::FlushTables),
             "FLUSH_USER_RESOURCES" => Some(Privilege::FlushUserResources),
+            "BACKUP_ADMIN" => Some(Privilege::BackupAdmin),
+            "BINLOG_ADMIN" => Some(Privilege::BinlogAdmin),
+            "ENCRYPTION_KEY_ADMIN" => Some(Privilege::EncryptionKeyAdmin),
+            "GROUP_REPLICATION_ADMIN" => Some(Privilege::GroupReplicationAdmin),
+            "PERSIST_RO_VARIABLES_ADMIN" => Some(Privilege::PersistRoVariablesAdmin),
+            "REPLICATION_SLAVE_ADMIN" => Some(Privilege::ReplicationSlaveAdmin),
+            "RESOURCE_GROUP_ADMIN" => Some(Privilege::ResourceGroupAdmin),
+            "RESOURCE_GROUP_USER" => Some(Privilege::ResourceGroupUser),
+            "SERVICE_CONNECTION_ADMIN" => Some(Privilege::ServiceConnectionAdmin),
+            "SHOW_ROUTINE" => Some(Privilege::ShowRoutine),
+            "SYSTEM_USER" => Some(Privilege::SystemUser),
+            "XA_RECOVER_ADMIN" => Some(Privilege::XaRecoverAdmin),
             _ => None,
         }
     }
@@ -474,6 +534,18 @@ impl Privilege {
             Privilege::FlushStatus => "FLUSH_STATUS",
             Privilege::FlushTables => "FLUSH_TABLES",
             Privilege::FlushUserResources => "FLUSH_USER_RESOURCES",
+            Privilege::BackupAdmin => "BACKUP_ADMIN",
+            Privilege::BinlogAdmin => "BINLOG_ADMIN",
+            Privilege::EncryptionKeyAdmin => "ENCRYPTION_KEY_ADMIN",
+            Privilege::GroupReplicationAdmin => "GROUP_REPLICATION_ADMIN",
+            Privilege::PersistRoVariablesAdmin => "PERSIST_RO_VARIABLES_ADMIN",
+            Privilege::ReplicationSlaveAdmin => "REPLICATION_SLAVE_ADMIN",
+            Privilege::ResourceGroupAdmin => "RESOURCE_GROUP_ADMIN",
+            Privilege::ResourceGroupUser => "RESOURCE_GROUP_USER",
+            Privilege::ServiceConnectionAdmin => "SERVICE_CONNECTION_ADMIN",
+            Privilege::ShowRoutine => "SHOW_ROUTINE",
+            Privilege::SystemUser => "SYSTEM_USER",
+            Privilege::XaRecoverAdmin => "XA_RECOVER_ADMIN",
         }
     }
 
@@ -525,6 +597,18 @@ impl Privilege {
             Privilege::FlushStatus => Some(DynamicPrivs::FLUSH_STATUS),
             Privilege::FlushTables => Some(DynamicPrivs::FLUSH_TABLES),
             Privilege::FlushUserResources => Some(DynamicPrivs::FLUSH_USER_RESOURCES),
+            Privilege::BackupAdmin => Some(DynamicPrivs::BACKUP_ADMIN),
+            Privilege::BinlogAdmin => Some(DynamicPrivs::BINLOG_ADMIN),
+            Privilege::EncryptionKeyAdmin => Some(DynamicPrivs::ENCRYPTION_KEY_ADMIN),
+            Privilege::GroupReplicationAdmin => Some(DynamicPrivs::GROUP_REPLICATION_ADMIN),
+            Privilege::PersistRoVariablesAdmin => Some(DynamicPrivs::PERSIST_RO_VARIABLES_ADMIN),
+            Privilege::ReplicationSlaveAdmin => Some(DynamicPrivs::REPLICATION_SLAVE_ADMIN),
+            Privilege::ResourceGroupAdmin => Some(DynamicPrivs::RESOURCE_GROUP_ADMIN),
+            Privilege::ResourceGroupUser => Some(DynamicPrivs::RESOURCE_GROUP_USER),
+            Privilege::ServiceConnectionAdmin => Some(DynamicPrivs::SERVICE_CONNECTION_ADMIN),
+            Privilege::ShowRoutine => Some(DynamicPrivs::SHOW_ROUTINE),
+            Privilege::SystemUser => Some(DynamicPrivs::SYSTEM_USER),
+            Privilege::XaRecoverAdmin => Some(DynamicPrivs::XA_RECOVER_ADMIN),
             _ => None,
         }
     }

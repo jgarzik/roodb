@@ -3442,20 +3442,21 @@ impl Executor for ShowIndex {
         self.emitted = false;
         let (td, is_temp) = match self.temp.as_ref().and_then(|t| t.get_table(&self.table)) {
             Some(td) => (td, true),
-            None => (
-                self.catalog
-                    .read()
-                    .get_table(&self.table)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ExecutorError::mysql(
-                            1146,
-                            "42S02",
-                            format!("Table '{}' doesn't exist", self.table),
-                        )
-                    })?,
-                false,
-            ),
+            None => match self.catalog.read().get_table(&self.table).cloned() {
+                Some(td) => (td, false),
+                None => {
+                    match crate::catalog::info_schema::VirtualTable::from_table_name(&self.table) {
+                        Some(vt) => (vt.to_table_def(), true),
+                        None => {
+                            return Err(ExecutorError::mysql(
+                                1146,
+                                "42S02",
+                                format!("Table '{}' doesn't exist", self.table),
+                            ));
+                        }
+                    }
+                }
+            },
         };
 
         let (table_row_count, analyzed_cards): (
@@ -3577,7 +3578,11 @@ impl ShowCreateTable {
             .temp
             .as_ref()
             .and_then(|t| t.get_table(&self.table))
-            .or_else(|| self.catalog.read().get_table(&self.table).cloned());
+            .or_else(|| self.catalog.read().get_table(&self.table).cloned())
+            .or_else(|| {
+                crate::catalog::info_schema::VirtualTable::from_table_name(&self.table)
+                    .map(|vt| vt.to_table_def())
+            });
 
         let row = if let Some(td) = td {
             let next_auto_inc = if td.columns.iter().any(|c| c.auto_increment) {

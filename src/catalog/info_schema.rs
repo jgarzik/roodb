@@ -588,6 +588,7 @@ fn filter_info_schema_rows(
 pub enum VirtualMysqlTable {
     User,
     Db,
+    TablesPriv,
     ServerCost,
     EngineCost,
     GeneralLog,
@@ -600,6 +601,7 @@ impl VirtualMysqlTable {
         match name.to_ascii_lowercase().as_str() {
             "user" => Some(Self::User),
             "db" => Some(Self::Db),
+            "tables_priv" => Some(Self::TablesPriv),
             "server_cost" => Some(Self::ServerCost),
             "engine_cost" => Some(Self::EngineCost),
             "general_log" => Some(Self::GeneralLog),
@@ -613,6 +615,7 @@ impl VirtualMysqlTable {
         match self {
             Self::User => "user",
             Self::Db => "db",
+            Self::TablesPriv => "tables_priv",
             Self::ServerCost => "server_cost",
             Self::EngineCost => "engine_cost",
             Self::GeneralLog => "general_log",
@@ -705,6 +708,16 @@ impl VirtualMysqlTable {
                 yn("Event_priv"),
                 yn("Trigger_priv"),
             ],
+            Self::TablesPriv => vec![
+                s("Host", 255, false),
+                s("Db", 64, false),
+                s("User", 32, false),
+                s("Table_name", 64, false),
+                s("Grantor", 288, false),
+                s("Timestamp", 32, false),
+                s("Table_priv", 255, false),
+                s("Column_priv", 255, false),
+            ],
             Self::ServerCost => vec![
                 s("cost_name", 64, false),
                 ("cost_value".to_string(), DataType::Float, true),
@@ -767,6 +780,7 @@ impl VirtualMysqlTable {
         match self {
             Self::User => materialize_mysql_user(acl),
             Self::Db => materialize_mysql_db(acl),
+            Self::TablesPriv => materialize_mysql_tables_priv(acl),
             Self::ServerCost => materialize_mysql_server_cost(),
             Self::EngineCost => materialize_mysql_engine_cost(),
             Self::GeneralLog | Self::SlowLog | Self::HelpCategory => Vec::new(),
@@ -1165,6 +1179,76 @@ fn materialize_mysql_db(acl: Option<&crate::sql::AclSnapshot>) -> Vec<Row> {
             has(Privilege::Execute),
             has(Privilege::Event),
             has(Privilege::Trigger),
+        ]));
+    }
+    rows
+}
+
+fn materialize_mysql_tables_priv(acl: Option<&crate::sql::AclSnapshot>) -> Vec<Row> {
+    use crate::sql::{Privilege, PrivilegeObject};
+    let Some(snap) = acl else {
+        return Vec::new();
+    };
+    let mut grouped: std::collections::BTreeMap<
+        (String, String, String, String),
+        Vec<&crate::sql::GrantEntry>,
+    > = std::collections::BTreeMap::new();
+    for (acct, grants) in &snap.grants_by_grantee {
+        for g in grants {
+            if let PrivilegeObject::Table {
+                ref database,
+                ref table,
+            } = g.object
+            {
+                grouped
+                    .entry((
+                        acct.host.clone(),
+                        database.clone(),
+                        acct.user.clone(),
+                        table.clone(),
+                    ))
+                    .or_default()
+                    .push(g);
+            }
+        }
+    }
+    const TABLE_PRIV_ORDER: &[(Privilege, &str)] = &[
+        (Privilege::Select, "Select"),
+        (Privilege::Insert, "Insert"),
+        (Privilege::Update, "Update"),
+        (Privilege::Delete, "Delete"),
+        (Privilege::Create, "Create"),
+        (Privilege::Drop, "Drop"),
+        (Privilege::References, "References"),
+        (Privilege::Index, "Index"),
+        (Privilege::Alter, "Alter"),
+        (Privilege::CreateView, "Create View"),
+        (Privilege::ShowView, "Show view"),
+        (Privilege::Trigger, "Trigger"),
+    ];
+    let mut rows = Vec::with_capacity(grouped.len());
+    for ((host, db, user, table), grants) in grouped {
+        let mut priv_names = Vec::new();
+        for &(p, label) in TABLE_PRIV_ORDER {
+            if grants
+                .iter()
+                .any(|g| g.privilege == Privilege::All || g.privilege == p)
+            {
+                priv_names.push(label);
+            }
+        }
+        if grants.iter().any(|g| g.with_grant_option) {
+            priv_names.push("Grant");
+        }
+        rows.push(Row::new(vec![
+            s(host),
+            s(db),
+            s(user),
+            s(table),
+            s("root@%"),
+            s("2026-01-01 00:00:00"),
+            s(priv_names.join(",")),
+            s(""),
         ]));
     }
     rows

@@ -64,14 +64,17 @@ pub fn is_system_table_id(id: TableId) -> bool {
     id.0 > 0 && id.0 < FIRST_USER_TABLE_ID
 }
 
-/// Check if a table name refers to one of the system's own built-in tables in
-/// `mysql`. User-created tables in database `mysql` return `false`.
+/// Check if a table name refers to one of the system's own built-in or virtual
+/// tables in `mysql`. User-created tables in database `mysql` return `false`.
 pub fn is_system_table(name: &TableName) -> bool {
     use std::collections::HashSet;
     use std::sync::LazyLock;
 
     if !name.is_in(SYSTEM_DATABASE) {
         return false;
+    }
+    if super::info_schema::VirtualMysqlTable::from_name(&name.table).is_some() {
+        return true;
     }
     static NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
         bootstrap_system_tables()
@@ -805,6 +808,8 @@ mod tests {
     fn test_is_system_table() {
         assert!(is_system_table(&system_name(SYSTEM_TABLES)));
         assert!(is_system_table(&system_name(SYSTEM_USERS)));
+        assert!(is_system_table(&TableName::new("mysql", "user")));
+        assert!(is_system_table(&TableName::new("mysql", "tables_priv")));
         assert!(!is_system_table(&TableName::new("mysql", "anything")));
         assert!(!is_system_table(&TableName::new("shop", "tables")));
         assert!(!is_system_table(&TableName::bare("mysql")));
