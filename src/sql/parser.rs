@@ -286,9 +286,12 @@ fn rewrite_json_value_returning(sql: &str) -> Cow<'_, str> {
                 continue;
             };
             let args_part = sql[open_paren + 1..ret_start].trim();
-            let raw_tail = sql[ret_end..close_paren].trim();
+            let normalized_tail = sql[ret_end..close_paren]
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             // Strip optional `ON EMPTY` / `ON ERROR` suffixes and optional `CHARSET`/`CHARACTER SET`
-            let mut type_str = raw_tail;
+            let mut type_str = normalized_tail.as_str();
             // Truncate before `NULL ON`, `ERROR ON`, `DEFAULT ... ON`
             for marker in [" NULL ON ", " ERROR ON ", " DEFAULT "] {
                 if let Some(idx) = type_str.to_ascii_uppercase().find(marker) {
@@ -351,6 +354,61 @@ fn rewrite_json_value_returning(sql: &str) -> Cow<'_, str> {
             continue;
         }
         i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
+/// Apply regex replacements only where each match begins outside single/double/backtick quotes.
+fn replace_regex_outside_quotes<'a>(
+    sql: &'a str,
+    re: &regex::Regex,
+    replacement: &str,
+) -> Cow<'a, str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut scan = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+
+    for caps in re.captures_iter(sql) {
+        let Some(m) = caps.get(0) else {
+            continue;
+        };
+        let m_start = m.start();
+        while scan < m_start {
+            let b = bytes[scan];
+            if let Some(q) = quote {
+                if b == b'\\' && q != b'`' {
+                    scan = (scan + 2).min(len);
+                    continue;
+                }
+                if b == q {
+                    if scan + 1 < len && bytes[scan + 1] == q {
+                        scan += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+            } else if b == b'\'' || b == b'"' || b == b'`' {
+                quote = Some(b);
+            }
+            scan += 1;
+        }
+        if quote.is_some() {
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(sql.len()));
+        buf.push_str(&sql[last..m_start]);
+        caps.expand(replacement, buf);
+        last = m.end();
     }
 
     match out {
@@ -1259,7 +1317,7 @@ impl Parser {
         if (contains_ascii_ci(&cur, "CHARACTER") || contains_ascii_ci(&cur, "CHARSET"))
             && cur.contains('\'')
         {
-            if let Cow::Owned(s) = RE_QUOTED_CHARSET.replace_all(&cur, "$1 $2") {
+            if let Cow::Owned(s) = replace_regex_outside_quotes(&cur, &RE_QUOTED_CHARSET, "$1 $2") {
                 cur = Cow::Owned(s);
             }
         }
@@ -1268,9 +1326,11 @@ impl Parser {
         if contains_ascii_ci(&cur, "CAST")
             && (contains_ascii_ci(&cur, "CHARACTER") || contains_ascii_ci(&cur, "CHARSET"))
         {
-            if let Cow::Owned(s) =
-                RE_CAST_CHAR_CHARSET.replace_all(&cur, "CONVERT(CAST($1 AS $2) USING $3)")
-            {
+            if let Cow::Owned(s) = replace_regex_outside_quotes(
+                &cur,
+                &RE_CAST_CHAR_CHARSET,
+                "CONVERT(CAST($1 AS $2) USING $3)",
+            ) {
                 cur = Cow::Owned(s);
             }
         }
@@ -1283,10 +1343,15 @@ impl Parser {
         }
 
         // MySQL `SERIAL DEFAULT VALUE` column attribute = `NOT NULL AUTO_INCREMENT UNIQUE`
-        if contains_ascii_ci(&cur, "SERIAL") && contains_ascii_ci(&cur, "DEFAULT") {
-            if let Cow::Owned(s) =
-                RE_SERIAL_DEFAULT_VALUE.replace_all(&cur, "NOT NULL AUTO_INCREMENT UNIQUE")
-            {
+        if contains_ascii_ci(&cur, "SERIAL")
+            && contains_ascii_ci(&cur, "DEFAULT")
+            && (contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER"))
+        {
+            if let Cow::Owned(s) = replace_regex_outside_quotes(
+                &cur,
+                &RE_SERIAL_DEFAULT_VALUE,
+                "NOT NULL AUTO_INCREMENT UNIQUE",
+            ) {
                 cur = Cow::Owned(s);
             }
         }
@@ -1297,7 +1362,9 @@ impl Parser {
                 cur = Cow::Owned(s);
             }
             if contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER") {
-                if let Cow::Owned(s) = RE_COL_CHARSET.replace_all(&cur, "CHARACTER SET $1") {
+                if let Cow::Owned(s) =
+                    replace_regex_outside_quotes(&cur, &RE_COL_CHARSET, "CHARACTER SET $1")
+                {
                     cur = Cow::Owned(s);
                 }
             }

@@ -1753,7 +1753,11 @@ impl QueryEngine {
                 }
                 return self.send_ok().await;
             }
-            if flush_upper.contains("STATUS") {
+            if !flush_upper.starts_with("FLUSH TABLE")
+                && flush_upper
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+                    .any(|tok| tok == "STATUS")
+            {
                 self.session.flush_status();
             }
             if flush_upper.contains("PRIVILEGES") {
