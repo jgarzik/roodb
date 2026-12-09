@@ -16,6 +16,7 @@ from dataclasses import dataclass
 import json
 import os
 import queue
+import re
 import shutil
 import signal
 import socket
@@ -202,17 +203,29 @@ class RooDbWorker:
         roodb_init_bin: str,
         port_allocator: PortAllocator,
         explicit_port: Optional[int] = None,
+        init_mtr_db: bool = False,
     ):
         self.worker_id = worker_id
         self.root_tmpdir = root_tmpdir
         self.worker_dir = os.path.join(root_tmpdir, f"worker_{worker_id}")
         self.log_dir = os.path.join(self.worker_dir, "logs")
+        self.vardir = os.path.join(self.worker_dir, "var")
+        self.tmp_dir = os.path.join(self.vardir, "tmp")
         os.makedirs(self.log_dir, exist_ok=True)
+        os.makedirs(self.tmp_dir, exist_ok=True)
+        std_data_src = os.path.join(MYSQL_TEST_DIR, "std_data")
+        std_data_dst = os.path.join(self.vardir, "std_data")
+        if os.path.isdir(std_data_src) and not os.path.exists(std_data_dst):
+            try:
+                os.symlink(std_data_src, std_data_dst)
+            except OSError:
+                pass
         self.certs = certs
         self.roodb_bin = roodb_bin
         self.roodb_init_bin = roodb_init_bin
         self.port_allocator = port_allocator
         self.port = explicit_port if explicit_port is not None else port_allocator.alloc_pair()
+        self.init_mtr_db = init_mtr_db
         self.process: Optional[subprocess.Popen] = None
         self._log_fh = None
         self._generation = 0
@@ -253,6 +266,8 @@ class RooDbWorker:
         )
         self._wait_ready(log_path)
         self.ensure_test_db()
+        if self.init_mtr_db:
+            self.ensure_mtr_db()
         self._needs_external_reset = False
 
     def _wait_ready(self, log_path: str, timeout: float = 20.0) -> None:
@@ -287,6 +302,7 @@ class RooDbWorker:
         """Create/reset the `test` database via a standalone mysqltest call."""
         cmd = [
             MYSQLTEST_BIN,
+            "--protocol=tcp",
             f"--host={HOST}",
             f"--port={self.port}",
             f"--user={USER}",
@@ -304,6 +320,65 @@ class RooDbWorker:
                 f"failed to initialize test DB on worker {self.worker_id} "
                 f"(port {self.port}): {res.stderr.strip() or res.stdout.strip()}"
             )
+
+    def ensure_mtr_db(self) -> None:
+        """Seed the `mtr` helper schema used by official MySQL MTR suites."""
+        cmd = [
+            MYSQLTEST_BIN,
+            "--protocol=tcp",
+            f"--host={HOST}",
+            f"--port={self.port}",
+            f"--user={USER}",
+            f"--password={PASSWORD}",
+            "--ssl-mode=REQUIRED",
+            f"--ssl-ca={self.certs.ca_cert}",
+        ]
+        mtr_sql = (
+            "CREATE DATABASE IF NOT EXISTS mtr;\n"
+            "USE mtr;\n"
+            "CREATE TABLE IF NOT EXISTS test_suppressions (pattern VARCHAR(255) NOT NULL);\n"
+            "CREATE TABLE IF NOT EXISTS global_suppressions (pattern VARCHAR(255) NOT NULL);\n"
+            "CREATE TABLE IF NOT EXISTS test_ignored_global_suppressions (pattern VARCHAR(255) NOT NULL);\n"
+            "CREATE TABLE IF NOT EXISTS asserted_test_suppressions (message TEXT NOT NULL);\n"
+            "DROP PROCEDURE IF EXISTS add_suppression;\n"
+            "DROP PROCEDURE IF EXISTS force_restart;\n"
+            "DROP PROCEDURE IF EXISTS check_testcase;\n"
+            "DROP PROCEDURE IF EXISTS check_warnings;\n"
+            "delimiter //;\n"
+            "CREATE PROCEDURE add_suppression(pattern VARCHAR(255))\n"
+            "BEGIN\n"
+            "  INSERT INTO mtr.test_suppressions (pattern) VALUES (pattern);\n"
+            "END//\n"
+            "CREATE PROCEDURE force_restart()\n"
+            "BEGIN\n"
+            "  SELECT 1 INTO @mtr_force_restart;\n"
+            "END//\n"
+            "CREATE PROCEDURE check_testcase()\n"
+            "BEGIN\n"
+            "  SELECT 1 INTO @mtr_check_testcase;\n"
+            "END//\n"
+            "CREATE PROCEDURE check_warnings(OUT result INT)\n"
+            "BEGIN\n"
+            "  SET result = 0;\n"
+            "END//\n"
+            "delimiter ;//\n"
+        )
+        res = subprocess.run(
+            cmd,
+            input=mtr_sql,
+            capture_output=True, text=True, timeout=15,
+        )
+        if res.returncode != 0:
+            raise RuntimeError(
+                f"failed to initialize mtr DB on worker {self.worker_id} "
+                f"(port {self.port}): {res.stderr.strip() or res.stdout.strip()}"
+            )
+
+    def reset_tmp_dir(self) -> None:
+        """Clear per-worker $MYSQL_TMP_DIR between tests to avoid cross-test file leaks."""
+        if os.path.isdir(self.tmp_dir):
+            shutil.rmtree(self.tmp_dir, ignore_errors=True)
+        os.makedirs(self.tmp_dir, exist_ok=True)
 
     def is_alive(self) -> bool:
         return self.process is not None and self.process.poll() is None
@@ -349,6 +424,21 @@ class RooDbWorker:
             self._log_fh = None
 
 
+# Work around upstream mysqltest 8.0 quirk where `--protocol=tcp` is dropped
+# on the 2nd+ `connect (name, localhost, ...)` call (causing mysqltest to try
+# AF_UNIX with an empty socket path). Rewriting the connect host `localhost` ->
+# `127.0.0.1` keeps every connection on TCP loopback without altering SQL or
+# expected output (RooDB sees the identical 127.0.0.1 peer address either way).
+_CONNECT_LOCALHOST_RE = re.compile(
+    r"^(\s*(?:--\s*)?connect\s*\(?\s*[^,\s()]+\s*,\s*)localhost(\s*,)",
+    re.IGNORECASE | re.MULTILINE,
+)
+
+
+def _rewrite_connect_localhost(body: str) -> str:
+    return _CONNECT_LOCALHOST_RE.sub(r"\g<1>127.0.0.1\2", body)
+
+
 @dataclass
 class TestCase:
     """Description of one mysqltest case to execute."""
@@ -387,6 +477,7 @@ def run_test_on_worker(
         return TestOutcome(case, "skip", f"result file not found: {case.result_file}", 0.0)
 
     worker.ensure_healthy()
+    worker.reset_tmp_dir()
 
     # Build temp test file inside this worker's private log_dir so concurrent
     # workers never clash even if two cases share a basename.
@@ -394,7 +485,7 @@ def run_test_on_worker(
     tmp_test_file = os.path.join(worker.log_dir, f"{safe_stem}.test")
 
     with open(case.test_file, "r", encoding="latin-1") as f:
-        body = f.read()
+        body = _rewrite_connect_localhost(f.read())
 
     prefix = ""
     if case.inline_reset:
@@ -415,6 +506,7 @@ def run_test_on_worker(
     basedir = case.basedir if case.basedir.endswith("/") else case.basedir + "/"
     cmd = [
         MYSQLTEST_BIN,
+        "--protocol=tcp",
         f"--host={HOST}",
         f"--port={worker.port}",
         f"--user={USER}",
@@ -424,11 +516,32 @@ def run_test_on_worker(
         "--database=test",
         f"--basedir={basedir}",
         f"--logdir={worker.log_dir}",
+        f"--tmpdir={worker.tmp_dir}",
         f"--result-file={case.result_file}",
         f"--test-file={tmp_test_file}",
     ]
     if record:
         cmd.append("--record")
+
+    test_env = os.environ.copy()
+    test_env["MYSQLTEST_VARDIR"] = worker.vardir
+    test_env["MYSQL_TMP_DIR"] = worker.tmp_dir
+    test_env["MYSQL_TEST_DIR"] = MYSQL_TEST_DIR
+    test_env["MASTER_MYPORT"] = str(worker.port)
+    test_env["MYSQL_TCP_PORT"] = str(worker.port)
+    test_env["MYSQL_HOST"] = HOST
+    mysql_bin = shutil.which("mysql")
+    if mysql_bin:
+        test_env["MYSQL"] = (
+            f"{mysql_bin} --protocol=tcp --host={HOST} --port={worker.port} "
+            f"--user={USER} --ssl-mode=REQUIRED --ssl-ca={worker.certs.ca_cert}"
+        )
+    mysqldump_bin = shutil.which("mysqldump")
+    if mysqldump_bin:
+        test_env["MYSQL_DUMP"] = (
+            f"{mysqldump_bin} --protocol=tcp --host={HOST} --port={worker.port} "
+            f"--user={USER} --ssl-mode=REQUIRED --ssl-ca={worker.certs.ca_cert}"
+        )
 
     try:
         res = subprocess.run(
@@ -438,6 +551,7 @@ def run_test_on_worker(
             encoding="latin-1",
             errors="replace",
             timeout=case.timeout,
+            env=test_env,
         )
     except subprocess.TimeoutExpired:
         worker.mark_dirty()
@@ -482,6 +596,7 @@ def run_parallel_suite(
     record: bool = False,
     reject_dir: Optional[str] = None,
     explicit_port: Optional[int] = None,
+    init_mtr_db: bool = False,
     on_result: Optional[Callable[[TestOutcome], None]] = None,
 ) -> Tuple[List[TestOutcome], str]:
     """Run `cases` across `min(jobs, len(cases))` parallel RooDB workers.
@@ -523,6 +638,7 @@ def run_parallel_suite(
                 roodb_init_bin=roodb_init_bin,
                 port_allocator=port_allocator,
                 explicit_port=explicit_port if (i == 0 and num_workers == 1) else None,
+                init_mtr_db=init_mtr_db,
             )
             for i in range(num_workers)
         ]

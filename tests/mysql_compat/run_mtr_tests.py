@@ -677,6 +677,7 @@ def main():
             record=args.record,
             reject_dir=args.reject_dir,
             explicit_port=args.port,
+            init_mtr_db=official_mode,
             on_result=on_result,
         )
     except RuntimeError as e:
