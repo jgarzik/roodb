@@ -1887,7 +1887,7 @@ a	b
 CREATE VIEW v AS SELECT -(1 NOT IN (0)) AS c;
 SHOW CREATE TABLE v;
 View	Create View	character_set_client	collation_connection
-v	CREATE ALGORITHM=UNDEFINED VIEW `v` AS SELECT -(1 NOT IN (0)) AS c	utf8mb4	utf8mb4_0900_ai_ci
+v	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v` AS SELECT -(1 NOT IN (0)) AS c	utf8mb4	utf8mb4_0900_ai_ci
 SELECT * FROM v;
 c
 -1

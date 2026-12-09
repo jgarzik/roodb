@@ -70,11 +70,15 @@ SELECT @n := @n + 1 AS seq, id FROM lim ORDER BY id LIMIT 2 OFFSET 3;
 seq	id
 1	4
 2	5
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
 SELECT @n AS eval_count;
 eval_count
 2
 SELECT @n := @n + 100 AS seq, id FROM lim LIMIT 0;
 seq	id
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
 SELECT @n AS eval_count_after_zero;
 eval_count_after_zero
 2

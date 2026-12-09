@@ -126,7 +126,7 @@ vtag	varchar(32)	YES		NULL
 vcomp	int	YES		NULL	
 SHOW CREATE VIEW w4_v;
 View	Create View	character_set_client	collation_connection
-w4_v	CREATE ALGORITHM=UNDEFINED VIEW `w4_v` (`vid`, `vtag`, `vcomp`) AS SELECT id, tag, computed FROM w4_def	utf8mb4	utf8mb4_0900_ai_ci
+w4_v	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `w4_v` (`vid`, `vtag`, `vcomp`) AS SELECT id, tag, computed FROM w4_def	utf8mb4	utf8mb4_0900_ai_ci
 SELECT vid, vtag, vcomp FROM w4_v ORDER BY vid;
 vid	vtag	vcomp
 1	ABC	99

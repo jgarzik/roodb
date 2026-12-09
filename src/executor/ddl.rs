@@ -3765,8 +3765,13 @@ impl ShowCreateTable {
                 format!(" ({})", cols.join(", "))
             };
             let ddl = format!(
-                "CREATE ALGORITHM=UNDEFINED VIEW `{}`{} AS {}",
-                vd.name.table, col_clause, vd.query_sql
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`{}`@`{}` SQL SECURITY {} VIEW `{}`{} AS {}",
+                vd.definer.user,
+                vd.definer.host,
+                vd.sql_security.as_str(),
+                vd.name.table,
+                col_clause,
+                vd.query_sql
             );
             Row::new(vec![
                 Datum::String(vd.name.table),

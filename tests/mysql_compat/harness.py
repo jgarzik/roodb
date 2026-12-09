@@ -460,6 +460,7 @@ class RooDbWorker:
                 "SET GLOBAL cte_max_recursion_depth = DEFAULT;\n"
                 "SET GLOBAL character_set_server = DEFAULT;\n"
                 "SET GLOBAL collation_server = DEFAULT;\n"
+                "SET GLOBAL character_set_filesystem = DEFAULT;\n"
                 "DROP DATABASE IF EXISTS test;\n"
                 "CREATE DATABASE test;\n"
             )
@@ -601,6 +602,7 @@ _MASTER_OPT_DYNAMIC_STR_VARS = {
     "time_zone": ("time_zone", True),
     "character_set_server": ("character_set_server", True),
     "collation_server": ("collation_server", True),
+    "character_set_filesystem": ("character_set_filesystem", True),
 }
 
 

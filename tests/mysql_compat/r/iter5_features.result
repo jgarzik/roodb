@@ -1,6 +1,8 @@
 # Test: Iteration 5 features
 # DROP VIEW IF EXISTS (no-op)
 DROP VIEW IF EXISTS nonexistent_v1;
+Warnings:
+Note	1051	Unknown table 'test.nonexistent_v1'
 SELECT 1;
 1
 1
