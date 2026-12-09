@@ -2,9 +2,9 @@
   "suite": "official:main",
   "summary": {
     "total": 811,
-    "pass": 46,
-    "xfail": 765,
-    "pass_pct": 5.67
+    "pass": 50,
+    "xfail": 761,
+    "pass_pct": 6.17
   },
   "tests": {
     "1st": "xfail",
@@ -26,7 +26,7 @@
     "bind_address_3": "xfail",
     "binlog_partial_json_warnings": "xfail",
     "blackhole_plugin": "xfail",
-    "bool": "xfail",
+    "bool": "pass",
     "boot_coll_server_binary": "xfail",
     "bug17076131": "xfail",
     "bug17666696": "xfail",
@@ -191,7 +191,7 @@
     "filesort": "xfail",
     "filesort_json": "xfail",
     "filesort_merge": "xfail",
-    "filesort_pack": "xfail",
+    "filesort_pack": "pass",
     "filter_single_col_idx_big": "xfail",
     "filter_single_col_idx_small": "xfail",
     "flush": "xfail",
@@ -631,7 +631,7 @@
     "sp-error": "xfail",
     "sp-fib": "pass",
     "sp-lock": "xfail",
-    "sp-no-code": "xfail",
+    "sp-no-code": "pass",
     "sp-prelocking": "pass",
     "sp-security": "xfail",
     "sp-threads": "xfail",
@@ -657,7 +657,7 @@
     "ssl_dynamic_persisted": "xfail",
     "ssl_verify_identity": "xfail",
     "status": "xfail",
-    "status2": "xfail",
+    "status2": "pass",
     "status_bug17954": "xfail",
     "strict_autoinc_2innodb": "xfail",
     "subquery_all": "xfail",

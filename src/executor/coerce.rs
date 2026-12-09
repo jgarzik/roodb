@@ -331,7 +331,8 @@ pub fn coerce_for_column(
         DataType::Bit(width) => coerce_bit(datum, *width, ctx),
         DataType::Boolean => coerce_boolean(datum, ctx),
         DataType::Timestamp => coerce_timestamp(datum, meta, ctx),
-        DataType::Json | DataType::Geometry => Ok(CoercionOutcome::clean(datum)),
+        DataType::Json => coerce_json(datum, ctx),
+        DataType::Geometry => Ok(CoercionOutcome::clean(datum)),
     }
 }
 
@@ -1393,6 +1394,36 @@ fn coerce_boolean(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<Coerci
         other => Ok(CoercionOutcome::clean(Datum::Bool(
             other.as_bool().unwrap_or(false),
         ))),
+    }
+}
+
+fn coerce_json(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionOutcome> {
+    match datum {
+        Datum::Json(_) => Ok(CoercionOutcome::clean(datum)),
+        Datum::String(s) => match serde_json::from_str::<serde_json::Value>(&s) {
+            Ok(v) => Ok(CoercionOutcome::clean(Datum::Json(v))),
+            Err(_) => Err(ExecutorError::mysql(
+                3140,
+                "22032",
+                format!(
+                    "Invalid JSON text: \"Invalid value.\" at position 0 in value for column '{}'.",
+                    ctx.col_name
+                ),
+            )),
+        },
+        Datum::Bytes(_) => Err(ExecutorError::mysql(
+            3144,
+            "22032",
+            "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
+        )),
+        _ => Err(ExecutorError::mysql(
+            3140,
+            "22032",
+            format!(
+                "Invalid JSON text: \"Invalid value.\" at position 0 in value for column '{}'.",
+                ctx.col_name
+            ),
+        )),
     }
 }
 

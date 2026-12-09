@@ -66,8 +66,10 @@ pub struct Resolver<'a> {
     /// exact MySQL header text and function casing for unaliased expressions
     /// (e.g. `GET_LOCK('t', 0)`, `f1()`, `COUNT(*)`).
     raw_sql: Option<&'a str>,
-    /// Active session SQL mode (used for `PIPES_AS_CONCAT`, etc.).
+    /// Active session SQL mode (used for `PIPES_AS_CONCAT`, `HIGH_NOT_PRECEDENCE`, etc.).
     sql_mode: crate::sql::SqlMode,
+    /// Non-fatal warnings recorded during name/expression resolution (e.g. 1287).
+    warnings: RefCell<Vec<crate::sql::DiagnosticCondition>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -90,6 +92,7 @@ impl<'a> Resolver<'a> {
             routine_locals: None,
             raw_sql: None,
             sql_mode: crate::sql::SqlMode::DEFAULT,
+            warnings: RefCell::new(Vec::new()),
         }
     }
 
@@ -112,7 +115,24 @@ impl<'a> Resolver<'a> {
             routine_locals: None,
             raw_sql: None,
             sql_mode: crate::sql::SqlMode::DEFAULT,
+            warnings: RefCell::new(Vec::new()),
         }
+    }
+
+    /// Drain non-fatal resolution warnings (e.g. deprecated user-variable assignments).
+    pub fn take_warnings(&self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut *self.warnings.borrow_mut())
+    }
+
+    fn push_warning(&self, code: u16, sqlstate: &str, message: impl Into<String>) {
+        self.warnings
+            .borrow_mut()
+            .push(crate::sql::DiagnosticCondition {
+                level: crate::sql::DiagnosticLevel::Warning,
+                code,
+                sqlstate: sqlstate.to_string(),
+                message: message.into(),
+            });
     }
 
     /// Set the session SQL mode used during resolution (e.g. `PIPES_AS_CONCAT`).
@@ -1753,10 +1773,7 @@ impl<'a> Resolver<'a> {
             for (value_idx, expr) in row.iter().enumerate() {
                 let (col_idx, nullable, col_name) = &column_indices[value_idx];
                 let target_col_def = &table_def.columns[*col_idx];
-                let is_default_kw = matches!(
-                    expr,
-                    sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-                );
+                let is_default_kw = is_default_keyword(expr);
                 if target_col_def.generated.is_some() {
                     if !is_default_kw {
                         return Err(SqlError::mysql(
@@ -1996,10 +2013,7 @@ impl<'a> Resolver<'a> {
                     .get_column_index(&col_name)
                     .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
             };
-            let is_default_kw = matches!(
-                &assign.value,
-                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-            );
+            let is_default_kw = is_default_keyword(&assign.value);
             let col_def = &table_def.columns[col_idx];
             if col_def.generated.is_some() {
                 if !is_default_kw {
@@ -2094,10 +2108,7 @@ impl<'a> Resolver<'a> {
                     format!("Column '{}' specified twice", col_name),
                 ));
             }
-            let is_default_kw = matches!(
-                &assign.value,
-                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-            );
+            let is_default_kw = is_default_keyword(&assign.value);
             let col_def = &table_def.columns[idx];
             if col_def.generated.is_some() {
                 if !is_default_kw {
@@ -2318,6 +2329,7 @@ impl<'a> Resolver<'a> {
                 routine_locals: None,
                 raw_sql: None,
                 sql_mode: self.sql_mode,
+                warnings: RefCell::new(Vec::new()),
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
             let (base_name, base_def, _inner_sec, inner_filter, inner_map, inner_order) =
@@ -2546,10 +2558,7 @@ impl<'a> Resolver<'a> {
                     .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
             };
             let col_def = &table_def.columns[idx];
-            let is_default_kw = matches!(
-                &assign.value,
-                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-            );
+            let is_default_kw = is_default_keyword(&assign.value);
             if col_def.generated.is_some() {
                 if !is_default_kw {
                     return Err(SqlError::mysql(
@@ -3104,10 +3113,7 @@ impl<'a> Resolver<'a> {
                     .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
             };
             let col_def = &base_def.columns[idx];
-            let is_default_kw = matches!(
-                &assign.value,
-                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
-            );
+            let is_default_kw = is_default_keyword(&assign.value);
             if col_def.generated.is_some() {
                 if !is_default_kw {
                     return Err(SqlError::mysql(
@@ -3133,7 +3139,11 @@ impl<'a> Resolver<'a> {
                 type_meta: col_def.type_meta,
                 enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             };
-            let value = self.resolve_expr(&assign.value, &scope)?;
+            let value = if is_default_kw {
+                resolve_column_default_expr(col_def)
+            } else {
+                self.resolve_expr(&assign.value, &scope)?
+            };
             check_target_not_in_subqueries(&target_base_vec, &value)?;
             let target_pos = target_factor_indices
                 .iter()
@@ -5511,6 +5521,7 @@ impl<'a> Resolver<'a> {
                         routine_locals: None,
                         raw_sql: None,
                         sql_mode: self.sql_mode,
+                        warnings: RefCell::new(Vec::new()),
                     };
                     // The view is used, and through it whatever its query
                     // uses.
@@ -5858,6 +5869,13 @@ impl<'a> Resolver<'a> {
                     });
                 }
                 let binary_op = convert_binary_op(op)?;
+                if binary_op == BinaryOp::Assign {
+                    self.push_warning(
+                        1287,
+                        "HY000",
+                        "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.",
+                    );
+                }
                 let (l, r) = normalize_temporal_comparison_pair(binary_op, l, r);
                 let result_type = infer_binary_result_type(binary_op, &l, &r)?;
                 Ok(ResolvedExpr::BinaryOp {
@@ -5868,6 +5886,15 @@ impl<'a> Resolver<'a> {
                 })
             }
             sp::Expr::UnaryOp { op, expr: inner } => {
+                if *op == sp::UnaryOperator::Not
+                    && self
+                        .sql_mode
+                        .contains(crate::sql::SqlMode::HIGH_NOT_PRECEDENCE)
+                {
+                    if let Some(rewritten) = rewrite_high_not_precedence(inner) {
+                        return self.resolve_expr_with_aliases(&rewritten, scope, select_columns);
+                    }
+                }
                 let resolved = self.resolve_expr_with_aliases(inner, scope, select_columns)?;
                 let unary_op = convert_unary_op(op)?;
                 let result_type = infer_unary_result_type(unary_op, &resolved)?;
@@ -6184,6 +6211,13 @@ impl<'a> Resolver<'a> {
                         self.connection_collation,
                     )?;
                 }
+                if binary_op == BinaryOp::Assign {
+                    self.push_warning(
+                        1287,
+                        "HY000",
+                        "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.",
+                    );
+                }
                 let result_type =
                     infer_binary_result_type(binary_op, &resolved_left, &resolved_right)?;
                 Ok(ResolvedExpr::BinaryOp {
@@ -6194,6 +6228,15 @@ impl<'a> Resolver<'a> {
                 })
             }
             sp::Expr::UnaryOp { op, expr } => {
+                if *op == sp::UnaryOperator::Not
+                    && self
+                        .sql_mode
+                        .contains(crate::sql::SqlMode::HIGH_NOT_PRECEDENCE)
+                {
+                    if let Some(rewritten) = rewrite_high_not_precedence(expr) {
+                        return self.resolve_expr(&rewritten, scope);
+                    }
+                }
                 let resolved_expr = self.resolve_expr(expr, scope)?;
                 let unary_op = convert_unary_op(op)?;
                 let result_type = infer_unary_result_type(unary_op, &resolved_expr)?;
@@ -6692,6 +6735,23 @@ impl<'a> Resolver<'a> {
                     sp::DataType::Char(None) | sp::DataType::Character(None) => DataType::Text,
                     _ => convert_data_type(data_type)?,
                 };
+                if target_type == DataType::Json
+                    && (resolved_expr.data_type() == DataType::Timestamp
+                        || is_temporal_ast_expr(expr))
+                {
+                    let quoted = ResolvedExpr::Function {
+                        name: "JSON_QUOTE".to_string(),
+                        args: vec![resolved_expr],
+                        distinct: false,
+                        result_type: DataType::Text,
+                        separator: None,
+                        order_by: Vec::new(),
+                    };
+                    return Ok(ResolvedExpr::Cast {
+                        expr: Box::new(quoted),
+                        target_type: DataType::Json,
+                    });
+                }
                 Ok(ResolvedExpr::Cast {
                     expr: Box::new(resolved_expr),
                     target_type,
@@ -10623,6 +10683,73 @@ fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
     Ok(())
 }
 
+fn is_temporal_ast_expr(expr: &sp::Expr) -> bool {
+    match expr {
+        sp::Expr::Nested(inner) => is_temporal_ast_expr(inner),
+        sp::Expr::TypedString(ts) => matches!(
+            ts.data_type,
+            sp::DataType::Date
+                | sp::DataType::Time(_, _)
+                | sp::DataType::Datetime(_)
+                | sp::DataType::Timestamp(_, _)
+        ),
+        sp::Expr::Cast { data_type, .. } => matches!(
+            data_type,
+            sp::DataType::Date
+                | sp::DataType::Time(_, _)
+                | sp::DataType::Datetime(_)
+                | sp::DataType::Timestamp(_, _)
+        ),
+        sp::Expr::Function(f) => {
+            let name = f.name.to_string().to_ascii_uppercase();
+            matches!(
+                name.as_str(),
+                "CURDATE"
+                    | "CURRENT_DATE"
+                    | "CURTIME"
+                    | "CURRENT_TIME"
+                    | "NOW"
+                    | "CURRENT_TIMESTAMP"
+                    | "LOCALTIME"
+                    | "LOCALTIMESTAMP"
+                    | "SYSDATE"
+                    | "UTC_DATE"
+                    | "UTC_TIME"
+                    | "UTC_TIMESTAMP"
+                    | "DATE"
+                    | "TIME"
+                    | "TIMESTAMP"
+                    | "MAKEDATE"
+                    | "MAKETIME"
+                    | "STR_TO_DATE"
+                    | "FROM_UNIXTIME"
+                    | "DATE_ADD"
+                    | "DATE_SUB"
+                    | "ADDDATE"
+                    | "SUBDATE"
+                    | "ADDTIME"
+                    | "SUBTIME"
+                    | "TIMESTAMPADD"
+                    | "CONVERT_TZ"
+            )
+        }
+        _ => false,
+    }
+}
+
+/// Return `true` when `expr` is the SQL `DEFAULT` keyword (either normalized
+/// `__ROODB_DEFAULT__` from `VALUES (...)` or an unquoted `DEFAULT` identifier
+/// from `UPDATE ... SET col = DEFAULT`, `INSERT ... SET`, or `ON DUPLICATE KEY UPDATE`).
+#[inline]
+fn is_default_keyword(expr: &sp::Expr) -> bool {
+    matches!(
+        expr,
+        sp::Expr::Identifier(ident)
+            if ident.value == "__ROODB_DEFAULT__"
+                || (ident.quote_style.is_none() && ident.value.eq_ignore_ascii_case("DEFAULT"))
+    )
+}
+
 /// Resolve a column's `DEFAULT` (literal, temporal keyword, or MySQL 8.0
 /// parenthesized expression `DEFAULT (expr)`) into a [`ResolvedExpr`].
 pub fn resolve_column_default_expr(col: &ColumnDef) -> ResolvedExpr {
@@ -11173,6 +11300,73 @@ fn infer_binary_result_type(
 
         // Assignment (:=) returns the assigned value type
         BinaryOp::Assign => Ok(right.data_type()),
+    }
+}
+
+/// Under MySQL's `HIGH_NOT_PRECEDENCE` SQL mode, an unparenthesized
+/// `NOT a BETWEEN b AND c` binds `NOT` tightly to `a` (`(NOT a) BETWEEN b AND c`)
+/// rather than negating the predicate. Parenthesized `NOT (a BETWEEN b AND c)`
+/// arrives as `sp::Expr::Nested(...)` and is intentionally left untouched.
+fn rewrite_high_not_precedence(inner: &sp::Expr) -> Option<sp::Expr> {
+    let not_lhs = |lhs: &sp::Expr| -> Box<sp::Expr> {
+        Box::new(sp::Expr::UnaryOp {
+            op: sp::UnaryOperator::Not,
+            expr: Box::new(lhs.clone()),
+        })
+    };
+    match inner {
+        sp::Expr::Between {
+            expr,
+            negated,
+            low,
+            high,
+        } => Some(sp::Expr::Between {
+            expr: not_lhs(expr),
+            negated: *negated,
+            low: low.clone(),
+            high: high.clone(),
+        }),
+        sp::Expr::InList {
+            expr,
+            list,
+            negated,
+        } => Some(sp::Expr::InList {
+            expr: not_lhs(expr),
+            list: list.clone(),
+            negated: *negated,
+        }),
+        sp::Expr::Like {
+            negated,
+            any,
+            expr,
+            pattern,
+            escape_char,
+        } => Some(sp::Expr::Like {
+            negated: *negated,
+            any: *any,
+            expr: not_lhs(expr),
+            pattern: pattern.clone(),
+            escape_char: escape_char.clone(),
+        }),
+        sp::Expr::BinaryOp { left, op, right }
+            if matches!(
+                op,
+                sp::BinaryOperator::Eq
+                    | sp::BinaryOperator::NotEq
+                    | sp::BinaryOperator::Lt
+                    | sp::BinaryOperator::LtEq
+                    | sp::BinaryOperator::Gt
+                    | sp::BinaryOperator::GtEq
+                    | sp::BinaryOperator::Spaceship
+            ) =>
+        {
+            Some(sp::Expr::BinaryOp {
+                left: not_lhs(left),
+                op: op.clone(),
+                right: right.clone(),
+            })
+        }
+        _ => None,
     }
 }
 

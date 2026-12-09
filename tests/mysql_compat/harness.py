@@ -460,6 +460,7 @@ class RooDbWorker:
                 "SET GLOBAL cte_max_recursion_depth = DEFAULT;\n"
                 "SET GLOBAL character_set_server = DEFAULT;\n"
                 "SET GLOBAL collation_server = DEFAULT;\n"
+                "SET GLOBAL character_set_filesystem = DEFAULT;\n"
                 "DROP DATABASE IF EXISTS test;\n"
                 "CREATE DATABASE test;\n"
             )
@@ -601,6 +602,7 @@ _MASTER_OPT_DYNAMIC_STR_VARS = {
     "time_zone": ("time_zone", True),
     "character_set_server": ("character_set_server", True),
     "collation_server": ("collation_server", True),
+    "character_set_filesystem": ("character_set_filesystem", True),
 }
 
 
@@ -736,9 +738,12 @@ def run_test_on_worker(
         f.write(prefix + body)
 
     # Remove stale reject file from any earlier run in this worker log_dir
-    worker_reject = os.path.join(worker.log_dir, f"{safe_stem}.reject")
-    if os.path.exists(worker_reject):
-        os.remove(worker_reject)
+    result_stem = os.path.splitext(os.path.basename(case.result_file))[0]
+    worker_reject = os.path.join(worker.log_dir, f"{result_stem}.reject")
+    worker_reject_alt = os.path.join(worker.log_dir, f"{safe_stem}.reject")
+    for rp in (worker_reject, worker_reject_alt):
+        if os.path.exists(rp):
+            os.remove(rp)
 
     basedir = case.basedir if case.basedir.endswith("/") else case.basedir + "/"
     cmd = [
@@ -813,10 +818,15 @@ def run_test_on_worker(
     worker.mark_dirty()
 
     saved_reject = None
-    if res.returncode == 1 and os.path.exists(worker_reject) and reject_dir:
+    actual_reject = (
+        worker_reject
+        if os.path.exists(worker_reject)
+        else (worker_reject_alt if os.path.exists(worker_reject_alt) else None)
+    )
+    if res.returncode == 1 and actual_reject and reject_dir:
         os.makedirs(reject_dir, exist_ok=True)
         saved_reject = os.path.join(reject_dir, f"{safe_stem}.reject")
-        shutil.copy2(worker_reject, saved_reject)
+        shutil.copy2(actual_reject, saved_reject)
 
     detail = (res.stderr.strip() or res.stdout.strip())
     if res.returncode == 1:

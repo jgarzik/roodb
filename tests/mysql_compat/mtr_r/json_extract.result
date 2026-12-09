@@ -24,7 +24,7 @@ JSON_VALUE('{"age": 30}', '$.age')
 30
 SELECT JSON_VALUE('{"flag": true}', '$.flag');
 JSON_VALUE('{"flag": true}', '$.flag')
-1
+true
 # --- JSON_KEYS ---
 SELECT JSON_KEYS('{"a": 1, "b": 2, "c": 3}');
 JSON_KEYS('{"a": 1, "b": 2, "c": 3}')

@@ -1,0 +1,205 @@
+# Tier 54: Wave 5 official mysql-testsuite-8.0 gap-closure regressions
+# Covers Pillar A (SHOW STATUS Questions/Sort_* + FLUSH STATUS, HIGH_NOT_PRECEDENCE,
+# Warning 1287 on expression :=, DROP VIEW 1051, SHOW CREATE VIEW DEFINER/SQL SECURITY),
+# Pillar B (gcol 3763/3765/3102/1111/1221/3106/3108, DEFAULT in UPDATE/MultiUpdate/ODKU/INSERT,
+# SERIAL DEFAULT VALUE, column CHARSET), and Pillar C (JSON column 3140/3144 coercion,
+# CAST temporal/binary AS JSON, JSON_SCHEMA_* 3853, JSON_VALUE 3141/3143 & RETURNING,
+# quoted charset names, single-table paren JOIN (t3), SHOW PROCEDURE|FUNCTION CODE 1289).
+
+--echo # === 1. SHOW STATUS Questions, Sort_*, and FLUSH STATUS ===
+FLUSH STATUS;
+SHOW STATUS LIKE 'Questions';
+SELECT 1;
+SHOW STATUS LIKE 'Questions';
+
+CREATE TABLE t_sort (id INT PRIMARY KEY, v INT);
+INSERT INTO t_sort VALUES (1, 30), (2, 10), (3, 20);
+FLUSH STATUS;
+SELECT id, v FROM t_sort ORDER BY v;
+SHOW STATUS LIKE 'Sort_scan';
+SHOW STATUS LIKE 'Sort_rows';
+SHOW STATUS LIKE 'Sort_range';
+SHOW STATUS LIKE 'Sort_merge_passes';
+FLUSH STATUS;
+SHOW STATUS LIKE 'Sort_scan';
+SHOW STATUS LIKE 'Sort_rows';
+
+# Inner statements inside stored procedures must not inflate Questions
+DELIMITER //;
+CREATE PROCEDURE p_q()
+BEGIN
+  DECLARE x INT DEFAULT 0;
+  SET x = 1;
+  SET x = x + 1;
+  SELECT x;
+END//
+DELIMITER ;//
+FLUSH STATUS;
+CALL p_q();
+SHOW STATUS LIKE 'Questions';
+DROP PROCEDURE p_q;
+DROP TABLE t_sort;
+
+--echo # === 2. HIGH_NOT_PRECEDENCE SQL mode ===
+CREATE TABLE t_hnp (a INT);
+INSERT INTO t_hnp VALUES (0), (1), (2), (3);
+SET sql_mode = '';
+SELECT a, NOT a BETWEEN 2 AND 3, NOT (a BETWEEN 2 AND 3), NOT a IN (0, 2) FROM t_hnp ORDER BY a;
+SET sql_mode = 'HIGH_NOT_PRECEDENCE';
+SELECT a, NOT a BETWEEN 2 AND 3, NOT (a BETWEEN 2 AND 3), NOT a IN (0, 2) FROM t_hnp ORDER BY a;
+SET sql_mode = DEFAULT;
+DROP TABLE t_hnp;
+
+--echo # === 3. Warning 1287 on expression := vs clean SET @var ===
+SET @w5_a = 0, @w5_b = 1;
+SHOW WARNINGS;
+SELECT @w5_a := 42;
+SELECT 1 WHERE (@w5_b := 99) > 0;
+
+--echo # === 4. DROP VIEW 1051 and SHOW CREATE VIEW DEFINER / SQL SECURITY ===
+--error 1051
+DROP VIEW v_missing_w5;
+DROP VIEW IF EXISTS v_missing_w5;
+CREATE TABLE t_view_w5 (a INT);
+CREATE SQL SECURITY DEFINER VIEW v_def_w5 AS SELECT a FROM t_view_w5;
+CREATE SQL SECURITY INVOKER VIEW v_inv_w5 AS SELECT a FROM t_view_w5;
+SHOW CREATE VIEW v_def_w5;
+SHOW CREATE VIEW v_inv_w5;
+DROP VIEW v_def_w5, v_inv_w5;
+DROP TABLE t_view_w5;
+
+--echo # === 5. Generated-column error codes (3763, 3765, 3102, 1111, 1221, 3106, 3108) ===
+--error 3763
+CREATE TABLE t_g1 (a INT, b INT GENERATED ALWAYS AS (RAND()) VIRTUAL);
+--error 3763
+CREATE TABLE t_g2 (a INT, b DATE GENERATED ALWAYS AS (CURDATE()) VIRTUAL);
+--error 3763
+CREATE TABLE t_g3 (a INT, b DATETIME GENERATED ALWAYS AS (NOW()) VIRTUAL);
+--error 3763
+CREATE TABLE t_g4 (a INT, b VARCHAR(64) GENERATED ALWAYS AS (VERSION()) VIRTUAL);
+--error 3763
+CREATE TABLE t_g5 (a INT, b VARCHAR(64) GENERATED ALWAYS AS (DATABASE()) VIRTUAL);
+--error 3763
+CREATE TABLE t_g6 (a INT, b VARCHAR(64) GENERATED ALWAYS AS (USER()) VIRTUAL);
+--error 3763
+CREATE TABLE t_g7 (a INT, b INT GENERATED ALWAYS AS (UNIX_TIMESTAMP()) VIRTUAL);
+--error 3763
+CREATE TABLE t_g8 (a JSON, b JSON GENERATED ALWAYS AS (JSON_MERGE(a, '{}')) VIRTUAL);
+--error 3763
+CREATE TABLE t_g9 (a INT, b INT GENERATED ALWAYS AS (no_such_udf(a)) VIRTUAL);
+--error 3765
+CREATE TABLE t_g10 (a INT, b INT GENERATED ALWAYS AS (@w5_a + a) VIRTUAL);
+--error 3765
+CREATE TABLE t_g11 (a INT, b VARCHAR(64) GENERATED ALWAYS AS (@@sql_mode) VIRTUAL);
+--error 3102
+CREATE TABLE t_g12 (a INT, b INT GENERATED ALWAYS AS ((SELECT 1)) VIRTUAL);
+--error 3102
+CREATE TABLE t_g13 (a INT, b INT GENERATED ALWAYS AS (NAME_CONST('x', 1)) VIRTUAL);
+--error 1111
+CREATE TABLE t_g14 (a INT, b INT GENERATED ALWAYS AS (SUM(a)) VIRTUAL);
+--error 1221
+CREATE TABLE t_g15 (a DATETIME, b DATETIME GENERATED ALWAYS AS (a) STORED ON UPDATE CURRENT_TIMESTAMP);
+--error 3106
+CREATE TABLE t_g16 (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL PRIMARY KEY);
+
+CREATE TABLE t_g_ok (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED PRIMARY KEY);
+--error 3108
+ALTER TABLE t_g_ok DROP COLUMN a;
+DROP TABLE t_g_ok;
+
+--echo # === 6. Unquoted DEFAULT in DML + SERIAL DEFAULT VALUE + column CHARSET ===
+--error 1221
+CREATE TABLE t_g_sdv (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL SERIAL DEFAULT VALUE);
+CREATE TABLE t_g_dml (
+  id INT SERIAL DEFAULT VALUE,
+  a INT DEFAULT 5,
+  b INT GENERATED ALWAYS AS (a * 10) VIRTUAL,
+  s VARCHAR(20) CHARSET utf8mb4 DEFAULT 'hi'
+);
+INSERT INTO t_g_dml (a, b) VALUES (3, DEFAULT);
+INSERT INTO t_g_dml SET a = 4, b = DEFAULT;
+INSERT INTO t_g_dml (id, a, b) VALUES (1, 7, DEFAULT) ON DUPLICATE KEY UPDATE a = 7, b = DEFAULT;
+SELECT id, a, b, s FROM t_g_dml ORDER BY id;
+UPDATE t_g_dml SET a = 8, b = DEFAULT WHERE id = 2;
+SELECT id, a, b FROM t_g_dml ORDER BY id;
+
+CREATE TABLE t_g_dml2 (id INT PRIMARY KEY, delta INT);
+INSERT INTO t_g_dml2 VALUES (1, 100), (2, 200);
+UPDATE t_g_dml JOIN t_g_dml2 ON t_g_dml.id = t_g_dml2.id
+  SET t_g_dml.a = t_g_dml2.delta, t_g_dml.b = DEFAULT;
+SELECT id, a, b FROM t_g_dml ORDER BY id;
+DROP TABLE t_g_dml, t_g_dml2;
+
+--echo # === 7. JSON column coercion (3140, 3144) & prepared statement ===
+CREATE TABLE t_json_w5 (id INT PRIMARY KEY, j JSON);
+INSERT INTO t_json_w5 VALUES (1, '{"k": 1}'), (2, '[1, 2]'), (3, 'null'), (4, NULL);
+--error 3140
+INSERT INTO t_json_w5 VALUES (5, 'not valid json');
+--error 3140
+INSERT INTO t_json_w5 VALUES (6, 123);
+--error 3144
+INSERT INTO t_json_w5 VALUES (7, x'cafe');
+SET @j_int = 42;
+PREPARE ps_j FROM 'INSERT INTO t_json_w5 VALUES (8, ?)';
+--error 3140
+EXECUTE ps_j USING @j_int;
+DEALLOCATE PREPARE ps_j;
+SELECT id, j FROM t_json_w5 ORDER BY id;
+
+CREATE TABLE t_json_alt (txt TEXT);
+INSERT INTO t_json_alt VALUES ('not json');
+--error 3140
+ALTER TABLE t_json_alt MODIFY COLUMN txt JSON;
+DROP TABLE t_json_w5, t_json_alt;
+
+--echo # === 8. CAST temporal & binary AS JSON ===
+SELECT CAST(DATE'2025-01-15' AS JSON);
+SELECT CAST(DATETIME'2025-01-15 12:30:00' AS JSON);
+SELECT CAST(TIME'12:30:00' AS JSON);
+SELECT JSON_VALID(CAST(CURDATE() AS JSON));
+SELECT CAST(x'cafe' AS JSON);
+
+--echo # === 9. JSON_SCHEMA_VALID / JSON_SCHEMA_VALIDATION_REPORT 3853 ===
+--error 3853
+SELECT JSON_SCHEMA_VALID('[1, 2]', '{}');
+--error 3853
+SELECT JSON_SCHEMA_VALIDATION_REPORT('123', '{}');
+SELECT JSON_SCHEMA_VALID('{"type": "object"}', '{"a": 1}');
+
+--echo # === 10. JSON_VALUE 3141/3143, scalar extraction, and RETURNING ===
+--error 3141
+SELECT JSON_VALUE('not json', '$');
+--error 3143
+SELECT JSON_VALUE('{"a": 1}', 'bad_path');
+SELECT JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.obj') AS obj_val,
+       JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.arr') AS arr_val,
+       JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.b') AS bool_val,
+       JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.n') AS num_val;
+SELECT JSON_VALUE('{"b": true}', '$.b' RETURNING SIGNED) AS b_signed,
+       JSON_VALUE('{"b": false}', '$.b' RETURNING SIGNED) AS f_signed,
+       JSON_VALUE('{"d": 123.45}', '$.d' RETURNING DECIMAL(10,2)) AS d_dec,
+       JSON_VALUE('{"s": "abc"}', '$.s' RETURNING CHAR CHARSET utf8mb4) AS s_char,
+       JSON_VALUE('{"a": [1, 2]}', '$.a' RETURNING JSON) AS j_arr;
+
+--echo # === 11. Quoted charset names & CAST(... AS CHAR CHARACTER SET cs) ===
+CREATE TABLE t_qcs (a VARCHAR(20) CHARACTER SET 'utf8mb4', b VARBINARY(10));
+INSERT INTO t_qcs VALUES (CAST('hello' AS CHAR CHARACTER SET 'ascii'), x'4142');
+SELECT a FROM t_qcs;
+DROP TABLE t_qcs;
+
+--echo # === 12. Single-table parenthesized JOIN (t3) ===
+CREATE TABLE t_j1 (a INT);
+CREATE TABLE t_j2 (a INT);
+CREATE TABLE t_j3 (a INT, b VARCHAR(10));
+INSERT INTO t_j1 VALUES (1), (2);
+INSERT INTO t_j2 VALUES (1);
+INSERT INTO t_j3 VALUES (1, 'one'), (2, 'two');
+SELECT t_j1.a, t_j3.b FROM t_j1 LEFT JOIN (t_j3) ON t_j1.a = t_j3.a ORDER BY t_j1.a;
+SELECT t_j1.a, x.b FROM t_j1 JOIN (t_j3 AS x) ON t_j1.a = x.a ORDER BY t_j1.a;
+DROP TABLE t_j1, t_j2, t_j3;
+
+--echo # === 13. SHOW PROCEDURE|FUNCTION CODE 1289 (ER_FEATURE_DISABLED) ===
+--error 1289
+SHOW PROCEDURE CODE foo;
+--error 1289
+SHOW FUNCTION CODE foo;

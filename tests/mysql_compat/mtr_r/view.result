@@ -59,6 +59,8 @@ a	b
 DROP VIEW v1;
 DROP TABLE t1;
 DROP VIEW IF EXISTS no_such_view;
+Warnings:
+Note	1051	Unknown table 'test.no_such_view'
 CREATE TABLE t1 (dept int, salary int);
 INSERT INTO t1 VALUES (1, 1000), (1, 2000), (2, 3000), (2, 4000), (3, 5000);
 CREATE VIEW v1 AS SELECT dept, SUM(salary) AS total FROM t1 GROUP BY dept;

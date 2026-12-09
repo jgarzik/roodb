@@ -258,6 +258,8 @@ pub struct Session {
     pub time_zone: String,
     /// Session overrides for MySQL 8.0 compatibility system variables
     pub compat_sysvars: HashMap<crate::sql::SysVar, crate::sql::SysVarValue>,
+    /// Client-sent statements executed in this session (`SHOW STATUS LIKE 'Questions'`).
+    pub questions: u64,
 }
 
 impl Session {
@@ -311,8 +313,19 @@ impl Session {
             auto_increment_offset: 1,
             time_zone: "SYSTEM".to_string(),
             compat_sysvars: HashMap::new(),
+            questions: 0,
             // Temporary tables
         }
+    }
+
+    /// Reset per-session status counters (`FLUSH STATUS`).
+    pub fn flush_status(&mut self) {
+        self.questions = 0;
+        let mut w = self.user_variables.write();
+        w.remove("__sys_sort_scan");
+        w.remove("__sys_sort_rows");
+        w.remove("__sys_sort_range");
+        w.remove("__sys_sort_merge_passes");
     }
 
     /// Initialize evaluator flags from the current sql_mode.

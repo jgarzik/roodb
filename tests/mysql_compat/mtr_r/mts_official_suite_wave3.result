@@ -75,7 +75,7 @@ c_ts	timestamp	timestamp
 CREATE VIEW w3_view AS SELECT id, c_char FROM w3_types;
 SHOW CREATE VIEW w3_view;
 View	Create View	character_set_client	collation_connection
-w3_view	CREATE ALGORITHM=UNDEFINED VIEW `w3_view` AS SELECT id, c_char FROM w3_types	utf8mb4	utf8mb4_0900_ai_ci
+w3_view	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `w3_view` AS SELECT id, c_char FROM w3_types	utf8mb4	utf8mb4_0900_ai_ci
 DROP VIEW w3_view;
 SELECT schema_name FROM INFORMATION_SCHEMA.SCHEMATA WHERE schema_name = 'test';
 SCHEMA_NAME

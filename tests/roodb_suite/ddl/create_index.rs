@@ -560,10 +560,12 @@ async fn test_show_index_15_columns_and_show_create_table() {
         .unwrap();
     assert_eq!(view_row.columns_ref()[0].name_str(), "View");
     assert_eq!(view_row.columns_ref()[1].name_str(), "Create View");
-    assert!(view_row
-        .get::<String, _>(1)
-        .unwrap()
-        .contains("CREATE ALGORITHM=UNDEFINED VIEW `si_view`"));
+    let view_ddl = view_row.get::<String, _>(1).unwrap();
+    assert!(
+        view_ddl.contains("CREATE ALGORITHM=UNDEFINED")
+            && view_ddl.contains("SQL SECURITY DEFINER VIEW `si_view`"),
+        "unexpected view DDL: {view_ddl}"
+    );
 
     conn.query_drop(
         "CREATE TEMPORARY TABLE si_tmp (id INT AUTO_INCREMENT PRIMARY KEY, v INT, KEY k_v (v)) AUTO_INCREMENT = 77",

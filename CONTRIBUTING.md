@@ -14,7 +14,8 @@ python3 scripts/test-gate.py light
 python3 scripts/test-gate.py light --changed            # auto-target changed modules
 python3 scripts/test-gate.py light --filter roodb_suite::ddl
 
-# Per-phase heavy gate: full --profile fast cargo test + posix I/O subset + parallel MySQL/MTR
+# Per-phase heavy gate (complementary to CI): fmt, clippy, fast bins, custom/curated/official-main MySQL/MTR
+# (skips Rust/posix cargo test passes already run by CI; pass --include-ci to run them locally too)
 python3 scripts/test-gate.py heavy
 
 # Pre-push release gate: full LTO --release build + tests + posix I/O + MySQL/MTR

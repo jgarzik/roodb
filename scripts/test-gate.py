@@ -9,10 +9,11 @@ concurrency, lightweight test-server footprints):
             fmt, clippy, --profile fast Rust unit + integration tests
             (or --changed / --filter targeted subset), plus custom mysqltest.
 
-  heavy     Per-phase heavier gate (target <= 5-10 min):
-            fmt, clippy, full --profile fast cargo test, ROODB_IO_BACKEND=posix
-            on I/O-sensitive tests, parallel custom mysqltest, and parallel
-            curated MTR with baseline regression gating.
+  heavy     Per-phase local gate complementary to CI (skips Rust/posix tests
+            already run by .github/workflows/ci.yml unless --include-ci is set):
+            fmt, clippy, --profile fast bin build, parallel custom mysqltest,
+            parallel curated MTR, and official mysql-testsuite-8.0 main
+            regression gate.
 
   release   Pre-push / CI parity gate:
             fmt, clippy, full LTO --release build + cargo test, posix I/O
@@ -129,7 +130,7 @@ EXTERNAL_SUITES: Dict[str, ExternalSuite] = {
     ),
     "mtr-curated": ExternalSuite(
         name="mtr-curated",
-        description="Curated official MySQL tests across 44 tiers with baseline regression check",
+        description="Curated official MySQL tests with baseline regression check",
         is_available=_mysqltest_available,
         unavailable_hint="install mysql-testsuite-8.0 (missing /usr/lib/mysql-test/bin/mysqltest)",
         build_cmd=lambda profile, jobs, quiet: [
@@ -240,17 +241,19 @@ def make_external_stage(suite_name: str, profile: str, jobs: int, quiet: bool) -
                 cmd=[],
                 skip_reason="install mysql-testsuite-8.0 (missing /usr/lib/mysql-test/bin/mysqltest)",
             )
-        return Stage(
-            name=suite_name,
-            cmd=[
-                sys.executable,
-                os.path.join(MYSQL_COMPAT_DIR, "run_mtr_tests.py"),
-                "--suite", official_suites,
-                "--profile", profile,
-                "--jobs", str(jobs),
-                *(["--quiet"] if quiet else []),
-            ],
-        )
+        cmd = [
+            sys.executable,
+            os.path.join(MYSQL_COMPAT_DIR, "run_mtr_tests.py"),
+            "--suite", official_suites,
+            "--profile", profile,
+            "--jobs", str(jobs),
+            *(["--quiet"] if quiet else []),
+        ]
+        if official_suites == "main":
+            baseline_path = os.path.join(MYSQL_COMPAT_DIR, "mtr_official_main_baseline.json")
+            if os.path.exists(baseline_path):
+                cmd.extend(["--baseline", baseline_path])
+        return Stage(name=suite_name, cmd=cmd)
 
     if suite_name not in EXTERNAL_SUITES:
         raise ValueError(
@@ -405,47 +408,63 @@ def build_heavy_or_release_stages(args, profile: str) -> List[Stage]:
     posix_env = {**test_env, "ROODB_IO_BACKEND": "posix"}
     prof = cargo_profile_args(profile)
     libtest_args = ["--", f"--test-threads={rust_jobs}", "--quiet"]
+    include_ci = (profile == "release") or getattr(args, "include_ci", False)
 
     stages = [
         Stage("cargo fmt", ["cargo", "fmt", "--check"]),
         Stage("cargo clippy", ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]),
     ]
 
-    # Note: `cargo test` compiles `roodb` and `roodb_init` via `suite`'s
-    # CARGO_BIN_EXE_* dependency in the same feature graph, avoiding a second
-    # full compilation of all crates.
-    stages.append(
-        Stage(
-            f"cargo test ({profile}, all)",
-            ["cargo", "test", *prof, *libtest_args],
-            env_overrides=test_env,
+    if include_ci:
+        # Note: `cargo test` compiles `roodb` and `roodb_init` via `suite`'s
+        # CARGO_BIN_EXE_* dependency in the same feature graph, avoiding a second
+        # full compilation of all crates.
+        stages.append(
+            Stage(
+                f"cargo test ({profile}, all)",
+                ["cargo", "test", *prof, *libtest_args],
+                env_overrides=test_env,
+            )
         )
-    )
 
-    posix_bin_args = []
-    for b in POSIX_IO_BINARIES:
-        posix_bin_args.extend(["--test", b])
-    stages.append(
-        Stage(
-            f"cargo test ({profile}, posix I/O libs)",
-            ["cargo", "test", *prof, *posix_bin_args, *libtest_args],
-            env_overrides=posix_env,
+        posix_bin_args = []
+        for b in POSIX_IO_BINARIES:
+            posix_bin_args.extend(["--test", b])
+        stages.append(
+            Stage(
+                f"cargo test ({profile}, posix I/O libs)",
+                ["cargo", "test", *prof, *posix_bin_args, *libtest_args],
+                env_overrides=posix_env,
+            )
         )
-    )
-    stages.append(
-        Stage(
-            f"cargo test ({profile}, posix I/O suite)",
-            [
-                "cargo", "test", *prof, "--test", "suite",
-                "--", f"--test-threads={rust_jobs}", "--quiet", *POSIX_IO_SUITE_FILTERS,
-            ],
-            env_overrides=posix_env,
+        stages.append(
+            Stage(
+                f"cargo test ({profile}, posix I/O suite)",
+                [
+                    "cargo", "test", *prof, "--test", "suite",
+                    "--", f"--test-threads={rust_jobs}", "--quiet", *POSIX_IO_SUITE_FILTERS,
+                ],
+                env_overrides=posix_env,
+            )
         )
-    )
+    elif not args.skip_compat or args.extra_suites:
+        # CI (.github/workflows/ci.yml) already runs `cargo test --profile fast`
+        # and `ROODB_IO_BACKEND=posix cargo test --profile fast`. Build only the
+        # server binaries locally so MySQL/MTR suites (not run in CI) can execute.
+        stages.append(
+            Stage(
+                f"cargo build ({profile}, bins)",
+                ["cargo", "build", *prof, "--bins"],
+            )
+        )
 
     if not args.skip_compat:
         stages.append(make_external_stage("mysql-custom", profile, mtr_jobs, quiet=True))
         stages.append(make_external_stage("mtr-curated", profile, mtr_jobs, quiet=True))
+        if not include_ci and "mtr-official:main" not in args.extra_suites:
+            baseline_path = os.path.join(MYSQL_COMPAT_DIR, "mtr_official_main_baseline.json")
+            if os.path.exists(baseline_path):
+                stages.append(make_external_stage("mtr-official:main", profile, mtr_jobs, quiet=True))
 
     for extra in args.extra_suites:
         stages.append(make_external_stage(extra, profile, mtr_jobs, quiet=True))
@@ -540,8 +559,15 @@ def main() -> int:
     )
     p_light.add_argument("--skip-compat", action="store_true", help="Skip custom mysqltest smoke tests")
 
-    p_heavy = sub.add_parser("heavy", help="Per-phase gate (full fast cargo test, posix I/O, parallel MySQL/MTR)")
+    p_heavy = sub.add_parser(
+        "heavy",
+        help="Local gate complementary to CI (fmt, clippy, fast bins, MySQL/MTR + official main; skips CI Rust/posix tests unless --include-ci)",
+    )
     add_common_flags(p_heavy, default_fail_fast=True)
+    p_heavy.add_argument(
+        "--include-ci", action="store_true",
+        help="Also run full Rust and posix I/O cargo tests that GitHub Actions CI already runs",
+    )
     p_heavy.add_argument("--skip-compat", action="store_true", help="Skip MySQL/MTR compat stages")
     p_heavy.add_argument(
         "--extra-suite", dest="extra_suites", action="append", default=[],

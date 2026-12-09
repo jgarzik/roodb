@@ -198,8 +198,29 @@ impl Sort {
         }
 
         self.rows = heap.into_sorted_vec().into_iter().map(|e| e.row).collect();
+        self.record_sort_stats(self.rows.len());
         self.position = 0;
         Ok(())
+    }
+
+    fn record_sort_stats(&self, row_count: usize) {
+        if self.order_by.is_empty() {
+            return;
+        }
+        let mut w = self.user_variables.write();
+        let prev_scans = match w.get("__sys_sort_scan") {
+            Some(Datum::Int(n)) => *n,
+            _ => 0,
+        };
+        let prev_rows = match w.get("__sys_sort_rows") {
+            Some(Datum::Int(n)) => *n,
+            _ => 0,
+        };
+        w.insert("__sys_sort_scan".to_string(), Datum::Int(prev_scans + 1));
+        w.insert(
+            "__sys_sort_rows".to_string(),
+            Datum::Int(prev_rows + row_count as i64),
+        );
     }
 }
 
@@ -270,6 +291,7 @@ impl Executor for Sort {
 
         // Extract sorted rows
         self.rows = keyed_rows.into_iter().map(|(_, row)| row).collect();
+        self.record_sort_stats(self.rows.len());
         self.position = 0;
 
         Ok(())

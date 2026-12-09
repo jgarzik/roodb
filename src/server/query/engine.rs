@@ -1379,6 +1379,7 @@ impl QueryEngine {
     /// failure to its caller, which a procedure running a statement of its
     /// body needs.)
     pub(crate) async fn handle_statement(&mut self, sql: &str) -> ProtocolResult<()> {
+        self.session.questions += 1;
         self.start_statement();
         // Each top-level statement starts with a fresh diagnostics area,
         // except diagnostic statements (`SHOW WARNINGS/ERRORS/COUNT`) which
@@ -1752,6 +1753,13 @@ impl QueryEngine {
                 }
                 return self.send_ok().await;
             }
+            if !flush_upper.starts_with("FLUSH TABLE")
+                && flush_upper
+                    .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+                    .any(|tok| tok == "STATUS")
+            {
+                self.session.flush_status();
+            }
             if flush_upper.contains("PRIVILEGES") {
                 if let Err(e) = self.reload_privileges().await {
                     return self
@@ -1927,7 +1935,12 @@ impl QueryEngine {
         // Resolve, type check, and plan while holding catalog lock
         // Use closure to return Result and ensure guard is dropped before await
         // Returns both the physical plan and required privileges for authorization
-        type Planned = (PhysicalPlan, Vec<crate::sql::PrivilegeRequirement>, PlanUse);
+        type Planned = (
+            PhysicalPlan,
+            Vec<crate::sql::PrivilegeRequirement>,
+            PlanUse,
+            Vec<crate::sql::DiagnosticCondition>,
+        );
         let plan_result: Result<Planned, PlanError> = (|| {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
@@ -1939,6 +1952,7 @@ impl QueryEngine {
                 .with_routine_locals(self.routine_locals.as_ref())
                 .with_raw_sql(effective_trimmed);
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
+            let resolve_warnings = resolver.take_warnings();
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
             // Extract required privileges from resolved statement before consuming it
@@ -1960,11 +1974,11 @@ impl QueryEngine {
                 PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
                     .map_err(PlanError::Planner)?;
 
-            Ok((physical, required_privileges, plan_use))
+            Ok((physical, required_privileges, plan_use, resolve_warnings))
         })(); // catalog_guard dropped here
 
         // Handle errors after guard is dropped
-        let (physical, required_privileges, plan_use) = match plan_result {
+        let (physical, required_privileges, plan_use, resolve_warnings) = match plan_result {
             Ok(planned) => planned,
             Err(PlanError::Sql(e)) => return self.send_sql_error(&e).await,
             Err(PlanError::Planner(e)) => return self.send_planner_error(&e).await,
@@ -1977,12 +1991,23 @@ impl QueryEngine {
             Err(e) => return self.send_authz_error(&e).await,
         };
 
+        for diag in &resolve_warnings {
+            if self.rows_as_ok && diag.code == 1287 {
+                continue;
+            }
+            self.session
+                .push_diagnostic(diag.level, diag.code, &diag.sqlstate, &diag.message);
+        }
+
         // Execute — catch executor errors so they don't kill the connection
         match self.run_plan(&auth, physical, plan_use).await? {
             Ran::Done => Ok(()),
             // The catalog moved between planning and locking: the
             // statement is taken from the top again.
-            Ran::Stale => self.handle_query(sql).await,
+            Ran::Stale => {
+                self.session.clear_warnings();
+                self.handle_query(sql).await
+            }
         }
     }
 
@@ -7577,8 +7602,23 @@ impl QueryEngine {
             // is not there, and not counted.)
             let (metadata_locks, metadata_waiting) = self.txn_manager.metadata_locks().counts();
             let storage = self.mvcc.inner().status();
-            let status: [(&str, u64); 10] = [
+            let (sort_scan, sort_rows, sort_range, sort_merge_passes) = {
+                let vars = self.session.user_variables();
+                let r = vars.read();
+                let get_u64 = |k: &str| match r.get(k) {
+                    Some(Datum::Int(n)) if *n >= 0 => *n as u64,
+                    _ => 0,
+                };
+                (
+                    get_u64("__sys_sort_scan"),
+                    get_u64("__sys_sort_rows"),
+                    get_u64("__sys_sort_range"),
+                    get_u64("__sys_sort_merge_passes"),
+                )
+            };
+            let status: [(&str, u64); 15] = [
                 ("Innodb_row_lock_current_waits", waiting as u64),
+                ("Questions", self.session.questions),
                 ("Roodb_row_locks", record_locks as u64),
                 ("Roodb_gap_locks", gap_locks as u64),
                 ("Roodb_metadata_locks", metadata_locks as u64),
@@ -7587,6 +7627,10 @@ impl QueryEngine {
                 ("Roodb_history_length", storage.history),
                 ("Roodb_tombstones", storage.tombstones),
                 ("Roodb_tombstone_compactions", storage.tombstone_compactions),
+                ("Sort_merge_passes", sort_merge_passes),
+                ("Sort_range", sort_range),
+                ("Sort_rows", sort_rows),
+                ("Sort_scan", sort_scan),
                 ("Threads_connected", self.connections.count() as u64),
             ];
             // The pattern, if any, is the quoted text after LIKE.
@@ -7652,6 +7696,20 @@ impl QueryEngine {
             )
             .await
             .map(Some)
+        }
+        // SHOW PROCEDURE CODE <name> / SHOW FUNCTION CODE <name>
+        // MySQL 8.0 release builds return ER_FEATURE_DISABLED (1289).
+        else if sql_upper.starts_with("SHOW PROCEDURE CODE")
+            || sql_upper.starts_with("SHOW FUNCTION CODE")
+        {
+            return self
+                .send_error(
+                    1289,
+                    "HY000",
+                    "The 'SHOW PROCEDURE|FUNCTION CODE' feature is disabled; you need MySQL built with '--with-debug' to have it working",
+                )
+                .await
+                .map(Some);
         }
         // SHOW PROCEDURE STATUS [LIKE 'pattern']
         else if sql_upper.starts_with("SHOW PROCEDURE STATUS")
@@ -8366,14 +8424,16 @@ impl QueryEngine {
 
             if !exists {
                 if if_exists {
+                    self.session.push_diagnostic(
+                        crate::sql::DiagnosticLevel::Note,
+                        1051,
+                        "42S02",
+                        format!("Unknown table '{view_name}'"),
+                    );
                     continue;
                 }
                 return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        &format!("View '{}' does not exist", view_name),
-                    )
+                    .send_error(1051, "42S02", &format!("Unknown table '{view_name}'"))
                     .await;
             }
 
