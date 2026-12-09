@@ -316,17 +316,34 @@ impl Executor for Insert {
         };
 
         let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
+        // Precompute default row values so column references inside VALUES(...)
+        // (e.g. `INSERT INTO t1 VALUES (a+2)`) evaluate against column defaults
+        // and previously assigned values in the same row, matching MySQL.
+        let default_row: Vec<Datum> = self
+            .columns
+            .iter()
+            .map(|col| {
+                if let Some(ref default_expr) = col.default_value {
+                    super::eval::eval_default_datum(default_expr, Some(&self.user_variables))
+                } else if col.nullable {
+                    Datum::Null
+                } else {
+                    Datum::default_for_type(&col.data_type)
+                }
+            })
+            .collect();
         'row_loop: for (row_idx, value_row) in self.values.iter().enumerate() {
             let row_num = (row_idx + 1) as u64;
             if row_idx > 0 && row_idx.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
                 super::cancel::yield_checkpoint().await?;
             }
-            // Evaluate expressions to get datum values
+            // Evaluate expressions left-to-right against the current row buffer
             let mut datums = Vec::with_capacity(value_row.len());
+            let mut current_row = Row::new(default_row.clone());
             let mut skip_row = false;
-            let eval_ctx =
-                EvalCtx::with_strict(&empty_row, &self.params, &self.user_variables, strict);
             for (col_idx, expr) in value_row.iter().enumerate() {
+                let eval_ctx =
+                    EvalCtx::with_strict(&current_row, &self.params, &self.user_variables, strict);
                 let datum = match eval!(expr, &eval_ctx) {
                     Ok(d) => d,
                     Err(_) if self.ignore => {
@@ -352,6 +369,9 @@ impl Executor for Insert {
                 } else {
                     datum
                 };
+                if col_idx < current_row.len() {
+                    let _ = current_row.set(col_idx, datum.clone());
+                }
                 datums.push(datum);
             }
             if skip_row {

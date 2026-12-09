@@ -2055,10 +2055,9 @@ pub(crate) fn eval_function_upper(
             }
             match &args[0] {
                 Datum::String(s) => Ok(Datum::String(s.to_uppercase())),
+                Datum::Bytes(b) => Ok(Datum::Bytes(b.clone())),
                 Datum::Null => Ok(Datum::Null),
-                _ => Err(ExecutorError::InvalidOperation(
-                    "UPPER requires string".to_string(),
-                )),
+                other => Ok(Datum::String(other.to_display_string().to_uppercase())),
             }
         }
 
@@ -2070,10 +2069,9 @@ pub(crate) fn eval_function_upper(
             }
             match &args[0] {
                 Datum::String(s) => Ok(Datum::String(s.to_lowercase())),
+                Datum::Bytes(b) => Ok(Datum::Bytes(b.clone())),
                 Datum::Null => Ok(Datum::Null),
-                _ => Err(ExecutorError::InvalidOperation(
-                    "LOWER requires string".to_string(),
-                )),
+                other => Ok(Datum::String(other.to_display_string().to_lowercase())),
             }
         }
 
@@ -7366,6 +7364,11 @@ pub(crate) fn substitute_outer_refs_in_query(
                 substitute_outer_refs(&mut ob.expr, row);
             }
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            substitute_outer_refs_in_query(&mut r.seed, row);
+            substitute_outer_refs_in_query(&mut r.recursive, row);
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => {}
     }
 }
 
@@ -7468,7 +7471,8 @@ fn substitute_outer_refs(expr: &mut ResolvedExpr, row: &super::row::Row) {
         ResolvedExpr::ScalarSubquery { query, .. } | ResolvedExpr::ExistsSubquery { query, .. } => {
             substitute_outer_refs_in_query(query, row);
         }
-        ResolvedExpr::InSubquery { expr, query, .. } => {
+        ResolvedExpr::InSubquery { expr, query, .. }
+        | ResolvedExpr::QuantifiedSubquery { expr, query, .. } => {
             substitute_outer_refs(expr, row);
             substitute_outer_refs_in_query(query, row);
         }

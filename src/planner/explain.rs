@@ -281,6 +281,23 @@ impl ExplainOutput {
                 Self::format_node(right, indent + 1, out);
             }
 
+            PhysicalPlan::RecursiveCte {
+                name,
+                seed,
+                recursive,
+                all,
+                ..
+            } => {
+                let op = if *all { "UNION ALL" } else { "UNION" };
+                writeln!(out, "{}RecursiveCte ({}, {})", prefix, name, op).unwrap();
+                Self::format_node(seed, indent + 1, out);
+                Self::format_node(recursive, indent + 1, out);
+            }
+
+            PhysicalPlan::CteWorkTable { name, .. } => {
+                writeln!(out, "{}CteWorkTable ({})", prefix, name).unwrap();
+            }
+
             PhysicalPlan::SingleRow => {
                 writeln!(out, "{}SingleRow (TABLE_DEE)", prefix).unwrap();
             }

@@ -875,7 +875,8 @@ impl Executor for Window {
                             result_rows[row_idx][col_offset] = val;
                         }
                     }
-                    "SUM" | "COUNT" | "AVG" | "MIN" | "MAX" => {
+                    "SUM" | "COUNT" | "AVG" | "MIN" | "MAX" | "STD" | "STDDEV" | "STDDEV_POP"
+                    | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => {
                         let (peer_start, peer_end) =
                             compute_peer_groups(partition, order_by, &eval_row);
                         let bounds = compute_frame_bounds(
@@ -1036,6 +1037,42 @@ impl Executor for Window {
                                 );
                                 for (&row_idx, val) in partition.iter().zip(vals) {
                                     result_rows[row_idx][col_offset] = val;
+                                }
+                            }
+                            "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE"
+                            | "VAR_POP" | "VAR_SAMP" => {
+                                let is_sample =
+                                    matches!(name_upper.as_str(), "STDDEV_SAMP" | "VAR_SAMP");
+                                let is_stddev = matches!(
+                                    name_upper.as_str(),
+                                    "STD" | "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP"
+                                );
+                                let f_vals: Vec<Option<f64>> = arg0
+                                    .iter()
+                                    .map(|d| d.as_float().or_else(|| d.as_int().map(|i| i as f64)))
+                                    .collect();
+                                for (pos, &row_idx) in partition.iter().enumerate() {
+                                    let (s, e) = bounds[pos];
+                                    let mut n = 0u64;
+                                    let mut mean = 0.0f64;
+                                    let mut m2 = 0.0f64;
+                                    for v in f_vals[s..e].iter().flatten() {
+                                        n += 1;
+                                        let delta = *v - mean;
+                                        mean += delta / n as f64;
+                                        let delta2 = *v - mean;
+                                        m2 += delta * delta2;
+                                    }
+                                    let min_n = if is_sample { 2 } else { 1 };
+                                    if n < min_n {
+                                        result_rows[row_idx][col_offset] = Datum::Null;
+                                    } else {
+                                        let denom =
+                                            if is_sample { (n - 1) as f64 } else { n as f64 };
+                                        let var = (m2 / denom).max(0.0);
+                                        result_rows[row_idx][col_offset] =
+                                            Datum::Float(if is_stddev { var.sqrt() } else { var });
+                                    }
                                 }
                             }
                             _ => {}

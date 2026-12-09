@@ -166,14 +166,14 @@ create table t1 select 1 as 'a';
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
-  `a` BIGINT NOT NULL
+  `a` bigint NOT NULL
 ) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
 drop table t1;
 create table t1 select 9223372036854775809 as 'a';
 show create table t1;
 Table	Create Table
 t1	CREATE TABLE `t1` (
-  `a` BIGINT UNSIGNED NOT NULL
+  `a` bigint unsigned NOT NULL
 ) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
 select * from t1;
 a
@@ -385,12 +385,12 @@ select -(-9223372036854775808), -(-(-9223372036854775808));
 create table t1 select -9223372036854775808 bi;
 describe t1;
 Field	Type	Null	Key	Default	Extra
-bi	BIGINT UNSIGNED	NO		NULL	
+bi	bigint unsigned	NO		NULL	
 drop table t1;
 create table t1 select -9223372036854775809 bi;
 describe t1;
 Field	Type	Null	Key	Default	Extra
-bi	BIGINT UNSIGNED	NO		NULL	
+bi	bigint unsigned	NO		NULL	
 drop table t1;
 #
 # Bug #45360: wrong results

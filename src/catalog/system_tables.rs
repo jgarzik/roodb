@@ -570,25 +570,26 @@ pub fn system_table_id(name: &str) -> TableId {
     *IDS.get(name).expect("a system table")
 }
 
-/// Convert a DataType to its string representation for storage
+/// Format a [`DataType`] in MySQL 8.0 canonical lowercase display form
+/// (used by `SHOW COLUMNS`, `DESCRIBE`, and `SHOW CREATE TABLE`).
 pub fn data_type_to_string(dt: &DataType) -> String {
     match dt {
-        DataType::Boolean => "BOOLEAN".to_string(),
-        DataType::TinyInt => "TINYINT".to_string(),
-        DataType::SmallInt => "SMALLINT".to_string(),
-        DataType::Int => "INT".to_string(),
-        DataType::BigInt => "BIGINT".to_string(),
-        DataType::BigIntUnsigned => "BIGINT UNSIGNED".to_string(),
-        DataType::Float => "FLOAT".to_string(),
-        DataType::Double => "DOUBLE".to_string(),
-        DataType::Varchar(n) => format!("VARCHAR({})", n),
-        DataType::Text => "TEXT".to_string(),
-        DataType::Blob => "BLOB".to_string(),
-        DataType::Geometry => "GEOMETRY".to_string(),
-        DataType::Bit(n) => format!("BIT({})", n),
-        DataType::Timestamp => "TIMESTAMP".to_string(),
-        DataType::Decimal { precision, scale } => format!("DECIMAL({},{})", precision, scale),
-        DataType::Json => "JSON".to_string(),
+        DataType::Boolean => "tinyint(1)".to_string(),
+        DataType::TinyInt => "tinyint".to_string(),
+        DataType::SmallInt => "smallint".to_string(),
+        DataType::Int => "int".to_string(),
+        DataType::BigInt => "bigint".to_string(),
+        DataType::BigIntUnsigned => "bigint unsigned".to_string(),
+        DataType::Float => "float".to_string(),
+        DataType::Double => "double".to_string(),
+        DataType::Varchar(n) => format!("varchar({n})"),
+        DataType::Text => "text".to_string(),
+        DataType::Blob => "blob".to_string(),
+        DataType::Geometry => "geometry".to_string(),
+        DataType::Bit(n) => format!("bit({n})"),
+        DataType::Timestamp => "timestamp".to_string(),
+        DataType::Decimal { precision, scale } => format!("decimal({precision},{scale})"),
+        DataType::Json => "json".to_string(),
     }
 }
 

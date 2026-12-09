@@ -307,7 +307,7 @@ class RooDbWorker:
             f"--port={self.port}",
             f"--user={USER}",
             f"--password={PASSWORD}",
-            "--ssl-mode=REQUIRED",
+            "--ssl-mode=VERIFY_CA",
             f"--ssl-ca={self.certs.ca_cert}",
         ]
         reset_sql = "DROP DATABASE IF EXISTS test;\nCREATE DATABASE test;\n"
@@ -362,7 +362,7 @@ class RooDbWorker:
             f"--port={self.port}",
             f"--user={USER}",
             f"--password={PASSWORD}",
-            "--ssl-mode=REQUIRED",
+            "--ssl-mode=VERIFY_CA",
             f"--ssl-ca={self.certs.ca_cert}",
         ]
         mtr_sql = (
@@ -543,7 +543,7 @@ def run_test_on_worker(
         f"--port={worker.port}",
         f"--user={USER}",
         f"--password={PASSWORD}",
-        "--ssl-mode=REQUIRED",
+        "--ssl-mode=VERIFY_CA",
         f"--ssl-ca={worker.certs.ca_cert}",
         "--database=test",
         f"--basedir={basedir}",
@@ -566,13 +566,13 @@ def run_test_on_worker(
     if mysql_bin:
         test_env["MYSQL"] = (
             f"{mysql_bin} --protocol=tcp --host={HOST} --port={worker.port} "
-            f"--user={USER} --ssl-mode=REQUIRED --ssl-ca={worker.certs.ca_cert}"
+            f"--user={USER} --ssl-mode=VERIFY_CA --ssl-ca={worker.certs.ca_cert}"
         )
     mysqldump_bin = shutil.which("mysqldump")
     if mysqldump_bin:
         test_env["MYSQL_DUMP"] = (
             f"{mysqldump_bin} --protocol=tcp --host={HOST} --port={worker.port} "
-            f"--user={USER} --ssl-mode=REQUIRED --ssl-ca={worker.certs.ca_cert}"
+            f"--user={USER} --ssl-mode=VERIFY_CA --ssl-ca={worker.certs.ca_cert}"
         )
 
     try:

@@ -259,6 +259,13 @@ pub enum ResolvedExpr {
         query: Box<ResolvedQuery>,
         negated: bool,
     },
+    /// Quantified comparison subquery: `expr <op> ANY|SOME|ALL (SELECT col FROM ...)`
+    QuantifiedSubquery {
+        expr: Box<ResolvedExpr>,
+        op: BinaryOp,
+        is_all: bool,
+        query: Box<ResolvedQuery>,
+    },
     /// EXISTS / NOT EXISTS subquery
     ExistsSubquery {
         query: Box<ResolvedQuery>,
@@ -437,6 +444,7 @@ impl ResolvedExpr {
             | ResolvedExpr::Between { .. }
             | ResolvedExpr::BooleanTest { .. }
             | ResolvedExpr::InSubquery { .. }
+            | ResolvedExpr::QuantifiedSubquery { .. }
             | ResolvedExpr::ExistsSubquery { .. } => CollationAttr::numeric(connection_collation),
         }
     }
@@ -509,6 +517,7 @@ impl ResolvedExpr {
             ResolvedExpr::Case { result_type, .. } => result_type.clone(),
             ResolvedExpr::ScalarSubquery { result_type, .. } => result_type.clone(),
             ResolvedExpr::InSubquery { .. } => DataType::Boolean,
+            ResolvedExpr::QuantifiedSubquery { .. } => DataType::Boolean,
             ResolvedExpr::ExistsSubquery { .. } => DataType::Boolean,
             ResolvedExpr::WindowFunction { result_type, .. } => result_type.clone(),
         }
@@ -548,6 +557,7 @@ impl ResolvedExpr {
             }
             ResolvedExpr::ScalarSubquery { .. } => true, // Subquery may return NULL or no rows
             ResolvedExpr::InSubquery { .. } => true,     // IN subquery can return NULL
+            ResolvedExpr::QuantifiedSubquery { .. } => true, // ANY/ALL subquery can return NULL
             ResolvedExpr::ExistsSubquery { .. } => false,
             ResolvedExpr::WindowFunction { .. } => true,
             ResolvedExpr::Collate { expr, .. } => expr.is_nullable(),
@@ -730,10 +740,27 @@ pub struct ResolvedUnion {
 }
 
 /// A resolved query expression: either a single SELECT block or a UNION tree.
+/// Resolved recursive CTE (`WITH RECURSIVE cte AS (seed UNION [ALL] recursive)`).
+#[derive(Debug, Clone)]
+pub struct ResolvedRecursiveCte {
+    pub name: String,
+    pub seed: Box<ResolvedQuery>,
+    pub recursive: Box<ResolvedQuery>,
+    pub all: bool,
+    pub columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
+}
+
+/// A resolved query expression: either a single `SELECT` block, a `UNION` tree,
+/// a recursive CTE, or a recursive CTE's working-table self-reference.
 #[derive(Debug, Clone)]
 pub enum ResolvedQuery {
     Select(Box<ResolvedSelect>),
     Union(ResolvedUnion),
+    RecursiveCte(Box<ResolvedRecursiveCte>),
+    CteWorkTable {
+        name: String,
+        columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
+    },
 }
 
 impl ResolvedSelect {
@@ -940,12 +967,35 @@ impl ResolvedQuery {
         match self {
             ResolvedQuery::Select(s) => s,
             ResolvedQuery::Union(u) => u.left.leftmost_select(),
+            ResolvedQuery::RecursiveCte(r) => r.seed.leftmost_select(),
+            ResolvedQuery::CteWorkTable { .. } => {
+                static EMPTY_SELECT: std::sync::LazyLock<ResolvedSelect> =
+                    std::sync::LazyLock::new(|| ResolvedSelect {
+                        distinct: false,
+                        columns: Vec::new(),
+                        from: Vec::new(),
+                        joins: Vec::new(),
+                        filter: None,
+                        group_by: Vec::new(),
+                        with_rollup: false,
+                        having: None,
+                        order_by: Vec::new(),
+                        limit: None,
+                        offset: None,
+                        suppressed_cols: Vec::new(),
+                    });
+                &EMPTY_SELECT
+            }
         }
     }
 
     /// Number of output columns produced by this query.
     pub fn output_column_count(&self) -> usize {
-        self.leftmost_select().output_column_count()
+        match self {
+            ResolvedQuery::RecursiveCte(r) => r.columns.len(),
+            ResolvedQuery::CteWorkTable { columns, .. } => columns.len(),
+            _ => self.leftmost_select().output_column_count(),
+        }
     }
 
     /// Output column metadata `(name, data_type, nullable, collation)` with
@@ -985,6 +1035,15 @@ impl ResolvedQuery {
                 }
                 left
             }
+            ResolvedQuery::RecursiveCte(r) => r
+                .columns
+                .iter()
+                .map(|(n, dt, null, col)| (n.clone(), dt.clone(), *null, *col, false))
+                .collect(),
+            ResolvedQuery::CteWorkTable { columns, .. } => columns
+                .iter()
+                .map(|(n, dt, null, col)| (n.clone(), dt.clone(), *null, *col, false))
+                .collect(),
         }
     }
 }
@@ -1454,6 +1513,21 @@ pub enum LogicalPlan {
         all: bool,
     },
 
+    /// Recursive CTE (`WITH RECURSIVE name AS (seed UNION [ALL] recursive)`)
+    RecursiveCte {
+        name: String,
+        seed: Box<LogicalPlan>,
+        recursive: Box<LogicalPlan>,
+        all: bool,
+        columns: Vec<OutputColumn>,
+    },
+
+    /// Scan of the current iteration's working table inside a recursive CTE
+    CteWorkTable {
+        name: String,
+        columns: Vec<OutputColumn>,
+    },
+
     /// Single empty row (TABLE_DEE - for expression-only queries)
     SingleRow,
 
@@ -1829,6 +1903,9 @@ impl LogicalPlan {
             LogicalPlan::Union { left, right, .. } => {
                 merge_union_output_columns(left.output_columns(), right.output_columns())
             }
+
+            LogicalPlan::RecursiveCte { columns, .. }
+            | LogicalPlan::CteWorkTable { columns, .. } => columns.clone(),
 
             // EXPLAIN returns MySQL-format result set (handled by executor)
             LogicalPlan::Explain { .. } => vec![],

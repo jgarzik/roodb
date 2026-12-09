@@ -125,7 +125,7 @@ id	e	s
 1	large	b,c
 DESCRIBE w1_es;
 Field	Type	Null	Key	Default	Extra
-id	INT	NO	PRI	NULL	
+id	int	NO	PRI	NULL	
 e	enum('small','medium','large')	YES		NULL	
 s	set('a','b','c')	YES		NULL	
 SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE FROM INFORMATION_SCHEMA.COLUMNS

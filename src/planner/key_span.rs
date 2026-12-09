@@ -1108,6 +1108,7 @@ pub fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
             | ResolvedExpr::SystemVariable { .. }
             | ResolvedExpr::ScalarSubquery { .. }
             | ResolvedExpr::InSubquery { .. }
+            | ResolvedExpr::QuantifiedSubquery { .. }
             | ResolvedExpr::ExistsSubquery { .. }
             | ResolvedExpr::WindowFunction { .. } => return false,
             ResolvedExpr::UnaryOp { expr, .. }

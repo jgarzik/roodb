@@ -176,6 +176,157 @@ fn replace_0b_literals_outside_quotes(sql: &str) -> Cow<'_, str> {
     }
 }
 
+/// Rewrite MySQL parenthesized comma-joins `(t2 a, t2 b)` in `FROM` / `JOIN`
+/// table-factor positions into `(t2 a CROSS JOIN t2 b)` so `sqlparser` 0.61's
+/// `NestedJoin` parser accepts them.
+///
+/// Only rewrites `,` at depth 0 inside a paren group immediately preceded by
+/// `FROM` or `JOIN` (or recursively inside such a group after `,` / `JOIN`),
+/// and never touches subqueries `(SELECT ...)`, `(WITH ...)`, `(VALUES ...)`,
+/// function calls, `ON (...)`, `USING (...)`, or index hint lists.
+fn rewrite_paren_comma_joins_outside_quotes(sql: &str) -> Cow<'_, str> {
+    if !sql.contains('(') || !sql.contains(',') {
+        return Cow::Borrowed(sql);
+    }
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    // True ONLY immediately after `FROM`, `JOIN`, `STRAIGHT_JOIN`, or immediately
+    // after `(` / `,` while directly inside a table-factor paren group.
+    let mut allow_table_paren = false;
+    // Stack of paren frames: `true` = table-factor paren group (`FROM (...)` / `JOIN (...)`)
+    let mut paren_stack: Vec<bool> = Vec::new();
+    let mut comma_positions: Vec<usize> = Vec::new();
+
+    // Peek the first non-whitespace/non-comment/non-`(` ASCII word starting at `pos`
+    // so both `(SELECT ...)` and `((SELECT ...))` are detected as subqueries.
+    let peek_word = |mut p: usize| -> Option<&str> {
+        while p < len {
+            while p < len && (bytes[p].is_ascii_whitespace() || bytes[p] == b'(') {
+                p += 1;
+            }
+            if p + 1 < len && bytes[p] == b'/' && bytes[p + 1] == b'*' {
+                p += 2;
+                while p + 1 < len && !(bytes[p] == b'*' && bytes[p + 1] == b'/') {
+                    p += 1;
+                }
+                p = (p + 2).min(len);
+                continue;
+            }
+            break;
+        }
+        let start = p;
+        while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+            p += 1;
+        }
+        if p > start {
+            std::str::from_utf8(&bytes[start..p]).ok()
+        } else {
+            None
+        }
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                if i + 1 < len && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            quote = Some(b);
+            allow_table_paren = false;
+            i += 1;
+            continue;
+        }
+        // Skip -- and # line comments
+        if (b == b'-' && i + 1 < len && bytes[i + 1] == b'-') || b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Skip /* ... */ block comments
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            allow_table_paren = word.eq_ignore_ascii_case("JOIN")
+                || word.eq_ignore_ascii_case("STRAIGHT_JOIN")
+                || word.eq_ignore_ascii_case("FROM");
+            continue;
+        }
+        if b == b'(' {
+            let next_w = peek_word(i + 1);
+            let is_subquery = next_w.is_some_and(|w| {
+                w.eq_ignore_ascii_case("SELECT")
+                    || w.eq_ignore_ascii_case("WITH")
+                    || w.eq_ignore_ascii_case("VALUES")
+            });
+            let is_table_group = allow_table_paren && !is_subquery;
+            paren_stack.push(is_table_group);
+            // Nested parens directly inside a table-factor group (e.g. `FROM ((t1, t2), t3)`)
+            // also open a table-factor group.
+            allow_table_paren = is_table_group;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_stack.pop();
+            allow_table_paren = false;
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            let in_table_group = paren_stack.last().copied().unwrap_or(false);
+            if in_table_group {
+                comma_positions.push(i);
+            }
+            allow_table_paren = in_table_group;
+            i += 1;
+            continue;
+        }
+        if !b.is_ascii_whitespace() {
+            allow_table_paren = false;
+        }
+        i += 1;
+    }
+
+    if comma_positions.is_empty() {
+        return Cow::Borrowed(sql);
+    }
+    let mut out = String::with_capacity(sql.len() + comma_positions.len() * 12);
+    let mut prev = 0usize;
+    for pos in comma_positions {
+        out.push_str(&sql[prev..pos]);
+        out.push_str(" CROSS JOIN ");
+        prev = pos + 1;
+    }
+    out.push_str(&sql[prev..]);
+    Cow::Owned(out)
+}
+
 /// Unwrap ODBC outer join escape syntax `{ oj <join_expr> }` -> `(<join_expr>)`
 /// outside quotes and comments, supporting nested `{ oj ... }` escapes.
 fn unwrap_odbc_oj_outside_quotes(sql: &str) -> Cow<'_, str> {
@@ -797,6 +948,17 @@ impl Parser {
         // ODBC outer join escape syntax `{ oj <join_expr> }` -> `(<join_expr>)`
         if cur.contains('{') && contains_ascii_ci(&cur, "OJ") {
             if let Cow::Owned(s) = unwrap_odbc_oj_outside_quotes(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL parenthesized comma-joins `JOIN (t2 a, t2 b)` / `FROM (t1, t2)`
+        // -> `CROSS JOIN` inside the parens so sqlparser parses `NestedJoin`.
+        if cur.contains('(')
+            && cur.contains(',')
+            && (contains_ascii_ci(&cur, "JOIN") || contains_ascii_ci(&cur, "FROM"))
+        {
+            if let Cow::Owned(s) = rewrite_paren_comma_joins_outside_quotes(&cur) {
                 cur = Cow::Owned(s);
             }
         }
@@ -3266,5 +3428,13 @@ mod tests {
         );
         // Trailing comma in ANALYZE TABLE must fail cleanly
         assert!(Parser::parse_one("ANALYZE TABLE t1,").is_err());
+        // Parenthesized comma-joins must NOT corrupt tuple comparisons in ON clauses
+        // or double-parenthesized derived subqueries.
+        assert!(Parser::parse_one(
+            "SELECT * FROM (t1 JOIN t2 ON (t1.a, t1.b) = (1, 2), t3) WHERE t3.id = 1"
+        )
+        .is_ok());
+        assert!(Parser::parse_one("SELECT * FROM (t1, ((SELECT 1 AS a, 2 AS b)) AS d)").is_ok());
+        assert!(Parser::parse_one("SELECT * FROM ((t1, t2), (t3, t4))").is_ok());
     }
 }

@@ -1,0 +1,243 @@
+CREATE TABLE w2_ins (a INT NOT NULL, b INT NOT NULL DEFAULT 10);
+INSERT INTO w2_ins VALUES (1, 2);
+INSERT INTO w2_ins VALUES (a + 2, a + b);
+INSERT INTO w2_ins VALUES (5, a + 1), (a + 6, b + 3);
+SELECT a, b FROM w2_ins ORDER BY a, b;
+a	b
+1	2
+2	12
+5	6
+6	13
+DROP TABLE w2_ins;
+SELECT UPPER(123), LOWER(456), UPPER(TRUE), LOWER(DATE '2026-04-01');
+UPPER(123)	LOWER(456)	UPPER(TRUE)	LOWER(DATE '2026-04-01')
+123	456	1	2026-04-01
+SELECT HEX(UPPER(X'616243')), HEX(LOWER(X'414263'));
+HEX(UPPER(X'616243'))	HEX(LOWER(X'414263'))
+616243	414263
+CREATE TABLE w2_win (g VARCHAR(8), v INT);
+INSERT INTO w2_win VALUES ('a', 10), ('a', 20), ('a', 30), ('b', 100), ('b', 200);
+SELECT g, v,
+SUM(v) OVER w AS s,
+ROUND(STDDEV_POP(v) OVER w, 4) AS sp,
+ROUND(VAR_POP(v) OVER w, 4) AS vp,
+ROUND(VAR_SAMP(v) OVER w, 4) AS vs
+FROM w2_win
+WINDOW w AS (PARTITION BY g ORDER BY v ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW)
+ORDER BY g, v;
+g	v	s	sp	vp	vs
+a	10	10	0	0	NULL
+a	20	30	5	25	50
+a	30	60	8.164999999999999	66.666700000000006	100
+b	100	100	0	0	NULL
+b	200	300	50	2500	5000
+SELECT g, v, ROW_NUMBER() OVER w2 AS rn
+FROM w2_win
+WINDOW w1 AS (PARTITION BY g), w2 AS (w1 ORDER BY v DESC)
+ORDER BY g, rn;
+g	v	rn
+a	30	1
+a	20	2
+a	10	3
+b	200	1
+b	100	2
+SELECT SUM(v) OVER missing_w FROM w2_win;
+ERROR HY000: Window name 'missing_w' is not defined.
+SELECT SUM(v) OVER w FROM w2_win WINDOW w AS (), w AS ();
+ERROR HY000: Window 'w' is not unique
+SELECT SUM(v) OVER w1 FROM w2_win WINDOW w1 AS (w2), w2 AS (w1);
+ERROR HY000: There is a circularity in the window dependency graph.
+SELECT SUM(v) OVER w2 FROM w2_win WINDOW w1 AS (PARTITION BY g), w2 AS (w1 PARTITION BY v);
+ERROR HY000: Window '<unnamed window>' with a PARTITION BY clause cannot inherit from another window.
+SELECT SUM(v) OVER w2 FROM w2_win WINDOW w1 AS (ORDER BY g), w2 AS (w1 ORDER BY v);
+ERROR HY000: Window '<unnamed window>' with an ORDER BY clause cannot inherit from a window with an ORDER BY clause.
+SELECT SUM(v) OVER w2 FROM w2_win WINDOW w1 AS (ROWS UNBOUNDED PRECEDING), w2 AS (w1);
+ERROR HY000: Window '<unnamed window>' cannot inherit from a window with a frame clause.
+DROP TABLE w2_win;
+SET @w2_saved_mode = @@SESSION.sql_mode;
+/*!40100 SET @@SQL_MODE='' */;
+SELECT @@SESSION.sql_mode;
+@@session.sql_mode
+
+SET SESSION sql_mode = @w2_saved_mode;
+DROP SCHEMA IF EXISTS w2_schema;
+CREATE SCHEMA w2_schema;
+CREATE SCHEMA IF NOT EXISTS w2_schema;
+SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'w2_schema';
+SCHEMA_NAME
+w2_schema
+DROP SCHEMA w2_schema;
+CREATE TABLE w2_t1 (id INT PRIMARY KEY);
+CREATE TABLE w2_t2 (id INT PRIMARY KEY, v INT);
+CREATE TABLE w2_t3 (id INT PRIMARY KEY, w INT);
+INSERT INTO w2_t1 VALUES (1), (2), (3);
+INSERT INTO w2_t2 VALUES (1, 10), (2, 20);
+INSERT INTO w2_t3 VALUES (1, 100);
+SELECT w2_t1.id, a.v, b.w
+FROM w2_t1 LEFT JOIN (w2_t2 a, w2_t3 b) ON (a.id = w2_t1.id AND b.id = a.id)
+ORDER BY w2_t1.id;
+id	v	w
+1	10	100
+2	NULL	NULL
+3	NULL	NULL
+DROP TABLE w2_t1, w2_t2, w2_t3;
+SELECT (1, 2) = (1, 2), (1, 2) <> (1, 3), (1, 2) < (1, 3), (1, 3) < (1, 2),
+(1, 2) <= (1, 2), (2, 0) > (1, 9), (1, NULL) <=> (1, NULL);
+(1, 2) = (1, 2)	(1, 2) <> (1, 3)	(1, 2) < (1, 3)	(1, 3) < (1, 2)	(1, 2) <= (1, 2)	(2, 0) > (1, 9)	(1, NULL) <=> (1, NULL)
+1	1	1	0	1	1	1
+SELECT (1, 2) = (1, 2, 3);
+ERROR 21000: Operand should contain 2 column(s)
+CREATE TABLE w2_q (n INT);
+INSERT INTO w2_q VALUES (10), (20), (30);
+SELECT 20 = ANY (SELECT n FROM w2_q),
+15 < ANY (SELECT n FROM w2_q),
+35 < ANY (SELECT n FROM w2_q),
+5 < ALL (SELECT n FROM w2_q),
+10 < ALL (SELECT n FROM w2_q),
+30 >= ALL (SELECT n FROM w2_q),
+99 <> ALL (SELECT n FROM w2_q);
+20 = ANY (SELECT n FROM w2_q)	15 < ANY (SELECT n FROM w2_q)	35 < ANY (SELECT n FROM w2_q)	5 < ALL (SELECT n FROM w2_q)	10 < ALL (SELECT n FROM w2_q)	30 >= ALL (SELECT n FROM w2_q)	99 <> ALL (SELECT n FROM w2_q)
+1	1	0	1	0	1	1
+SELECT NULL = ANY (SELECT n FROM w2_q WHERE 1 = 0),
+NULL < ALL (SELECT n FROM w2_q WHERE 1 = 0);
+NULL = ANY (SELECT n FROM w2_q WHERE 1 = 0)	NULL < ALL (SELECT n FROM w2_q WHERE 1 = 0)
+0	1
+INSERT INTO w2_q VALUES (NULL);
+SELECT 100 < ALL (SELECT n FROM w2_q),
+1 < ALL (SELECT n FROM w2_q),
+5 < ANY (SELECT n FROM w2_q),
+50 < ANY (SELECT n FROM w2_q);
+100 < ALL (SELECT n FROM w2_q)	1 < ALL (SELECT n FROM w2_q)	5 < ANY (SELECT n FROM w2_q)	50 < ANY (SELECT n FROM w2_q)
+0	NULL	1	NULL
+SELECT 1 < ANY (SELECT n, n FROM w2_q);
+ERROR 21000: Operand should contain 1 column(s)
+SELECT 1 < ALL (SELECT n, n FROM w2_q);
+ERROR 21000: Operand should contain 1 column(s)
+DROP TABLE w2_q;
+WITH cte(x, y) AS (SELECT 10, 20)
+SELECT x + y AS s FROM cte;
+s
+30
+WITH cte(x) AS (SELECT 10, 20)
+SELECT x FROM cte;
+ERROR HY000: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+WITH RECURSIVE seq(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM seq WHERE n < 5
+)
+SELECT n FROM seq;
+n
+1
+2
+3
+4
+5
+WITH RECURSIVE fib(n, a, b) AS (
+SELECT 1, 0, 1
+UNION ALL
+SELECT n + 1, b, a + b FROM fib WHERE n < 7
+)
+SELECT n, a FROM fib;
+n	a
+1	0
+2	1
+3	1
+4	2
+5	3
+6	5
+7	8
+WITH RECURSIVE cyc(x) AS (
+SELECT 1
+UNION
+SELECT (x % 3) + 1 FROM cyc
+)
+SELECT x FROM cyc ORDER BY x;
+x
+1
+2
+3
+SET @w2_saved_depth = @@SESSION.cte_max_recursion_depth;
+SET SESSION cte_max_recursion_depth = 5;
+WITH RECURSIVE inf(n) AS (
+SELECT 1
+UNION ALL
+SELECT n + 1 FROM inf
+)
+SELECT n FROM inf;
+ERROR HY000: Recursive query aborted after 5 iterations. Try increasing @@cte_max_recursion_depth to a larger value.
+WITH RECURSIVE pseq(n) AS ((SELECT 1 UNION ALL SELECT n + 1 FROM pseq WHERE n < 4))
+SELECT n FROM pseq;
+n
+1
+2
+3
+4
+SELECT 1 IN (WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) SELECT n FROM inf);
+ERROR HY000: Recursive query aborted after 5 iterations. Try increasing @@cte_max_recursion_depth to a larger value.
+SET SESSION cte_max_recursion_depth = @w2_saved_depth;
+SELECT User, Host, Select_priv, Super_priv FROM mysql.user WHERE User = 'root';
+User	Host	Select_priv	Super_priv
+root	%	Y	Y
+SELECT cost_name, default_value FROM mysql.server_cost ORDER BY cost_name;
+cost_name	default_value
+disk_temptable_create_cost	20
+disk_temptable_row_cost	0.5
+key_compare_cost	0.05
+memory_temptable_create_cost	1
+memory_temptable_row_cost	0.1
+row_evaluate_cost	0.1
+SELECT engine_name, cost_name, default_value FROM mysql.engine_cost ORDER BY cost_name;
+engine_name	cost_name	default_value
+default	io_block_read_cost	1
+default	memory_block_read_cost	0.25
+SELECT COUNT(*) >= 1 AS has_root_privs FROM INFORMATION_SCHEMA.USER_PRIVILEGES WHERE GRANTEE LIKE '%root%';
+has_root_privs
+1
+CREATE TABLE w2_vt (id INT);
+CREATE VIEW w2_vv AS SELECT id FROM w2_vt;
+SELECT VIEW_SCHEMA, VIEW_NAME, TABLE_SCHEMA, TABLE_NAME
+FROM INFORMATION_SCHEMA.VIEW_TABLE_USAGE WHERE VIEW_NAME = 'w2_vv';
+VIEW_SCHEMA	VIEW_NAME	TABLE_SCHEMA	TABLE_NAME
+test	w2_vv	test	w2_vt
+SELECT COUNT(*) FROM INFORMATION_SCHEMA.EVENTS;
+COUNT(*)
+0
+SELECT COUNT(*) FROM INFORMATION_SCHEMA.INNODB_TRX;
+COUNT(*)
+0
+DROP VIEW w2_vv;
+DROP TABLE w2_vt;
+SELECT @@innodb_parallel_read_threads, @@log_output, @@xa_detach_on_prepare,
+@@gtid_mode, @@log_error_verbosity, @@table_open_cache;
+@@innodb_parallel_read_threads	@@log_output	@@xa_detach_on_prepare	@@gtid_mode	@@log_error_verbosity	@@table_open_cache
+4	FILE	1	OFF	2	4000
+CREATE TABLE w2_fmt (id INT NOT NULL PRIMARY KEY, s VARCHAR(20), b BOOLEAN);
+DESCRIBE w2_fmt;
+Field	Type	Null	Key	Default	Extra
+id	int	NO	PRI	NULL	
+s	varchar(20)	YES		NULL	
+b	tinyint(1)	YES		NULL	
+DROP TABLE w2_fmt;
+SELECT * FROM w2_fmt;
+ERROR 42S02: Table 'test.w2_fmt' doesn't exist
+SELECT ('z' < 'æ' COLLATE latin1_danish_ci) AS z_lt_ae,
+('æ' < 'ø' COLLATE latin1_danish_ci) AS ae_lt_oe,
+('ø' < 'å' COLLATE latin1_danish_ci) AS oe_lt_aa;
+z_lt_ae	ae_lt_oe	oe_lt_aa
+1	1	1
+SELECT ('ä' = 'ae' COLLATE latin1_german2_ci) AS ae_eq,
+('ß' = 'ss' COLLATE latin1_german2_ci) AS ss_eq,
+('ä' = 'a' COLLATE latin1_german1_ci) AS din1_eq;
+ae_eq	ss_eq	din1_eq
+1	1	1
+CREATE TABLE w2_cs (
+a VARCHAR(10) CHARACTER SET utf16 COLLATE utf16_unicode_ci,
+b VARCHAR(10) CHARACTER SET utf32 COLLATE utf32_general_ci,
+c VARCHAR(10) CHARACTER SET ucs2 COLLATE ucs2_bin
+);
+INSERT INTO w2_cs VALUES ('Cafe', 'Hello', 'World');
+SELECT a = 'café', b = 'HELLO', c = 'world' FROM w2_cs;
+a = 'café'	b = 'HELLO'	c = 'world'
+1	1	0
+DROP TABLE w2_cs;

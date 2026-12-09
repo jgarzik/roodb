@@ -385,6 +385,9 @@ TIERS = {
     50: [
         "mts_official_suite_wave1",           # Official MTR wave 1: honest capability/compat SysVars, 0b/BINARY/POSITION/{oj}/multi-ANALYZE/ALTER/HAVING/bounded RPAD, WITH ROLLUP+GROUPING(), typed ENUM/SET v11, updatable-view INSERT, EXPLAIN FORMAT=JSON, 3-part col, POINT(), typed error codes
     ],
+    51: [
+        "mts_official_suite_wave2",           # Official MTR wave 2: cp1252/UTF-8 wire SQL decoding, INSERT self-col defaults, UPPER/LOWER coercion, named WINDOW+inheritance+STD/VARIANCE, /*!40100 SET*/, CREATE SCHEMA, paren comma-joins & atomic NestedJoin, Tuple ops, ANY/SOME/ALL 3VL, CTE aliases & WITH RECURSIVE (3636), virtual mysql.*/I_S tables, 26 SysVars, lowercase SHOW types & ER_NO_SUCH_TABLE, latin1_danish/german1/german2 & utf16/utf32/ucs2
+    ],
 }
 
 

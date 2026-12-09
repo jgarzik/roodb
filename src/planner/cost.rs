@@ -369,6 +369,24 @@ impl CostEstimator {
                 }
             }
 
+            PhysicalPlan::RecursiveCte {
+                seed, recursive, ..
+            } => {
+                let seed_cost = Self::estimate_node(seed, catalog);
+                let rec_cost = Self::estimate_node(recursive, catalog);
+                Cost {
+                    rows: seed_cost.rows + rec_cost.rows * 10.0,
+                    cpu: seed_cost.cpu + rec_cost.cpu * 10.0,
+                    io: seed_cost.io + rec_cost.io * 10.0,
+                }
+            }
+
+            PhysicalPlan::CteWorkTable { .. } => Cost {
+                rows: 10.0,
+                cpu: 1.0,
+                io: 0.0,
+            },
+
             PhysicalPlan::Insert { values, .. } => Cost {
                 rows: values.len() as f64,
                 cpu: values.len() as f64,

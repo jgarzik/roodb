@@ -12,21 +12,21 @@ Tables_in_test
 show_t1
 DESCRIBE show_t1;
 Field	Type	Null	Key	Default	Extra
-id	INT	NO	PRI	NULL	
-name	VARCHAR(50)	YES		NULL	
+id	int	NO	PRI	NULL	
+name	varchar(50)	YES		NULL	
 DESC show_t1;
 Field	Type	Null	Key	Default	Extra
-id	INT	NO	PRI	NULL	
-name	VARCHAR(50)	YES		NULL	
+id	int	NO	PRI	NULL	
+name	varchar(50)	YES		NULL	
 SHOW COLUMNS FROM show_t1;
 Field	Type	Null	Key	Default	Extra
-id	INT	NO	PRI	NULL	
-name	VARCHAR(50)	YES		NULL	
+id	int	NO	PRI	NULL	
+name	varchar(50)	YES		NULL	
 SHOW CREATE TABLE show_t1;
 Table	Create Table
 show_t1	CREATE TABLE `show_t1` (
-  `id` INT NOT NULL,
-  `name` VARCHAR(50),
+  `id` int NOT NULL,
+  `name` varchar(50),
   PRIMARY KEY (`id`)
 ) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
 SHOW WARNINGS;

@@ -498,11 +498,11 @@ RELEASE_ALL_LOCKS() AS ra, IS_USED_LOCK('test') AS isu,
 IS_FREE_LOCK('test') AS isf;
 DESCRIBE t1;
 Field	Type	Null	Key	Default	Extra
-g	INT	YES		NULL	
-r	INT	YES		NULL	
-ra	BIGINT UNSIGNED	NO		0	
-isu	BIGINT UNSIGNED	YES		NULL	
-isf	INT	YES		NULL	
+g	int	YES		NULL	
+r	int	YES		NULL	
+ra	bigint unsigned	NO		0	
+isu	bigint unsigned	YES		NULL	
+isf	int	YES		NULL	
 DROP TABLE t1;
 # FT-14: Check the handling of user-level lock related function parameters.
 # FT-14.1: Lock names with NULL or "" assigned.

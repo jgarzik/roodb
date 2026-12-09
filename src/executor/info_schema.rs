@@ -5,11 +5,11 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 
-use crate::catalog::info_schema::InfoSchemaTable;
+use crate::catalog::info_schema::{InfoSchemaTable, VirtualTable};
 use crate::catalog::Catalog;
 use crate::server::connections::ProcessList;
 use crate::server::session::UserVariables;
-use crate::sql::EffectivePrivileges;
+use crate::sql::{AclStore, EffectivePrivileges};
 
 use super::datum::Datum;
 use super::error::ExecutorResult;
@@ -19,10 +19,10 @@ use super::exec_expr::{EvalCtx, ExecExpr};
 use super::row::Row;
 use super::Executor;
 
-/// Streams rows materialized from a virtual `information_schema` table,
+/// Streams rows materialized from a virtual `information_schema` or `mysql.*` table,
 /// applying privilege visibility filtering and any pushed-down `WHERE` filter.
 pub struct InfoSchemaScan {
-    table: InfoSchemaTable,
+    table: VirtualTable,
     catalog: Arc<RwLock<Catalog>>,
     filter: Option<Arc<ExecExpr>>,
     params: Arc<[Datum]>,
@@ -31,19 +31,23 @@ pub struct InfoSchemaScan {
     processes: Option<ProcessList>,
     /// Caller's effective privileges for filtering visible schemas/tables/routines/triggers.
     privileges: Option<Arc<EffectivePrivileges>>,
+    /// Live ACL store for `mysql.user`, `mysql.db`, and `information_schema.USER_PRIVILEGES`.
+    acl_store: Option<Arc<AclStore>>,
     rows: Vec<Row>,
     cursor: usize,
 }
 
 impl InfoSchemaScan {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
-        table: InfoSchemaTable,
+        table: VirtualTable,
         catalog: Arc<RwLock<Catalog>>,
         filter: Option<Arc<ExecExpr>>,
         params: Arc<[Datum]>,
         user_variables: UserVariables,
         processes: Option<ProcessList>,
         privileges: Option<Arc<EffectivePrivileges>>,
+        acl_store: Option<Arc<AclStore>>,
     ) -> Self {
         Self {
             table,
@@ -53,6 +57,7 @@ impl InfoSchemaScan {
             user_variables,
             processes,
             privileges,
+            acl_store,
             rows: Vec::new(),
             cursor: 0,
         }
@@ -62,12 +67,26 @@ impl InfoSchemaScan {
 #[async_trait]
 impl Executor for InfoSchemaScan {
     async fn open(&mut self) -> ExecutorResult<()> {
-        let all_rows = match (self.table, &self.processes) {
-            (InfoSchemaTable::Processlist, Some(processes)) => processes.rows(),
-            _ => {
+        let all_rows = match self.table {
+            VirtualTable::InfoSchema(InfoSchemaTable::Processlist) => self
+                .processes
+                .as_ref()
+                .map(|p| p.rows())
+                .unwrap_or_default(),
+            VirtualTable::InfoSchema(InfoSchemaTable::UserPrivileges) => {
+                let snap = self.acl_store.as_ref().map(|a| a.snapshot());
+                crate::catalog::info_schema::materialize_user_privileges(
+                    snap.as_deref(),
+                    self.privileges.as_deref(),
+                )
+            }
+            VirtualTable::InfoSchema(t) => {
                 let guard = self.catalog.read();
-                self.table
-                    .materialize_filtered(&guard, self.privileges.as_deref())
+                t.materialize_filtered(&guard, self.privileges.as_deref())
+            }
+            VirtualTable::Mysql(mt) => {
+                let snap = self.acl_store.as_ref().map(|a| a.snapshot());
+                mt.materialize(snap.as_deref())
             }
         };
         if let Some(ref filter) = self.filter {

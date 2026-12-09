@@ -1441,6 +1441,15 @@ impl QueryEngine {
 
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
     async fn handle_query_inner(&mut self, sql: &str) -> ProtocolResult<()> {
+        // Unwrap leading MySQL conditional comments (`/*!40100 SET @@SQL_MODE='' */`)
+        // before command dispatch so SET / DDL / ACL / transaction intercepts match them.
+        let unwrapped_sql = if sql.trim_start().starts_with("/*!") {
+            crate::sql::Parser::normalize_conditional_comments(sql)
+        } else {
+            std::borrow::Cow::Borrowed(sql)
+        };
+        let sql = unwrapped_sql.as_ref();
+
         // Handle XA distributed transaction statements (`XA START`, `XA END`,
         // `XA PREPARE`, `XA COMMIT`, `XA ROLLBACK`, `XA RECOVER`) first, and
         // refuse any non-XA statement while the session's XA branch is IDLE.
@@ -2364,6 +2373,7 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
+            .with_acl_store(Some(Arc::clone(&self.acl_store)))
             .with_collation(self.session.collation_connection)
             .with_trigger_host(host.clone())
             .with_stored_fn_host(host);
@@ -2401,6 +2411,7 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
+            .with_acl_store(Some(Arc::clone(&self.acl_store)))
             .with_collation(self.session.collation_connection)
             .with_trigger_host(trigger_host.clone())
             .with_stored_fn_host(trigger_host)
@@ -6417,6 +6428,7 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(&plan_use))
             .with_privileges(self.info_schema_privileges(&plan_use))
+            .with_acl_store(Some(Arc::clone(&self.acl_store)))
             .with_collation(self.session.collation_connection)
             .with_trigger_host(host.clone())
             .with_stored_fn_host(host);
@@ -7176,16 +7188,16 @@ impl QueryEngine {
                 }
             }
 
-            let table_def_opt =
-                if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
-                    crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
-                        .map(|vt| vt.to_table_def())
-                } else if let Some(temp_def) = self.temp.get_table(&table_name) {
-                    Some(temp_def)
-                } else {
-                    let catalog = self.catalog.read();
-                    catalog.get_table(&table_name).cloned()
-                };
+            let table_def_opt = if let Some(vt) =
+                crate::catalog::info_schema::VirtualTable::from_table_name(&table_name)
+            {
+                Some(vt.to_table_def())
+            } else if let Some(temp_def) = self.temp.get_table(&table_name) {
+                Some(temp_def)
+            } else {
+                let catalog = self.catalog.read();
+                catalog.get_table(&table_name).cloned()
+            };
 
             match table_def_opt {
                 Some(td) if full => {
@@ -9286,6 +9298,7 @@ impl QueryEngine {
         .with_temp_storage(self.temp.clone())
         .with_processes(procs)
         .with_privileges(privs)
+        .with_acl_store(Some(Arc::clone(&self.acl_store)))
         .with_collation(self.session.collation_connection)
         .with_trigger_host(host.clone())
         .with_stored_fn_host(host);
@@ -9608,6 +9621,7 @@ impl QueryEngine {
         .with_temp_storage(self.temp.clone())
         .with_processes(self.process_list_for(&plan_use))
         .with_privileges(self.info_schema_privileges(&plan_use))
+        .with_acl_store(Some(Arc::clone(&self.acl_store)))
         .with_collation(self.session.collation_connection)
         .with_trigger_host(trigger_host.clone())
         .with_stored_fn_host(trigger_host)
@@ -10736,6 +10750,11 @@ fn query_privileges(
         crate::planner::logical::ResolvedQuery::Union(u) => {
             union_privileges(u, temp, catalog, session_db, required);
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            query_privileges(&r.seed, temp, catalog, session_db, required);
+            query_privileges(&r.recursive, temp, catalog, session_db, required);
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => {}
     }
 }
 
@@ -10937,7 +10956,7 @@ fn expr_privileges(
         E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
             query_privileges(query, temp, catalog, session_db, required)
         }
-        E::InSubquery { expr, query, .. } => {
+        E::InSubquery { expr, query, .. } | E::QuantifiedSubquery { expr, query, .. } => {
             expr_privileges(expr, temp, catalog, session_db, required);
             query_privileges(query, temp, catalog, session_db, required);
         }

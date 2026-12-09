@@ -556,6 +556,21 @@ pub enum ExecExpr {
         lhs_is_float: bool,
         collation: CollationId,
     },
+    QuantifiedSubquery {
+        expr: Box<ExecExpr>,
+        op: BinaryOp,
+        is_all: bool,
+        query: Box<crate::planner::logical::ResolvedQuery>,
+        collation: CollationId,
+    },
+    /// Materialized uncorrelated `expr <op> ANY|ALL (values)`
+    QuantifiedList {
+        expr: Box<ExecExpr>,
+        op: BinaryOp,
+        is_all: bool,
+        values: Arc<[Datum]>,
+        collation: CollationId,
+    },
     ExistsSubquery {
         query: Box<crate::planner::logical::ResolvedQuery>,
         negated: bool,
@@ -599,6 +614,13 @@ pub enum SubqueryTest {
     In {
         expr: Box<ExecExpr>,
         negated: bool,
+        collation: CollationId,
+    },
+    /// Whether `expr <op> ANY|ALL (values)` holds.
+    Quantified {
+        expr: Box<ExecExpr>,
+        op: BinaryOp,
+        is_all: bool,
         collation: CollationId,
     },
 }
@@ -975,6 +997,41 @@ impl ExecExpr {
                 }
             }
 
+            ResolvedExpr::QuantifiedSubquery {
+                expr,
+                op,
+                is_all,
+                query,
+            } => {
+                let rhs_attr = query
+                    .leftmost_select()
+                    .columns
+                    .first()
+                    .map(|item| match item {
+                        crate::planner::logical::ResolvedSelectItem::Expr { expr: e, .. } => {
+                            e.collation_attr(conn_col)
+                        }
+                        crate::planner::logical::ResolvedSelectItem::Columns(cols) => cols
+                            .first()
+                            .map(|c| ResolvedExpr::Column(c.clone()).collation_attr(conn_col))
+                            .unwrap_or_else(|| crate::collation::CollationAttr::implicit(conn_col)),
+                    })
+                    .unwrap_or_else(|| crate::collation::CollationAttr::implicit(conn_col));
+                let collation = crate::collation::derive_comparison_collation(
+                    expr.collation_attr(conn_col),
+                    rhs_attr,
+                    "=",
+                )
+                .unwrap_or(conn_col);
+                ExecExpr::QuantifiedSubquery {
+                    expr: Box::new(Self::compile_with_collation(expr, conn_col)),
+                    op: *op,
+                    is_all: *is_all,
+                    query: query.clone(),
+                    collation,
+                }
+            }
+
             ResolvedExpr::ExistsSubquery { query, negated } => ExecExpr::ExistsSubquery {
                 query: query.clone(),
                 negated: *negated,
@@ -994,6 +1051,7 @@ impl ExecExpr {
         match self {
             ExecExpr::ScalarSubquery { .. }
             | ExecExpr::InSubquery { .. }
+            | ExecExpr::QuantifiedSubquery { .. }
             | ExecExpr::ExistsSubquery { .. } => true,
             ExecExpr::And(v)
             | ExecExpr::Or(v)
@@ -1008,6 +1066,7 @@ impl ExecExpr {
             | ExecExpr::IsNull { expr, .. }
             | ExecExpr::BooleanTest { expr, .. }
             | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::QuantifiedList { expr, .. }
             | ExecExpr::Regex { expr, .. }
             | ExecExpr::Cast { expr, .. } => expr.contains_subquery(),
             ExecExpr::BinaryOp { left, right, .. } => {
@@ -1066,13 +1125,16 @@ impl ExecExpr {
             ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
                 resolved_query_has_stored_function(query, is_stored_fn)
             }
-            ExecExpr::InSubquery { expr, query, .. } => {
+            ExecExpr::InSubquery { expr, query, .. }
+            | ExecExpr::QuantifiedSubquery { expr, query, .. } => {
                 expr.contains_stored_function(is_stored_fn)
                     || resolved_query_has_stored_function(query, is_stored_fn)
             }
             ExecExpr::Correlated { test, query, .. } => {
                 let in_expr = match test {
-                    SubqueryTest::In { expr, .. } => expr.contains_stored_function(is_stored_fn),
+                    SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
+                        expr.contains_stored_function(is_stored_fn)
+                    }
                     SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
                 };
                 in_expr || resolved_query_has_stored_function(query, is_stored_fn)
@@ -1083,6 +1145,7 @@ impl ExecExpr {
             | ExecExpr::IsNull { expr, .. }
             | ExecExpr::BooleanTest { expr, .. }
             | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::QuantifiedList { expr, .. }
             | ExecExpr::Regex { expr, .. }
             | ExecExpr::Cast { expr, .. } => expr.contains_stored_function(is_stored_fn),
             ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Coalesce(v) => {
@@ -1158,7 +1221,8 @@ impl ExecExpr {
             ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
                 query_has_outer_refs(query)
             }
-            ExecExpr::InSubquery { expr, query, .. } => {
+            ExecExpr::InSubquery { expr, query, .. }
+            | ExecExpr::QuantifiedSubquery { expr, query, .. } => {
                 expr.contains_awaiting() || query_has_outer_refs(query)
             }
             ExecExpr::Function {
@@ -1175,6 +1239,7 @@ impl ExecExpr {
             | ExecExpr::IsNull { expr, .. }
             | ExecExpr::BooleanTest { expr, .. }
             | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::QuantifiedList { expr, .. }
             | ExecExpr::Regex { expr, .. }
             | ExecExpr::Cast { expr, .. } => expr.contains_awaiting(),
             ExecExpr::BinaryOp { left, right, .. } => {
@@ -1244,7 +1309,9 @@ impl ExecExpr {
             | ExecExpr::IsNull { expr, .. }
             | ExecExpr::BooleanTest { expr, .. }
             | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::QuantifiedList { expr, .. }
             | ExecExpr::InSubquery { expr, .. }
+            | ExecExpr::QuantifiedSubquery { expr, .. }
             | ExecExpr::Regex { expr, .. }
             | ExecExpr::Cast { expr, .. } => expr.has_side_effects(),
             ExecExpr::BinaryOp { left, right, .. } => {
@@ -1311,7 +1378,9 @@ impl ExecExpr {
             | ExecExpr::Function { args: v, .. }
             | ExecExpr::StoredFunction { args: v, .. } => v.iter().any(Self::contains_param_in),
             ExecExpr::Correlated { test, .. } => match test {
-                SubqueryTest::In { expr, .. } => expr.contains_param_in(),
+                SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
+                    expr.contains_param_in()
+                }
                 SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
             },
             ExecExpr::Awaits(expr) => expr.contains_param_in(),
@@ -1320,7 +1389,9 @@ impl ExecExpr {
             | ExecExpr::IsNull { expr, .. }
             | ExecExpr::BooleanTest { expr, .. }
             | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::QuantifiedList { expr, .. }
             | ExecExpr::InSubquery { expr, .. }
+            | ExecExpr::QuantifiedSubquery { expr, .. }
             | ExecExpr::Regex { expr, .. }
             | ExecExpr::Cast { expr, .. } => expr.contains_param_in(),
             ExecExpr::BinaryOp { left, right, .. } => {
@@ -1381,8 +1452,11 @@ impl ExecExpr {
                 }
             }
             ExecExpr::Correlated { test, query, .. } => {
-                if let SubqueryTest::In { expr, .. } = test {
-                    expr.collect_columns(out);
+                match test {
+                    SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
+                        expr.collect_columns(out);
+                    }
+                    SubqueryTest::Scalar | SubqueryTest::Exists { .. } => {}
                 }
                 collect_outer_refs_in_query(query, out);
             }
@@ -1392,6 +1466,7 @@ impl ExecExpr {
             | ExecExpr::IsNull { expr, .. }
             | ExecExpr::BooleanTest { expr, .. }
             | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::QuantifiedList { expr, .. }
             | ExecExpr::Regex { expr, .. }
             | ExecExpr::Cast { expr, .. } => expr.collect_columns(out),
             ExecExpr::BinaryOp { left, right, .. } => {
@@ -1449,7 +1524,8 @@ impl ExecExpr {
             ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
                 collect_outer_refs_in_query(query, out);
             }
-            ExecExpr::InSubquery { expr, query, .. } => {
+            ExecExpr::InSubquery { expr, query, .. }
+            | ExecExpr::QuantifiedSubquery { expr, query, .. } => {
                 expr.collect_columns(out);
                 collect_outer_refs_in_query(query, out);
             }
@@ -1482,8 +1558,11 @@ impl ExecExpr {
                 }
             }
             ExecExpr::Correlated { test, query, .. } => {
-                if let SubqueryTest::In { expr, .. } = test {
-                    expr.collect_sysvars(out);
+                match test {
+                    SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
+                        expr.collect_sysvars(out);
+                    }
+                    SubqueryTest::Scalar | SubqueryTest::Exists { .. } => {}
                 }
                 collect_sysvars_in_query(query, out);
             }
@@ -1493,6 +1572,7 @@ impl ExecExpr {
             | ExecExpr::IsNull { expr, .. }
             | ExecExpr::BooleanTest { expr, .. }
             | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::QuantifiedList { expr, .. }
             | ExecExpr::Regex { expr, .. }
             | ExecExpr::Cast { expr, .. } => expr.collect_sysvars(out),
             ExecExpr::BinaryOp { left, right, .. } => {
@@ -1550,7 +1630,8 @@ impl ExecExpr {
             ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
                 collect_sysvars_in_query(query, out);
             }
-            ExecExpr::InSubquery { expr, query, .. } => {
+            ExecExpr::InSubquery { expr, query, .. }
+            | ExecExpr::QuantifiedSubquery { expr, query, .. } => {
                 expr.collect_sysvars(out);
                 collect_sysvars_in_query(query, out);
             }
@@ -1769,6 +1850,32 @@ impl ExecExpr {
                 lhs_is_float: *lhs_is_float,
                 collation: *collation,
             }),
+            ExecExpr::QuantifiedSubquery {
+                expr,
+                op,
+                is_all,
+                query,
+                collation,
+            } => Ok(ExecExpr::QuantifiedSubquery {
+                expr: Box::new(expr.bind_param_in_ctx(ctx)?),
+                op: *op,
+                is_all: *is_all,
+                query: query.clone(),
+                collation: *collation,
+            }),
+            ExecExpr::QuantifiedList {
+                expr,
+                op,
+                is_all,
+                values,
+                collation,
+            } => Ok(ExecExpr::QuantifiedList {
+                expr: Box::new(expr.bind_param_in_ctx(ctx)?),
+                op: *op,
+                is_all: *is_all,
+                values: Arc::clone(values),
+                collation: *collation,
+            }),
             other => Ok(other.clone()),
         }
     }
@@ -1878,6 +1985,9 @@ fn collect_resolved_expr_columns_inner(
             }
             ResolvedExpr::InSubquery {
                 expr: inner, query, ..
+            }
+            | ResolvedExpr::QuantifiedSubquery {
+                expr: inner, query, ..
             } => {
                 stack.push(inner);
                 collect_outer_refs_in_query(query, out);
@@ -1972,7 +2082,8 @@ fn collect_sysvars_in_resolved_expr(
             | ResolvedExpr::ExistsSubquery { query, .. } => {
                 collect_sysvars_in_query(query, out);
             }
-            ResolvedExpr::InSubquery { expr, query, .. } => {
+            ResolvedExpr::InSubquery { expr, query, .. }
+            | ResolvedExpr::QuantifiedSubquery { expr, query, .. } => {
                 stack.push(expr);
                 collect_sysvars_in_query(query, out);
             }
@@ -1998,6 +2109,18 @@ fn collect_sysvars_in_query(
                 collect_sysvars_in_resolved_expr(&o.expr, out);
             }
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            let entry = (
+                crate::sql::SysVarScope::Session,
+                crate::sql::SysVar::CteMaxRecursionDepth,
+            );
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+            collect_sysvars_in_query(&r.seed, out);
+            collect_sysvars_in_query(&r.recursive, out);
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => {}
     }
 }
 
@@ -2060,6 +2183,11 @@ fn collect_outer_refs_in_query(
                 collect_resolved_expr_columns_inner(&o.expr, true, out);
             }
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            collect_outer_refs_in_query(&r.seed, out);
+            collect_outer_refs_in_query(&r.recursive, out);
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => {}
     }
 }
 
@@ -2469,9 +2597,21 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             Ok(Datum::Null)
         }
 
+        ExecExpr::QuantifiedList {
+            expr,
+            op,
+            is_all,
+            values,
+            collation,
+        } => {
+            let left = evaluate(expr, ctx)?;
+            quantified_values(&left, *op, *is_all, values, *collation)
+        }
+
         // Materialized, or bound and marked, when the executor is built
         ExecExpr::ScalarSubquery { .. }
         | ExecExpr::InSubquery { .. }
+        | ExecExpr::QuantifiedSubquery { .. }
         | ExecExpr::ExistsSubquery { .. }
         | ExecExpr::Correlated { .. }
         | ExecExpr::StoredFunction { .. }
@@ -2546,6 +2686,16 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                         return Ok(Datum::Null);
                     }
                     Ok(in_values(&left, &values, *negated, *collation))
+                }
+                SubqueryTest::Quantified {
+                    expr,
+                    op,
+                    is_all,
+                    collation,
+                } => {
+                    let left = eval_part(expr, ctx).await?;
+                    let values = env.values(query, ctx.row).await?;
+                    quantified_values(&left, *op, *is_all, &values, *collation)
                 }
             },
 
@@ -2789,6 +2939,17 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 eval_cast(&val, target_type)
             }
 
+            ExecExpr::QuantifiedList {
+                expr,
+                op,
+                is_all,
+                values,
+                collation,
+            } => {
+                let left = eval_part(expr, ctx).await?;
+                quantified_values(&left, *op, *is_all, values, *collation)
+            }
+
             // Nothing in these waits
             ExecExpr::Literal(_)
             | ExecExpr::Param(_)
@@ -2798,9 +2959,44 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
             | ExecExpr::WindowFunction
             | ExecExpr::ScalarSubquery { .. }
             | ExecExpr::InSubquery { .. }
+            | ExecExpr::QuantifiedSubquery { .. }
             | ExecExpr::ExistsSubquery { .. } => evaluate(expr, ctx),
         }
     })
+}
+
+/// Evaluate `left <op> ANY|ALL (values)` with exact SQL 3-valued logic.
+fn quantified_values(
+    left: &Datum,
+    op: BinaryOp,
+    is_all: bool,
+    values: &[Datum],
+    collation: CollationId,
+) -> ExecutorResult<Datum> {
+    if values.is_empty() {
+        return Ok(Datum::Bool(is_all));
+    }
+    let mut saw_null = false;
+    for v in values {
+        let cmp = super::eval::eval_binary_op_with_flags(
+            &op,
+            left,
+            v,
+            StrictFlags::default(),
+            collation,
+        )?;
+        match cmp {
+            Datum::Bool(true) if !is_all => return Ok(Datum::Bool(true)),
+            Datum::Bool(false) if is_all => return Ok(Datum::Bool(false)),
+            Datum::Null => saw_null = true,
+            _ => {}
+        }
+    }
+    if saw_null {
+        Ok(Datum::Null)
+    } else {
+        Ok(Datum::Bool(is_all))
+    }
 }
 
 /// `left IN (values)`, `left` not NULL: NULL if it is not found and a value
@@ -2872,6 +3068,15 @@ impl CompiledPlan {
         for e in &exprs {
             e.collect_sysvars(&mut referenced_sysvars);
         }
+        if plan_has_recursive_cte(&physical) {
+            let entry = (
+                crate::sql::SysVarScope::Session,
+                crate::sql::SysVar::CteMaxRecursionDepth,
+            );
+            if !referenced_sysvars.contains(&entry) {
+                referenced_sysvars.push(entry);
+            }
+        }
         Self {
             physical,
             output_columns,
@@ -2881,6 +3086,29 @@ impl CompiledPlan {
             has_awaiting,
             referenced_sysvars,
         }
+    }
+}
+
+fn plan_has_recursive_cte(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::RecursiveCte { .. } => true,
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::HashDistinct { input }
+        | PhysicalPlan::Materialize { input }
+        | PhysicalPlan::Window { input, .. } => plan_has_recursive_cte(input),
+        PhysicalPlan::NestedLoopJoin { left, right, .. }
+        | PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::Union { left, right, .. } => {
+            plan_has_recursive_cte(left) || plan_has_recursive_cte(right)
+        }
+        PhysicalPlan::InsertSelect { source, .. } | PhysicalPlan::CreateTableAs { source, .. } => {
+            plan_has_recursive_cte(source)
+        }
+        _ => false,
     }
 }
 
@@ -3031,6 +3259,12 @@ fn compile_plan_exprs(
             compile_plan_exprs(left, conn_col, out, has_subqueries, has_param_in);
             compile_plan_exprs(right, conn_col, out, has_subqueries, has_param_in);
         }
+        PhysicalPlan::RecursiveCte {
+            seed, recursive, ..
+        } => {
+            compile_plan_exprs(seed, conn_col, out, has_subqueries, has_param_in);
+            compile_plan_exprs(recursive, conn_col, out, has_subqueries, has_param_in);
+        }
         PhysicalPlan::Window {
             input,
             window_funcs,
@@ -3174,7 +3408,8 @@ fn compile_plan_exprs(
         | PhysicalPlan::ShowIndex { .. }
         | PhysicalPlan::ShowCreateTable { .. }
         | PhysicalPlan::AnalyzeTable { .. }
-        | PhysicalPlan::CheckTable { .. } => {}
+        | PhysicalPlan::CheckTable { .. }
+        | PhysicalPlan::CteWorkTable { .. } => {}
     }
 }
 
@@ -3200,7 +3435,8 @@ fn resolved_expr_has_stored_function(
         ResolvedExpr::ScalarSubquery { query, .. } | ResolvedExpr::ExistsSubquery { query, .. } => {
             resolved_query_has_stored_function(query, is_stored_fn)
         }
-        ResolvedExpr::InSubquery { expr, query, .. } => {
+        ResolvedExpr::InSubquery { expr, query, .. }
+        | ResolvedExpr::QuantifiedSubquery { expr, query, .. } => {
             resolved_expr_has_stored_function(expr, is_stored_fn)
                 || resolved_query_has_stored_function(query, is_stored_fn)
         }
@@ -3315,6 +3551,11 @@ fn resolved_query_has_stored_function(
                     .iter()
                     .any(|o| resolved_expr_has_stored_function(&o.expr, is_stored_fn))
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            resolved_query_has_stored_function(&r.seed, is_stored_fn)
+                || resolved_query_has_stored_function(&r.recursive, is_stored_fn)
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => false,
     }
 }
 

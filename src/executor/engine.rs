@@ -141,6 +141,8 @@ pub struct ExecutorEngine {
     processes: Option<crate::server::connections::ProcessList>,
     /// Caller's effective privileges for filtering `information_schema` tables
     privileges: Option<Arc<crate::sql::EffectivePrivileges>>,
+    /// Live ACL store for virtual `mysql.user`, `mysql.db`, and `I_S.USER_PRIVILEGES`.
+    acl_store: Option<Arc<crate::sql::AclStore>>,
     /// Transaction context (None for DDL-only or read-only without txn)
     txn_context: Option<TransactionContext>,
     /// Optional Raft node for replication (DDL goes through Raft)
@@ -155,6 +157,8 @@ pub struct ExecutorEngine {
     stored_fn_host: Option<Arc<dyn super::procedure::StoredFunctionHost>>,
     /// Whether `foreign_key_checks` is enabled for this session.
     foreign_key_checks: bool,
+    /// Shared per-execution working tables for active `WITH RECURSIVE` CTEs.
+    cte_work_tables: super::union::CteWorkTables,
 }
 
 impl ExecutorEngine {
@@ -171,6 +175,7 @@ impl ExecutorEngine {
             temp: None,
             processes: None,
             privileges: None,
+            acl_store: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -178,6 +183,7 @@ impl ExecutorEngine {
             trigger_host: None,
             stored_fn_host: None,
             foreign_key_checks: true,
+            cte_work_tables: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -195,6 +201,7 @@ impl ExecutorEngine {
             temp: None,
             processes: None,
             privileges: None,
+            acl_store: None,
             txn_context,
             raft_node: Some(raft_node),
             user_variables,
@@ -202,6 +209,7 @@ impl ExecutorEngine {
             trigger_host: None,
             stored_fn_host: None,
             foreign_key_checks: true,
+            cte_work_tables: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -218,6 +226,7 @@ impl ExecutorEngine {
             temp: None,
             processes: None,
             privileges: None,
+            acl_store: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -225,6 +234,7 @@ impl ExecutorEngine {
             trigger_host: None,
             stored_fn_host: None,
             foreign_key_checks: true,
+            cte_work_tables: Arc::new(RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -289,10 +299,35 @@ impl ExecutorEngine {
         self
     }
 
+    /// Attach the live ACL store for virtual `mysql.user`/`mysql.db`/`I_S.USER_PRIVILEGES`.
+    #[must_use]
+    pub fn with_acl_store(mut self, acl_store: Option<Arc<crate::sql::AclStore>>) -> Self {
+        self.acl_store = acl_store;
+        self
+    }
+
     /// The context for an operator that changes rows: it sees the
     /// statement's own changes, where the operators reading for it do not.
     fn writer_context(&self) -> Option<TransactionContext> {
         self.txn_context.clone().map(TransactionContext::current)
+    }
+
+    /// Shared working tables for active `WITH RECURSIVE` CTEs.
+    pub(crate) fn cte_work_tables(&self) -> &super::union::CteWorkTables {
+        &self.cte_work_tables
+    }
+
+    /// Build an executor subtree using pre-sliced expressions (for recursive CTE iterations).
+    pub(crate) fn build_compiled_node_with_exprs(
+        &self,
+        plan: &PhysicalPlan,
+        exprs: &[Arc<ExecExpr>],
+        params: &Arc<[Datum]>,
+    ) -> ExecutorResult<Box<dyn Executor>> {
+        let mut cursor = 0usize;
+        let exec = self.build_compiled_node(plan, exprs, &mut cursor, params)?;
+        debug_assert_eq!(cursor, exprs.len());
+        Ok(exec)
     }
 
     /// Build an executor tree from a physical plan
@@ -448,6 +483,35 @@ impl ExecutorEngine {
                             *collation,
                         )),
                         negated: *negated,
+                    })
+                }
+                ExecExpr::QuantifiedSubquery {
+                    expr: inner,
+                    op,
+                    is_all,
+                    query,
+                    collation,
+                } => {
+                    let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
+                    if query_has_outer_refs(query) {
+                        return Ok(ExecExpr::Correlated {
+                            test: SubqueryTest::Quantified {
+                                expr: Box::new(mat_inner),
+                                op: *op,
+                                is_all: *is_all,
+                                collation: *collation,
+                            },
+                            query: query.clone(),
+                            env: Arc::clone(env),
+                        });
+                    }
+                    let values = env.engine.execute_in_subquery(query, &env.params).await?;
+                    Ok(ExecExpr::QuantifiedList {
+                        expr: Box::new(mat_inner),
+                        op: *op,
+                        is_all: *is_all,
+                        values: Arc::from(values),
+                        collation: *collation,
                     })
                 }
                 ExecExpr::ExistsSubquery { query, negated } => {
@@ -963,20 +1027,18 @@ impl ExecutorEngine {
                 scan_lock,
             } => {
                 let compiled_filter = filter.as_ref().map(|_| Self::take_expr(exprs, cursor));
-                if crate::catalog::info_schema::is_info_schema_db(&table.database) {
-                    if let Some(info_tbl) =
-                        crate::catalog::info_schema::InfoSchemaTable::from_name(&table.table)
-                    {
-                        return Ok(Box::new(InfoSchemaScan::new(
-                            info_tbl,
-                            self.catalog.clone(),
-                            compiled_filter,
-                            Arc::clone(params),
-                            self.user_variables.clone(),
-                            self.processes.clone(),
-                            self.privileges.clone(),
-                        )));
-                    }
+                if let Some(vt) = crate::catalog::info_schema::VirtualTable::from_table_name(table)
+                {
+                    return Ok(Box::new(InfoSchemaScan::new(
+                        vt,
+                        self.catalog.clone(),
+                        compiled_filter,
+                        Arc::clone(params),
+                        self.user_variables.clone(),
+                        self.processes.clone(),
+                        self.privileges.clone(),
+                        self.acl_store.clone(),
+                    )));
                 }
                 let real_cols = if *include_storage_key {
                     &columns[..columns.len().saturating_sub(1)]
@@ -1437,6 +1499,73 @@ impl ExecutorEngine {
                 let right_exec = self.build_compiled_node(right, exprs, cursor, params)?;
                 Ok(Box::new(Union::with_collations(
                     left_exec, right_exec, *all, union_cols,
+                )))
+            }
+
+            PhysicalPlan::RecursiveCte {
+                name,
+                seed,
+                recursive,
+                all,
+                ..
+            } => {
+                let cte_cols: Vec<crate::collation::CollationId> = plan
+                    .output_columns_with_collation(self.connection_collation)
+                    .into_iter()
+                    .map(|c| c.collation)
+                    .collect();
+                let seed_exec = self.build_compiled_node(seed, exprs, cursor, params)?;
+                let rec_start = *cursor;
+                // Count expressions compiled for `recursive` so we slice its exact
+                // pre-compiled expression range once instead of recompiling per iteration.
+                let rec_compiled = CompiledPlan::compile_with_collation(
+                    (**recursive).clone(),
+                    self.connection_collation,
+                );
+                let rec_end = (rec_start + rec_compiled.exprs.len()).min(exprs.len());
+                let rec_exprs = exprs[rec_start..rec_end].to_vec();
+                *cursor = rec_end;
+
+                // Build a lightweight clone of this ExecutorEngine sharing `cte_work_tables`.
+                let mut sub_engine = ExecutorEngine::with_raft_and_txn(
+                    Arc::clone(&self.mvcc),
+                    Arc::clone(&self.catalog),
+                    self.txn_context.clone(),
+                    self.user_variables.clone(),
+                )
+                .with_collation(self.connection_collation)
+                .with_processes(self.processes.clone())
+                .with_privileges(self.privileges.clone())
+                .with_acl_store(self.acl_store.clone())
+                .with_foreign_key_checks(self.foreign_key_checks);
+                if let Some(ref temp) = self.temp {
+                    sub_engine = sub_engine.with_temp_storage(Arc::clone(temp));
+                }
+                if let Some(ref host) = self.trigger_host {
+                    sub_engine = sub_engine.with_trigger_host(Arc::clone(host));
+                }
+                if let Some(ref host) = self.stored_fn_host {
+                    sub_engine = sub_engine.with_stored_fn_host(Arc::clone(host));
+                }
+                sub_engine.cte_work_tables = Arc::clone(&self.cte_work_tables);
+
+                Ok(Box::new(super::union::RecursiveCteExec::new(
+                    name.clone(),
+                    seed_exec,
+                    (**recursive).clone(),
+                    rec_exprs,
+                    *all,
+                    cte_cols,
+                    sub_engine,
+                    Arc::clone(params),
+                    self.user_variables.clone(),
+                )))
+            }
+
+            PhysicalPlan::CteWorkTable { name, .. } => {
+                Ok(Box::new(super::union::CteWorkTableScan::new(
+                    name.clone(),
+                    Arc::clone(&self.cte_work_tables),
                 )))
             }
 

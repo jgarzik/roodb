@@ -166,8 +166,17 @@ pub enum ParsedCommand {
     Unknown(u8),
 }
 
-/// Parse a command packet
+/// Parse a command packet using the default UTF-8 client character set.
 pub fn parse_command(packet: &[u8]) -> ProtocolResult<ParsedCommand> {
+    parse_command_with_charset(packet, crate::collation::CharsetId::Utf8mb4)
+}
+
+/// Parse a command packet using the session's `character_set_client` to decode
+/// SQL and database-name payloads without dropping the connection on non-UTF-8 bytes.
+pub fn parse_command_with_charset(
+    packet: &[u8],
+    client_charset: crate::collation::CharsetId,
+) -> ProtocolResult<ParsedCommand> {
     if packet.is_empty() {
         return Err(ProtocolError::InvalidPacket(
             "empty command packet".to_string(),
@@ -183,24 +192,19 @@ pub fn parse_command(packet: &[u8]) -> ProtocolResult<ParsedCommand> {
         Command::Quit => Ok(ParsedCommand::Quit),
 
         Command::InitDb => {
-            let db = String::from_utf8(payload.to_vec()).map_err(|_| {
-                ProtocolError::InvalidPacket("invalid UTF-8 in database name".to_string())
-            })?;
+            let db = client_charset.decode_wire_sql(payload);
             Ok(ParsedCommand::InitDb(db))
         }
 
         Command::Query => {
-            let sql = String::from_utf8(payload.to_vec())
-                .map_err(|_| ProtocolError::InvalidPacket("invalid UTF-8 in query".to_string()))?;
+            let sql = client_charset.decode_wire_sql(payload);
             Ok(ParsedCommand::Query(sql))
         }
 
         Command::Ping => Ok(ParsedCommand::Ping),
 
         Command::StmtPrepare => {
-            let sql = String::from_utf8(payload.to_vec()).map_err(|_| {
-                ProtocolError::InvalidPacket("invalid UTF-8 in prepared statement".to_string())
-            })?;
+            let sql = client_charset.decode_wire_sql(payload);
             Ok(ParsedCommand::StmtPrepare(sql))
         }
 
@@ -396,5 +400,17 @@ mod tests {
         assert_eq!(Command::try_from(0x01).unwrap(), Command::Quit);
         assert_eq!(Command::try_from(0x03).unwrap(), Command::Query);
         assert!(Command::try_from(0xff).is_err());
+    }
+
+    #[test]
+    fn test_parse_query_non_utf8_bytes_do_not_drop_connection() {
+        let mut packet = vec![0x03];
+        packet.extend_from_slice(b"SELECT 'k\xfclm vihm'");
+        let cmd =
+            parse_command_with_charset(&packet, crate::collation::CharsetId::Utf8mb4).unwrap();
+        match cmd {
+            ParsedCommand::Query(sql) => assert_eq!(sql, "SELECT 'k\u{00FC}lm vihm'"),
+            _ => panic!("expected Query"),
+        }
     }
 }
