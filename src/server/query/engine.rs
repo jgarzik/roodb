@@ -260,6 +260,7 @@ mod lock_tables;
 mod routine;
 mod sysvar;
 mod trigger_host;
+mod xa;
 
 /// A transaction variable's value, checked.
 #[derive(Debug, Clone, Copy)]
@@ -1347,6 +1348,16 @@ impl QueryEngine {
 
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
     async fn handle_query_inner(&mut self, sql: &str) -> ProtocolResult<()> {
+        // Handle XA distributed transaction statements (`XA START`, `XA END`,
+        // `XA PREPARE`, `XA COMMIT`, `XA ROLLBACK`, `XA RECOVER`) first, and
+        // refuse any non-XA statement while the session's XA branch is IDLE.
+        if let Some(()) = self.try_handle_xa(sql).await? {
+            return Ok(());
+        }
+        if let Err(e) = self.check_not_xa_idle() {
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
+
         // Handle MySQL account, role, grant, revoke, SET PASSWORD/ROLE, and
         // SHOW GRANTS/PRIVILEGES BEFORE transaction/SET variable parsing so
         // `SET ROLE`, `SET DEFAULT ROLE`, and `SET PASSWORD` are never eaten
@@ -3706,6 +3717,7 @@ impl QueryEngine {
                 access,
                 consistent_snapshot,
             } => {
+                self.check_not_in_xa()?;
                 self.start_transaction(access).await?;
                 // As in MySQL, a transaction started gives up the table
                 // locks.
@@ -3715,8 +3727,14 @@ impl QueryEngine {
                 }
                 Ok(())
             }
-            TxnStmt::Commit(completion) => self.finish_transaction(false, completion).await,
-            TxnStmt::Rollback(completion) => self.finish_transaction(true, completion).await,
+            TxnStmt::Commit(completion) => {
+                self.check_not_in_xa()?;
+                self.finish_transaction(false, completion).await
+            }
+            TxnStmt::Rollback(completion) => {
+                self.check_not_in_xa()?;
+                self.finish_transaction(true, completion).await
+            }
             TxnStmt::Savepoint(name) => self.set_savepoint(name),
             TxnStmt::RollbackToSavepoint(name) => self.rollback_to_savepoint(&name),
             TxnStmt::ReleaseSavepoint(name) => self.release_savepoint(&name),
@@ -3724,7 +3742,10 @@ impl QueryEngine {
                 scope,
                 characteristics,
             } => self.set_transaction(scope, characteristics),
-            TxnStmt::LockTables(specs) => self.lock_tables(specs).await,
+            TxnStmt::LockTables(specs) => {
+                self.check_not_in_xa()?;
+                self.lock_tables(specs).await
+            }
             TxnStmt::UnlockTables => self.unlock_tables().await,
         }
     }
@@ -5345,13 +5366,17 @@ impl QueryEngine {
     /// commits implicitly; a trigger may not (MySQL 1422). False if the
     /// statement cannot go on; the client has been told why.
     async fn commit_implicitly(&mut self) -> ProtocolResult<bool> {
+        if let Err(e) = self.check_not_in_xa() {
+            self.send_error(e.code, &e.sqlstate, &e.message).await?;
+            return Ok(false);
+        }
         if self.trigger_depth > 0 {
             self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await?;
             return Ok(false);
         }
         if let Err(message) = self.commit_open_transaction().await {
-            self.send_error(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, &message)
-                .await?;
+            let (code, state, msg) = commit_error(&message);
+            self.send_error(code, state, &msg).await?;
             return Ok(false);
         }
         Ok(true)
@@ -9453,6 +9478,7 @@ impl QueryEngine {
     /// settings. The caller decides which database is selected afterwards.
     pub(crate) async fn reset_session(&mut self, keep_transaction: bool) {
         if !keep_transaction {
+            self.cleanup_unprepared_xa().await;
             self.session.clear_pending_changes();
             if let Some(txn_id) = self.session.current_txn {
                 if let Err(e) = self.txn_manager.rollback(txn_id).await {

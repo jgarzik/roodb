@@ -130,6 +130,13 @@ pub struct TxnView {
     pub catalog_version: u64,
 }
 
+/// Active or idle XA transaction attached to a session (detached on `XA PREPARE`).
+#[derive(Debug, Clone)]
+pub struct SessionXaState {
+    pub xid: crate::txn::XaXid,
+    pub idle: bool,
+}
+
 /// Per-connection session state
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -174,6 +181,9 @@ pub struct Session {
     /// (`SharedReadOnly` on [`crate::txn::global_read_lock_name()`] under
     /// `owner::global_read_lock(connection_id)`).
     pub global_read_lock: bool,
+    /// Currently attached XA transaction branch (`ACTIVE` or `IDLE`); `None`
+    /// outside an XA transaction or once detached by `XA PREPARE`.
+    pub xa_state: Option<SessionXaState>,
     /// Whether autocommit is enabled (default: true)
     pub autocommit: bool,
     /// Whether foreign key checks are enforced for this session
@@ -264,6 +274,7 @@ impl Session {
             savepoints: Vec::new(),
             locked_tables: None,
             global_read_lock: false,
+            xa_state: None,
             autocommit: true,
             foreign_key_checks: true,
             isolation_level: IsolationLevel::default(),

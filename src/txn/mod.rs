@@ -16,6 +16,7 @@ mod mvcc_storage;
 mod read_view;
 mod transaction;
 pub mod write_set;
+pub mod xa;
 
 pub use auto_inc::AutoIncrement;
 pub use lock::{owner, LockError, LockManager, LockMode, DEFAULT_LOCK_WAIT_SECS};
@@ -30,6 +31,9 @@ pub use transaction::{
     CompletionType, IsolationLevel, SessionDefaults, Transaction, TransactionState, TxnTraits,
 };
 pub use write_set::WriteSet;
+pub use xa::{
+    PreparedXaRecord, XaBranchState, XaError, XaRegistry, XaXid, XA_KEY_END, XA_KEY_PREFIX,
+};
 
 use std::time::Duration;
 use thiserror::Error;

@@ -352,6 +352,16 @@ impl MdlSession {
         self.locks.lock_all(owner, names, timeout).await
     }
 
+    /// Detach `owner` from this session without releasing its metadata locks:
+    /// any fast-side locks held by `owner` are promoted into the lock table,
+    /// and `owner` is removed from the session's tracking lists so dropping or
+    /// resetting this session will not release `owner`'s locks (used by
+    /// `XA PREPARE`). Later `XA COMMIT` / `XA ROLLBACK` releases `owner` via
+    /// [`MetadataLocks::release_all`].
+    pub fn detach_owner(&self, owner: u64) {
+        self.locks.detach_owner(&self.state, owner);
+    }
+
     /// Release everything `owner` holds, and abandon anything it waits
     /// for. Called when the transaction (or the statement, for one that
     /// runs in none) ends.
@@ -1021,6 +1031,37 @@ impl MetadataLocks {
             }
         }
         Ok(())
+    }
+
+    /// Promote any fast-side locks of `owner` from `session_state` into the
+    /// lock table and stop tracking `owner` in `session_state`, keeping its
+    /// locks alive independently of the session (used by `XA PREPARE`).
+    fn detach_owner(&self, session_state: &SessionState, owner: u64) {
+        // Lock order: `self.state` first, then `session_state.held`.
+        let mut state = self.state.lock();
+        let promoted: Vec<(TableName, MdlMode)> = {
+            let mut held = session_state.held.lock();
+            let SessionLocks {
+                known,
+                fast,
+                in_table,
+            } = &mut *held;
+            let mut moved = Vec::new();
+            fast.retain(|&(o, slot, mode)| {
+                if o == owner {
+                    known[slot].gate.leave();
+                    moved.push((known[slot].name.clone(), mode));
+                    false
+                } else {
+                    true
+                }
+            });
+            in_table.retain(|&o| o != owner);
+            moved
+        };
+        for (name, mode) in promoted {
+            state.grant(owner, &name, mode);
+        }
     }
 
     /// Release everything `owner` holds, and abandon anything it is

@@ -18,6 +18,7 @@ pub mod sql_mode;
 pub mod sysvar;
 pub mod txn_stmt;
 pub mod typecheck;
+pub mod xa_stmt;
 
 pub use diagnostics::{
     parse_show_diagnostics_limit, DiagnosticCondition, DiagnosticLevel, DiagnosticsArea,
