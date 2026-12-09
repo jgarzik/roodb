@@ -136,6 +136,66 @@ impl CharsetId {
             Self::Binary => "Binary pseudo charset",
         }
     }
+
+    /// Decode raw MySQL wire-protocol SQL / identifier bytes into a Rust `String`
+    /// according to the session's `character_set_client`.
+    ///
+    /// - For `Latin1` (MySQL's `cp1252`), maps every byte `0x00..=0xFF` losslessly.
+    /// - For UTF-8 / ASCII / Binary, uses a zero-copy fast path when valid UTF-8,
+    ///   and otherwise preserves valid UTF-8 runs while decoding raw single-byte
+    ///   sequences (e.g. `_latin1'...'` literals sent over a utf8mb4 connection) via
+    ///   cp1252 so a non-UTF-8 SQL packet never drops the client connection.
+    pub fn decode_wire_sql(self, bytes: &[u8]) -> String {
+        if self == Self::Latin1 {
+            return bytes.iter().map(|&b| decode_cp1252_byte(b)).collect();
+        }
+        if let Ok(s) = std::str::from_utf8(bytes) {
+            return s.to_owned();
+        }
+        let mut out = String::with_capacity(bytes.len() + 16);
+        for chunk in bytes.utf8_chunks() {
+            out.push_str(chunk.valid());
+            for &b in chunk.invalid() {
+                out.push(decode_cp1252_byte(b));
+            }
+        }
+        out
+    }
+}
+
+/// Map a single MySQL `latin1` (Windows-1252) byte to its Unicode scalar value.
+#[inline]
+pub const fn decode_cp1252_byte(b: u8) -> char {
+    match b {
+        0x80 => '\u{20AC}', // €
+        0x82 => '\u{201A}', // ‚
+        0x83 => '\u{0192}', // ƒ
+        0x84 => '\u{201E}', // „
+        0x85 => '\u{2026}', // …
+        0x86 => '\u{2020}', // †
+        0x87 => '\u{2021}', // ‡
+        0x88 => '\u{02C6}', // ˆ
+        0x89 => '\u{2030}', // ‰
+        0x8A => '\u{0160}', // Š
+        0x8B => '\u{2039}', // ‹
+        0x8C => '\u{0152}', // Œ
+        0x8E => '\u{017D}', // Ž
+        0x91 => '\u{2018}', // ‘
+        0x92 => '\u{2019}', // ’
+        0x93 => '\u{201C}', // “
+        0x94 => '\u{201D}', // ”
+        0x95 => '\u{2022}', // •
+        0x96 => '\u{2013}', // –
+        0x97 => '\u{2014}', // —
+        0x98 => '\u{02DC}', // ˜
+        0x99 => '\u{2122}', // ™
+        0x9A => '\u{0161}', // š
+        0x9B => '\u{203A}', // ›
+        0x9C => '\u{0153}', // œ
+        0x9E => '\u{017E}', // ž
+        0x9F => '\u{0178}', // Ÿ
+        _ => b as char,
+    }
 }
 
 impl fmt::Display for CharsetId {
@@ -1137,5 +1197,25 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn decode_wire_sql_handles_utf8_and_cp1252() {
+        assert_eq!(
+            CharsetId::Utf8mb4.decode_wire_sql("SELECT 'hello'".as_bytes()),
+            "SELECT 'hello'"
+        );
+        // Raw latin1 bytes (ü = 0xFC, é = 0xE9) in a utf8mb4 connection
+        let raw = b"SELECT _latin1'G\xfcnter Andr\xe9'";
+        assert_eq!(
+            CharsetId::Utf8mb4.decode_wire_sql(raw),
+            "SELECT _latin1'G\u{00FC}nter Andr\u{00E9}'"
+        );
+        // cp1252-specific codepoints (0x83 = ƒ, 0x8A = Š, 0x9F = Ÿ)
+        let cp1252 = b"SELECT 1 AS \x83, 2 AS \x8a, 3 AS \x9f";
+        assert_eq!(
+            CharsetId::Latin1.decode_wire_sql(cp1252),
+            "SELECT 1 AS \u{0192}, 2 AS \u{0160}, 3 AS \u{0178}"
+        );
     }
 }

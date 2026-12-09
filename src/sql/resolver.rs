@@ -4539,6 +4539,58 @@ impl<'a> Resolver<'a> {
                     }
                 }
 
+                // Register named windows from `WINDOW w AS (...)` before resolving projection / ORDER BY
+                if !select.named_window.is_empty() {
+                    let mut raw_windows: HashMap<String, sp::WindowSpec> =
+                        HashMap::with_capacity(select.named_window.len());
+                    for sp::NamedWindowDefinition(ident, expr) in &select.named_window {
+                        let key = ident.value.to_ascii_lowercase();
+                        if raw_windows.contains_key(&key) {
+                            return Err(SqlError::mysql(
+                                3591,
+                                "HY000",
+                                format!("Window '{}' is not unique", ident.value),
+                            ));
+                        }
+                        let spec = match expr {
+                            sp::NamedWindowExpr::NamedWindow(parent) => sp::WindowSpec {
+                                window_name: Some(parent.clone()),
+                                partition_by: Vec::new(),
+                                order_by: Vec::new(),
+                                window_frame: None,
+                            },
+                            sp::NamedWindowExpr::WindowSpec(spec) => spec.clone(),
+                        };
+                        raw_windows.insert(key, spec);
+                    }
+                    // Validate inheritance graph (no undefined parents or cycles)
+                    for key in raw_windows.keys() {
+                        let mut cur = raw_windows.get(key).and_then(|s| s.window_name.as_ref());
+                        let mut seen = HashSet::new();
+                        seen.insert(key.clone());
+                        while let Some(parent_ident) = cur {
+                            let pkey = parent_ident.value.to_ascii_lowercase();
+                            if !seen.insert(pkey.clone()) {
+                                return Err(SqlError::mysql(
+                                    3579,
+                                    "HY000",
+                                    "There is a circularity in the window dependency graph."
+                                        .to_string(),
+                                ));
+                            }
+                            let parent_spec = raw_windows.get(&pkey).ok_or_else(|| {
+                                SqlError::mysql(
+                                    3578,
+                                    "HY000",
+                                    format!("Window name '{}' is not defined.", parent_ident.value),
+                                )
+                            })?;
+                            cur = parent_spec.window_name.as_ref();
+                        }
+                    }
+                    scope.named_windows = raw_windows;
+                }
+
                 // Resolve columns
                 let mut resolved_columns = Vec::new();
                 let use_raw = raw_texts.filter(|rt| rt.len() == select.projection.len());
@@ -5756,8 +5808,10 @@ impl<'a> Resolver<'a> {
                         }
                     }
                 }
-                // Check for window function OVER clause
-                if let Some(sp::WindowType::WindowSpec(ref spec)) = func.over {
+                // Check for window function OVER clause (inline spec or named window reference)
+                if let Some(ref over) = func.over {
+                    let effective_spec = Self::resolve_effective_window_spec(over, scope)?;
+                    let spec = &effective_spec;
                     let partition_by: Vec<ResolvedExpr> = spec
                         .partition_by
                         .iter()
@@ -5821,7 +5875,8 @@ impl<'a> Resolver<'a> {
                         "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "NTILE" | "COUNT" => {
                             DataType::BigInt
                         }
-                        "PERCENT_RANK" | "CUME_DIST" | "AVG" => DataType::Double,
+                        "PERCENT_RANK" | "CUME_DIST" | "AVG" | "STD" | "STDDEV" | "STDDEV_POP"
+                        | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => DataType::Double,
                         "SUM" | "LEAD" | "LAG" | "FIRST_VALUE" | "LAST_VALUE" | "NTH_VALUE"
                         | "MIN" | "MAX" => {
                             if args.is_empty() {
@@ -6767,6 +6822,96 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolve a `ROWS` / `RANGE` window frame specification into a typed `WindowFrame`.
+    /// Resolve a `WindowType` (`OVER w` or `OVER (...)`) into a flattened `WindowSpec`
+    /// by resolving any inherited `WINDOW` definitions in `scope.named_windows`.
+    fn resolve_effective_window_spec(
+        over: &sp::WindowType,
+        scope: &Scope,
+    ) -> SqlResult<sp::WindowSpec> {
+        let base_spec = match over {
+            sp::WindowType::NamedWindow(ident) => {
+                let key = ident.value.to_ascii_lowercase();
+                let target = scope.named_windows.get(&key).ok_or_else(|| {
+                    SqlError::mysql(
+                        3578,
+                        "HY000",
+                        format!("Window name '{}' is not defined.", ident.value),
+                    )
+                })?;
+                target.clone()
+            }
+            sp::WindowType::WindowSpec(spec) => spec.clone(),
+        };
+        Self::flatten_window_spec(&base_spec, scope)
+    }
+
+    fn flatten_window_spec(spec: &sp::WindowSpec, scope: &Scope) -> SqlResult<sp::WindowSpec> {
+        let mut chain: Vec<sp::WindowSpec> = vec![spec.clone()];
+        let mut cur_parent = spec.window_name.as_ref();
+        let mut seen = HashSet::new();
+        while let Some(parent_ident) = cur_parent {
+            let pkey = parent_ident.value.to_ascii_lowercase();
+            if !seen.insert(pkey.clone()) {
+                return Err(SqlError::mysql(
+                    3579,
+                    "HY000",
+                    "There is a circularity in the window dependency graph.".to_string(),
+                ));
+            }
+            let parent = scope.named_windows.get(&pkey).ok_or_else(|| {
+                SqlError::mysql(
+                    3578,
+                    "HY000",
+                    format!("Window name '{}' is not defined.", parent_ident.value),
+                )
+            })?;
+            chain.push(parent.clone());
+            cur_parent = parent.window_name.as_ref();
+        }
+        // Merge from root ancestor down to leaf child, enforcing MySQL SQL:2011 inheritance rules.
+        let mut merged = sp::WindowSpec {
+            window_name: None,
+            partition_by: Vec::new(),
+            order_by: Vec::new(),
+            window_frame: None,
+        };
+        for (depth, layer) in chain.into_iter().rev().enumerate() {
+            if depth > 0 {
+                if !layer.partition_by.is_empty() {
+                    return Err(SqlError::mysql(
+                        3582,
+                        "HY000",
+                        "Window '<unnamed window>' with a PARTITION BY clause cannot inherit from another window.",
+                    ));
+                }
+                if merged.window_frame.is_some() {
+                    return Err(SqlError::mysql(
+                        3584,
+                        "HY000",
+                        "Window '<unnamed window>' cannot inherit from a window with a frame clause.",
+                    ));
+                }
+                if !merged.order_by.is_empty() && !layer.order_by.is_empty() {
+                    return Err(SqlError::mysql(
+                        3583,
+                        "HY000",
+                        "Window '<unnamed window>' with an ORDER BY clause cannot inherit from a window with an ORDER BY clause.",
+                    ));
+                }
+            }
+            if !layer.partition_by.is_empty() {
+                merged.partition_by = layer.partition_by;
+            }
+            if !layer.order_by.is_empty() {
+                merged.order_by = layer.order_by;
+            }
+            if layer.window_frame.is_some() {
+                merged.window_frame = layer.window_frame;
+            }
+        }
+        Ok(merged)
+    }
+
     fn resolve_window_frame(frame: &sp::WindowFrame) -> SqlResult<WindowFrame> {
         let units = match frame.units {
             sp::WindowFrameUnits::Rows => WindowFrameUnits::Rows,
@@ -7144,6 +7289,8 @@ struct Scope {
     outer: Option<Box<Scope>>,
     /// Candidate ("new") row binding for `ON DUPLICATE KEY UPDATE`
     odku_new: Option<OdkuNewRow>,
+    /// Named window specifications declared by the current `SELECT ... WINDOW ...` clause.
+    named_windows: HashMap<String, sp::WindowSpec>,
 }
 
 #[derive(Clone)]
@@ -7181,6 +7328,7 @@ impl Scope {
             suppressed_cols: std::collections::HashSet::new(),
             outer: None,
             odku_new: None,
+            named_windows: HashMap::new(),
         }
     }
 
@@ -7204,8 +7352,10 @@ impl Scope {
                 suppressed_cols: outer.suppressed_cols.clone(),
                 outer: None, // Only one level of nesting for now
                 odku_new: outer.odku_new.clone(),
+                named_windows: outer.named_windows.clone(),
             })),
             odku_new: None,
+            named_windows: HashMap::new(),
         }
     }
 

@@ -2055,10 +2055,9 @@ pub(crate) fn eval_function_upper(
             }
             match &args[0] {
                 Datum::String(s) => Ok(Datum::String(s.to_uppercase())),
+                Datum::Bytes(b) => Ok(Datum::Bytes(b.clone())),
                 Datum::Null => Ok(Datum::Null),
-                _ => Err(ExecutorError::InvalidOperation(
-                    "UPPER requires string".to_string(),
-                )),
+                other => Ok(Datum::String(other.to_display_string().to_uppercase())),
             }
         }
 
@@ -2070,10 +2069,9 @@ pub(crate) fn eval_function_upper(
             }
             match &args[0] {
                 Datum::String(s) => Ok(Datum::String(s.to_lowercase())),
+                Datum::Bytes(b) => Ok(Datum::Bytes(b.clone())),
                 Datum::Null => Ok(Datum::Null),
-                _ => Err(ExecutorError::InvalidOperation(
-                    "LOWER requires string".to_string(),
-                )),
+                other => Ok(Datum::String(other.to_display_string().to_lowercase())),
             }
         }
 

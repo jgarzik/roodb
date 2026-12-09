@@ -34,7 +34,7 @@ use crate::server::limits::MAX_PREAUTH_MESSAGE;
 use crate::server::query::{metrics, QueryEngine, ResponseSink};
 
 use self::auth::{verify_native_password_with_hash, HandshakeResponse41};
-use self::command::{parse_command, ParsedCommand};
+use self::command::{parse_command_with_charset, ParsedCommand};
 use self::error::{codes, states, ProtocolError, ProtocolResult};
 use self::handshake::{capabilities, AUTH_PLUGIN_NAME};
 use self::packet::{PacketReader, MAX_TOTAL_PAYLOAD_SIZE};
@@ -334,7 +334,8 @@ where
 
             // Parse and handle command
             let cmd_start = Instant::now();
-            let cmd = parse_command(&packet)?;
+            let cmd =
+                parse_command_with_charset(&packet, self.engine.session.character_set_client)?;
             let format = match cmd {
                 ParsedCommand::StmtExecute { .. } => RowFormat::Binary,
                 _ => RowFormat::Text,
