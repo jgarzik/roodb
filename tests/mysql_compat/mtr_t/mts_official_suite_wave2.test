@@ -124,6 +124,10 @@ SELECT 100 < ALL (SELECT n FROM w2_q),
        1 < ALL (SELECT n FROM w2_q),
        5 < ANY (SELECT n FROM w2_q),
        50 < ANY (SELECT n FROM w2_q);
+--error 1241
+SELECT 1 < ANY (SELECT n, n FROM w2_q);
+--error 1241
+SELECT 1 < ALL (SELECT n, n FROM w2_q);
 DROP TABLE w2_q;
 
 # ----------------------------------------------------------------------------
@@ -166,6 +170,11 @@ WITH RECURSIVE inf(n) AS (
   SELECT n + 1 FROM inf
 )
 SELECT n FROM inf;
+# Parenthesized recursive CTE & recursion depth enforcement inside subqueries
+WITH RECURSIVE pseq(n) AS ((SELECT 1 UNION ALL SELECT n + 1 FROM pseq WHERE n < 4))
+SELECT n FROM pseq;
+--error 3636
+SELECT 1 IN (WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) SELECT n FROM inf);
 SET SESSION cte_max_recursion_depth = @w2_saved_depth;
 
 # ----------------------------------------------------------------------------

@@ -531,7 +531,6 @@ async fn merged_stretch(
     }
 }
 
-/// Merge the inputs and write the output table, leaving out what the job's
 /// Execute a compaction job, splitting output into tables of at most
 /// `max_output_table_bytes` cleanly on user-key boundaries so that all MVCC
 /// versions of a given key remain in the same SSTable and all output tables

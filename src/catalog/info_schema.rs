@@ -956,7 +956,12 @@ fn collect_stmt_table_names(
     out: &mut Vec<(String, String)>,
 ) {
     use sqlparser::ast::{SetExpr, Statement, TableFactor};
-    fn walk_factor(f: &TableFactor, default_db: &str, out: &mut Vec<(String, String)>) {
+    fn walk_factor(
+        f: &TableFactor,
+        default_db: &str,
+        cte_names: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, String)>,
+    ) {
         match f {
             TableFactor::Table { name, .. } => {
                 let parts: Vec<String> = name
@@ -965,43 +970,68 @@ fn collect_stmt_table_names(
                     .filter_map(|p| p.as_ident().map(|i| i.value.clone()))
                     .collect();
                 match parts.as_slice() {
-                    [t] => out.push((default_db.to_string(), t.clone())),
+                    [t] if !cte_names.contains(&t.to_ascii_lowercase()) => {
+                        out.push((default_db.to_string(), t.clone()));
+                    }
                     [d, t] => out.push((d.clone(), t.clone())),
                     _ => {}
                 }
             }
-            TableFactor::Derived { subquery, .. } => walk_set_expr(&subquery.body, default_db, out),
+            TableFactor::Derived { subquery, .. } => {
+                walk_query(subquery, default_db, cte_names, out);
+            }
             TableFactor::NestedJoin {
                 table_with_joins, ..
             } => {
-                walk_factor(&table_with_joins.relation, default_db, out);
+                walk_factor(&table_with_joins.relation, default_db, cte_names, out);
                 for j in &table_with_joins.joins {
-                    walk_factor(&j.relation, default_db, out);
+                    walk_factor(&j.relation, default_db, cte_names, out);
                 }
             }
             _ => {}
         }
     }
-    fn walk_set_expr(se: &SetExpr, default_db: &str, out: &mut Vec<(String, String)>) {
+    fn walk_set_expr(
+        se: &SetExpr,
+        default_db: &str,
+        cte_names: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, String)>,
+    ) {
         match se {
             SetExpr::Select(sel) => {
                 for twj in &sel.from {
-                    walk_factor(&twj.relation, default_db, out);
+                    walk_factor(&twj.relation, default_db, cte_names, out);
                     for j in &twj.joins {
-                        walk_factor(&j.relation, default_db, out);
+                        walk_factor(&j.relation, default_db, cte_names, out);
                     }
                 }
             }
-            SetExpr::Query(q) => walk_set_expr(&q.body, default_db, out),
+            SetExpr::Query(q) => walk_query(q, default_db, cte_names, out),
             SetExpr::SetOperation { left, right, .. } => {
-                walk_set_expr(left, default_db, out);
-                walk_set_expr(right, default_db, out);
+                walk_set_expr(left, default_db, cte_names, out);
+                walk_set_expr(right, default_db, cte_names, out);
             }
             _ => {}
         }
     }
+    fn walk_query(
+        q: &sqlparser::ast::Query,
+        default_db: &str,
+        parent_ctes: &std::collections::HashSet<String>,
+        out: &mut Vec<(String, String)>,
+    ) {
+        let mut local_ctes = parent_ctes.clone();
+        if let Some(ref with) = q.with {
+            for cte in &with.cte_tables {
+                local_ctes.insert(cte.alias.name.value.to_ascii_lowercase());
+                walk_query(&cte.query, default_db, &local_ctes, out);
+            }
+        }
+        walk_set_expr(&q.body, default_db, &local_ctes, out);
+    }
     if let Statement::Query(q) = stmt {
-        walk_set_expr(&q.body, default_db, out);
+        let ctes = std::collections::HashSet::new();
+        walk_query(q, default_db, &ctes, out);
     }
 }
 

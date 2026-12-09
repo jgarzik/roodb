@@ -192,15 +192,18 @@ fn rewrite_paren_comma_joins_outside_quotes(sql: &str) -> Cow<'_, str> {
     let len = bytes.len();
     let mut i = 0usize;
     let mut quote: Option<u8> = None;
-    let mut last_word = String::new();
+    // True ONLY immediately after `FROM`, `JOIN`, `STRAIGHT_JOIN`, or immediately
+    // after `(` / `,` while directly inside a table-factor paren group.
+    let mut allow_table_paren = false;
     // Stack of paren frames: `true` = table-factor paren group (`FROM (...)` / `JOIN (...)`)
     let mut paren_stack: Vec<bool> = Vec::new();
     let mut comma_positions: Vec<usize> = Vec::new();
 
-    // Peek the first non-whitespace/non-comment ASCII word starting at `pos`.
+    // Peek the first non-whitespace/non-comment/non-`(` ASCII word starting at `pos`
+    // so both `(SELECT ...)` and `((SELECT ...))` are detected as subqueries.
     let peek_word = |mut p: usize| -> Option<&str> {
         while p < len {
-            while p < len && bytes[p].is_ascii_whitespace() {
+            while p < len && (bytes[p].is_ascii_whitespace() || bytes[p] == b'(') {
                 p += 1;
             }
             if p + 1 < len && bytes[p] == b'/' && bytes[p + 1] == b'*' {
@@ -243,7 +246,7 @@ fn rewrite_paren_comma_joins_outside_quotes(sql: &str) -> Cow<'_, str> {
         }
         if b == b'\'' || b == b'"' || b == b'`' {
             quote = Some(b);
-            last_word.clear();
+            allow_table_paren = false;
             i += 1;
             continue;
         }
@@ -268,42 +271,44 @@ fn rewrite_paren_comma_joins_outside_quotes(sql: &str) -> Cow<'_, str> {
             while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                 i += 1;
             }
-            last_word.clear();
-            last_word.push_str(&sql[start..i]);
+            let word = &sql[start..i];
+            allow_table_paren = word.eq_ignore_ascii_case("JOIN")
+                || word.eq_ignore_ascii_case("STRAIGHT_JOIN")
+                || word.eq_ignore_ascii_case("FROM");
             continue;
         }
         if b == b'(' {
-            let after_table_kw = last_word.eq_ignore_ascii_case("JOIN")
-                || last_word.eq_ignore_ascii_case("STRAIGHT_JOIN")
-                || last_word.eq_ignore_ascii_case("FROM")
-                || (last_word.is_empty() && paren_stack.last().copied().unwrap_or(false));
             let next_w = peek_word(i + 1);
             let is_subquery = next_w.is_some_and(|w| {
                 w.eq_ignore_ascii_case("SELECT")
                     || w.eq_ignore_ascii_case("WITH")
                     || w.eq_ignore_ascii_case("VALUES")
             });
-            paren_stack.push(after_table_kw && !is_subquery);
-            last_word.clear();
+            let is_table_group = allow_table_paren && !is_subquery;
+            paren_stack.push(is_table_group);
+            // Nested parens directly inside a table-factor group (e.g. `FROM ((t1, t2), t3)`)
+            // also open a table-factor group.
+            allow_table_paren = is_table_group;
             i += 1;
             continue;
         }
         if b == b')' {
             paren_stack.pop();
-            last_word.clear();
+            allow_table_paren = false;
             i += 1;
             continue;
         }
         if b == b',' {
-            if paren_stack.last().copied().unwrap_or(false) {
+            let in_table_group = paren_stack.last().copied().unwrap_or(false);
+            if in_table_group {
                 comma_positions.push(i);
             }
-            last_word.clear();
+            allow_table_paren = in_table_group;
             i += 1;
             continue;
         }
         if !b.is_ascii_whitespace() {
-            last_word.clear();
+            allow_table_paren = false;
         }
         i += 1;
     }
@@ -3423,5 +3428,13 @@ mod tests {
         );
         // Trailing comma in ANALYZE TABLE must fail cleanly
         assert!(Parser::parse_one("ANALYZE TABLE t1,").is_err());
+        // Parenthesized comma-joins must NOT corrupt tuple comparisons in ON clauses
+        // or double-parenthesized derived subqueries.
+        assert!(Parser::parse_one(
+            "SELECT * FROM (t1 JOIN t2 ON (t1.a, t1.b) = (1, 2), t3) WHERE t3.id = 1"
+        )
+        .is_ok());
+        assert!(Parser::parse_one("SELECT * FROM (t1, ((SELECT 1 AS a, 2 AS b)) AS d)").is_ok());
+        assert!(Parser::parse_one("SELECT * FROM ((t1, t2), (t3, t4))").is_ok());
     }
 }

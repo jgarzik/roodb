@@ -1105,11 +1105,7 @@ impl Inner {
             if job.for_tombstones {
                 self.tombstone_compactions.fetch_add(1, Ordering::Relaxed);
             }
-            let installed = self.run_compaction(&job).await;
-            if let Err(e) = &installed {
-                self.discard_table(&job.output_name, &job.output_path, e);
-            }
-            installed?;
+            self.run_compaction(&job).await?;
             self.crash_at(CrashPoint::CompactionAfterManifestSaved)?;
 
             self.delete_unlisted(job.input_names());
@@ -1204,33 +1200,46 @@ impl Inner {
     }
 
     /// Write a compaction's outputs and install them atomically in the manifest.
+    /// Cleans up every allocated output table (initial and split) if any step fails.
     async fn run_compaction(&self, job: &CompactionJob) -> StorageResult<()> {
-        let outputs = execute_compaction(
-            &self.io,
-            job,
-            self.horizon(),
-            self.limits.max_output_table_bytes,
-            || {
-                let mut m = self.manifest.write();
-                let name = m.next_sstable_name();
-                let path = m.sstable_path(&name);
-                (name, path)
-            },
-        )
-        .await?;
-        self.crash_at(CrashPoint::CompactionAfterOutputWritten)?;
+        let mut allocated: Vec<(String, PathBuf)> =
+            vec![(job.output_name.clone(), job.output_path.clone())];
+        let result: StorageResult<()> = async {
+            let outputs = execute_compaction(
+                &self.io,
+                job,
+                self.horizon(),
+                self.limits.max_output_table_bytes,
+                || {
+                    let mut m = self.manifest.write();
+                    let name = m.next_sstable_name();
+                    let path = m.sstable_path(&name);
+                    allocated.push((name.clone(), path.clone()));
+                    (name, path)
+                },
+            )
+            .await?;
+            self.crash_at(CrashPoint::CompactionAfterOutputWritten)?;
 
-        // Every output table becomes visible and durable before any input is
-        // touched. From here a crash leaves inputs as unlisted files (deleted
-        // on startup), and a crash before commit_manifest leaves outputs
-        // unlisted (also deleted on startup).
-        let mut infos = Vec::with_capacity(outputs.len());
-        for (info, path) in outputs {
-            self.register_table(&info, &path).await?;
-            infos.push(info);
+            // Every output table becomes visible and durable before any input is
+            // touched. From here a crash leaves inputs as unlisted files (deleted
+            // on startup), and a crash before commit_manifest leaves outputs
+            // unlisted (also deleted on startup).
+            let mut infos = Vec::with_capacity(outputs.len());
+            for (info, path) in outputs {
+                self.register_table(&info, &path).await?;
+                infos.push(info);
+            }
+            self.commit_manifest(|manifest| apply_compaction(manifest, job, infos))
+                .await
         }
-        self.commit_manifest(|manifest| apply_compaction(manifest, job, infos))
-            .await
+        .await;
+        if let Err(e) = &result {
+            for (name, path) in &allocated {
+                self.discard_table(name, path, e);
+            }
+        }
+        result
     }
 
     /// Apply writes to the active memtable as one unit, in order.

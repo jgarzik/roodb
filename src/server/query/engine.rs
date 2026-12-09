@@ -9621,6 +9621,7 @@ impl QueryEngine {
         .with_temp_storage(self.temp.clone())
         .with_processes(self.process_list_for(&plan_use))
         .with_privileges(self.info_schema_privileges(&plan_use))
+        .with_acl_store(Some(Arc::clone(&self.acl_store)))
         .with_collation(self.session.collation_connection)
         .with_trigger_host(trigger_host.clone())
         .with_stored_fn_host(trigger_host)

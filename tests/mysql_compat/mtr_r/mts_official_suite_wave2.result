@@ -109,6 +109,10 @@ SELECT 100 < ALL (SELECT n FROM w2_q),
 50 < ANY (SELECT n FROM w2_q);
 100 < ALL (SELECT n FROM w2_q)	1 < ALL (SELECT n FROM w2_q)	5 < ANY (SELECT n FROM w2_q)	50 < ANY (SELECT n FROM w2_q)
 0	NULL	1	NULL
+SELECT 1 < ANY (SELECT n, n FROM w2_q);
+ERROR 21000: Operand should contain 1 column(s)
+SELECT 1 < ALL (SELECT n, n FROM w2_q);
+ERROR 21000: Operand should contain 1 column(s)
 DROP TABLE w2_q;
 WITH cte(x, y) AS (SELECT 10, 20)
 SELECT x + y AS s FROM cte;
@@ -161,6 +165,15 @@ UNION ALL
 SELECT n + 1 FROM inf
 )
 SELECT n FROM inf;
+ERROR HY000: Recursive query aborted after 5 iterations. Try increasing @@cte_max_recursion_depth to a larger value.
+WITH RECURSIVE pseq(n) AS ((SELECT 1 UNION ALL SELECT n + 1 FROM pseq WHERE n < 4))
+SELECT n FROM pseq;
+n
+1
+2
+3
+4
+SELECT 1 IN (WITH RECURSIVE inf(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM inf) SELECT n FROM inf);
 ERROR HY000: Recursive query aborted after 5 iterations. Try increasing @@cte_max_recursion_depth to a larger value.
 SET SESSION cte_max_recursion_depth = @w2_saved_depth;
 SELECT User, Host, Select_priv, Super_priv FROM mysql.user WHERE User = 'root';

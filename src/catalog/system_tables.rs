@@ -570,7 +570,6 @@ pub fn system_table_id(name: &str) -> TableId {
     *IDS.get(name).expect("a system table")
 }
 
-/// Convert a DataType to its string representation for storage
 /// Format a [`DataType`] in MySQL 8.0 canonical lowercase display form
 /// (used by `SHOW COLUMNS`, `DESCRIBE`, and `SHOW CREATE TABLE`).
 pub fn data_type_to_string(dt: &DataType) -> String {

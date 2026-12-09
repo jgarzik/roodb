@@ -2110,6 +2110,13 @@ fn collect_sysvars_in_query(
             }
         }
         crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            let entry = (
+                crate::sql::SysVarScope::Session,
+                crate::sql::SysVar::CteMaxRecursionDepth,
+            );
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
             collect_sysvars_in_query(&r.seed, out);
             collect_sysvars_in_query(&r.recursive, out);
         }
@@ -3098,7 +3105,9 @@ fn plan_has_recursive_cte(plan: &PhysicalPlan) -> bool {
         | PhysicalPlan::Union { left, right, .. } => {
             plan_has_recursive_cte(left) || plan_has_recursive_cte(right)
         }
-        PhysicalPlan::InsertSelect { source, .. } => plan_has_recursive_cte(source),
+        PhysicalPlan::InsertSelect { source, .. } | PhysicalPlan::CreateTableAs { source, .. } => {
+            plan_has_recursive_cte(source)
+        }
         _ => false,
     }
 }

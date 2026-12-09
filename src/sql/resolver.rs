@@ -3646,12 +3646,16 @@ impl<'a> Resolver<'a> {
                     .collect();
 
                 let mut cte_query = if with.recursive {
+                    let mut body_ref = cte.query.body.as_ref();
+                    while let sp::SetExpr::Query(inner) = body_ref {
+                        body_ref = inner.body.as_ref();
+                    }
                     if let sp::SetExpr::SetOperation {
                         op: sp::SetOperator::Union,
                         set_quantifier,
                         left,
                         right,
-                    } = cte.query.body.as_ref()
+                    } = body_ref
                     {
                         if Self::set_expr_references_table(right, &cte_name) {
                             let all = matches!(set_quantifier, sp::SetQuantifier::All);
@@ -6596,6 +6600,13 @@ impl<'a> Resolver<'a> {
                     }
                 };
                 let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                if inner_query.output_column_count() != 1 {
+                    return Err(SqlError::mysql(
+                        1241,
+                        "21000",
+                        "Operand should contain 1 column(s)",
+                    ));
+                }
                 if binary_op == BinaryOp::Eq {
                     Ok(ResolvedExpr::InSubquery {
                         expr: Box::new(resolved_left),
@@ -6629,6 +6640,13 @@ impl<'a> Resolver<'a> {
                     }
                 };
                 let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                if inner_query.output_column_count() != 1 {
+                    return Err(SqlError::mysql(
+                        1241,
+                        "21000",
+                        "Operand should contain 1 column(s)",
+                    ));
+                }
                 if binary_op == BinaryOp::NotEq {
                     Ok(ResolvedExpr::InSubquery {
                         expr: Box::new(resolved_left),
