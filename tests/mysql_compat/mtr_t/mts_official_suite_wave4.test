@@ -123,6 +123,12 @@ CREATE VIEW w4_v_dup (x, x) AS SELECT 1, 2;
 --error 1353
 CREATE VIEW w4_v_arity (x, y) AS SELECT 1;
 
+--error 1060
+ALTER VIEW w4_v (x, x) AS SELECT 1, 2;
+
+--error 1353
+ALTER VIEW w4_v (x, y) AS SELECT 1;
+
 DROP VIEW w4_v;
 DROP TABLE w4_def, w4_def_other;
 

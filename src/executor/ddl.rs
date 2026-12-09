@@ -4974,9 +4974,15 @@ impl Executor for CreateTableAs {
             batches += 1;
             for mut row in src_batch.drain(..) {
                 if !ctas_constraints.generated_cols.is_empty() {
+                    let strict = super::eval::StrictFlags::from_vars(&self.user_variables);
+                    let sql_mode = if strict.strict_trans_tables {
+                        crate::sql::SqlMode::STRICT_TRANS_TABLES
+                    } else {
+                        crate::sql::SqlMode::from_bits_truncate(0)
+                    };
                     let warns = ctas_constraints.evaluate_generated_columns(
                         &mut row,
-                        crate::sql::SqlMode::default(),
+                        sql_mode,
                         false,
                         self.rows_inserted + 1,
                     )?;

@@ -146,6 +146,10 @@ CREATE VIEW w4_v_dup (x, x) AS SELECT 1, 2;
 ERROR 42S21: Duplicate column name 'x'
 CREATE VIEW w4_v_arity (x, y) AS SELECT 1;
 ERROR HY000: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+ALTER VIEW w4_v (x, x) AS SELECT 1, 2;
+ERROR 42S21: Duplicate column name 'x'
+ALTER VIEW w4_v (x, y) AS SELECT 1;
+ERROR HY000: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
 DROP VIEW w4_v;
 DROP TABLE w4_def, w4_def_other;
 CREATE TABLE w4_gcol (
