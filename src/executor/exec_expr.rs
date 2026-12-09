@@ -490,6 +490,14 @@ pub enum ExecExpr {
         set: Arc<PreparedInSet>,
         negated: bool,
     },
+    /// Pre-materialized multi-column tuple `IN (SELECT ...)` set; evaluates
+    /// each LHS element once per row and tests against `rows` with SQL 3VL.
+    TupleInPrepared {
+        exprs: Vec<ExecExpr>,
+        rows: Arc<Vec<Vec<Datum>>>,
+        negated: bool,
+        collation: CollationId,
+    },
     /// Row-independent `IN (?, ?, ...)` list: evaluated once per statement
     /// execution to build an [`ExecExpr::InPrepared`].
     InParameterized {
@@ -613,6 +621,12 @@ pub enum SubqueryTest {
     /// Whether `expr` is among its values.
     In {
         expr: Box<ExecExpr>,
+        negated: bool,
+        collation: CollationId,
+    },
+    /// Whether the tuple `exprs` is among its rows (with SQL 3VL).
+    TupleIn {
+        exprs: Vec<ExecExpr>,
         negated: bool,
         collation: CollationId,
     },
@@ -902,6 +916,20 @@ impl ExecExpr {
                             let attr = args[0].collation_attr(conn_col);
                             return ExecExpr::Literal(Datum::Int(attr.coercibility as i64));
                         }
+                        "UNIX_TIMESTAMP"
+                            if !matches!(args[0], ResolvedExpr::Literal(_))
+                                && !matches!(
+                                    args[0].data_type(),
+                                    crate::catalog::DataType::Timestamp
+                                ) =>
+                        {
+                            return ExecExpr::Function {
+                                name: "__UNIX_TIMESTAMP_FSP".to_string(),
+                                name_upper: "__UNIX_TIMESTAMP_FSP".to_string(),
+                                args: vec![Self::compile_with_collation(&args[0], conn_col)],
+                                collation: conn_col,
+                            };
+                        }
                         _ => {}
                     }
                 }
@@ -1057,7 +1085,8 @@ impl ExecExpr {
             | ExecExpr::Or(v)
             | ExecExpr::Coalesce(v)
             | ExecExpr::Function { args: v, .. }
-            | ExecExpr::StoredFunction { args: v, .. } => v.iter().any(Self::contains_subquery),
+            | ExecExpr::StoredFunction { args: v, .. }
+            | ExecExpr::TupleInPrepared { exprs: v, .. } => v.iter().any(Self::contains_subquery),
             // Bound already: nothing left to materialize
             ExecExpr::Correlated { .. } => false,
             ExecExpr::Awaits(expr) => expr.contains_subquery(),
@@ -1135,6 +1164,9 @@ impl ExecExpr {
                     SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                         expr.contains_stored_function(is_stored_fn)
                     }
+                    SubqueryTest::TupleIn { exprs, .. } => exprs
+                        .iter()
+                        .any(|e| e.contains_stored_function(is_stored_fn)),
                     SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
                 };
                 in_expr || resolved_query_has_stored_function(query, is_stored_fn)
@@ -1148,7 +1180,10 @@ impl ExecExpr {
             | ExecExpr::QuantifiedList { expr, .. }
             | ExecExpr::Regex { expr, .. }
             | ExecExpr::Cast { expr, .. } => expr.contains_stored_function(is_stored_fn),
-            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Coalesce(v) => {
+            ExecExpr::And(v)
+            | ExecExpr::Or(v)
+            | ExecExpr::Coalesce(v)
+            | ExecExpr::TupleInPrepared { exprs: v, .. } => {
                 v.iter().any(|e| e.contains_stored_function(is_stored_fn))
             }
             ExecExpr::BinaryOp { left, right, .. } => {
@@ -1231,9 +1266,10 @@ impl ExecExpr {
                 matches!(name_upper.as_str(), "SLEEP" | "GET_LOCK")
                     || args.iter().any(Self::contains_awaiting)
             }
-            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Coalesce(v) => {
-                v.iter().any(Self::contains_awaiting)
-            }
+            ExecExpr::And(v)
+            | ExecExpr::Or(v)
+            | ExecExpr::Coalesce(v)
+            | ExecExpr::TupleInPrepared { exprs: v, .. } => v.iter().any(Self::contains_awaiting),
             ExecExpr::Assign { expr, .. }
             | ExecExpr::UnaryOp { expr, .. }
             | ExecExpr::IsNull { expr, .. }
@@ -1302,9 +1338,10 @@ impl ExecExpr {
                     "GET_LOCK" | "RELEASE_LOCK" | "RELEASE_ALL_LOCKS" | "SLEEP" | "LAST_INSERT_ID"
                 ) || args.iter().any(Self::has_side_effects)
             }
-            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Coalesce(v) => {
-                v.iter().any(Self::has_side_effects)
-            }
+            ExecExpr::And(v)
+            | ExecExpr::Or(v)
+            | ExecExpr::Coalesce(v)
+            | ExecExpr::TupleInPrepared { exprs: v, .. } => v.iter().any(Self::has_side_effects),
             ExecExpr::UnaryOp { expr, .. }
             | ExecExpr::IsNull { expr, .. }
             | ExecExpr::BooleanTest { expr, .. }
@@ -1376,11 +1413,13 @@ impl ExecExpr {
             | ExecExpr::Or(v)
             | ExecExpr::Coalesce(v)
             | ExecExpr::Function { args: v, .. }
-            | ExecExpr::StoredFunction { args: v, .. } => v.iter().any(Self::contains_param_in),
+            | ExecExpr::StoredFunction { args: v, .. }
+            | ExecExpr::TupleInPrepared { exprs: v, .. } => v.iter().any(Self::contains_param_in),
             ExecExpr::Correlated { test, .. } => match test {
                 SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                     expr.contains_param_in()
                 }
+                SubqueryTest::TupleIn { exprs, .. } => exprs.iter().any(Self::contains_param_in),
                 SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
             },
             ExecExpr::Awaits(expr) => expr.contains_param_in(),
@@ -1446,7 +1485,8 @@ impl ExecExpr {
             | ExecExpr::Or(v)
             | ExecExpr::Coalesce(v)
             | ExecExpr::Function { args: v, .. }
-            | ExecExpr::StoredFunction { args: v, .. } => {
+            | ExecExpr::StoredFunction { args: v, .. }
+            | ExecExpr::TupleInPrepared { exprs: v, .. } => {
                 for e in v {
                     e.collect_columns(out);
                 }
@@ -1455,6 +1495,11 @@ impl ExecExpr {
                 match test {
                     SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                         expr.collect_columns(out);
+                    }
+                    SubqueryTest::TupleIn { exprs, .. } => {
+                        for e in exprs {
+                            e.collect_columns(out);
+                        }
                     }
                     SubqueryTest::Scalar | SubqueryTest::Exists { .. } => {}
                 }
@@ -1552,7 +1597,8 @@ impl ExecExpr {
             | ExecExpr::Or(v)
             | ExecExpr::Coalesce(v)
             | ExecExpr::Function { args: v, .. }
-            | ExecExpr::StoredFunction { args: v, .. } => {
+            | ExecExpr::StoredFunction { args: v, .. }
+            | ExecExpr::TupleInPrepared { exprs: v, .. } => {
                 for e in v {
                     e.collect_sysvars(out);
                 }
@@ -1561,6 +1607,11 @@ impl ExecExpr {
                 match test {
                     SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                         expr.collect_sysvars(out);
+                    }
+                    SubqueryTest::TupleIn { exprs, .. } => {
+                        for e in exprs {
+                            e.collect_sysvars(out);
+                        }
                     }
                     SubqueryTest::Scalar | SubqueryTest::Exists { .. } => {}
                 }
@@ -1731,6 +1782,20 @@ impl ExecExpr {
                 set: Arc::clone(set),
                 negated: *negated,
             }),
+            ExecExpr::TupleInPrepared {
+                exprs,
+                rows,
+                negated,
+                collation,
+            } => Ok(ExecExpr::TupleInPrepared {
+                exprs: exprs
+                    .iter()
+                    .map(|e| e.bind_param_in_ctx(ctx))
+                    .collect::<ExecutorResult<Vec<_>>>()?,
+                rows: Arc::clone(rows),
+                negated: *negated,
+                collation: *collation,
+            }),
             ExecExpr::InDynamic {
                 expr,
                 list,
@@ -1828,6 +1893,18 @@ impl ExecExpr {
                         collation,
                     } => SubqueryTest::In {
                         expr: Box::new(expr.bind_param_in_ctx(ctx)?),
+                        negated: *negated,
+                        collation: *collation,
+                    },
+                    SubqueryTest::TupleIn {
+                        exprs,
+                        negated,
+                        collation,
+                    } => SubqueryTest::TupleIn {
+                        exprs: exprs
+                            .iter()
+                            .map(|e| e.bind_param_in_ctx(ctx))
+                            .collect::<ExecutorResult<Vec<_>>>()?,
                         negated: *negated,
                         collation: *collation,
                     },
@@ -2467,6 +2544,19 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             Ok(set.eval(&val, *negated))
         }
 
+        ExecExpr::TupleInPrepared {
+            exprs,
+            rows,
+            negated,
+            collation,
+        } => {
+            let mut lhs = Vec::with_capacity(exprs.len());
+            for e in exprs {
+                lhs.push(evaluate(e, ctx)?);
+            }
+            Ok(eval_tuple_in_rows(&lhs, rows, *negated, *collation))
+        }
+
         ExecExpr::InParameterized {
             expr,
             items,
@@ -2670,6 +2760,18 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 SubqueryTest::Exists { negated } => {
                     let exists = env.exists(query, ctx.row).await?;
                     Ok(Datum::Bool(exists != *negated))
+                }
+                SubqueryTest::TupleIn {
+                    exprs,
+                    negated,
+                    collation,
+                } => {
+                    let mut lhs = Vec::with_capacity(exprs.len());
+                    for e in exprs {
+                        lhs.push(eval_part(e, ctx).await?);
+                    }
+                    let rows = env.tuple_rows(query, ctx.row).await?;
+                    Ok(eval_tuple_in_rows(&lhs, &rows, *negated, *collation))
                 }
                 SubqueryTest::In {
                     expr,
@@ -2924,6 +3026,18 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 let val = eval_part(expr, ctx).await?;
                 Ok(set.eval(&val, *negated))
             }
+            ExecExpr::TupleInPrepared {
+                exprs,
+                rows,
+                negated,
+                collation,
+            } => {
+                let mut lhs = Vec::with_capacity(exprs.len());
+                for e in exprs {
+                    lhs.push(eval_part(e, ctx).await?);
+                }
+                Ok(eval_tuple_in_rows(&lhs, rows, *negated, *collation))
+            }
             ExecExpr::Regex { expr, compiled } => {
                 let val = eval_part(expr, ctx).await?;
                 evaluate(
@@ -2996,6 +3110,42 @@ fn quantified_values(
         Ok(Datum::Null)
     } else {
         Ok(Datum::Bool(is_all))
+    }
+}
+
+/// Evaluate `(l1, l2, ...) [NOT] IN (rows)` with exact SQL 3VL semantics.
+fn eval_tuple_in_rows(
+    lhs: &[Datum],
+    rows: &[Vec<Datum>],
+    negated: bool,
+    collation: CollationId,
+) -> Datum {
+    if rows.is_empty() {
+        return Datum::Bool(negated);
+    }
+    let mut saw_null = false;
+    for r in rows {
+        let mut row_null = false;
+        let mut row_false = false;
+        for (l, rv) in lhs.iter().zip(r.iter()) {
+            if l.is_null() || rv.is_null() {
+                row_null = true;
+            } else if !l.sql_eq(rv, collation) {
+                row_false = true;
+                break;
+            }
+        }
+        if !row_false {
+            if !row_null {
+                return Datum::Bool(!negated);
+            }
+            saw_null = true;
+        }
+    }
+    if saw_null {
+        Datum::Null
+    } else {
+        Datum::Bool(negated)
     }
 }
 

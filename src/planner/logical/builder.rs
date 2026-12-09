@@ -719,6 +719,7 @@ impl LogicalPlanBuilder {
         let mut plan = LogicalPlan::Union {
             left: Box::new(left_plan),
             right: Box::new(right_plan),
+            op: u.op,
             all: u.all,
         };
         if !u.order_by.is_empty() {

@@ -911,20 +911,21 @@ impl Parser {
         // Normalize MySQL index clauses (VISIBLE/INVISIBLE index options,
         // column-level `UNIQUE KEY` and `KEY`, `ALTER TABLE` index ops, and
         // `DROP INDEX name ON table`), plus UPDATE/DELETE syntax.
-        if ((contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER"))
-            && (contains_ascii_ci(&cur, "VISIBLE")
-                || contains_ascii_ci(&cur, "KEY")
-                || contains_ascii_ci(&cur, "INDEX")
-                || contains_ascii_ci(&cur, "DATABASE")
-                || contains_ascii_ci(&cur, "SCHEMA")
-                || contains_ascii_ci(&cur, "CHARACTER")
-                || contains_ascii_ci(&cur, "CHARSET")
-                || contains_ascii_ci(&cur, "COLLATE")
-                || contains_ascii_ci(&cur, "CONVERT")
-                || contains_ascii_ci(&cur, "BINARY")
-                || contains_ascii_ci(&cur, "ADD")
-                || contains_ascii_ci(&cur, "COMMENT")
-                || contains_ascii_ci(&cur, "ORDER")))
+        if (contains_ascii_ci(&cur, "ALTER") && contains_ascii_ci(&cur, "TABLE"))
+            || ((contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER"))
+                && (contains_ascii_ci(&cur, "VISIBLE")
+                    || contains_ascii_ci(&cur, "KEY")
+                    || contains_ascii_ci(&cur, "INDEX")
+                    || contains_ascii_ci(&cur, "DATABASE")
+                    || contains_ascii_ci(&cur, "SCHEMA")
+                    || contains_ascii_ci(&cur, "CHARACTER")
+                    || contains_ascii_ci(&cur, "CHARSET")
+                    || contains_ascii_ci(&cur, "COLLATE")
+                    || contains_ascii_ci(&cur, "CONVERT")
+                    || contains_ascii_ci(&cur, "BINARY")
+                    || contains_ascii_ci(&cur, "ADD")
+                    || contains_ascii_ci(&cur, "COMMENT")
+                    || contains_ascii_ci(&cur, "ORDER")))
             || (contains_ascii_ci(&cur, "DROP") && contains_ascii_ci(&cur, "INDEX"))
             || (contains_ascii_ci(&cur, "SHOW")
                 && (contains_ascii_ci(&cur, "INDEX") || contains_ascii_ci(&cur, "KEYS")))
@@ -1083,10 +1084,12 @@ impl Parser {
                     kind: TokKind::Comma,
                 });
                 i += 1;
-            } else if b.is_ascii_alphabetic() || b == b'_' {
+            } else if b.is_ascii_alphabetic() || b == b'_' || b == b'$' {
                 let start = i;
                 i += 1;
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                while i < len
+                    && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'$')
+                {
                     i += 1;
                 }
                 toks.push(Tok {
@@ -1989,6 +1992,84 @@ impl Parser {
                             idx = p + 1;
                             continue;
                         }
+                    }
+                }
+                if at_alter_clause_start
+                    && (text.eq_ignore_ascii_case("DISABLE") || text.eq_ignore_ascii_case("ENABLE"))
+                    && word_eq(idx + 1, "KEYS")
+                {
+                    let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                    edits.push((
+                        toks[idx].start,
+                        toks[idx + 1].end,
+                        format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                    ));
+                    idx += 2;
+                    continue;
+                }
+                if at_alter_clause_start && text.eq_ignore_ascii_case("FORCE") {
+                    let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                    edits.push((
+                        toks[idx].start,
+                        toks[idx].end,
+                        format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                    ));
+                    idx += 1;
+                    continue;
+                }
+                if at_alter_clause_start
+                    && matches!(
+                        text.to_ascii_uppercase().as_str(),
+                        "PACK_KEYS"
+                            | "ROW_FORMAT"
+                            | "STATS_PERSISTENT"
+                            | "STATS_AUTO_RECALC"
+                            | "STATS_SAMPLE_PAGES"
+                            | "DELAY_KEY_WRITE"
+                            | "CHECKSUM"
+                            | "COMPRESSION"
+                            | "KEY_BLOCK_SIZE"
+                            | "AVG_ROW_LENGTH"
+                            | "MAX_ROWS"
+                            | "MIN_ROWS"
+                            | "INSERT_METHOD"
+                    )
+                {
+                    let mut k = idx + 1;
+                    if toks
+                        .get(k)
+                        .is_some_and(|t| t.kind == TokKind::Other && &sql[t.start..t.end] == "=")
+                    {
+                        k += 1;
+                    }
+                    if let Some(val_tok) = toks.get(k) {
+                        let mut end_byte = val_tok.end;
+                        let mut next_idx = k + 1;
+                        // Numeric literals are emitted as 1-byte `Other` tokens; consume
+                        // contiguous ASCII digits (e.g., `MAX_ROWS = 100`, `KEY_BLOCK_SIZE = 16`).
+                        if val_tok.kind == TokKind::Other
+                            && sql.as_bytes()[val_tok.start].is_ascii_digit()
+                        {
+                            while let Some(nt) = toks.get(next_idx) {
+                                if nt.kind == TokKind::Other
+                                    && nt.start == end_byte
+                                    && sql.as_bytes()[nt.start].is_ascii_digit()
+                                {
+                                    end_byte = nt.end;
+                                    next_idx += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                        }
+                        let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                        edits.push((
+                            toks[idx].start,
+                            end_byte,
+                            format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                        ));
+                        idx = next_idx;
+                        continue;
                     }
                 }
                 if at_alter_clause_start && text.eq_ignore_ascii_case("COMMENT") {

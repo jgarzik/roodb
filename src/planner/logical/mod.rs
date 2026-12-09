@@ -728,11 +728,22 @@ pub struct ResolvedAssignment {
     pub value: ResolvedExpr,
 }
 
-/// Resolved UNION query with optional trailing ORDER BY / LIMIT / OFFSET.
+/// Binary SQL set operation kind (`UNION`, `INTERSECT`, `EXCEPT`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SetOpKind {
+    #[default]
+    Union,
+    Intersect,
+    Except,
+}
+
+/// Resolved set operation (`UNION` / `INTERSECT` / `EXCEPT`) query with optional
+/// trailing ORDER BY / LIMIT / OFFSET.
 #[derive(Debug, Clone)]
 pub struct ResolvedUnion {
     pub left: Box<ResolvedQuery>,
     pub right: Box<ResolvedQuery>,
+    pub op: SetOpKind,
     pub all: bool,
     pub order_by: Vec<ResolvedOrderByItem>,
     pub limit: Option<u64>,
@@ -1506,10 +1517,11 @@ pub enum LogicalPlan {
     /// Remove duplicate rows
     Distinct { input: Box<LogicalPlan> },
 
-    /// UNION of two query plans
+    /// Set operation (`UNION` / `INTERSECT` / `EXCEPT`) of two query plans
     Union {
         left: Box<LogicalPlan>,
         right: Box<LogicalPlan>,
+        op: SetOpKind,
         all: bool,
     },
 

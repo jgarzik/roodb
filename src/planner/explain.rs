@@ -273,10 +273,20 @@ impl ExplainOutput {
             }
 
             PhysicalPlan::Union {
-                left, right, all, ..
+                left,
+                right,
+                op,
+                all,
             } => {
-                let op = if *all { "UNION ALL" } else { "UNION" };
-                writeln!(out, "{}{}", prefix, op).unwrap();
+                let label = match (op, *all) {
+                    (crate::planner::logical::SetOpKind::Union, true) => "UNION ALL",
+                    (crate::planner::logical::SetOpKind::Union, false) => "UNION",
+                    (crate::planner::logical::SetOpKind::Intersect, true) => "INTERSECT ALL",
+                    (crate::planner::logical::SetOpKind::Intersect, false) => "INTERSECT",
+                    (crate::planner::logical::SetOpKind::Except, true) => "EXCEPT ALL",
+                    (crate::planner::logical::SetOpKind::Except, false) => "EXCEPT",
+                };
+                writeln!(out, "{}{}", prefix, label).unwrap();
                 Self::format_node(left, indent + 1, out);
                 Self::format_node(right, indent + 1, out);
             }

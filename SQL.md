@@ -50,14 +50,7 @@ Every declared type is stored as one of the following.
 | `JSON` | `JSON` | |
 | `GEOMETRY` | `GEOMETRY`, `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION` | Stored as WKB |
 
-`DESCRIBE`, `SHOW [FULL] COLUMNS`, and `SHOW CREATE TABLE` emit MySQL 8.0 canonical lowercase type names (including `tinyint(1)` for `BOOL`/`BOOLEAN`, and declared member lists for `enum(...)`/`set(...)`). `ColumnTypeMeta` (catalog schema v10) and `EnumSetDef` (catalog schema v11) record signed/unsigned,
-`MEDIUMINT` 24-bit bounds, `YEAR` bounds, `BINARY(n)`/`VARBINARY(n)` byte
-lengths, integer display widths, and `ZEROFILL` (which left-pads displayed
-integers with `'0'`); declaring integer display widths or `ZEROFILL` emits
-MySQL 8.0 deprecation warning 1681. `CHARACTER SET` and `COLLATE` (and the
-column-level `BINARY` shorthand) on string columns are stored, inherited from
-the table/database/server default (`utf8mb4_0900_ai_ci`), and enforced across
-comparisons, indexes, and operators.
+`DESCRIBE`, `SHOW [FULL] COLUMNS`, `SHOW CREATE TABLE`, and `INFORMATION_SCHEMA.COLUMNS` emit MySQL 8.0 canonical lowercase type names, including exact subtypes persisted in `ColumnTypeMeta` (`CURRENT_SCHEMA_VERSION = 12`): `tinyint(1)` for `BOOL`/`BOOLEAN`, `char(n)` vs `varchar(n)`, `tinyblob`/`blob`/`mediumblob`/`longblob`, `tinytext`/`text`/`mediumtext`/`longtext`, `date`/`datetime`/`time`/`timestamp`, `binary(n)`/`varbinary(n)`, `mediumint`, `year`, signed/unsigned, display widths, `ZEROFILL` (which left-pads displayed integers with `'0'`), and `EnumSetDef` declared member lists for `enum(...)`/`set(...)`. Declaring integer display widths or `ZEROFILL` emits MySQL 8.0 deprecation warning 1681. `CHARACTER SET` and `COLLATE` (and the column-level `BINARY` shorthand) on string columns are stored, inherited from the table/database/server default (`utf8mb4_0900_ai_ci`), and enforced across comparisons, indexes, and operators.
 
 **Strict and non-strict coercion:** writes (`INSERT`, `INSERT ... SELECT`,
 `UPDATE`, multi-table DML, `LOAD DATA`, `ALTER TABLE` rebuilds) run through
@@ -189,6 +182,7 @@ ALTER TABLE name operation [, operation ...]
 | `AUTO_INCREMENT [=] n` | Sets the next counter value to `max(n, max_existing + 1)` (persisted and replicated) |
 | `RENAME TO new_name` | Requires `ALTER` + `DROP` on the old table and `CREATE` + `INSERT` on the new table |
 | `ALGORITHM={DEFAULT \| INSTANT \| INPLACE \| COPY}`, `LOCK={DEFAULT \| NONE \| SHARED \| EXCLUSIVE}` | Validated (1845/1846 for incompatible combinations; `ALGORITHM=COPY` rebuilds the table under `LOCK=SHARED` by default) |
+| `DISABLE KEYS`, `ENABLE KEYS`, `FORCE`, `PACK_KEYS`, `ROW_FORMAT`, `STATS_PERSISTENT`, `STATS_AUTO_RECALC`, `STATS_SAMPLE_PAGES`, `DELAY_KEY_WRITE`, `CHECKSUM`, `COMPRESSION`, `KEY_BLOCK_SIZE`, `AVG_ROW_LENGTH`, `MAX_ROWS`, `MIN_ROWS`, `INSERT_METHOD`, `COMMENT`, `ORDER BY` | Accepted, no effect |
 
 Adding, dropping, moving and renaming columns change the table's definition
 and no stored row, whatever the table's size: each column has a number, and
@@ -499,23 +493,27 @@ comparisons (with exact SQL three-valued `NULL` semantics across all comparison
 operators) in the select list and in `WHERE`; derived tables in `FROM`.
 Scalar, `IN` / `NOT IN` (including `NULL IN () -> FALSE` and `NULL NOT IN () ->
 TRUE`), `ANY`/`SOME`/`ALL`, and `EXISTS` subqueries may all be correlated
-(refer to the outer query) and may wrap `UNION` queries. A correlated subquery
-runs for each outer row, in the statement's transaction: it sees the
-transaction's own changes and the session's temporary tables. A scalar subquery
-returning more than one row is error 1242. Row constructors and tuple
-comparisons (`(a, b) = (1, 2)`, `<>`, `<=>`, `<`, `<=`, `>`, `>=`) are
-supported with MySQL lexicographic and `NULL` semantics (arity mismatch returns
-error 1241).
+(refer to the outer query) and may wrap `UNION`/`INTERSECT`/`EXCEPT` queries.
+A correlated subquery runs for each outer row, in the statement's transaction:
+it sees the transaction's own changes and the session's temporary tables. A
+scalar subquery returning more than one row is error 1242. Row constructors
+(`(a, b)` and `ROW(a, b)`) work in tuple comparisons (`=`, `<>`, `<=>`, `<`,
+`<=`, `>`, `>=`), multi-column `IN` lists, and multi-column tuple `IN (SELECT ...)`
+subqueries with MySQL lexicographic and 3VL `NULL` semantics (arity mismatch
+returns error 1241).
 
-**Set operations:** `UNION`, `UNION DISTINCT`, and `UNION ALL` are unified
-into the typed `ResolvedQuery` pipeline and work anywhere a query is allowed:
-top-level statements, derived tables, CTEs, views, `INSERT ... SELECT`,
-`CREATE TABLE ... SELECT`, and `IN` / `EXISTS` / scalar subqueries. Chains
-associate left-to-right (mixing `UNION ALL` and `UNION DISTINCT`), parenthesized
-branches support per-branch `ORDER BY` / `LIMIT` / locking clauses, and a
-trailing `ORDER BY` (by column name, alias, expression, or ordinal) and
-`LIMIT` / `OFFSET` apply to the combined result. Mismatched branch column counts
-return error 1222. `INTERSECT` and `EXCEPT` are not supported.
+**Set operations:** `UNION`, `INTERSECT`, and `EXCEPT` (each with `DISTINCT`
+or `ALL`, defaulting to `DISTINCT`) are unified into the typed `ResolvedQuery`
+pipeline (`SetOpKind`) and work anywhere a query is allowed: top-level
+statements, derived tables, CTEs, views, `INSERT ... SELECT`,
+`CREATE TABLE ... SELECT`, and `IN` / `EXISTS` / scalar subqueries.
+`INTERSECT` binds tighter than `UNION` and `EXCEPT`; same-precedence chains
+associate left-to-right, parenthesized branches support per-branch `ORDER BY` /
+`LIMIT` / locking clauses, and a trailing `ORDER BY` (by column name, alias,
+expression, or ordinal; table qualifiers return error 1250) and `LIMIT` /
+`OFFSET` apply to the combined result. `INTERSECT` and `EXCEPT` implement
+collation-aware multiset `NULL = NULL` semantics. Mismatched branch column
+counts return error 1222.
 
 **Common table expressions:** non-recursive `WITH name [(c1, ...)] AS (...)`
 and recursive `WITH RECURSIVE name [(c1, ...)] AS (anchor UNION [ALL] recursive)`
@@ -715,6 +713,7 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 | `CHECK TABLE [db.]t [, ...]` | Verifies every public secondary index against table rows in both directions (missing entries, orphan entries, non-empty payloads, duplicate `UNIQUE` prefixes); returns `OK` or `Corrupt` (and `Operation failed` on missing tables) |
 | `CHECKSUM TABLE t` | Returns a fixed `OK` status row |
 | `FLUSH ...` | Commits implicitly, enforces `LOCK TABLES` rules (1099/1100/1192), and requires `RELOAD` / `SUPER` (or the matching `FLUSH_TABLES` / `FLUSH_STATUS` / `FLUSH_OPTIMIZER_COSTS` / `FLUSH_USER_RESOURCES` dynamic privilege). `FLUSH PRIVILEGES` reloads `AclStore`. `FLUSH TABLE[S] WITH READ LOCK` acquires the global read lock (blocking concurrent writes, DDL, `LOCK TABLES ... WRITE`, and write commits in `"Waiting for global read lock"`, refusing self-writes/DDL with 1223 and calls under `LOCK TABLES` with 1192) until `UNLOCK TABLES` or disconnect |
+| `RESET {QUERY CACHE \| PERSIST \| MASTER \| SLAVE \| REPLICA}` | Requires `RELOAD` privilege; accepted for compatibility |
 | `ALTER CLUSTER REMOVE NODE id` | Takes a node out of the cluster. On the primary; requires `SUPER`. The node stops by itself. See [admin.md](admin.md#deployment-modes) |
 | `ALTER CLUSTER SET PRIMARY id` | Hands the primary role to another voting node; returns when that node is the primary. On the primary; requires `SUPER`. Open transactions on the old primary are rolled back. If another node was elected instead (possible when the request reaches the chosen node late), the statement fails naming the node that leads now: repeat it there |
 | `LOCK TABLE[S] t [[AS] alias] {READ [LOCAL] \| [LOW_PRIORITY] WRITE} [, ...]` | As MySQL's (see [Table locks](#table-locks)), including `mysql.time_zone*` system-table locking rule 1428 |
@@ -835,8 +834,9 @@ Not supported: compound interval units (`DAY_HOUR`, `HOUR_MINUTE`, ...).
   `utf8mb4_bin`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`), `utf8mb3`/`utf8`,
   `latin1` (including `latin1_swedish_ci`, `latin1_general_ci`, `latin1_general_cs`,
   `latin1_bin`, `latin1_danish_ci`, `latin1_german1_ci`, `latin1_german2_ci`),
-  `ascii`, `binary`, `utf16`, `utf32`, and `ucs2` (with exact `NO PAD` vs `PAD SPACE`
-  trailing-space semantics). `BLOB` / `BINARY` / `VARBINARY` columns always
+  `ascii`, `binary`, `utf16`, `utf32`, `ucs2`, `koi8r`, `latin2`, `cp1251`
+  (including `cp1251_general_cs`), `cp1250`, `latin5`, `cp866`, and `filename`
+  (with exact `NO PAD` vs `PAD SPACE` trailing-space semantics). `BLOB` / `BINARY` / `VARBINARY` columns always
   compare byte-wise (`binary`). Incompatible collation mixes raise MySQL
   error 1267 or 1271.
 - **A number is not converted for comparison with a string**:
@@ -901,7 +901,7 @@ need: `COALESCE` stops at the first that is not `NULL`.
 | `TRIM`, `LTRIM`, `RTRIM`, `LPAD`, `RPAD`, `SPACE`, `REPEAT`, `REVERSE` | |
 | `REPLACE`, `INSERT` | |
 | `LOCATE` / `POSITION`, `INSTR`, `FIELD`, `ELT`, `FIND_IN_SET`, `MAKE_SET`, `EXPORT_SET` | |
-| `STRCMP`, `REGEXP(s, pattern)` | |
+| `STRCMP`, `REGEXP(s, pattern)`, `REGEXP_LIKE`, `REGEXP_INSTR`, `REGEXP_SUBSTR`, `REGEXP_REPLACE` | Full MySQL 8.0 regex family (flags `c`/`i`/`m`/`n`/`u`, 1-based Unicode positions, `\1`..`\9` backreferences, errors 1210/3685) |
 | `ASCII` / `ORD`, `CHAR`, `HEX`, `UNHEX`, `BIN`, `OCT`, `CONV` | |
 | `FORMAT`, `QUOTE`, `WEIGHT_STRING`, `CHARSET`, `COLLATION`, `COERCIBILITY` | `WEIGHT_STRING` returns collation sort-key weights; `CHARSET`/`COLLATION`/`COERCIBILITY` inspect expression collation attributes |
 | `TO_BASE64`, `FROM_BASE64` | |
@@ -919,7 +919,7 @@ need: `COALESCE` stops at the first that is not `NULL`.
 |-----------|---|
 | `NOW` / `CURRENT_TIMESTAMP` / `LOCALTIME` / `LOCALTIMESTAMP`, `CURDATE` / `CURRENT_DATE`, `CURTIME` / `CURRENT_TIME`, `SYSDATE` | Current date and time (`NOW()` and relatives are fixed once at statement start and honour `SET timestamp`; `SYSDATE()` reads the live wall clock on each evaluation) |
 | `UTC_DATE`, `UTC_TIME`, `UTC_TIMESTAMP`, `UNIX_TIMESTAMP`, `FROM_UNIXTIME` | |
-| `DATE`, `TIME`, `YEAR`, `QUARTER`, `MONTH`, `DAY` / `DAYOFMONTH`, `HOUR`, `MINUTE`, `SECOND`, `MICROSECOND` | Parts |
+| `DATE`, `TIME`, `TIMESTAMP`, `YEAR`, `QUARTER`, `MONTH`, `DAY` / `DAYOFMONTH`, `HOUR`, `MINUTE`, `SECOND`, `MICROSECOND` | Parts & 1-/2-arg `TIMESTAMP(expr [, expr2])` |
 | `DAYOFWEEK`, `DAYOFYEAR`, `WEEKDAY`, `DAYNAME`, `MONTHNAME`, `WEEK`, `WEEKOFYEAR`, `YEARWEEK`, `LAST_DAY` | |
 | `DATE_ADD` / `ADDDATE`, `DATE_SUB` / `SUBDATE`, `ADDTIME`, `SUBTIME`, `TIMESTAMPADD` | With `INTERVAL n unit` |
 | `DATEDIFF`, `TIMEDIFF`, `TIMESTAMPDIFF`, `PERIOD_ADD`, `PERIOD_DIFF` | |
@@ -1279,14 +1279,14 @@ functions, triggers, `LOAD DATA INFILE`, `SET GLOBAL`, `LOCK TABLES`,
 | `SHOW TABLE STATUS [{FROM \| IN} db] [LIKE 'pattern']` | 18-column MySQL table status with live committed `Rows`, `Avg_row_length`, `Data_length`, `Index_length`, and `Auto_increment` maintained at Raft apply |
 | `SHOW CREATE {DATABASE \| SCHEMA} name` | Reconstructed `CREATE DATABASE` statement with `DEFAULT CHARACTER SET` and `COLLATE` |
 | `SHOW CREATE TABLE [db.]name` | Reconstructed `CREATE [TEMPORARY] TABLE` (columns with non-default charset/collation, keys, prefixes, `DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, `DEFAULT CHARSET=... COLLATE=...`, live `AUTO_INCREMENT=n`), or the view definition |
-| `SHOW CREATE VIEW [db.]name` | Reconstructed `CREATE ALGORITHM=UNDEFINED VIEW` definition (error 1347 if `name` is a base table) |
+| `SHOW CREATE VIEW [db.]name` | 4-column MySQL 8.0 output (`View`, `Create View`, `character_set_client`, `collation_connection`; error 1347 if `name` is a base table) |
 | `DESCRIBE [db.]t`, `DESC [db.]t`, `SHOW [FULL] {COLUMNS \| FIELDS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | 6 columns (`Field`, `Type`, `Null`, `Key`, `Default`, `Extra`), or 9 columns with `FULL` (adds real `Collation` — `NULL` for non-string columns — plus `Privileges`, `Comment`); also supports `information_schema` virtual tables; a `LIKE` clause is ignored; `DESC`/`DESCRIBE` followed by a DML/query statement or `FORMAT=...` passes through to `EXPLAIN` |
 | `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
 | `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
 | `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
 | `SHOW WARNINGS [LIMIT [off,] n]`, `SHOW ERRORS [LIMIT [off,] n]`, `SHOW COUNT(*) WARNINGS`, `SHOW COUNT(*) ERRORS` | Unified session `DiagnosticsArea` recording warnings, notes, and errors from the previous non-diagnostic statement (including failed queries and failed `COM_STMT_PREPARE` 1295), capped by `max_error_count` while `@@warning_count` / `@@error_count` and typed `BIGINT` `SHOW COUNT(*)` report exact totals. Diagnostic statements leave the diagnostics area untouched and cannot be prepared (1295) |
 | `SHOW ENGINES` | Supported storage engine (`RooDB`) |
-| `SHOW CHARACTER SET [LIKE 'pattern']`, `SHOW CHARSET [LIKE 'pattern']` | Supported character sets (`utf8mb4`, `utf8mb3`, `latin1`, `ascii`, `binary`, `utf16`, `utf32`, `ucs2`) with default collation and maxlen |
+| `SHOW CHARACTER SET [LIKE 'pattern']`, `SHOW CHARSET [LIKE 'pattern']` | Supported character sets (`utf8mb4`, `utf8mb3`, `latin1`, `ascii`, `binary`, `utf16`, `utf32`, `ucs2`, `koi8r`, `latin2`, `cp1251`, `cp1250`, `latin5`, `cp866`, `filename`) with default collation and maxlen |
 | `SHOW COLLATION [LIKE 'pattern']` | All supported collations with charset, MySQL ID, default flag, sortlen, and `PAD SPACE` / `NO PAD` attribute |
 | `SHOW [GLOBAL \| SESSION] VARIABLES [LIKE 'pattern']`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` lists all registered typed system variables at the requested scope; `STATUS` reports live lock and storage counters |
 | `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement, without the `;` it was sent with, passwords shown as `<secret>`; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. Shows connections owned by the caller's `user@host` account, or all connections with `PROCESS` or `SUPER`. Also `information_schema.PROCESSLIST` |
@@ -1449,9 +1449,10 @@ with `SELECT`:
 
 In addition, RooDB exposes read-only MySQL 8.0 virtual compatibility tables in
 `mysql` backed live by `AclStore` and `Catalog`: `mysql.user`, `mysql.db`,
-`mysql.server_cost`, `mysql.engine_cost`, `mysql.general_log`,
-`mysql.slow_log`, and `mysql.help_category`. Temporary tables are not listed in
-`mysql.tables`. Built-in `mysql.*` system
+`mysql.tables_priv`, `mysql.server_cost`, `mysql.engine_cost`,
+`mysql.general_log`, `mysql.slow_log`, and `mysql.help_category` (supporting
+`SELECT`, `DESCRIBE`, `SHOW CREATE TABLE`, and `SHOW INDEX`). Temporary tables
+are not listed in `mysql.tables`. Built-in and virtual `mysql.*` system
 tables require `SELECT` to read, and direct writes (`INSERT`, `UPDATE`,
 `DELETE`, `TRUNCATE`, `LOAD DATA`) are refused with error 3554 even for `SUPER`
 accounts; modify them through SQL DDL and account-management statements only.
@@ -1522,10 +1523,18 @@ returns most often:
 | 1049 | 42000 | Unknown database |
 | 1050 | 42S01 | Table already exists |
 | 1051 | 42S02 | `DROP TABLE` of an unknown table |
-| 1054 | 42S22 | Unknown column |
+| 1052 | 23000 | Ambiguous column reference |
+| 1054 | 42S22 | Unknown column (including unknown table qualifier) |
+| 1056 | 42000 | Cannot group on window function |
+| 1059 | 42000 | Identifier name exceeds 64 characters |
 | 1061 | 42000 | An index of that name exists |
+| 1167 | 42000 | Storage engine cannot index `CHAR(0)` / `VARCHAR(0)` column |
+| 1250 | 42000 | Table qualifier from one of the `SELECT`s used in global set-op `ORDER BY` |
+| 1303 | 2F003 | Nested `CREATE PROCEDURE`/`FUNCTION`/`TRIGGER`/`EVENT` inside stored routine |
 | 1304 | 42000 | A procedure or function of that name exists in the database |
 | 1305 | 42000 | No such procedure |
+| 1351 | HY000 | View's `SELECT` contains a user or system variable |
+| 3589 | HY000 | Window `RANGE INTERVAL` frame bound requires temporal `ORDER BY` expression |
 | 1062 | 23000 | Duplicate primary key |
 | 1091 | 42000 | No such index to drop |
 | 1064 | 42000 | Syntax error |
@@ -1583,7 +1592,6 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Queries**
 
-- No `INTERSECT` or `EXCEPT`.
 - `NULLS FIRST/LAST` is parsed and ignored. `ONLY_FULL_GROUP_BY` is enforced
   by default (1055/1140). Optimizer comment hints (`/*+ ... */`) are not yet
   supported; table index hints (`USE`/`FORCE`/`IGNORE INDEX`) are enforced.

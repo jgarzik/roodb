@@ -181,6 +181,34 @@ impl QueryEngine {
             return Ok(Some(Ok(())));
         }
 
+        // 3b. RESET {QUERY CACHE | PERSIST [IF EXISTS] [var] | MASTER | SLAVE [ALL] | REPLICA [ALL]}
+        let is_reset_query_cache = is_kw(t0, "RESET")
+            && is_kw(t1, "QUERY")
+            && toks.get(2).is_some_and(|t2| is_kw(&t2.0, "CACHE"));
+        let is_reset_persist = is_kw(t0, "RESET") && is_kw(t1, "PERSIST");
+        let is_reset_repl = is_kw(t0, "RESET")
+            && (is_kw(t1, "MASTER") || is_kw(t1, "SLAVE") || is_kw(t1, "REPLICA"));
+        if is_reset_query_cache || is_reset_persist || is_reset_repl {
+            let auth_res = if is_reset_persist {
+                self.authorize_requirements(&[crate::sql::PrivilegeRequirement::AnyOf(vec![
+                    RequiredPrivilege::global(Privilege::Super),
+                    RequiredPrivilege::global(Privilege::SystemVariablesAdmin),
+                ])])
+            } else {
+                self.authorize_requirements(&[RequiredPrivilege::global(Privilege::Reload).into()])
+            };
+            if let Err(e) = auth_res {
+                if !silent {
+                    self.send_authz_error(&e).await?;
+                }
+                return Ok(Some(Err(QueryError::new(e.code, e.sql_state, e.message))));
+            }
+            if !silent {
+                self.send_ok().await?;
+            }
+            return Ok(Some(Ok(())));
+        }
+
         // 4. CREATE TABLESPACE / DROP TABLESPACE
         if is_kw(t0, "CREATE") && is_kw(t1, "TABLESPACE") {
             let res = self.handle_create_tablespace(sql, &toks, silent).await;

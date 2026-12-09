@@ -330,7 +330,7 @@ pub fn coerce_for_column(
         DataType::Blob => coerce_blob(datum, meta, ctx),
         DataType::Bit(width) => coerce_bit(datum, *width, ctx),
         DataType::Boolean => coerce_boolean(datum, ctx),
-        DataType::Timestamp => coerce_timestamp(datum, ctx),
+        DataType::Timestamp => coerce_timestamp(datum, meta, ctx),
         DataType::Json | DataType::Geometry => Ok(CoercionOutcome::clean(datum)),
     }
 }
@@ -1396,7 +1396,12 @@ fn coerce_boolean(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<Coerci
     }
 }
 
-fn coerce_timestamp(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionOutcome> {
+fn coerce_timestamp(
+    datum: Datum,
+    meta: &ColumnTypeMeta,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    use crate::catalog::TemporalKind;
     match datum {
         Datum::Timestamp(_) | Datum::Int(_) | Datum::UnsignedInt(_) => {
             Ok(CoercionOutcome::clean(datum))
@@ -1405,7 +1410,31 @@ fn coerce_timestamp(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<Coer
             let trimmed = s.trim();
             // Accept ISO/MySQL date & datetime strings; check basic validity.
             if is_plausible_temporal_string(trimmed, ctx.sql_mode) {
-                Ok(CoercionOutcome::clean(datum))
+                let normalized = match meta.temporal_kind {
+                    TemporalKind::DateTime | TemporalKind::Timestamp => {
+                        if trimmed.len() == 10
+                            && trimmed.as_bytes()[4] == b'-'
+                            && trimmed.as_bytes()[7] == b'-'
+                        {
+                            Datum::String(format!("{trimmed} 00:00:00"))
+                        } else {
+                            datum
+                        }
+                    }
+                    TemporalKind::Date => {
+                        if trimmed.len() > 10
+                            && trimmed.as_bytes()[4] == b'-'
+                            && trimmed.as_bytes()[7] == b'-'
+                            && (trimmed.as_bytes()[10] == b' ' || trimmed.as_bytes()[10] == b'T')
+                        {
+                            Datum::String(trimmed[..10].to_string())
+                        } else {
+                            datum
+                        }
+                    }
+                    TemporalKind::Default => datum,
+                };
+                Ok(CoercionOutcome::clean(normalized))
             } else {
                 let msg = format!(
                     "Incorrect datetime value: '{}' for column '{}' at row {}",

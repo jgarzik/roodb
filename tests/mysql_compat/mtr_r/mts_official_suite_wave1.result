@@ -19,7 +19,7 @@ SELECT @@session.low_priority_updates;
 1
 SET SESSION low_priority_updates = DEFAULT;
 SELECT 0b10101 + 0, 0b0 + 0, 0b11111111 + 0, '0b101';
-0b10101 + 0	0b0 + 0	0b11111111 + 0	'0b101'
+0b10101 + 0	0b0 + 0	0b11111111 + 0	0b101
 21	0	255	0b101
 SELECT POSITION(BINARY 'll' IN 'hello'), POSITION('A' IN BINARY 'a');
 POSITION(BINARY 'll' IN 'hello')	POSITION('A' IN BINARY 'a')

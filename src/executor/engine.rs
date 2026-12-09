@@ -113,6 +113,18 @@ impl StatementEnv {
         self.engine.execute_in_subquery(&bound, &self.params).await
     }
 
+    /// Multi-column rows of `query` for the outer row `row` (correlated tuple `IN`).
+    pub(crate) async fn tuple_rows(
+        &self,
+        query: &crate::planner::logical::ResolvedQuery,
+        row: &super::row::Row,
+    ) -> ExecutorResult<Vec<Vec<Datum>>> {
+        let bound = Self::for_row(query, row);
+        self.engine
+            .execute_tuple_in_subquery(&bound, &self.params)
+            .await
+    }
+
     /// Execute a MySQL stored function via the statement's [`StoredFunctionHost`].
     pub(crate) async fn call_stored_function(
         &self,
@@ -463,7 +475,24 @@ impl ExecutorEngine {
                     collation,
                 } => {
                     let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
+                    let is_tuple_lhs = matches!(
+                        &mat_inner,
+                        ExecExpr::Function { name_upper, .. } if name_upper == "__ROW"
+                    );
                     if query_has_outer_refs(query) {
+                        if is_tuple_lhs {
+                            if let ExecExpr::Function { args, .. } = mat_inner {
+                                return Ok(ExecExpr::Correlated {
+                                    test: SubqueryTest::TupleIn {
+                                        exprs: args,
+                                        negated: *negated,
+                                        collation: *collation,
+                                    },
+                                    query: query.clone(),
+                                    env: Arc::clone(env),
+                                });
+                            }
+                        }
                         return Ok(ExecExpr::Correlated {
                             test: SubqueryTest::In {
                                 expr: Box::new(mat_inner),
@@ -473,6 +502,20 @@ impl ExecutorEngine {
                             query: query.clone(),
                             env: Arc::clone(env),
                         });
+                    }
+                    if is_tuple_lhs {
+                        if let ExecExpr::Function { args, .. } = mat_inner {
+                            let rows = env
+                                .engine
+                                .execute_tuple_in_subquery(query, &env.params)
+                                .await?;
+                            return Ok(ExecExpr::TupleInPrepared {
+                                exprs: args,
+                                rows: Arc::new(rows),
+                                negated: *negated,
+                                collation: *collation,
+                            });
+                        }
                     }
                     let values = env.engine.execute_in_subquery(query, &env.params).await?;
                     Ok(ExecExpr::InPrepared {
@@ -598,6 +641,23 @@ impl ExecutorEngine {
                     set: Arc::clone(set),
                     negated: *negated,
                 }),
+                ExecExpr::TupleInPrepared {
+                    exprs,
+                    rows,
+                    negated,
+                    collation,
+                } => {
+                    let mut out = Vec::with_capacity(exprs.len());
+                    for e in exprs {
+                        out.push(Self::materialize_exec_expr_box(e, env).await?);
+                    }
+                    Ok(ExecExpr::TupleInPrepared {
+                        exprs: out,
+                        rows: Arc::clone(rows),
+                        negated: *negated,
+                        collation: *collation,
+                    })
+                }
                 ExecExpr::InParameterized {
                     expr: inner,
                     items,
@@ -823,6 +883,35 @@ impl ExecutorEngine {
 
         executor.close().await?;
         Ok(values)
+    }
+
+    async fn execute_tuple_in_subquery(
+        &self,
+        query: &crate::planner::logical::ResolvedQuery,
+        params: &Arc<[Datum]>,
+    ) -> ExecutorResult<Vec<Vec<Datum>>> {
+        let physical = self.plan_subquery(query)?;
+        let compiled = CompiledPlan::compile_with_collation(physical, self.connection_collation);
+        let mut executor = self
+            .build_compiled_async(&compiled, Arc::clone(params))
+            .await?;
+        executor.open().await?;
+
+        let mut rows = Vec::new();
+        let mut batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
+        loop {
+            batch.clear();
+            executor.next_batch(&mut batch).await?;
+            if batch.is_empty() {
+                break;
+            }
+            for row in batch.drain(..) {
+                rows.push(row.values().to_vec());
+            }
+        }
+
+        executor.close().await?;
+        Ok(rows)
     }
 
     /// Execute an EXISTS subquery and return whether any rows exist.
@@ -1489,7 +1578,12 @@ impl ExecutorEngine {
                 Ok(Box::new(HashDistinct::with_collations(input_exec, cols)))
             }
 
-            PhysicalPlan::Union { left, right, all } => {
+            PhysicalPlan::Union {
+                left,
+                right,
+                op,
+                all,
+            } => {
                 let union_cols: Vec<crate::collation::CollationId> = plan
                     .output_columns_with_collation(self.connection_collation)
                     .into_iter()
@@ -1497,8 +1591,8 @@ impl ExecutorEngine {
                     .collect();
                 let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
                 let right_exec = self.build_compiled_node(right, exprs, cursor, params)?;
-                Ok(Box::new(Union::with_collations(
-                    left_exec, right_exec, *all, union_cols,
+                Ok(Box::new(Union::with_op_and_collations(
+                    left_exec, right_exec, *op, *all, union_cols,
                 )))
             }
 
@@ -1991,6 +2085,8 @@ impl ExecutorEngine {
                 mvcc: self.mvcc.clone(),
                 raft_node: self.raft_node.clone(),
                 foreign_key_checks: self.foreign_key_checks,
+                strict: super::eval::StrictFlags::from_vars(&self.user_variables)
+                    .strict_trans_tables,
             }))),
 
             PhysicalPlan::RenameTable { pairs } => Ok(Box::new(

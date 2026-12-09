@@ -92,12 +92,12 @@ UNIQUE KEY uq_val (val)
 );
 INSERT INTO t_gb VALUES (1, 10, 'alpha'), (2, 10, 'beta'), (3, 20, 'gamma');
 SELECT val, COUNT(*) FROM t_gb;
-ERROR 42000: In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 't_gb.val'; this is incompatible with sql_mode=only_full_group_by
+ERROR 42000: In aggregated query without GROUP BY, expression #1 of SELECT list contains nonaggregated column 'test.t_gb.val'; this is incompatible with sql_mode=only_full_group_by
 SELECT ANY_VALUE(val), COUNT(*) FROM t_gb;
 ANY_VALUE(val)	COUNT(*)
 alpha	3
 SELECT grp, val FROM t_gb GROUP BY grp;
-ERROR 42000: Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 't_gb.val' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+ERROR 42000: Expression #2 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.t_gb.val' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
 SELECT id, grp, val FROM t_gb GROUP BY id ORDER BY id;
 id	grp	val
 1	10	alpha

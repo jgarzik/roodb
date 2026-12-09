@@ -144,9 +144,15 @@ impl PredicatePushdown {
                 input: Box::new(self.transform(*input)),
             },
 
-            LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
+            LogicalPlan::Union {
+                left,
+                right,
+                op,
+                all,
+            } => LogicalPlan::Union {
                 left: Box::new(self.transform(*left)),
                 right: Box::new(self.transform(*right)),
+                op,
                 all,
             },
 
@@ -347,9 +353,15 @@ impl FilterMerge {
                 input: Box::new(self.transform(*input)),
             },
 
-            LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
+            LogicalPlan::Union {
+                left,
+                right,
+                op,
+                all,
+            } => LogicalPlan::Union {
                 left: Box::new(self.transform(*left)),
                 right: Box::new(self.transform(*right)),
+                op,
                 all,
             },
 
@@ -580,9 +592,15 @@ impl PredicateNormalize {
                 input: Box::new(self.transform(*input)),
             },
 
-            LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
+            LogicalPlan::Union {
+                left,
+                right,
+                op,
+                all,
+            } => LogicalPlan::Union {
                 left: Box::new(self.transform(*left)),
                 right: Box::new(self.transform(*right)),
+                op,
                 all,
             },
 
@@ -2738,6 +2756,7 @@ mod tests {
         let union = LogicalPlan::Union {
             left: Box::new(derived),
             right: Box::new(make_filter(make_scan())),
+            op: crate::planner::logical::SetOpKind::Union,
             all: true,
         };
         let optimized = Optimizer::new().optimize(union);

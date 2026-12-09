@@ -21,7 +21,7 @@ select x'41';
 x'41'
 A
 select '', length('');
-''	length('')
+	length('')
 	0
 select b'', 0+b'';
 b''	0+b''

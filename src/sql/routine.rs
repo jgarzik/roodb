@@ -1960,6 +1960,93 @@ pub fn contains_lock_tables(stmt: &RoutineStmt) -> Option<&'static str> {
     }
 }
 
+/// Check recursively whether a routine body attempts to create another stored
+/// routine/trigger/event (`CREATE PROCEDURE|FUNCTION|TRIGGER|EVENT`), which
+/// MySQL forbids with error 1303 (`ER_SP_NO_RECURSIVE_CREATE`).
+pub fn contains_nested_routine_create(stmt: &RoutineStmt) -> Option<&'static str> {
+    match stmt {
+        RoutineStmt::Block(b) => {
+            for h in &b.handlers {
+                if let Some(w) = contains_nested_routine_create(&h.body) {
+                    return Some(w);
+                }
+            }
+            for s in &b.stmts {
+                if let Some(w) = contains_nested_routine_create(s) {
+                    return Some(w);
+                }
+            }
+            None
+        }
+        RoutineStmt::If {
+            branches,
+            else_stmts,
+        } => branches
+            .iter()
+            .flat_map(|(_, stmts)| stmts)
+            .chain(else_stmts)
+            .find_map(contains_nested_routine_create),
+        RoutineStmt::Case {
+            whens, else_stmts, ..
+        } => whens
+            .iter()
+            .flat_map(|(_, stmts)| stmts)
+            .chain(else_stmts)
+            .find_map(contains_nested_routine_create),
+        RoutineStmt::While { stmts, .. }
+        | RoutineStmt::Loop { stmts, .. }
+        | RoutineStmt::Repeat { stmts, .. } => {
+            stmts.iter().find_map(contains_nested_routine_create)
+        }
+        RoutineStmt::Sql(sql) => {
+            let toks = tokenize_spans(sql).ok()?;
+            let first = toks.first()?;
+            if let Token::Word(w) = &first.token {
+                if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("CREATE") {
+                    for tok in toks.iter().skip(1).take(10) {
+                        if let Token::Word(kw) = &tok.token {
+                            if kw.quote_style.is_none() {
+                                if kw.value.eq_ignore_ascii_case("PROCEDURE") {
+                                    return Some("PROCEDURE");
+                                }
+                                if kw.value.eq_ignore_ascii_case("FUNCTION") {
+                                    return Some("FUNCTION");
+                                }
+                                if kw.value.eq_ignore_ascii_case("TRIGGER") {
+                                    return Some("TRIGGER");
+                                }
+                                if kw.value.eq_ignore_ascii_case("EVENT") {
+                                    return Some("EVENT");
+                                }
+                                if matches!(
+                                    kw.value.to_ascii_uppercase().as_str(),
+                                    "TABLE"
+                                        | "TEMPORARY"
+                                        | "VIEW"
+                                        | "DATABASE"
+                                        | "SCHEMA"
+                                        | "INDEX"
+                                        | "UNIQUE"
+                                        | "FULLTEXT"
+                                        | "SPATIAL"
+                                        | "USER"
+                                        | "ROLE"
+                                        | "TABLESPACE"
+                                        | "SERVER"
+                                ) {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Return `true` if `stmt` contains any `RETURN` statement (MySQL 1313:
 /// `RETURN is only allowed in a FUNCTION` — rejected in triggers and procedures).
 pub fn contains_return(stmt: &RoutineStmt) -> bool {

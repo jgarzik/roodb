@@ -918,6 +918,7 @@ pub(crate) fn alter_ops_need_rebuild(
     algorithm: AlterAlgorithm,
     catalog: &Catalog,
     foreign_key_checks: bool,
+    strict: bool,
 ) -> bool {
     if algorithm == AlterAlgorithm::Copy {
         return true;
@@ -933,14 +934,24 @@ pub(crate) fn alter_ops_need_rebuild(
     ) {
         Err(ExecutorError::Mysql { code: 1235, .. }) => true,
         Ok(_) => {
+            // In non-strict mode, tightening a column from NULL to NOT NULL
+            // must rewrite existing NULL values to the column default/zero value.
+            let tightens_null_non_strict = !strict
+                && probe.columns.iter().any(|new_col| {
+                    !new_col.nullable
+                        && def
+                            .get_column_by_id(new_col.id)
+                            .is_some_and(|old_col| old_col.nullable)
+                });
             // Shrinking a composite secondary index via DROP COLUMN also needs
             // a rebuild so stored `[a][b][pk]` keys match `[a][pk]`.
-            def.indexes.iter().any(|old_idx| {
-                !old_idx.is_primary()
-                    && probe.indexes.iter().any(|new_idx| {
-                        new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
-                    })
-            })
+            tightens_null_non_strict
+                || def.indexes.iter().any(|old_idx| {
+                    !old_idx.is_primary()
+                        && probe.indexes.iter().any(|new_idx| {
+                            new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
+                        })
+                })
         }
         Err(_) => false,
     }
@@ -1646,7 +1657,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
             AlterTableOp::ConvertToCollation(collation) => {
                 def.default_collation = *collation;
                 for col in &mut def.columns {
-                    if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+                    if col.has_charset_collation() {
                         col.collation = *collation;
                     }
                 }
@@ -1692,6 +1703,44 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
     })
 }
 
+/// Implicit MySQL zero value used when non-strict `ALTER TABLE` converts a `NULL`
+/// row value into a `NOT NULL` column without an explicit `DEFAULT`.
+fn non_strict_zero_datum(col: &crate::catalog::ColumnDef) -> Datum {
+    use crate::catalog::{DataType, TemporalKind, TextKind};
+    match &col.data_type {
+        DataType::Boolean => Datum::Bool(false),
+        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt => Datum::Int(0),
+        DataType::BigIntUnsigned => Datum::UnsignedInt(0),
+        DataType::Float | DataType::Double => Datum::Float(0.0),
+        DataType::Decimal { scale, .. } => Datum::Decimal {
+            value: 0,
+            scale: *scale,
+        },
+        DataType::Varchar(_) => Datum::String(String::new()),
+        DataType::Text => match col.type_meta.text_kind {
+            TextKind::Time => Datum::String("00:00:00".to_string()),
+            _ => Datum::String(String::new()),
+        },
+        DataType::Blob => {
+            if col.type_meta.fixed_binary {
+                Datum::Bytes(vec![0u8; col.type_meta.binary_len.unwrap_or(0) as usize])
+            } else {
+                Datum::Bytes(Vec::new())
+            }
+        }
+        DataType::Bit(w) => Datum::Bit {
+            value: 0,
+            width: *w,
+        },
+        DataType::Timestamp => match col.type_meta.temporal_kind {
+            TemporalKind::Date => Datum::String("0000-00-00".to_string()),
+            _ => Datum::String("0000-00-00 00:00:00".to_string()),
+        },
+        DataType::Json => Datum::Json(serde_json::Value::Null),
+        DataType::Geometry => Datum::Geometry(Vec::new()),
+    }
+}
+
 /// Strictly convert a datum into `col`'s target type during a table rebuild,
 /// enforcing NOT NULL (1138), integer bounds (1264), string parse (1366), and
 /// VARCHAR length (1406) when `strict` is enabled.
@@ -1703,6 +1752,28 @@ pub(crate) fn convert_datum_for_rebuild(
 ) -> ExecutorResult<Datum> {
     if val.is_null() {
         if !col.nullable {
+            if !strict {
+                if let Some(ref def_s) = col.default {
+                    let unquoted = def_s
+                        .strip_prefix('\'')
+                        .and_then(|s| s.strip_suffix('\''))
+                        .map(|s| s.replace("''", "'"))
+                        .unwrap_or_else(|| def_s.clone());
+                    if let Ok(outcome) = super::coerce::coerce_for_column_def(
+                        Datum::String(unquoted),
+                        col,
+                        super::coerce::CoerceContext {
+                            col_name: &col.name,
+                            row_num,
+                            sql_mode: crate::sql::SqlMode::EMPTY,
+                            ignore: false,
+                        },
+                    ) {
+                        return Ok(outcome.value);
+                    }
+                }
+                return Ok(non_strict_zero_datum(col));
+            }
             return Err(ExecutorError::mysql(
                 1138,
                 "22004",
@@ -2582,6 +2653,7 @@ pub struct AlterTable {
     mvcc: Arc<crate::txn::MvccStorage>,
     raft_node: Option<Arc<RaftNode>>,
     foreign_key_checks: bool,
+    strict: bool,
     done: bool,
 }
 
@@ -2595,6 +2667,7 @@ pub struct AlterTableParams {
     pub mvcc: Arc<crate::txn::MvccStorage>,
     pub raft_node: Option<Arc<RaftNode>>,
     pub foreign_key_checks: bool,
+    pub strict: bool,
 }
 
 impl AlterTable {
@@ -2608,6 +2681,7 @@ impl AlterTable {
             mvcc: params.mvcc,
             raft_node: params.raft_node,
             foreign_key_checks: params.foreign_key_checks,
+            strict: params.strict,
             done: false,
         }
     }
@@ -2745,6 +2819,11 @@ impl AlterTable {
             && table_columns_have_null(&old_def, &tightened_not_null, self.mvcc.inner().as_ref())
                 .await?
         {
+            if !self.strict {
+                return Err(needs_rebuild(
+                    "converting NULL values to NOT NULL defaults in non-strict mode",
+                ));
+            }
             return Err(ExecutorError::mysql(
                 1138,
                 "22004",
@@ -3149,19 +3228,15 @@ pub fn reconstruct_create_table(
     next_auto_increment: Option<u64>,
     catalog: Option<&Catalog>,
 ) -> String {
-    use crate::catalog::system_tables::data_type_to_string;
+    use crate::catalog::system_tables::column_type_to_string;
 
     let mut parts = Vec::new();
 
     let tbl_cs = td.default_collation.charset();
     for col in &td.columns {
-        let type_str = col
-            .enum_set
-            .as_ref()
-            .map(|es| es.format_sql_type())
-            .unwrap_or_else(|| data_type_to_string(&col.data_type));
+        let type_str = column_type_to_string(col);
         let mut col_str = format!("`{}` {}", col.name, type_str);
-        if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+        if col.has_charset_collation() {
             let col_coll = col.effective_collation();
             if col_coll != td.default_collation {
                 if col_coll.charset() != tbl_cs {
@@ -3383,20 +3458,21 @@ impl Executor for ShowIndex {
         self.emitted = false;
         let (td, is_temp) = match self.temp.as_ref().and_then(|t| t.get_table(&self.table)) {
             Some(td) => (td, true),
-            None => (
-                self.catalog
-                    .read()
-                    .get_table(&self.table)
-                    .cloned()
-                    .ok_or_else(|| {
-                        ExecutorError::mysql(
-                            1146,
-                            "42S02",
-                            format!("Table '{}' doesn't exist", self.table),
-                        )
-                    })?,
-                false,
-            ),
+            None => match self.catalog.read().get_table(&self.table).cloned() {
+                Some(td) => (td, false),
+                None => {
+                    match crate::catalog::info_schema::VirtualTable::from_table_name(&self.table) {
+                        Some(vt) => (vt.to_table_def(), true),
+                        None => {
+                            return Err(ExecutorError::mysql(
+                                1146,
+                                "42S02",
+                                format!("Table '{}' doesn't exist", self.table),
+                            ));
+                        }
+                    }
+                }
+            },
         };
 
         let (table_row_count, analyzed_cards): (
@@ -3518,7 +3594,11 @@ impl ShowCreateTable {
             .temp
             .as_ref()
             .and_then(|t| t.get_table(&self.table))
-            .or_else(|| self.catalog.read().get_table(&self.table).cloned());
+            .or_else(|| self.catalog.read().get_table(&self.table).cloned())
+            .or_else(|| {
+                crate::catalog::info_schema::VirtualTable::from_table_name(&self.table)
+                    .map(|vt| vt.to_table_def())
+            });
 
         let row = if let Some(td) = td {
             let next_auto_inc = if td.columns.iter().any(|c| c.auto_increment) {
@@ -3537,7 +3617,12 @@ impl ShowCreateTable {
                 "CREATE ALGORITHM=UNDEFINED VIEW `{}` AS {}",
                 vd.name.table, vd.query_sql
             );
-            Row::new(vec![Datum::String(vd.name.table), Datum::String(ddl)])
+            Row::new(vec![
+                Datum::String(vd.name.table),
+                Datum::String(ddl),
+                Datum::String("utf8mb4".to_string()),
+                Datum::String("utf8mb4_0900_ai_ci".to_string()),
+            ])
         } else {
             return Err(ExecutorError::mysql(
                 1146,

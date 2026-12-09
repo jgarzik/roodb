@@ -65,7 +65,7 @@ nobug
 SELECT 'case+union+test'
 UNION
 SELECT CASE LOWER('1') WHEN LOWER('2') THEN 'BUG' ELSE 'nobug' END;
-'case+union+test'
+case+union+test
 case+union+test
 nobug
 SELECT CASE LOWER('1') WHEN LOWER('2') THEN 'BUG' ELSE 'nobug' END;
@@ -74,7 +74,7 @@ nobug
 SELECT 'case+union+test'
 UNION
 SELECT CASE '1' WHEN '2' THEN 'BUG' ELSE 'nobug' END;
-'case+union+test'
+case+union+test
 case+union+test
 nobug
 create table t1(a float, b int default 3);

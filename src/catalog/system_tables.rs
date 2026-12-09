@@ -64,14 +64,17 @@ pub fn is_system_table_id(id: TableId) -> bool {
     id.0 > 0 && id.0 < FIRST_USER_TABLE_ID
 }
 
-/// Check if a table name refers to one of the system's own built-in tables in
-/// `mysql`. User-created tables in database `mysql` return `false`.
+/// Check if a table name refers to one of the system's own built-in or virtual
+/// tables in `mysql`. User-created tables in database `mysql` return `false`.
 pub fn is_system_table(name: &TableName) -> bool {
     use std::collections::HashSet;
     use std::sync::LazyLock;
 
     if !name.is_in(SYSTEM_DATABASE) {
         return false;
+    }
+    if super::info_schema::VirtualMysqlTable::from_name(&name.table).is_some() {
+        return true;
     }
     static NAMES: LazyLock<HashSet<String>> = LazyLock::new(|| {
         bootstrap_system_tables()
@@ -593,6 +596,127 @@ pub fn data_type_to_string(dt: &DataType) -> String {
     }
 }
 
+/// Format a [`ColumnDef`] in MySQL 8.0 canonical lowercase display form,
+/// honoring [`crate::catalog::ColumnTypeMeta`] subtypes and `ENUM`/`SET` definitions.
+pub fn column_type_to_string(col: &ColumnDef) -> String {
+    use crate::catalog::{BlobKind, TemporalKind, TextKind};
+
+    if let Some(ref es) = col.enum_set {
+        return es.format_sql_type();
+    }
+    let m = &col.type_meta;
+    let base = match &col.data_type {
+        DataType::Boolean => "tinyint(1)".to_string(),
+        DataType::TinyInt => {
+            if let Some(w) = m.display_width {
+                if m.zerofill {
+                    format!("tinyint({w}) unsigned zerofill")
+                } else if m.unsigned {
+                    "tinyint unsigned".to_string()
+                } else {
+                    "tinyint".to_string()
+                }
+            } else if m.zerofill {
+                "tinyint(3) unsigned zerofill".to_string()
+            } else if m.unsigned {
+                "tinyint unsigned".to_string()
+            } else {
+                "tinyint".to_string()
+            }
+        }
+        DataType::SmallInt => {
+            if m.is_year {
+                "year".to_string()
+            } else if m.zerofill {
+                let w = m.display_width.unwrap_or(5);
+                format!("smallint({w}) unsigned zerofill")
+            } else if m.unsigned {
+                "smallint unsigned".to_string()
+            } else {
+                "smallint".to_string()
+            }
+        }
+        DataType::Int => {
+            let name = if m.medium_int { "mediumint" } else { "int" };
+            if m.zerofill {
+                let w = m.display_width.unwrap_or(if m.medium_int { 8 } else { 10 });
+                format!("{name}({w}) unsigned zerofill")
+            } else if m.unsigned {
+                format!("{name} unsigned")
+            } else {
+                name.to_string()
+            }
+        }
+        DataType::BigInt => "bigint".to_string(),
+        DataType::BigIntUnsigned => {
+            if m.zerofill {
+                let w = m.display_width.unwrap_or(20);
+                format!("bigint({w}) unsigned zerofill")
+            } else {
+                "bigint unsigned".to_string()
+            }
+        }
+        DataType::Float => {
+            if m.unsigned {
+                "float unsigned".to_string()
+            } else {
+                "float".to_string()
+            }
+        }
+        DataType::Double => {
+            if m.unsigned {
+                "double unsigned".to_string()
+            } else {
+                "double".to_string()
+            }
+        }
+        DataType::Varchar(n) => {
+            if m.fixed_char {
+                format!("char({n})")
+            } else {
+                format!("varchar({n})")
+            }
+        }
+        DataType::Text => match m.text_kind {
+            TextKind::Tiny => "tinytext".to_string(),
+            TextKind::Medium => "mediumtext".to_string(),
+            TextKind::Long => "longtext".to_string(),
+            TextKind::Time => "time".to_string(),
+            TextKind::Default | TextKind::Regular => "text".to_string(),
+        },
+        DataType::Blob => {
+            if let Some(len) = m.binary_len {
+                if m.fixed_binary {
+                    format!("binary({len})")
+                } else {
+                    format!("varbinary({len})")
+                }
+            } else {
+                match m.blob_kind {
+                    BlobKind::Tiny => "tinyblob".to_string(),
+                    BlobKind::Medium => "mediumblob".to_string(),
+                    BlobKind::Long => "longblob".to_string(),
+                    BlobKind::Default | BlobKind::Regular => "blob".to_string(),
+                }
+            }
+        }
+        DataType::Timestamp => match m.temporal_kind {
+            TemporalKind::Date => "date".to_string(),
+            TemporalKind::DateTime => "datetime".to_string(),
+            TemporalKind::Default | TemporalKind::Timestamp => "timestamp".to_string(),
+        },
+        DataType::Decimal { precision, scale } => {
+            if m.unsigned {
+                format!("decimal({precision},{scale}) unsigned")
+            } else {
+                format!("decimal({precision},{scale})")
+            }
+        }
+        other => data_type_to_string(other),
+    };
+    base
+}
+
 /// Convert a ProcedureDef to a row for system.procedures
 pub fn procedure_def_to_row(def: &ProcedureDef) -> Row {
     let params_json = serde_json::to_string(&def.params).unwrap_or_else(|_| "[]".to_string());
@@ -684,6 +808,8 @@ mod tests {
     fn test_is_system_table() {
         assert!(is_system_table(&system_name(SYSTEM_TABLES)));
         assert!(is_system_table(&system_name(SYSTEM_USERS)));
+        assert!(is_system_table(&TableName::new("mysql", "user")));
+        assert!(is_system_table(&TableName::new("mysql", "tables_priv")));
         assert!(!is_system_table(&TableName::new("mysql", "anything")));
         assert!(!is_system_table(&TableName::new("shop", "tables")));
         assert!(!is_system_table(&TableName::bare("mysql")));

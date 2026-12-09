@@ -1,0 +1,311 @@
+# Tier 52: Official mysql-testsuite-8.0 Wave 3 parity
+# Covers Pillars A, B, C, and D:
+# 1. Schema v12 exact column subtypes (BLOB/TEXT/CHAR/DATE/DATETIME/TIME) in DESCRIBE/SHOW CREATE TABLE/I_S.COLUMNS
+# 2. 4-column SHOW CREATE VIEW, canonical uppercase I_S headers, ANSI/PIPES_AS_CONCAT, REPEAT(BINARY), UNIX_TIMESTAMP/FROM_UNIXTIME TZ
+# 3. INTERSECT [ALL|DISTINCT] & EXCEPT [ALL|DISTINCT] (multiset, NULLs, precedence, subqueries, 1222)
+# 4. REGEXP_LIKE / REGEXP_INSTR / REGEXP_SUBSTR / REGEXP_REPLACE (flags, backrefs, 1210/3685) & TIMESTAMP(d, t)
+# 5. ROW() constructors & multi-column tuple IN (SELECT ...) with 3VL NULL semantics
+# 6. Non-strict ALTER TABLE MODIFY NOT NULL, safe no-op ALTER TABLE options, '$' in check constraint names
+# 7. MySQL 8.0 error codes (1052, 1054, 1056, 1059, 1167, 1250, 1303, 1351, 3589) & RESET statements
+# 8. koi8r, latin2, cp1251, cp1250, latin5, cp866, filename charsets & collations
+# 9. New compat SysVars, dynamic read_only/super_read_only coupling, dynamic privileges (SYSTEM_USER, etc.)
+# 10. Virtual mysql.tables_priv, SHOW CREATE TABLE / SHOW INDEX / DESCRIBE on virtual mysql.*, 3554 write protection
+
+# ----------------------------------------------------------------------------
+# 1. Schema v12 exact column subtypes & 4-column SHOW CREATE VIEW & I_S headers
+# ----------------------------------------------------------------------------
+CREATE TABLE w3_types (
+  id INT PRIMARY KEY,
+  c_char CHAR(8),
+  c_vchar VARCHAR(16),
+  c_tblob TINYBLOB,
+  c_blob BLOB,
+  c_mblob MEDIUMBLOB,
+  c_lblob LONGBLOB,
+  c_ttext TINYTEXT,
+  c_text TEXT,
+  c_mtext MEDIUMTEXT,
+  c_ltext LONGTEXT,
+  c_date DATE,
+  c_dt DATETIME,
+  c_time TIME,
+  c_ts TIMESTAMP NULL
+);
+DESCRIBE w3_types;
+SHOW CREATE TABLE w3_types;
+SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'w3_types'
+ORDER BY ORDINAL_POSITION;
+
+CREATE VIEW w3_view AS SELECT id, c_char FROM w3_types;
+SHOW CREATE VIEW w3_view;
+DROP VIEW w3_view;
+
+# Canonical uppercase INFORMATION_SCHEMA headers vs preserved user-table casing
+SELECT schema_name FROM INFORMATION_SCHEMA.SCHEMATA WHERE schema_name = 'test';
+SELECT ID, c_Char FROM w3_types;
+SELECT NULL, 'hello';
+
+# ANSI mode display & PIPES_AS_CONCAT
+SET @w3_saved_mode = @@SESSION.sql_mode;
+SET SESSION sql_mode = 'ANSI';
+SELECT @@SESSION.sql_mode;
+SELECT 'foo' || '-' || 'bar' AS piped;
+SET SESSION sql_mode = @w3_saved_mode;
+
+# REPEAT preserving binary bytes
+SELECT HEX(REPEAT(X'80', 3)) AS bin_rep, HEX(REPEAT(CHAR(128), 3)) AS char_rep;
+
+# Temporal UNIX_TIMESTAMP / FROM_UNIXTIME with session time_zone
+SET @w3_saved_tz = @@SESSION.time_zone;
+SET SESSION time_zone = '+00:00';
+SELECT FROM_UNIXTIME(0), FROM_UNIXTIME(-1), UNIX_TIMESTAMP('1970-01-01 00:01:00');
+SET SESSION time_zone = '+02:00';
+SELECT FROM_UNIXTIME(0), UNIX_TIMESTAMP('1970-01-01 02:01:00');
+SET SESSION time_zone = @w3_saved_tz;
+
+# ONLY_FULL_GROUP_BY error includes database.table.col
+CREATE TABLE w3_g (id INT, grp INT);
+INSERT INTO w3_g VALUES (1, 1), (2, 1);
+--error 1055
+SELECT id, grp FROM w3_g GROUP BY grp;
+DROP TABLE w3_g, w3_types;
+
+# ----------------------------------------------------------------------------
+# 2. INTERSECT & EXCEPT (DISTINCT / ALL, NULLs, precedence, subqueries, 1222)
+# ----------------------------------------------------------------------------
+CREATE TABLE w3_s1 (v INT);
+CREATE TABLE w3_s2 (v INT);
+INSERT INTO w3_s1 VALUES (1), (2), (2), (3), (NULL), (NULL);
+INSERT INTO w3_s2 VALUES (2), (2), (2), (3), (4), (NULL);
+
+SELECT v FROM w3_s1 INTERSECT SELECT v FROM w3_s2 ORDER BY v;
+SELECT v FROM w3_s1 INTERSECT ALL SELECT v FROM w3_s2 ORDER BY v;
+SELECT v FROM w3_s1 EXCEPT SELECT v FROM w3_s2 ORDER BY v;
+SELECT v FROM w3_s1 EXCEPT ALL SELECT v FROM w3_s2 ORDER BY v;
+SELECT v FROM w3_s2 EXCEPT ALL SELECT v FROM w3_s1 ORDER BY v;
+
+# Precedence: INTERSECT binds tighter than UNION / EXCEPT
+SELECT 1 AS n UNION ALL SELECT 2 INTERSECT SELECT 2 ORDER BY n;
+SELECT * FROM (SELECT 1 AS n UNION SELECT 2 EXCEPT SELECT 2) AS d ORDER BY n;
+
+--error 1222
+SELECT 1, 2 INTERSECT SELECT 1;
+--error 1222
+SELECT 1 EXCEPT SELECT 1, 2;
+DROP TABLE w3_s1, w3_s2;
+
+# ----------------------------------------------------------------------------
+# 3. REGEXP_LIKE / REGEXP_INSTR / REGEXP_SUBSTR / REGEXP_REPLACE & TIMESTAMP()
+# ----------------------------------------------------------------------------
+SELECT REGEXP_LIKE('abc', 'A', 'i'),
+       REGEXP_LIKE('abc', 'A', 'c'),
+       REGEXP_LIKE(NULL, 'a'),
+       REGEXP_INSTR('a b c d', 'b c'),
+       REGEXP_INSTR('cat dog cat', 'cat', 1, 2),
+       REGEXP_INSTR('cat dog cat', 'cat', 1, 2, 1),
+       REGEXP_SUBSTR('abc def ghi', '[a-z]+', 1, 2),
+       REGEXP_REPLACE('2026-04-15', '([0-9]+)-([0-9]+)-([0-9]+)', '\\3/\\2/\\1'),
+       REGEXP_REPLACE('a1 b2 c3', '[0-9]', 'X', 1, 2);
+--error 1210
+SELECT REGEXP_LIKE('abc', 'a', 'z');
+--error 3685
+SELECT REGEXP_LIKE('abc', '[unclosed');
+
+SELECT TIMESTAMP('2026-04-15'),
+       TIMESTAMP('2026-04-15', '12:30:45'),
+       TIMESTAMP('2026-04-15 10:00:00', '02:30:00'),
+       TIMESTAMP(NULL, '01:00:00');
+
+# ----------------------------------------------------------------------------
+# 4. ROW() constructors & multi-column tuple IN (SELECT ...)
+# ----------------------------------------------------------------------------
+SELECT ROW(1, 2) = ROW(1, 2),
+       ROW(1, 2) < ROW(1, 3),
+       ROW(1, 2) IN (ROW(1, 2), ROW(3, 4)),
+       (1, 2) IN (ROW(3, 4), (1, 2));
+--error 1241
+SELECT ROW(1, 2) IN (ROW(1, 2, 3));
+
+CREATE TABLE w3_tup (a INT, b INT);
+INSERT INTO w3_tup VALUES (1, 10), (2, 20), (3, NULL);
+SELECT (1, 10) IN (SELECT a, b FROM w3_tup),
+       (2, 99) IN (SELECT a, b FROM w3_tup),
+       (3, 10) IN (SELECT a, b FROM w3_tup),
+       (3, 10) NOT IN (SELECT a, b FROM w3_tup),
+       (1, 10) NOT IN (SELECT a, b FROM w3_tup),
+       (9, 99) NOT IN (SELECT a, b FROM w3_tup);
+DROP TABLE w3_tup;
+
+# ----------------------------------------------------------------------------
+# 5. Non-strict ALTER TABLE MODIFY NOT NULL, no-op table opts, '$' check name
+# ----------------------------------------------------------------------------
+CREATE TABLE w3_alt (
+  id INT PRIMARY KEY,
+  v INT NULL,
+  CONSTRAINT ck_2$ CHECK (id > 0)
+);
+INSERT INTO w3_alt VALUES (1, NULL), (2, 42);
+ALTER TABLE w3_alt DISABLE KEYS;
+ALTER TABLE w3_alt ENABLE KEYS;
+ALTER TABLE w3_alt FORCE;
+ALTER TABLE w3_alt ROW_FORMAT=DYNAMIC, STATS_PERSISTENT=0, CHECKSUM=1;
+ALTER TABLE w3_alt DROP CHECK ck_2$;
+
+SET @w3_saved_mode2 = @@SESSION.sql_mode;
+SET SESSION sql_mode = '';
+ALTER TABLE w3_alt MODIFY COLUMN v INT NOT NULL;
+SELECT id, v FROM w3_alt ORDER BY id;
+SET SESSION sql_mode = @w3_saved_mode2;
+DROP TABLE w3_alt;
+
+# ----------------------------------------------------------------------------
+# 6. MySQL 8.0 error codes & RESET statements
+# ----------------------------------------------------------------------------
+CREATE TABLE w3_e1 (id INT, x INT);
+CREATE TABLE w3_e2 (id INT, y INT);
+--error 1052
+SELECT id FROM w3_e1 JOIN w3_e2 ON w3_e1.id = w3_e2.id;
+--error 1054
+SELECT nonexistent_tbl.id FROM w3_e1;
+--error 1250
+SELECT id FROM w3_e1 UNION SELECT id FROM w3_e2 ORDER BY w3_e1.id;
+--error 1056
+SELECT id FROM w3_e1 GROUP BY ROW_NUMBER() OVER ();
+--error 3589
+SELECT SUM(id) OVER (ORDER BY id RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM w3_e1;
+--error 1167
+CREATE TABLE w3_c0 (c CHAR(0), KEY (c));
+--error 1059
+CREATE TABLE t_12345678901234567890123456789012345678901234567890123456789012345 (a INT);
+--error 1351
+CREATE VIEW w3_bad_v AS SELECT @x;
+--error 1351
+CREATE VIEW w3_bad_v2 AS SELECT @@version;
+--delimiter //
+--error 1303
+CREATE PROCEDURE w3_bad_p()
+BEGIN
+  CREATE PROCEDURE w3_inner() SELECT 1;
+END//
+--delimiter ;
+DROP TABLE w3_e1, w3_e2;
+
+RESET QUERY CACHE;
+RESET PERSIST;
+RESET MASTER;
+RESET REPLICA;
+
+# ----------------------------------------------------------------------------
+# 7. New charsets & collations (koi8r, latin2, cp1251, cp1250, latin5, cp866, filename)
+# ----------------------------------------------------------------------------
+SELECT CHARACTER_SET_NAME, DEFAULT_COLLATE_NAME, MAXLEN
+FROM INFORMATION_SCHEMA.CHARACTER_SETS
+WHERE CHARACTER_SET_NAME IN ('koi8r', 'latin2', 'cp1251', 'cp1250', 'latin5', 'cp866', 'filename')
+ORDER BY CHARACTER_SET_NAME;
+
+SELECT COLLATION_NAME, CHARACTER_SET_NAME, ID, PAD_ATTRIBUTE
+FROM INFORMATION_SCHEMA.COLLATIONS
+WHERE CHARACTER_SET_NAME IN ('koi8r', 'latin2', 'cp1251', 'cp1250', 'latin5', 'cp866', 'filename')
+ORDER BY ID;
+
+CREATE TABLE w3_cs (
+  c1 VARCHAR(16) CHARACTER SET koi8r COLLATE koi8r_general_ci,
+  c2 VARCHAR(16) CHARACTER SET cp1251 COLLATE cp1251_general_cs,
+  c3 VARCHAR(16) CHARACTER SET latin2,
+  c4 VARCHAR(16) CHARACTER SET cp1250,
+  c5 VARCHAR(16) CHARACTER SET latin5,
+  c6 VARCHAR(16) CHARACTER SET cp866,
+  c7 VARCHAR(16) CHARACTER SET filename
+);
+INSERT INTO w3_cs VALUES ('abc', 'Abc', 'def', 'ghi', 'jkl', 'mno', 'pqr');
+SELECT c1 = 'ABC', c2 = 'abc', c2 = 'Abc', c7 = 'pqr ' FROM w3_cs;
+DROP TABLE w3_cs;
+
+# ----------------------------------------------------------------------------
+# 8. New compat SysVars, dynamic read_only/super_read_only, dynamic privileges
+# ----------------------------------------------------------------------------
+SELECT @@sql_log_bin, @@optimizer_trace, @@tmpdir, @@tls_version,
+       @@gtid_next, @@table_open_cache_instances, @@log_replica_updates,
+       @@pseudo_replica_mode, @@master_info_repository, @@relay_log_info_repository;
+
+SET GLOBAL super_read_only = ON;
+SELECT @@GLOBAL.read_only, @@GLOBAL.super_read_only;
+SET GLOBAL read_only = OFF;
+SELECT @@GLOBAL.read_only, @@GLOBAL.super_read_only;
+
+CREATE USER 'w3_u'@'localhost' IDENTIFIED BY 'pw';
+GRANT SYSTEM_USER, BACKUP_ADMIN, SHOW_ROUTINE, XA_RECOVER_ADMIN ON *.* TO 'w3_u'@'localhost';
+CREATE TABLE w3_priv_t (id INT PRIMARY KEY);
+GRANT SELECT, INSERT ON test.w3_priv_t TO 'w3_u'@'localhost';
+SHOW GRANTS FOR 'w3_u'@'localhost';
+
+# ----------------------------------------------------------------------------
+# 9. Virtual mysql.tables_priv, SHOW CREATE TABLE / SHOW INDEX / DESCRIBE, 3554
+# ----------------------------------------------------------------------------
+SELECT Host, Db, User, Table_name, Table_priv
+FROM mysql.tables_priv
+WHERE User = 'w3_u';
+DESCRIBE mysql.tables_priv;
+--replace_regex /AUTO_INCREMENT=[0-9]+//
+SHOW CREATE TABLE mysql.tables_priv;
+SHOW INDEX FROM mysql.user;
+
+--error 3554
+DELETE FROM mysql.user WHERE User = 'nobody';
+--error 3554
+UPDATE mysql.tables_priv SET Table_priv = '' WHERE User = 'w3_u';
+--error 3554
+TRUNCATE TABLE mysql.tables_priv;
+
+DROP USER 'w3_u'@'localhost';
+DROP TABLE w3_priv_t;
+
+# ----------------------------------------------------------------------------
+# 10. Edge-case regression checks (correlated tuple IN, REGEXP anchors/3686,
+#     multi-digit ALTER options, TIME collation, nested CREATE TABLE event)
+# ----------------------------------------------------------------------------
+CREATE TABLE w3_corr1 (a INT, b INT, k INT);
+CREATE TABLE w3_corr2 (a INT, b INT, k INT);
+INSERT INTO w3_corr1 VALUES (1, 10, 100), (2, 20, 200), (3, 30, 100);
+INSERT INTO w3_corr2 VALUES (1, 10, 100), (2, 20, 999), (3, NULL, 100);
+SELECT a, b, (a, b) IN (SELECT a, b FROM w3_corr2 WHERE w3_corr2.k = w3_corr1.k) AS hit
+FROM w3_corr1
+ORDER BY a;
+DROP TABLE w3_corr1, w3_corr2;
+
+SELECT REGEXP_INSTR('abc', '^b', 2) AS anchor_no_match,
+       REGEXP_SUBSTR('foobar', '\\bbar', 4) AS boundary_no_match,
+       REGEXP_INSTR('cat dog cat', 'cat', '1', '2') AS str_int_args,
+       TIMESTAMP('2024.01.15') AS dot_date_ts;
+--error 3686
+SELECT REGEXP_INSTR('abc', 'a', 4);
+--error 1210
+SELECT REGEXP_INSTR('abc', 'a', '0');
+
+CREATE TABLE w3_md (id INT PRIMARY KEY, t TIME, z INT(5) UNSIGNED ZEROFILL);
+ALTER TABLE w3_md MAX_ROWS = 100, KEY_BLOCK_SIZE = 16, STATS_SAMPLE_PAGES = 20;
+SELECT COLUMN_NAME, COLLATION_NAME, COLUMN_TYPE
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'w3_md'
+ORDER BY ORDINAL_POSITION;
+SHOW FULL COLUMNS FROM w3_md;
+DROP TABLE w3_md;
+
+CREATE TABLE w3_u1 (id INT);
+CREATE TABLE w3_u2 (id INT);
+--error 1250
+SELECT id FROM w3_u1 UNION SELECT id FROM w3_u2 ORDER BY ABS(w3_u1.id);
+DROP TABLE w3_u1, w3_u2;
+
+--delimiter //
+CREATE PROCEDURE w3_ok_ddl()
+BEGIN
+  CREATE TABLE w3_ev_tbl (event INT);
+  DROP TABLE w3_ev_tbl;
+END//
+--delimiter ;
+CALL w3_ok_ddl();
+DROP PROCEDURE w3_ok_ddl;
+

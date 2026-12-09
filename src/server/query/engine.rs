@@ -363,7 +363,7 @@ fn sql_query_error(e: &crate::sql::SqlError) -> QueryError {
         SqlError::NoDatabaseSelected => (1046, "3D000"),
         SqlError::UnknownDatabase(_) => (codes::ER_BAD_DB_ERROR, "42000"),
         SqlError::ColumnNotFound(_) => (codes::ER_BAD_FIELD_ERROR, "42S22"),
-        SqlError::AmbiguousColumn(_) => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
+        SqlError::AmbiguousColumn(_) => (1052, "23000"),
         SqlError::TypeMismatch { .. } => (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR),
         SqlError::InvalidOperation(msg) => {
             if msg.contains("cannot be NULL") {
@@ -1920,6 +1920,7 @@ impl QueryEngine {
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
                 .with_connection_collation(self.session.collation_connection)
+                .with_sql_mode(self.session.sql_mode())
                 .with_routine_locals(self.routine_locals.as_ref())
                 .with_raw_sql(effective_trimmed);
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
@@ -2276,6 +2277,7 @@ impl QueryEngine {
                                 *algorithm,
                                 &catalog,
                                 self.session.foreign_key_checks,
+                                self.session.sql_mode().is_strict(),
                             )
                         })
                     };
@@ -2803,6 +2805,11 @@ impl QueryEngine {
                 .await
                 .map_err(ProtocolError::Executor)?
         {
+            if !self.session.sql_mode().is_strict() {
+                return Err(ProtocolError::Executor(needs_rebuild(
+                    "converting NULL values to NOT NULL defaults in non-strict mode",
+                )));
+            }
             return Err(ProtocolError::Executor(ExecutorError::mysql(
                 1138,
                 "22004",
@@ -3078,6 +3085,7 @@ impl QueryEngine {
                             *algorithm,
                             &catalog,
                             self.session.foreign_key_checks,
+                            self.session.sql_mode().is_strict(),
                         )
                     })
                 };
@@ -4289,6 +4297,7 @@ impl QueryEngine {
                             algorithm,
                             &catalog,
                             self.session.foreign_key_checks,
+                            self.session.sql_mode().is_strict(),
                         ) || crate::executor::ddl::alter_ops_rebuild_secondary_indexes(
                             &old_def,
                             &ops,
@@ -5349,6 +5358,7 @@ impl QueryEngine {
                                 *algorithm,
                                 &catalog,
                                 self.session.foreign_key_checks,
+                                self.session.sql_mode().is_strict(),
                             )
                         })
                     };
@@ -7949,6 +7959,26 @@ impl QueryEngine {
                 )
                 .await;
         }
+        if view_name.table.chars().count() > 64 {
+            return self
+                .send_error(
+                    1059,
+                    "42000",
+                    &format!("Identifier name '{}' is too long", view_name.table),
+                )
+                .await;
+        }
+        // MySQL 8.0 error 1351: a view's SELECT cannot reference user variables (@v)
+        // or system variables (@@v) when parsed as a bare variable reference.
+        if query_sql_contains_variable_ref(query_sql) {
+            return self
+                .send_error(
+                    1351,
+                    states::GENERAL_ERROR,
+                    "View's SELECT contains a variable or parameter",
+                )
+                .await;
+        }
         let definer = match self.resolve_and_check_definer(opt_definer) {
             Ok(d) => d,
             Err(e) => return self.send_authz_error(&e).await,
@@ -9998,8 +10028,7 @@ fn executor_error_code_and_state(
 
 /// Generate `SHOW FULL COLUMNS` rows from a `TableDef` (9 columns, preserving SQL NULLs).
 fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::row::Row> {
-    use crate::catalog::system_tables::data_type_to_string;
-    use crate::catalog::DataType;
+    use crate::catalog::system_tables::column_type_to_string;
 
     let pk_col_ids: std::collections::HashSet<u32> = td
         .primary_index()
@@ -10016,11 +10045,8 @@ fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::ro
     td.columns
         .iter()
         .map(|col| {
-            let type_str = col.enum_set.as_ref().map_or_else(
-                || data_type_to_string(&col.data_type),
-                |es| es.format_sql_type(),
-            );
-            let collation = if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
+            let type_str = column_type_to_string(col);
+            let collation = if col.has_charset_collation() {
                 Datum::String(col.effective_collation().sql_name().to_string())
             } else {
                 Datum::Null
@@ -10112,9 +10138,21 @@ fn extract_show_where_eq(sql_trimmed: &str, col_name: &str) -> Option<String> {
     }
 }
 
+/// Return `true` if a view's SELECT query contains an unquoted user variable
+/// (`@var`) or system variable (`@@var`), which MySQL rejects with error 1351.
+fn query_sql_contains_variable_ref(sql: &str) -> bool {
+    let Ok(toks) = crate::sql::routine::tokenize_with_byte_spans(sql) else {
+        return false;
+    };
+    toks.iter().any(|(tok, _, _)| match tok {
+        sqlparser::tokenizer::Token::Word(w) => w.quote_style.is_none() && w.value.starts_with('@'),
+        _ => false,
+    })
+}
+
 /// Generate DESCRIBE output rows from a TableDef
 fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
-    use crate::catalog::system_tables::data_type_to_string;
+    use crate::catalog::system_tables::column_type_to_string;
 
     // Collect primary key column IDs
     let pk_col_ids: std::collections::HashSet<u32> = td
@@ -10134,10 +10172,7 @@ fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
         .iter()
         .map(|col| {
             let field = col.name.clone();
-            let type_str = col.enum_set.as_ref().map_or_else(
-                || data_type_to_string(&col.data_type),
-                |es| es.format_sql_type(),
-            );
+            let type_str = column_type_to_string(col);
             let null_str = if col.nullable { "YES" } else { "NO" };
             let key = if pk_col_ids.contains(&col.id) {
                 "PRI"

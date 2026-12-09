@@ -573,6 +573,17 @@ impl QueryEngine {
             Err(e) => return self.send_authz_error(&e).await,
         };
 
+        // As in MySQL: a body may not create a nested PROCEDURE/FUNCTION/TRIGGER/EVENT (1303).
+        if let Some(kind) = crate::sql::routine::contains_nested_routine_create(&parsed.body) {
+            return self
+                .send_error(
+                    1303,
+                    "2F003",
+                    &format!("Can't create a {kind} from within another stored routine"),
+                )
+                .await;
+        }
+
         // As in MySQL: a body may not lock or unlock tables (1314).
         if let Some(what) = contains_lock_tables(&parsed.body) {
             let e = lock_tables::not_in_routine(what);

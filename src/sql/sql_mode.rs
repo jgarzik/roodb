@@ -32,6 +32,8 @@ impl SqlMode {
     pub const ERROR_FOR_DIVISION_BY_ZERO: Self = Self(1 << 16);
     pub const NO_AUTO_VALUE_ON_ZERO: Self = Self(1 << 17);
     pub const NO_BACKSLASH_ESCAPES: Self = Self(1 << 18);
+    /// Display marker bit set when composite `ANSI` mode is active.
+    pub const ANSI_MODE: Self = Self(1 << 19);
 
     /// Composite `ANSI` mode (MySQL 8.0).
     pub const ANSI: Self = Self(
@@ -39,7 +41,8 @@ impl SqlMode {
             | Self::PIPES_AS_CONCAT.0
             | Self::ANSI_QUOTES.0
             | Self::IGNORE_SPACE.0
-            | Self::ONLY_FULL_GROUP_BY.0,
+            | Self::ONLY_FULL_GROUP_BY.0
+            | Self::ANSI_MODE.0,
     );
 
     /// Composite `TRADITIONAL` mode (MySQL 8.0).
@@ -69,6 +72,7 @@ impl SqlMode {
         (Self::ANSI_QUOTES, "ANSI_QUOTES"),
         (Self::IGNORE_SPACE, "IGNORE_SPACE"),
         (Self::ONLY_FULL_GROUP_BY, "ONLY_FULL_GROUP_BY"),
+        (Self::ANSI_MODE, "ANSI"),
         (Self::NO_UNSIGNED_SUBTRACTION, "NO_UNSIGNED_SUBTRACTION"),
         (Self::NO_DIR_IN_CREATE, "NO_DIR_IN_CREATE"),
         (Self::NO_AUTO_VALUE_ON_ZERO, "NO_AUTO_VALUE_ON_ZERO"),
@@ -97,7 +101,7 @@ impl SqlMode {
     /// Reconstruct from raw bits, masking to known flags.
     #[inline]
     pub const fn from_bits_truncate(bits: u32) -> Self {
-        Self(bits & ((1 << 19) - 1))
+        Self(bits & ((1 << 20) - 1))
     }
 
     /// True if no modes are set.

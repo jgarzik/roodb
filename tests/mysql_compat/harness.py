@@ -261,6 +261,8 @@ class RooDbWorker:
             "--key-path", self.certs.server_key,
             "--raft-ca-cert-path", self.certs.ca_cert,
         ]
+        if self.init_mtr_db:
+            cmd.extend(["--secure-file-priv", self.vardir])
         self.process = subprocess.Popen(
             cmd, stdout=self._log_fh, stderr=self._log_fh, env=srv_env,
         )
@@ -339,6 +341,15 @@ class RooDbWorker:
                 "SET GLOBAL optimizer_switch = DEFAULT;\n"
                 "SET GLOBAL innodb_stats_transient_sample_pages = DEFAULT;\n"
                 "SET GLOBAL low_priority_updates = DEFAULT;\n"
+                "SET GLOBAL read_only = DEFAULT;\n"
+                "SET GLOBAL super_read_only = DEFAULT;\n"
+                "SET GLOBAL optimizer_trace = DEFAULT;\n"
+                "SET GLOBAL session_track_system_variables = DEFAULT;\n"
+                "SET GLOBAL expire_logs_days = DEFAULT;\n"
+                "SET GLOBAL thread_cache_size = DEFAULT;\n"
+                "SET GLOBAL new = DEFAULT;\n"
+                "SET GLOBAL log_error_services = DEFAULT;\n"
+                "SET GLOBAL connection_memory_limit = DEFAULT;\n"
                 "DROP DATABASE IF EXISTS test;\n"
                 "CREATE DATABASE test;\n"
             )

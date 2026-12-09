@@ -18,7 +18,7 @@ use crate::planner::logical::{
     ResolvedAssignment, ResolvedColumn, ResolvedExpr, ResolvedIndexHint, ResolvedJoin,
     ResolvedMultiDeleteTarget, ResolvedMultiUpdateTarget, ResolvedOrderByItem, ResolvedQuery,
     ResolvedSelect, ResolvedSelectItem, ResolvedStatement, ResolvedTableRef, ResolvedUnion,
-    UnaryOp, ViewSecurity, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    SetOpKind, UnaryOp, ViewSecurity, WindowFrame, WindowFrameBound, WindowFrameUnits,
 };
 use crate::sql::error::{SqlError, SqlResult};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
@@ -66,6 +66,8 @@ pub struct Resolver<'a> {
     /// exact MySQL header text and function casing for unaliased expressions
     /// (e.g. `GET_LOCK('t', 0)`, `f1()`, `COUNT(*)`).
     raw_sql: Option<&'a str>,
+    /// Active session SQL mode (used for `PIPES_AS_CONCAT`, etc.).
+    sql_mode: crate::sql::SqlMode,
 }
 
 impl<'a> Resolver<'a> {
@@ -87,6 +89,7 @@ impl<'a> Resolver<'a> {
             connection_collation: crate::collation::CollationId::DEFAULT,
             routine_locals: None,
             raw_sql: None,
+            sql_mode: crate::sql::SqlMode::DEFAULT,
         }
     }
 
@@ -108,7 +111,14 @@ impl<'a> Resolver<'a> {
             connection_collation: crate::collation::CollationId::DEFAULT,
             routine_locals: None,
             raw_sql: None,
+            sql_mode: crate::sql::SqlMode::DEFAULT,
         }
+    }
+
+    /// Set the session SQL mode used during resolution (e.g. `PIPES_AS_CONCAT`).
+    pub fn with_sql_mode(mut self, sql_mode: crate::sql::SqlMode) -> Self {
+        self.sql_mode = sql_mode;
+        self
     }
 
     /// Provide the original SQL text so top-level unaliased projection items
@@ -534,6 +544,7 @@ impl<'a> Resolver<'a> {
                         default_collation.as_deref(),
                         crate::catalog::DEFAULT_SCHEMA_COLLATION,
                     )?;
+                    check_ident_len(&raw_name)?;
                     Ok(ResolvedStatement::CreateDatabase {
                         name: raw_name,
                         if_not_exists,
@@ -561,6 +572,7 @@ impl<'a> Resolver<'a> {
                     collation_name.as_deref(),
                     crate::catalog::DEFAULT_SCHEMA_COLLATION,
                 )?;
+                check_ident_len(&raw_name)?;
                 Ok(ResolvedStatement::CreateDatabase {
                     name: raw_name,
                     if_not_exists,
@@ -632,6 +644,7 @@ impl<'a> Resolver<'a> {
     /// Resolve CREATE TABLE
     fn resolve_create_table(&self, create: &sp::CreateTable) -> SqlResult<ResolvedStatement> {
         let name = self.canonical(&create.name)?;
+        check_ident_len(&name.table)?;
         if crate::catalog::info_schema::is_info_schema_db(&name.database) {
             return Err(SqlError::mysql(
                 1044,
@@ -2223,6 +2236,7 @@ impl<'a> Resolver<'a> {
                 connection_collation: self.connection_collation,
                 routine_locals: None,
                 raw_sql: None,
+                sql_mode: self.sql_mode,
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
             let (base_name, base_def, _inner_sec, inner_filter, inner_map, inner_order) =
@@ -3892,10 +3906,18 @@ impl<'a> Resolver<'a> {
             sp::SetExpr::SetOperation {
                 left,
                 right,
-                op: sp::SetOperator::Union,
+                op,
                 set_quantifier,
                 ..
             } => {
+                let set_op = match op {
+                    sp::SetOperator::Union => SetOpKind::Union,
+                    sp::SetOperator::Intersect => SetOpKind::Intersect,
+                    sp::SetOperator::Except => SetOpKind::Except,
+                    other => {
+                        return Err(SqlError::Unsupported(format!("Set operation: {:?}", other)));
+                    }
+                };
                 let left_q = self.resolve_set_expr(left, outer_scope, raw_texts)?;
                 let right_q = self.resolve_set_expr(right, outer_scope, None)?;
                 if left_q.output_column_count() != right_q.output_column_count() {
@@ -3912,14 +3934,12 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedQuery::Union(ResolvedUnion {
                     left: Box::new(left_q),
                     right: Box::new(right_q),
+                    op: set_op,
                     all,
                     order_by: Vec::new(),
                     limit: None,
                     offset: None,
                 }))
-            }
-            sp::SetExpr::SetOperation { op, .. } => {
-                Err(SqlError::Unsupported(format!("Set operation: {:?}", op)))
             }
             sp::SetExpr::Query(inner_query) => {
                 self.resolve_query_with_raw(inner_query, outer_scope, raw_texts)
@@ -4046,6 +4066,15 @@ impl<'a> Resolver<'a> {
                     let resolved = match self.resolve_expr(&item.expr, &scope) {
                         Ok(expr) => expr,
                         Err(SqlError::ColumnNotFound(name)) => {
+                            if let Some(tbl) = first_compound_table_qualifier(&item.expr) {
+                                return Err(SqlError::mysql(
+                                    1250,
+                                    "42000",
+                                    format!(
+                                        "Table '{tbl}' from one of the SELECTs cannot be used in global ORDER clause"
+                                    ),
+                                ));
+                            }
                             return Err(SqlError::mysql(
                                 1054,
                                 "42S22",
@@ -5317,6 +5346,7 @@ impl<'a> Resolver<'a> {
                         connection_collation: self.connection_collation,
                         routine_locals: None,
                         raw_sql: None,
+                        sql_mode: self.sql_mode,
                     };
                     // The view is used, and through it whatever its query
                     // uses.
@@ -5432,6 +5462,14 @@ impl<'a> Resolver<'a> {
                         Some(ident.value.clone())
                     }
                     sp::Expr::Identifier(_) | sp::Expr::CompoundIdentifier(_) => None,
+                    sp::Expr::Value(sp::ValueWithSpan {
+                        value: sp::Value::Null,
+                        ..
+                    }) => Some("NULL".to_string()),
+                    sp::Expr::Value(sp::ValueWithSpan {
+                        value: sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s),
+                        ..
+                    }) => Some(s.clone()),
                     _ => {
                         if let Some(raw) = raw_text {
                             if !raw.is_empty() {
@@ -5602,19 +5640,12 @@ impl<'a> Resolver<'a> {
                     Ok(extract)
                 }
             }
-            // Row-value constructor comparisons: (a, b) <op> (c, d)
+            // Row-value constructor comparisons: (a, b) <op> (c, d) or ROW(a, b) <op> ROW(c, d)
             sp::Expr::BinaryOp { left, op, right }
-                if matches!(left.as_ref(), sp::Expr::Tuple(_))
-                    || matches!(right.as_ref(), sp::Expr::Tuple(_)) =>
+                if extract_tuple_items(left).is_some() || extract_tuple_items(right).is_some() =>
             {
-                let lhs_items = match left.as_ref() {
-                    sp::Expr::Tuple(v) => v.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
-                let rhs_items = match right.as_ref() {
-                    sp::Expr::Tuple(v) => v.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
+                let lhs_items = extract_tuple_items(left).unwrap_or_else(|| vec![left.as_ref()]);
+                let rhs_items = extract_tuple_items(right).unwrap_or_else(|| vec![right.as_ref()]);
                 if lhs_items.len() != rhs_items.len() {
                     return Err(SqlError::mysql(
                         1241,
@@ -5636,7 +5667,20 @@ impl<'a> Resolver<'a> {
             sp::Expr::BinaryOp { left, op, right } => {
                 let l = self.resolve_expr_with_aliases(left, scope, select_columns)?;
                 let r = self.resolve_expr_with_aliases(right, scope, select_columns)?;
+                if matches!(op, sp::BinaryOperator::StringConcat)
+                    && self.sql_mode.contains(crate::sql::SqlMode::PIPES_AS_CONCAT)
+                {
+                    return Ok(ResolvedExpr::Function {
+                        name: "CONCAT".to_string(),
+                        args: vec![l, r],
+                        distinct: false,
+                        result_type: DataType::Text,
+                        separator: None,
+                        order_by: Vec::new(),
+                    });
+                }
                 let binary_op = convert_binary_op(op)?;
+                let (l, r) = normalize_temporal_comparison_pair(binary_op, l, r);
                 let result_type = infer_binary_result_type(binary_op, &l, &r)?;
                 Ok(ResolvedExpr::BinaryOp {
                     left: Box::new(l),
@@ -5874,19 +5918,12 @@ impl<'a> Resolver<'a> {
                     Ok(extract)
                 }
             }
-            // Row-value constructor comparisons: (a, b) <op> (c, d)
+            // Row-value constructor comparisons: (a, b) <op> (c, d) or ROW(a, b) <op> ROW(c, d)
             sp::Expr::BinaryOp { left, op, right }
-                if matches!(left.as_ref(), sp::Expr::Tuple(_))
-                    || matches!(right.as_ref(), sp::Expr::Tuple(_)) =>
+                if extract_tuple_items(left).is_some() || extract_tuple_items(right).is_some() =>
             {
-                let lhs_items = match left.as_ref() {
-                    sp::Expr::Tuple(v) => v.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
-                let rhs_items = match right.as_ref() {
-                    sp::Expr::Tuple(v) => v.as_slice(),
-                    other => std::slice::from_ref(other),
-                };
+                let lhs_items = extract_tuple_items(left).unwrap_or_else(|| vec![left.as_ref()]);
+                let rhs_items = extract_tuple_items(right).unwrap_or_else(|| vec![right.as_ref()]);
                 if lhs_items.len() != rhs_items.len() {
                     return Err(SqlError::mysql(
                         1241,
@@ -5908,6 +5945,18 @@ impl<'a> Resolver<'a> {
             sp::Expr::BinaryOp { left, op, right } => {
                 let resolved_left = self.resolve_expr(left, scope)?;
                 let resolved_right = self.resolve_expr(right, scope)?;
+                if matches!(op, sp::BinaryOperator::StringConcat)
+                    && self.sql_mode.contains(crate::sql::SqlMode::PIPES_AS_CONCAT)
+                {
+                    return Ok(ResolvedExpr::Function {
+                        name: "CONCAT".to_string(),
+                        args: vec![resolved_left, resolved_right],
+                        distinct: false,
+                        result_type: DataType::Text,
+                        separator: None,
+                        order_by: Vec::new(),
+                    });
+                }
                 // Rewrite expr +/- INTERVAL to DATE_ADD/DATE_SUB
                 if matches!(op, sp::BinaryOperator::Plus | sp::BinaryOperator::Minus) {
                     let is_interval = matches!(&resolved_right, ResolvedExpr::Function { name, .. } if name == "__INTERVAL");
@@ -5928,6 +5977,8 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 let binary_op = convert_binary_op(op)?;
+                let (resolved_left, resolved_right) =
+                    normalize_temporal_comparison_pair(binary_op, resolved_left, resolved_right);
                 if matches!(
                     binary_op,
                     BinaryOp::Eq
@@ -6276,28 +6327,31 @@ impl<'a> Resolver<'a> {
                 expr: Box::new(self.resolve_expr(expr, scope)?),
                 negated: true,
             }),
-            // Multi-column IN: (a, b) IN ((1,2), (3,4)) → (a=1 AND b=2) OR (a=3 AND b=4)
+            // Multi-column IN: (a, b) IN ((1,2), (3,4)) or ROW(a, b) IN (ROW(1,2), ...)
             sp::Expr::InList {
                 expr,
                 list,
                 negated,
-            } if matches!(expr.as_ref(), sp::Expr::Tuple(_)) => {
-                let cols = match expr.as_ref() {
-                    sp::Expr::Tuple(exprs) => exprs
-                        .iter()
-                        .map(|e| self.resolve_expr(e, scope))
-                        .collect::<SqlResult<Vec<_>>>()?,
-                    _ => unreachable!(),
-                };
+            } if extract_tuple_items(expr).is_some() => {
+                let lhs_exprs = extract_tuple_items(expr).expect("checked is_some");
+                let cols = lhs_exprs
+                    .iter()
+                    .map(|e| self.resolve_expr(e, scope))
+                    .collect::<SqlResult<Vec<_>>>()?;
                 let mut or_parts: Vec<ResolvedExpr> = Vec::new();
                 for item in list {
-                    let vals = match item {
-                        sp::Expr::Tuple(exprs) => exprs
-                            .iter()
-                            .map(|e| self.resolve_expr(e, scope))
-                            .collect::<SqlResult<Vec<_>>>()?,
-                        other => vec![self.resolve_expr(other, scope)?],
-                    };
+                    let rhs_exprs = extract_tuple_items(item).unwrap_or_else(|| vec![item]);
+                    if rhs_exprs.len() != cols.len() {
+                        return Err(SqlError::mysql(
+                            1241,
+                            "21000",
+                            format!("Operand should contain {} column(s)", cols.len()),
+                        ));
+                    }
+                    let vals = rhs_exprs
+                        .iter()
+                        .map(|e| self.resolve_expr(e, scope))
+                        .collect::<SqlResult<Vec<_>>>()?;
                     // Build AND chain: col[0]=val[0] AND col[1]=val[1] ...
                     let mut and_expr: Option<ResolvedExpr> = None;
                     for (col, val) in cols.iter().zip(vals.iter()) {
@@ -6566,15 +6620,48 @@ impl<'a> Resolver<'a> {
                 })
             }
 
-            // IN subquery: expr [NOT] IN (SELECT ...)
+            // IN subquery: expr [NOT] IN (SELECT ...) or (e1, e2, ...) [NOT] IN (SELECT ...)
             // Pass outer scope for correlated IN subquery support
             sp::Expr::InSubquery {
                 expr,
                 subquery,
                 negated,
             } => {
-                let resolved_expr = self.resolve_expr(expr, scope)?;
                 let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                if let Some(lhs_exprs) = extract_tuple_items(expr) {
+                    if inner_query.output_column_count() != lhs_exprs.len() {
+                        return Err(SqlError::mysql(
+                            1241,
+                            "21000",
+                            format!("Operand should contain {} column(s)", lhs_exprs.len()),
+                        ));
+                    }
+                    let resolved_elems = lhs_exprs
+                        .iter()
+                        .map(|e| self.resolve_expr(e, scope))
+                        .collect::<SqlResult<Vec<_>>>()?;
+                    let row_expr = ResolvedExpr::Function {
+                        name: "__ROW".to_string(),
+                        args: resolved_elems,
+                        distinct: false,
+                        result_type: DataType::Text,
+                        separator: None,
+                        order_by: Vec::new(),
+                    };
+                    return Ok(ResolvedExpr::InSubquery {
+                        expr: Box::new(row_expr),
+                        query: Box::new(inner_query),
+                        negated: *negated,
+                    });
+                }
+                if inner_query.output_column_count() != 1 {
+                    return Err(SqlError::mysql(
+                        1241,
+                        "21000",
+                        "Operand should contain 1 column(s)",
+                    ));
+                }
+                let resolved_expr = self.resolve_expr(expr, scope)?;
                 Ok(ResolvedExpr::InSubquery {
                     expr: Box::new(resolved_expr),
                     query: Box::new(inner_query),
@@ -6915,7 +7002,7 @@ impl<'a> Resolver<'a> {
             let table_info = scope
                 .tables
                 .get(&table_key)
-                .ok_or_else(|| SqlError::TableNotFound(table_name.to_string()))?;
+                .ok_or_else(|| SqlError::ColumnNotFound(format!("{table_name}.{name}")))?;
             let (local_idx, col_info) = table_info
                 .columns
                 .iter()
@@ -6942,6 +7029,7 @@ impl<'a> Resolver<'a> {
         } else {
             let mut found: Option<(
                 String,
+                String,
                 usize,
                 DataType,
                 bool,
@@ -6962,8 +7050,18 @@ impl<'a> Resolver<'a> {
                     if found.is_some() {
                         return Err(SqlError::AmbiguousColumn(name.to_string()));
                     }
+                    let display_col_name = if table_info
+                        .database
+                        .as_deref()
+                        .is_some_and(crate::catalog::info_schema::is_info_schema_db)
+                    {
+                        col_info.0.clone()
+                    } else {
+                        name.to_string()
+                    };
                     found = Some((
                         table_alias.clone(),
+                        display_col_name,
                         global_idx,
                         col_info.1.clone(),
                         col_info.2,
@@ -6989,6 +7087,7 @@ impl<'a> Resolver<'a> {
                                 .row_alias
                                 .clone()
                                 .unwrap_or_else(|| display_name.clone()),
+                            display_name.clone(),
                             odku_new.offset + *col_idx,
                             data_type.clone(),
                             *nullable,
@@ -6999,10 +7098,10 @@ impl<'a> Resolver<'a> {
                 }
             }
             match found {
-                Some((tbl, index, data_type, nullable, collation, type_meta)) => {
+                Some((tbl, col_name, index, data_type, nullable, collation, type_meta)) => {
                     Ok(ResolvedExpr::Column(ResolvedColumn {
                         table: tbl,
-                        name: name.to_string(),
+                        name: col_name,
                         index,
                         data_type,
                         nullable,
@@ -7718,6 +7817,11 @@ impl<'a> Resolver<'a> {
                     "Window frame bound offset must be a non-negative integer",
                 )),
             },
+            sp::Expr::Interval(_) => Err(SqlError::mysql(
+                3589,
+                "HY000",
+                "Window '<unnamed>' with RANGE N PRECEDING/FOLLOWING frame requires order by expression of temporal type",
+            )),
             _ => Err(SqlError::mysql(
                 3586,
                 "HY000",
@@ -8663,10 +8767,90 @@ fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
             fixed_binary: false,
             ..Default::default()
         },
-        sp::DataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("YEAR") => {
-            ColumnTypeMeta {
-                is_year: true,
-                ..Default::default()
+        sp::DataType::Char(_) | sp::DataType::Character(_) => ColumnTypeMeta {
+            fixed_char: true,
+            ..Default::default()
+        },
+        sp::DataType::TinyText => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Tiny,
+            ..Default::default()
+        },
+        sp::DataType::Text => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Regular,
+            ..Default::default()
+        },
+        sp::DataType::MediumText => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Medium,
+            ..Default::default()
+        },
+        sp::DataType::LongText => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Long,
+            ..Default::default()
+        },
+        sp::DataType::Time(_, _) => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Time,
+            ..Default::default()
+        },
+        sp::DataType::TinyBlob => ColumnTypeMeta {
+            blob_kind: crate::catalog::BlobKind::Tiny,
+            ..Default::default()
+        },
+        sp::DataType::Blob(_) => ColumnTypeMeta {
+            blob_kind: crate::catalog::BlobKind::Regular,
+            ..Default::default()
+        },
+        sp::DataType::MediumBlob => ColumnTypeMeta {
+            blob_kind: crate::catalog::BlobKind::Medium,
+            ..Default::default()
+        },
+        sp::DataType::LongBlob => ColumnTypeMeta {
+            blob_kind: crate::catalog::BlobKind::Long,
+            ..Default::default()
+        },
+        sp::DataType::Date | sp::DataType::Date32 => ColumnTypeMeta {
+            temporal_kind: crate::catalog::TemporalKind::Date,
+            ..Default::default()
+        },
+        sp::DataType::Datetime(_) | sp::DataType::Datetime64(_, _) => ColumnTypeMeta {
+            temporal_kind: crate::catalog::TemporalKind::DateTime,
+            ..Default::default()
+        },
+        sp::DataType::Timestamp(_, _) | sp::DataType::TimestampNtz(_) => ColumnTypeMeta {
+            temporal_kind: crate::catalog::TemporalKind::Timestamp,
+            ..Default::default()
+        },
+        sp::DataType::Custom(name, _) => {
+            let upper = name.to_string().to_ascii_uppercase();
+            match upper.as_str() {
+                "YEAR" => ColumnTypeMeta {
+                    is_year: true,
+                    ..Default::default()
+                },
+                "TINYTEXT" => ColumnTypeMeta {
+                    text_kind: crate::catalog::TextKind::Tiny,
+                    ..Default::default()
+                },
+                "MEDIUMTEXT" => ColumnTypeMeta {
+                    text_kind: crate::catalog::TextKind::Medium,
+                    ..Default::default()
+                },
+                "LONGTEXT" => ColumnTypeMeta {
+                    text_kind: crate::catalog::TextKind::Long,
+                    ..Default::default()
+                },
+                "TINYBLOB" => ColumnTypeMeta {
+                    blob_kind: crate::catalog::BlobKind::Tiny,
+                    ..Default::default()
+                },
+                "MEDIUMBLOB" => ColumnTypeMeta {
+                    blob_kind: crate::catalog::BlobKind::Medium,
+                    ..Default::default()
+                },
+                "LONGBLOB" => ColumnTypeMeta {
+                    blob_kind: crate::catalog::BlobKind::Long,
+                    ..Default::default()
+                },
+                _ => ColumnTypeMeta::default(),
             }
         }
         _ => ColumnTypeMeta::default(),
@@ -9071,6 +9255,7 @@ fn validate_index_spec_with_binary_bounds(
 ) -> SqlResult<()> {
     if !spec.is_primary {
         if let Some(ref n) = spec.name {
+            check_ident_len(n)?;
             if n.is_empty() || n.eq_ignore_ascii_case("PRIMARY") {
                 return Err(SqlError::mysql(
                     1280,
@@ -9130,6 +9315,16 @@ fn validate_index_spec_with_binary_bounds(
                     format!("Key column '{}' doesn't exist in table", part.column),
                 )
             })?;
+        if matches!(col_def.data_type, DataType::Varchar(0)) {
+            return Err(SqlError::mysql(
+                1167,
+                "42000",
+                format!(
+                    "The used storage engine can't index column '{}'",
+                    col_def.name
+                ),
+            ));
+        }
 
         let lower = col_def.name.to_ascii_lowercase();
         if !seen_part_cols.insert(lower) {
@@ -10313,6 +10508,162 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
         .collect()
 }
 
+/// When comparing a `DATETIME`/`TIMESTAMP` column against a date-only string literal
+/// (`"YYYY-MM-DD"`), normalize the literal to `"YYYY-MM-DD 00:00:00"` so equality,
+/// range predicates, and index lookups match MySQL temporal semantics.
+fn normalize_temporal_comparison_pair(
+    op: BinaryOp,
+    mut left: ResolvedExpr,
+    mut right: ResolvedExpr,
+) -> (ResolvedExpr, ResolvedExpr) {
+    use crate::catalog::TemporalKind;
+    if !matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+            | BinaryOp::Spaceship
+    ) {
+        return (left, right);
+    }
+    let is_datetime_col = |e: &ResolvedExpr| {
+        matches!(
+            e,
+            ResolvedExpr::Column(c)
+                if c.data_type == DataType::Timestamp
+                    && matches!(
+                        c.type_meta.temporal_kind,
+                        TemporalKind::DateTime | TemporalKind::Timestamp
+                    )
+        )
+    };
+    let normalize_date_lit = |e: &mut ResolvedExpr| {
+        if let ResolvedExpr::Literal(Literal::String(s)) = e {
+            let t = s.trim();
+            if t.len() == 10
+                && t.as_bytes()[4] == b'-'
+                && t.as_bytes()[7] == b'-'
+                && t[0..4].bytes().all(|b| b.is_ascii_digit())
+                && t[5..7].bytes().all(|b| b.is_ascii_digit())
+                && t[8..10].bytes().all(|b| b.is_ascii_digit())
+            {
+                *s = format!("{t} 00:00:00");
+            }
+        }
+    };
+    if is_datetime_col(&left) {
+        normalize_date_lit(&mut right);
+    } else if is_datetime_col(&right) {
+        normalize_date_lit(&mut left);
+    }
+    (left, right)
+}
+
+/// Enforce MySQL's 64-character identifier limit (error 1059).
+fn check_ident_len(name: &str) -> SqlResult<()> {
+    if name.chars().count() > 64 {
+        return Err(SqlError::mysql(
+            1059,
+            "42000",
+            format!("Identifier name '{name}' is too long"),
+        ));
+    }
+    Ok(())
+}
+
+/// Find the first table qualifier in a `CompoundIdentifier` inside an expression
+/// (used to reject `ORDER BY t1.col` on global `UNION`/`INTERSECT`/`EXCEPT` with 1250).
+fn first_compound_table_qualifier(expr: &sp::Expr) -> Option<String> {
+    match expr {
+        sp::Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+            if parts[0].value.starts_with("@@") {
+                None
+            } else {
+                Some(parts[parts.len() - 2].value.clone())
+            }
+        }
+        sp::Expr::Nested(inner)
+        | sp::Expr::UnaryOp { expr: inner, .. }
+        | sp::Expr::Cast { expr: inner, .. }
+        | sp::Expr::IsNull(inner)
+        | sp::Expr::IsNotNull(inner) => first_compound_table_qualifier(inner),
+        sp::Expr::BinaryOp { left, right, .. } => {
+            first_compound_table_qualifier(left).or_else(|| first_compound_table_qualifier(right))
+        }
+        sp::Expr::Between {
+            expr, low, high, ..
+        } => first_compound_table_qualifier(expr)
+            .or_else(|| first_compound_table_qualifier(low))
+            .or_else(|| first_compound_table_qualifier(high)),
+        sp::Expr::InList { expr, list, .. } => first_compound_table_qualifier(expr)
+            .or_else(|| list.iter().find_map(first_compound_table_qualifier)),
+        sp::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => operand
+            .as_deref()
+            .and_then(first_compound_table_qualifier)
+            .or_else(|| {
+                conditions.iter().find_map(|c| {
+                    first_compound_table_qualifier(&c.condition)
+                        .or_else(|| first_compound_table_qualifier(&c.result))
+                })
+            })
+            .or_else(|| {
+                else_result
+                    .as_deref()
+                    .and_then(first_compound_table_qualifier)
+            }),
+        sp::Expr::Function(f) => {
+            if let sp::FunctionArguments::List(ref arg_list) = f.args {
+                for arg in &arg_list.args {
+                    if let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e))
+                    | sp::FunctionArg::Named {
+                        arg: sp::FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        if let Some(tbl) = first_compound_table_qualifier(e) {
+                            return Some(tbl);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+/// Extract elements from a row-value constructor `(e1, e2, ...)` or `ROW(e1, e2, ...)`.
+fn extract_tuple_items(expr: &sp::Expr) -> Option<Vec<&sp::Expr>> {
+    match expr {
+        sp::Expr::Tuple(items) => Some(items.iter().collect()),
+        sp::Expr::Function(f) if f.name.to_string().eq_ignore_ascii_case("ROW") => {
+            if let sp::FunctionArguments::List(ref arg_list) = f.args {
+                let mut out = Vec::with_capacity(arg_list.args.len());
+                for arg in &arg_list.args {
+                    if let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) = arg {
+                        out.push(e);
+                    } else {
+                        return None;
+                    }
+                }
+                if !out.is_empty() {
+                    return Some(out);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// Convert binary operator
 fn convert_binary_op(op: &sp::BinaryOperator) -> SqlResult<BinaryOp> {
     match op {
@@ -10594,7 +10945,8 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
         | "ST_POINTFROMWKB"
         | "ST_LINESTRINGFROMWKB"
         | "ST_POLYGONFROMWKB"
-        | "ST_POLYFROMWKB" => (1, 2),
+        | "ST_POLYFROMWKB"
+        | "TIMESTAMP" => (1, 2),
 
         // 1..=3 arguments
         "TRIM" | "LEAD" | "LAG" => (1, 3),
@@ -10819,7 +11171,9 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         "SLEEP" => Ok(DataType::BigInt),
         "FOUND_ROWS" | "ROW_COUNT" => Ok(DataType::BigInt),
         "BIT_COUNT" => Ok(DataType::BigInt),
-        "REGEXP" => Ok(DataType::Boolean),
+        "REGEXP" | "REGEXP_LIKE" => Ok(DataType::Boolean),
+        "REGEXP_INSTR" => Ok(DataType::BigInt),
+        "REGEXP_SUBSTR" | "REGEXP_REPLACE" | "TIMESTAMP" => Ok(DataType::Text),
         "STDDEV" | "STDDEV_POP" | "STDDEV_SAMP" | "STD" | "VARIANCE" | "VAR_POP" | "VAR_SAMP" => {
             Ok(DataType::Double)
         }
