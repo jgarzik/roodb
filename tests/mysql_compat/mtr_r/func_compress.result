@@ -18,7 +18,7 @@ UNCOMPRESSED_LENGTH(COMPRESS('test')) = 4
 1
 # --- COMPRESS produces shorter output for repeated data ---
 SELECT LENGTH(COMPRESS(REPEAT('a', 100))) < 100;
-LENGTH(COMPRESS(REPEAT('a',100))) < 100
+LENGTH(COMPRESS(REPEAT('a', 100))) < 100
 1
 # --- NULL handling ---
 SELECT COMPRESS(NULL) IS NULL;

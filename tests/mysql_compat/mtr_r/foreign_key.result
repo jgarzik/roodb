@@ -147,7 +147,7 @@ id	pid
 10	10
 DELETE FROM tree WHERE id IN (2, 10);
 SELECT COUNT(*) FROM tree;
-COUNT(NULL)
+COUNT(*)
 0
 DROP TABLE tree;
 CREATE TABLE pc (id INT PRIMARY KEY, a INT, b INT, KEY idx_ab (a, b));
@@ -174,7 +174,7 @@ INSERT INTO ch VALUES (11, 999);
 ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`ch`, CONSTRAINT `fk_ch` FOREIGN KEY (`pid`) REFERENCES `par2` (`pk_id`))
 DELETE FROM par2 WHERE pk_id = 1;
 SELECT COUNT(*) FROM ch;
-COUNT(NULL)
+COUNT(*)
 0
 DROP TABLE ch, par2;
 SET foreign_key_checks = 0;

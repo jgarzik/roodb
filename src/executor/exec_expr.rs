@@ -1186,6 +1186,78 @@ impl ExecExpr {
         }
     }
 
+    /// True if evaluating this expression has observable side effects (user
+    /// locks, stored functions, `SLEEP`, user-variable assignment, or
+    /// `LAST_INSERT_ID(x)`), requiring row-by-row evaluation in `Project` so
+    /// `INSERT ... SELECT` and `LIMIT` stop evaluating at the exact row.
+    pub fn has_side_effects(&self) -> bool {
+        match self {
+            ExecExpr::Assign { .. }
+            | ExecExpr::StoredFunction { .. }
+            | ExecExpr::Correlated { .. } => true,
+            ExecExpr::Awaits(inner) => inner.has_side_effects(),
+            ExecExpr::Function {
+                name_upper, args, ..
+            } => {
+                matches!(
+                    name_upper.as_str(),
+                    "GET_LOCK" | "RELEASE_LOCK" | "RELEASE_ALL_LOCKS" | "SLEEP" | "LAST_INSERT_ID"
+                ) || args.iter().any(Self::has_side_effects)
+            }
+            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Coalesce(v) => {
+                v.iter().any(Self::has_side_effects)
+            }
+            ExecExpr::UnaryOp { expr, .. }
+            | ExecExpr::IsNull { expr, .. }
+            | ExecExpr::BooleanTest { expr, .. }
+            | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::Regex { expr, .. }
+            | ExecExpr::Cast { expr, .. } => expr.has_side_effects(),
+            ExecExpr::BinaryOp { left, right, .. } => {
+                left.has_side_effects() || right.has_side_effects()
+            }
+            ExecExpr::Between {
+                expr, low, high, ..
+            } => expr.has_side_effects() || low.has_side_effects() || high.has_side_effects(),
+            ExecExpr::InParameterized {
+                expr, items: list, ..
+            }
+            | ExecExpr::InDynamic { expr, list, .. } => {
+                expr.has_side_effects() || list.iter().any(Self::has_side_effects)
+            }
+            ExecExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                cond.has_side_effects()
+                    || then_expr.has_side_effects()
+                    || else_expr.has_side_effects()
+            }
+            ExecExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                operand.as_ref().is_some_and(|e| e.has_side_effects())
+                    || conditions.iter().any(Self::has_side_effects)
+                    || results.iter().any(Self::has_side_effects)
+                    || else_result.as_ref().is_some_and(|e| e.has_side_effects())
+            }
+            ExecExpr::ScalarSubquery { .. }
+            | ExecExpr::ExistsSubquery { .. }
+            | ExecExpr::InSubquery { .. }
+            | ExecExpr::Literal(_)
+            | ExecExpr::Param(_)
+            | ExecExpr::Column(_)
+            | ExecExpr::UserVariable(_)
+            | ExecExpr::SystemVariable { .. }
+            | ExecExpr::WindowFunction => false,
+        }
+    }
+
     /// This expression, marked [`ExecExpr::Awaits`] if evaluating it may
     /// wait.
     pub fn marked_if_awaiting(self: &Arc<Self>) -> Arc<Self> {

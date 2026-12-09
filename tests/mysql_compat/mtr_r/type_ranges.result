@@ -54,7 +54,7 @@ id	string
 10	updated
 delete from t1 where id=40;
 select count(*) from t1;
-COUNT(NULL)
+count(*)
 3
 drop table t1;
 CREATE TABLE t1 (

@@ -46,10 +46,10 @@ auto	fld1	companynr	fld3	fld4
 2	11401	37	breaking	dreaded
 3	11402	37	Romans	scholastics
 select count(*) from t2;
-COUNT(NULL)
+count(*)
 3
 select count(*) from t2 where companynr = 37;
-COUNT(NULL)
+count(*)
 2
 select * from t2 order by fld3;
 auto	fld1	companynr	fld3	fld4
@@ -69,10 +69,10 @@ select * from t2 order by auto desc limit 1;
 auto	fld1	companynr	fld3	fld4
 3	11402	37	Romans	scholastics
 select 1+1;
-1 + 1
+1+1
 2
 select auto, fld1+10 from t2;
-auto	fld1 + 10
+auto	fld1+10
 1	11
 2	11411
 3	11412

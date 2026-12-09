@@ -18,7 +18,7 @@ n1
 2
 NULL
 select count(distinct n1) from t1;
-COUNT(n1)
+count(distinct n1)
 2
 select distinct n2 from t1;
 n2
@@ -27,7 +27,7 @@ n2
 13
 NULL
 select count(distinct n2) from t1;
-COUNT(n2)
+count(distinct n2)
 3
 select distinct s from t1;
 s
@@ -35,7 +35,7 @@ NULL
 one
 two
 select count(distinct s) from t1;
-COUNT(s)
+count(distinct s)
 2
 select distinct vs from t1;
 vs
@@ -44,7 +44,7 @@ eleven
 thirteen
 twevle
 select count(distinct vs) from t1;
-COUNT(vs)
+count(distinct vs)
 3
 select distinct t from t1;
 t
@@ -54,7 +54,7 @@ eleven
 foo
 twelve
 select count(distinct t) from t1;
-COUNT(t)
+count(distinct t)
 4
 select distinct n1,n2 from t1;
 n1	n2
@@ -65,7 +65,7 @@ n1	n2
 2	NULL
 NULL	13
 select count(distinct n1,n2) from t1;
-COUNT(n1,n2)
+count(distinct n1,n2)
 2
 select distinct n1,s from t1;
 n1	s
@@ -74,7 +74,7 @@ n1	s
 2	two
 NULL	two
 select count(distinct n1,s) from t1;
-COUNT(n1,s)
+count(distinct n1,s)
 2
 select distinct s,n1,vs from t1;
 s	n1	vs
@@ -86,7 +86,7 @@ two	2	thirteen
 two	2	twevle
 two	NULL	thirteen
 select count(distinct s,n1,vs) from t1;
-COUNT(s,n1,vs)
+count(distinct s,n1,vs)
 2
 select distinct s,t from t1;
 s	t
@@ -98,13 +98,13 @@ two	eleven
 two	foo
 two	twelve
 select count(distinct s,t) from t1;
-COUNT(s,t)
+count(distinct s,t)
 2
 select count(distinct n1), count(distinct n2) from t1;
-COUNT(n1)	COUNT(n2)
+count(distinct n1)	count(distinct n2)
 2	3
 select count(distinct n2), n1 from t1 group by n1;
-COUNT(n2)	n1
+count(distinct n2)	n1
 1	1
 1	NULL
 3	2

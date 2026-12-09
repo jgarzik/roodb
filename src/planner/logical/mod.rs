@@ -519,7 +519,11 @@ impl ResolvedExpr {
             ResolvedExpr::Literal(_) => false,
             ResolvedExpr::BinaryOp { left, right, .. } => left.is_nullable() || right.is_nullable(),
             ResolvedExpr::UnaryOp { expr, .. } => expr.is_nullable(),
-            ResolvedExpr::Function { args, .. } => args.iter().any(|a| a.is_nullable()),
+            ResolvedExpr::Function { name, args, .. } => match name.as_str() {
+                "GET_LOCK" | "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK" => true,
+                "RELEASE_ALL_LOCKS" => false,
+                _ => args.iter().any(|a| a.is_nullable()),
+            },
             ResolvedExpr::IsNull { .. } => false,
             ResolvedExpr::InList { expr, list, .. } => {
                 expr.is_nullable() || list.iter().any(|e| e.is_nullable())

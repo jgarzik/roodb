@@ -1643,7 +1643,8 @@ impl QueryEngine {
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
                 .with_connection_collation(self.session.collation_connection)
-                .with_routine_locals(self.routine_locals.as_ref());
+                .with_routine_locals(self.routine_locals.as_ref())
+                .with_raw_sql(effective_trimmed);
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
@@ -5802,7 +5803,8 @@ impl QueryEngine {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
+                .for_session(temp_map.as_ref(), self.session.database.clone())
+                .with_raw_sql(&rewritten);
             let resolved = resolver.resolve(stmt)?;
             let plan_use = PlanUse::of(&resolver, &catalog);
             // CREATE TEMPORARY TABLE needs CREATE TEMPORARY TABLES on target DB
@@ -8518,7 +8520,8 @@ impl QueryEngine {
             let resolver = crate::sql::Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
                 .with_connection_collation(self.session.collation_connection)
-                .with_routine_locals(self.routine_locals.as_ref());
+                .with_routine_locals(self.routine_locals.as_ref())
+                .with_raw_sql(sql);
             let resolved = resolver.resolve(stmt).map_err(|e| sql_query_error(&e))?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
             let reqs = self.extract_required_privileges(&resolved, &catalog_guard);

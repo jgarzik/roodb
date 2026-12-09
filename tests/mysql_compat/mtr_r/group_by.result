@@ -29,25 +29,25 @@ INSERT INTO t2 VALUES (3,'name','pass','mail','Y','v','n','adr','1','1','1');
 INSERT INTO t2 VALUES (4,'name','pass','mail','Y','v','n','adr','1','1','1');
 INSERT INTO t2 VALUES (5,'name','pass','mail','Y','v','n','adr','1','1','1');
 SELECT t2.userid, MIN(t1.score) FROM t1, t2 WHERE t1.userID=t2.userID GROUP BY t2.userid;
-userID	MIN(score)
+userID	MIN(t1.score)
 1	1
 2	2
 3	3
 SELECT t2.userid, MIN(t1.score) FROM t1, t2 WHERE t1.userID=t2.userID GROUP BY t2.userid ORDER BY NULL;
-userID	MIN(score)
+userID	MIN(t1.score)
 1	1
 2	2
 3	3
 SELECT t2.userid, MIN(t1.score) FROM t1, t2 WHERE t1.userID=t2.userID AND t1.spID=2  GROUP BY t2.userid;
-userID	MIN(score)
+userID	MIN(t1.score)
 1	1
 2	2
 SELECT t2.userid, MIN(t1.score+0.0) FROM t1, t2 WHERE t1.userID=t2.userID AND t1.spID=2  GROUP BY t2.userid;
-userID	MIN(score + 0.0)
+userID	MIN(t1.score+0.0)
 1	1.0
 2	2.0
 SELECT t2.userid, MIN(t1.score+0.0) FROM t1, t2 WHERE t1.userID=t2.userID AND t1.spID=2  GROUP BY t2.userid ORDER BY NULL;
-userID	MIN(score + 0.0)
+userID	MIN(t1.score+0.0)
 1	1.0
 2	2.0
 drop table t1,t2;
@@ -68,19 +68,19 @@ INSERT INTO t2 VALUES (62,2);
 INSERT INTO t2 VALUES (91,2);
 INSERT INTO t2 VALUES (92,2);
 SELECT cid, CONCAT(firstname, ' ', surname), COUNT(call_id) FROM t1 LEFT JOIN t2 ON cid=contact_id WHERE firstname like '%foo%' GROUP BY cid;
-cid	CONCAT(firstname,' ',surname)	COUNT(call_id)
+cid	CONCAT(firstname, ' ', surname)	COUNT(call_id)
 SELECT cid, CONCAT(firstname, ' ', surname), COUNT(call_id) FROM t1 LEFT JOIN t2 ON cid=contact_id WHERE firstname like '%foo%' GROUP BY cid ORDER BY NULL;
-cid	CONCAT(firstname,' ',surname)	COUNT(call_id)
+cid	CONCAT(firstname, ' ', surname)	COUNT(call_id)
 drop table t2;
 drop table t1;
 create table t1 (foo int);
 insert into t1 values (1);
 select 1+1, 'a', count(*) from t1 where foo in (2);
-1 + 1	'a'	COUNT(NULL)
+1+1	'a'	count(*)
 2	a	0
 insert into t1 values (1);
 select 1+1, 'a', count(*) from t1 where foo in (2);
-1 + 1	'a'	COUNT(NULL)
+1+1	'a'	count(*)
 2	a	0
 drop table t1;
 CREATE TABLE t1 (
@@ -90,26 +90,26 @@ score smallint unsigned
 );
 INSERT INTO t1 VALUES (1,1,1),(2,2,2),(2,1,1),(3,3,3),(4,3,3),(5,3,3),(6,3,3),(7,3,3);
 select userid,count(*) from t1 group by userid order by userid desc;
-userid	COUNT(NULL)
+userid	count(*)
 3	5
 2	1
 1	2
 select userid,count(*) from t1 group by userid having count(*) >= 5 order by userid desc;
-userid	COUNT(NULL)
+userid	count(*)
 3	5
 select spid,count(*) from t1 where spid between 1 and 2 group by spid;
-spid	COUNT(NULL)
+spid	count(*)
 1	1
 2	2
 select spid,count(*) from t1 where spid between 1 and 2 group by spid order by spid desc;
-spid	COUNT(NULL)
+spid	count(*)
 2	2
 1	1
 drop table t1;
 create table t1 (a date default null, b date default null);
 insert into t1 values ('1999-10-01','2000-01-10'), ('1997-01-01','1998-10-01');
 select a,min(b) c,count(distinct rand()) from t1 group by a having c<a + interval 1 day;
-a	c	COUNT(RAND())
+a	c	count(distinct rand())
 drop table t1;
 CREATE TABLE t1 (a char(1));
 INSERT INTO t1 VALUES ('A'),('B'),('A'),('B'),('A'),('B'),(NULL),('a'),('b'),(NULL),('A'),('B'),(NULL);
@@ -119,7 +119,7 @@ A
 B
 NULL
 SELECT a,count(*) FROM t1 GROUP BY a;
-a	COUNT(NULL)
+a	count(*)
 A	5
 B	5
 NULL	3
@@ -130,15 +130,15 @@ b char(63) default NULL
 );
 INSERT INTO t1 VALUES ('abc','def'),('hij','klm');
 SELECT CONCAT(a, b) FROM t1 GROUP BY CONCAT(a, b);
-CONCAT(a,b)
+CONCAT(a, b)
 abcdef
 hijklm
 SELECT CONCAT(a, b),count(*) FROM t1 GROUP BY CONCAT(a, b);
-CONCAT(a,b)	COUNT(NULL)
+CONCAT(a, b)	count(*)
 abcdef	1
 hijklm	1
 SELECT CONCAT(a, b),count(distinct a) FROM t1 GROUP BY CONCAT(a, b);
-CONCAT(a,b)	COUNT(a)
+CONCAT(a, b)	count(distinct a)
 abcdef	1
 hijklm	1
 SELECT 1 FROM t1 GROUP BY CONCAT(a, b);
@@ -147,14 +147,14 @@ SELECT 1 FROM t1 GROUP BY CONCAT(a, b);
 1
 INSERT INTO t1 values ('hij','klm');
 SELECT CONCAT(a, b),count(*) FROM t1 GROUP BY CONCAT(a, b);
-CONCAT(a,b)	COUNT(NULL)
+CONCAT(a, b)	count(*)
 abcdef	1
 hijklm	2
 DROP TABLE t1;
 create table t1 (One int unsigned, Two int unsigned, Three int unsigned, Four int unsigned);
 insert into t1 values (1,2,1,4),(1,2,2,4),(1,2,3,4),(1,2,4,4),(1,1,1,4),(1,1,2,4),(1,1,3,4),(1,1,4,4),(1,3,1,4),(1,3,2,4),(1,3,3,4),(1,3,4,4);
 select One, Two, sum(Four) from t1 group by One,Two;
-One	Two	SUM(Four)
+One	Two	sum(Four)
 1	1	16
 1	2	16
 1	3	16
@@ -175,7 +175,7 @@ drop table t1,t2;
 create table t1 (a blob null);
 insert into t1 values (NULL),(NULL),(NULL),(NULL),(NULL),(NULL),(NULL),(NULL),(NULL),(''),(''),(''),('b');
 select a,count(*) from t1 group by a;
-a	COUNT(NULL)
+a	count(*)
 	3
 NULL	9
 b	1
@@ -200,7 +200,7 @@ drop table t1,t2;
 create table t1 (a int, b int);
 insert into t1 values (1, 4),(10, 40),(1, 4),(10, 43),(1, 4),(10, 41),(1, 4),(10, 43),(1, 4);
 select a, MAX(b), CASE MAX(b) when 4 then 4 when 43 then 43 else 0 end from t1 group by a;
-a	MAX(b)	CASE
+a	MAX(b)	CASE MAX(b) when 4 then 4 when 43 then 43 else 0 end
 1	4	4
 10	43	43
 drop table t1;
@@ -229,7 +229,7 @@ score smallint unsigned
 );
 INSERT INTO t1 VALUES (1,1),(2,2),(1,1),(3,3),(3,3),(3,3),(3,3),(3,3);
 SELECT userid,count(*) FROM t1 GROUP BY userid ORDER BY userid DESC;
-userid	COUNT(NULL)
+userid	count(*)
 3	5
 2	1
 1	2
@@ -243,10 +243,10 @@ SELECT a,SUM(b) FROM t1 WHERE a=1 GROUP BY c;
 a	SUM(b)
 1	5
 SELECT a*SUM(b) FROM t1 WHERE a=1 GROUP BY c;
-a * SUM(b)
+a*SUM(b)
 5
 SELECT SUM(a)*SUM(b) FROM t1 WHERE a=1 GROUP BY c;
-SUM(a) * SUM(b)
+SUM(a)*SUM(b)
 10
 SELECT a,SUM(b) FROM t1 WHERE a=1 GROUP BY c HAVING a=1;
 a	SUM(b)
@@ -281,7 +281,7 @@ a	b	SUM(c)
 2	x	30
 2	y	40
 SELECT a, b, COUNT(*) FROM t1 GROUP BY 1, b;
-a	b	COUNT(NULL)
+a	b	COUNT(*)
 1	x	2
 1	y	1
 2	x	1

@@ -139,7 +139,7 @@ Warning	1681	Integer display width is deprecated and will be removed in a future
 Warning	1681	The ZEROFILL attribute is deprecated and will be removed in a future release. Use the LPAD function to zero-pad numbers, or store the formatted numbers in a CHAR column.
 INSERT INTO t_misc VALUES (42, 70, b'1010'), (7, 69, 15);
 SELECT id, y, b+0 FROM t_misc ORDER BY id;
-id	y	b + 0
+id	y	b+0
 00007	2069	15
 00042	1970	10
 INSERT INTO t_misc VALUES (100, 1899, 1);
@@ -148,8 +148,8 @@ INSERT INTO t_misc VALUES (101, 2024, 16);
 ERROR 22001: Data too long for column 'b' at row 1
 DROP TABLE t_misc;
 SELECT CAST(X'6869' AS CHAR), CAST(X'686921' AS CHAR(2));
-CAST(blob AS CHAR)	CAST(blob AS CHAR(2))
+CAST(X'6869' AS CHAR)	CAST(X'686921' AS CHAR(2))
 hi	hi
 SELECT CAST(123.45 AS SIGNED), CAST(123.45 AS UNSIGNED);
-CAST(123.45 AS BIGINT)	CAST(123.45 AS unsigned)
+CAST(123.45 AS SIGNED)	CAST(123.45 AS UNSIGNED)
 123	123

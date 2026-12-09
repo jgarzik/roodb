@@ -9,19 +9,19 @@ CREATE TABLE t3 (id INT NOT NULL PRIMARY KEY, category VARCHAR(10));
 INSERT INTO t3 VALUES (1, 'A'), (2, 'A'), (3, 'B'), (4, 'B'), (5, 'A');
 # --- Scalar subquery in SELECT list ---
 SELECT (SELECT MAX(val) FROM t1);
-(SELECT ...)
+(SELECT MAX(val) FROM t1)
 50
 SELECT (SELECT MIN(val) FROM t1);
-(SELECT ...)
+(SELECT MIN(val) FROM t1)
 10
 SELECT (SELECT COUNT(*) FROM t1);
-(SELECT ...)
+(SELECT COUNT(*) FROM t1)
 5
 SELECT (SELECT SUM(val) FROM t1);
-(SELECT ...)
+(SELECT SUM(val) FROM t1)
 150
 SELECT (SELECT AVG(val) FROM t1);
-(SELECT ...)
+(SELECT AVG(val) FROM t1)
 30
 # Scalar subquery alongside regular columns
 SELECT id, val, (SELECT MAX(val) FROM t1) AS max_val FROM t1 ORDER BY id;
@@ -104,10 +104,10 @@ id	val
 1	10
 # --- Scalar subquery as function argument ---
 SELECT ABS((SELECT MIN(val) FROM t1) - 100);
-ABS((SELECT ...) - 100)
+ABS((SELECT MIN(val) FROM t1) - 100)
 90
 SELECT COALESCE((SELECT NULL), (SELECT MAX(val) FROM t1));
-COALESCE((SELECT ...),(SELECT ...))
+COALESCE((SELECT NULL), (SELECT MAX(val) FROM t1))
 50
 SELECT IF(val > (SELECT AVG(val) FROM t1), 'above', 'below') AS position, id
 FROM t1 ORDER BY id;
@@ -121,23 +121,23 @@ above	5
 DROP TABLE IF EXISTS t_empty;
 CREATE TABLE t_empty (a INT NOT NULL PRIMARY KEY);
 SELECT (SELECT MAX(a) FROM t_empty);
-(SELECT ...)
+(SELECT MAX(a) FROM t_empty)
 NULL
 SELECT (SELECT MIN(a) FROM t_empty);
-(SELECT ...)
+(SELECT MIN(a) FROM t_empty)
 NULL
 SELECT (SELECT SUM(a) FROM t_empty);
-(SELECT ...)
+(SELECT SUM(a) FROM t_empty)
 NULL
 SELECT (SELECT COUNT(*) FROM t_empty);
-(SELECT ...)
+(SELECT COUNT(*) FROM t_empty)
 0
 SELECT id, val FROM t1 WHERE val > (SELECT MAX(a) FROM t_empty) ORDER BY id;
 id	val
 SELECT id, val FROM t1 WHERE val = (SELECT MAX(a) FROM t_empty);
 id	val
 SELECT COALESCE((SELECT MAX(a) FROM t_empty), 999);
-COALESCE((SELECT ...),999)
+COALESCE((SELECT MAX(a) FROM t_empty), 999)
 999
 DROP TABLE t_empty;
 # --- Scalar subquery with single row ---

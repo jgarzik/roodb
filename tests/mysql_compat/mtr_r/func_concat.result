@@ -18,58 +18,58 @@ INSERT INTO t1 VALUES ('foo', 'bar');
 INSERT INTO t1 VALUES (NULL, 'test');
 INSERT INTO t1 VALUES ('test', NULL);
 SELECT CONCAT(a, b) FROM t1;
-CONCAT(a,b)
+CONCAT(a, b)
 helloworld
 foobar
 NULL
 NULL
 SELECT CONCAT(a, ' ', b) FROM t1;
-CONCAT(a,' ',b)
+CONCAT(a, ' ', b)
 hello world
 foo bar
 NULL
 NULL
 SELECT CONCAT_WS(',', a, b) FROM t1;
-CONCAT_WS(',',a,b)
+CONCAT_WS(',', a, b)
 hello,world
 foo,bar
 test
 test
 SELECT CONCAT_WS('-', a, b, 'extra') FROM t1;
-CONCAT_WS('-',a,b,'extra')
+CONCAT_WS('-', a, b, 'extra')
 hello-world-extra
 foo-bar-extra
 test-extra
 test-extra
 SELECT CONCAT_WS(',', NULL, a, b) FROM t1;
-CONCAT_WS(',',NULL,a,b)
+CONCAT_WS(',', NULL, a, b)
 hello,world
 foo,bar
 test
 test
 # CONCAT with NULL returns NULL
 SELECT CONCAT(a, NULL) FROM t1;
-CONCAT(a,NULL)
+CONCAT(a, NULL)
 NULL
 NULL
 NULL
 NULL
 SELECT CONCAT(NULL, b) FROM t1;
-CONCAT(NULL,b)
+CONCAT(NULL, b)
 NULL
 NULL
 NULL
 NULL
 # CONCAT_WS with NULL separator
 SELECT CONCAT_WS(NULL, a, b) FROM t1;
-CONCAT_WS(NULL,a,b)
+CONCAT_WS(NULL, a, b)
 NULL
 NULL
 NULL
 NULL
 # CONCAT_WS skips NULL arguments
 SELECT CONCAT_WS(',', a, NULL, b) FROM t1;
-CONCAT_WS(',',a,NULL,b)
+CONCAT_WS(',', a, NULL, b)
 hello,world
 foo,bar
 test
@@ -77,12 +77,12 @@ test
 DROP TABLE t1;
 # Numeric concat
 SELECT CONCAT(1, 2, 3);
-CONCAT(1,2,3)
+CONCAT(1, 2, 3)
 123
 SELECT CONCAT_WS('-', 1, 2, 3);
-CONCAT_WS('-',1,2,3)
+CONCAT_WS('-', 1, 2, 3)
 1-2-3
 SELECT CONCAT(1.5, 'x');
-CONCAT(1.5,'x')
+CONCAT(1.5, 'x')
 1.5x
 # End of func_concat tests

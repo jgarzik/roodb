@@ -60,15 +60,15 @@ delete   from t1 where misc > 5 and bool is null;
 select * from t1 where misc > 5 and bool is null;
 bool	not_null	misc
 select count(*) from t1;
-COUNT(NULL)
+count(*)
 2
 delete from t1 where 1 > 2;
 select count(*) from t1;
-COUNT(NULL)
+count(*)
 2
 delete from t1 where 3 > 2;
 select count(*) from t1;
-COUNT(NULL)
+count(*)
 0
 drop table t1;
 # Basic DELETE with WHERE, ORDER BY, LIMIT

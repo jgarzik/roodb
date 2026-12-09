@@ -57,25 +57,25 @@ RV
 SRV
 VMT
 SELECT count(facility) FROM t1;
-COUNT(facility)
+count(facility)
 12
 SELECT count(*) FROM t1;
-COUNT(NULL)
+count(*)
 13
 SELECT count(*) FROM t1 WHERE facility IS NULL;
-COUNT(NULL)
+count(*)
 1
 SELECT count(*) FROM t1 WHERE facility = NULL;
-COUNT(NULL)
+count(*)
 0
 SELECT count(*) FROM t1 WHERE facility IS NOT NULL;
-COUNT(NULL)
+count(*)
 12
 SELECT count(*) FROM t1 WHERE id IS NULL;
-COUNT(NULL)
+count(*)
 1
 SELECT count(*) FROM t1 WHERE id IS NOT NULL;
-COUNT(NULL)
+count(*)
 12
 DROP TABLE t1;
 CREATE TABLE t1 (UserId int DEFAULT 0 NOT NULL);

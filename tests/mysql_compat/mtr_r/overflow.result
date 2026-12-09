@@ -8,10 +8,10 @@ select 18446744073709551615 + 0;
 18446744073709551615 + 0
 18446744073709551615
 select cast(999 as signed);
-CAST(999 AS BIGINT)
+cast(999 as signed)
 999
 select cast(-999 as signed);
-CAST(-999 AS BIGINT)
+cast(-999 as signed)
 -999
 select 2147483647 + 0;
 2147483647 + 0

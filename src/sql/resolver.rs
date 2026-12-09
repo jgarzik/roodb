@@ -59,6 +59,10 @@ pub struct Resolver<'a> {
     /// shadow columns and resolve as typed constant literals (e.g. `ORDER BY a`
     /// where `a = 5` sorts by constant `5`, never as column position 5).
     routine_locals: Option<&'a std::collections::HashMap<String, crate::executor::datum::Datum>>,
+    /// Original SQL text of the statement being resolved, used to preserve
+    /// exact MySQL header text and function casing for unaliased expressions
+    /// (e.g. `GET_LOCK('t', 0)`, `f1()`, `COUNT(*)`).
+    raw_sql: Option<&'a str>,
 }
 
 impl<'a> Resolver<'a> {
@@ -78,6 +82,7 @@ impl<'a> Resolver<'a> {
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
             routine_locals: None,
+            raw_sql: None,
         }
     }
 
@@ -97,7 +102,15 @@ impl<'a> Resolver<'a> {
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
             routine_locals: None,
+            raw_sql: None,
         }
+    }
+
+    /// Provide the original SQL text so top-level unaliased projection items
+    /// preserve exact MySQL header text and function casing.
+    pub fn with_raw_sql(mut self, sql: &'a str) -> Self {
+        self.raw_sql = Some(sql);
+        self
     }
 
     /// Override the session connection collation used for string literals and coercibility.
@@ -1954,6 +1967,7 @@ impl<'a> Resolver<'a> {
                 used: Default::default(),
                 connection_collation: self.connection_collation,
                 routine_locals: None,
+                raw_sql: None,
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
             let (base_name, base_def, _inner_sec, inner_filter, inner_map) =
@@ -3308,7 +3322,10 @@ impl<'a> Resolver<'a> {
 
     /// Resolve SELECT or UNION query into a top-level ResolvedStatement.
     fn resolve_query(&self, query: &sp::Query) -> SqlResult<ResolvedStatement> {
-        match self.resolve_query_inner(query, None)? {
+        let raw_texts = self
+            .raw_sql
+            .and_then(crate::sql::routine::extract_select_item_raw_texts);
+        match self.resolve_query_with_raw(query, None, raw_texts.as_deref())? {
             ResolvedQuery::Select(select) => Ok(ResolvedStatement::Select(*select)),
             ResolvedQuery::Union(union) => Ok(ResolvedStatement::Union(union)),
         }
@@ -3321,6 +3338,15 @@ impl<'a> Resolver<'a> {
         query: &sp::Query,
         outer_scope: Option<&Scope>,
     ) -> SqlResult<ResolvedQuery> {
+        self.resolve_query_with_raw(query, outer_scope, None)
+    }
+
+    fn resolve_query_with_raw(
+        &self,
+        query: &sp::Query,
+        outer_scope: Option<&Scope>,
+        raw_texts: Option<&[String]>,
+    ) -> SqlResult<ResolvedQuery> {
         // Process CTEs (WITH ... AS) — resolve each CTE body and register it
         if let Some(ref with) = query.with {
             for cte in &with.cte_tables {
@@ -3330,7 +3356,7 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let mut rq = self.resolve_set_expr(query.body.as_ref(), outer_scope)?;
+        let mut rq = self.resolve_set_expr(query.body.as_ref(), outer_scope, raw_texts)?;
         // When a parenthesized query `(SELECT ... ORDER BY ... LIMIT ...) ORDER BY ... LIMIT ...`
         // has ORDER BY / LIMIT / OFFSET on BOTH the inner and outer queries, wrap the inner
         // query as a derived table so outer ORDER BY / LIMIT apply to the inner result rather
@@ -3406,6 +3432,7 @@ impl<'a> Resolver<'a> {
         &self,
         expr: &sp::SetExpr,
         outer_scope: Option<&Scope>,
+        raw_texts: Option<&[String]>,
     ) -> SqlResult<ResolvedQuery> {
         match expr {
             sp::SetExpr::SetOperation {
@@ -3415,8 +3442,8 @@ impl<'a> Resolver<'a> {
                 set_quantifier,
                 ..
             } => {
-                let left_q = self.resolve_set_expr(left, outer_scope)?;
-                let right_q = self.resolve_set_expr(right, outer_scope)?;
+                let left_q = self.resolve_set_expr(left, outer_scope, raw_texts)?;
+                let right_q = self.resolve_set_expr(right, outer_scope, None)?;
                 if left_q.output_column_count() != right_q.output_column_count() {
                     return Err(SqlError::mysql(
                         1222,
@@ -3440,9 +3467,11 @@ impl<'a> Resolver<'a> {
             sp::SetExpr::SetOperation { op, .. } => {
                 Err(SqlError::Unsupported(format!("Set operation: {:?}", op)))
             }
-            sp::SetExpr::Query(inner_query) => self.resolve_query_inner(inner_query, outer_scope),
+            sp::SetExpr::Query(inner_query) => {
+                self.resolve_query_with_raw(inner_query, outer_scope, raw_texts)
+            }
             _ => Ok(ResolvedQuery::Select(Box::new(
-                self.resolve_select_body_inner(expr, outer_scope)?,
+                self.resolve_select_body_inner(expr, outer_scope, raw_texts)?,
             ))),
         }
     }
@@ -3551,14 +3580,25 @@ impl<'a> Resolver<'a> {
                                     });
                                     continue;
                                 }
-                                return Err(SqlError::InvalidOperation(format!(
-                                    "Unknown column '{}' in 'order clause'",
-                                    ordinal
-                                )));
+                                return Err(SqlError::mysql(
+                                    1054,
+                                    "42S22",
+                                    format!("Unknown column '{ordinal}' in 'order clause'"),
+                                ));
                             }
                         }
                     }
-                    let resolved = self.resolve_expr(&item.expr, &scope)?;
+                    let resolved = match self.resolve_expr(&item.expr, &scope) {
+                        Ok(expr) => expr,
+                        Err(SqlError::ColumnNotFound(name)) => {
+                            return Err(SqlError::mysql(
+                                1054,
+                                "42S22",
+                                format!("Unknown column '{name}' in 'order clause'"),
+                            ));
+                        }
+                        Err(e) => return Err(e),
+                    };
                     union.order_by.push(ResolvedOrderByItem {
                         expr: resolved,
                         ascending: item.options.asc.unwrap_or(true),
@@ -3649,17 +3689,18 @@ impl<'a> Resolver<'a> {
                                     });
                                     continue;
                                 }
-                                return Err(SqlError::InvalidOperation(format!(
-                                    "Unknown column '{}' in 'order clause'",
-                                    ordinal
-                                )));
+                                return Err(SqlError::mysql(
+                                    1054,
+                                    "42S22",
+                                    format!("Unknown column '{ordinal}' in 'order clause'"),
+                                ));
                             }
                         }
                     }
                     // Try resolving against table scope first, then SELECT aliases
                     let resolved = match self.resolve_expr(&item.expr, &scope) {
                         Ok(expr) => expr,
-                        Err(SqlError::ColumnNotFound(_)) => {
+                        Err(SqlError::ColumnNotFound(missing_name)) => {
                             // Check if it matches a SELECT alias
                             if let sp::Expr::Identifier(ident) = &item.expr {
                                 let alias_name = &ident.value;
@@ -3676,9 +3717,19 @@ impl<'a> Resolver<'a> {
                                         }
                                     }
                                 }
-                                found.ok_or_else(|| SqlError::ColumnNotFound(alias_name.clone()))?
+                                found.ok_or_else(|| {
+                                    SqlError::mysql(
+                                        1054,
+                                        "42S22",
+                                        format!("Unknown column '{alias_name}' in 'order clause'"),
+                                    )
+                                })?
                             } else {
-                                return Err(SqlError::ColumnNotFound(item.expr.to_string()));
+                                return Err(SqlError::mysql(
+                                    1054,
+                                    "42S22",
+                                    format!("Unknown column '{missing_name}' in 'order clause'"),
+                                ));
                             }
                         }
                         Err(e) => return Err(e),
@@ -3956,6 +4007,7 @@ impl<'a> Resolver<'a> {
         &self,
         body: &sp::SetExpr,
         outer_scope: Option<&Scope>,
+        raw_texts: Option<&[String]>,
     ) -> SqlResult<ResolvedSelect> {
         match body {
             sp::SetExpr::Select(select) => {
@@ -4043,8 +4095,10 @@ impl<'a> Resolver<'a> {
 
                 // Resolve columns
                 let mut resolved_columns = Vec::new();
-                for item in &select.projection {
-                    resolved_columns.push(self.resolve_select_item(item, &scope)?);
+                let use_raw = raw_texts.filter(|rt| rt.len() == select.projection.len());
+                for (i, item) in select.projection.iter().enumerate() {
+                    let raw = use_raw.and_then(|rt| rt.get(i)).map(String::as_str);
+                    resolved_columns.push(self.resolve_select_item(item, &scope, raw)?);
                 }
 
                 // Resolve filter
@@ -4456,6 +4510,7 @@ impl<'a> Resolver<'a> {
                         used: Default::default(),
                         connection_collation: self.connection_collation,
                         routine_locals: None,
+                        raw_sql: None,
                     };
                     // The view is used, and through it whatever its query
                     // uses.
@@ -4550,11 +4605,17 @@ impl<'a> Resolver<'a> {
         &self,
         item: &sp::SelectItem,
         scope: &Scope,
+        raw_text: Option<&str>,
     ) -> SqlResult<ResolvedSelectItem> {
         match item {
             sp::SelectItem::UnnamedExpr(expr) => {
-                // Preserve the identifier name as column header when a routine
-                // local resolves to a constant literal (MySQL `SELECT s1` -> header `s1`).
+                // Preserve:
+                // 1. Routine local identifier name when resolved to a constant literal.
+                // 2. Original SQL text (including spacing & function casing, e.g.
+                //    `GET_LOCK('t', 0)`, `f1()`, `COUNT(*)`) for non-column expressions
+                //    when `raw_text` is available.
+                // 3. Original stored-function name casing even without `raw_text`
+                //    (e.g. inside views/derived tables).
                 let alias = match expr {
                     sp::Expr::Identifier(ident)
                         if !matches!(ident.quote_style, Some('\'') | Some('"'))
@@ -4564,7 +4625,29 @@ impl<'a> Resolver<'a> {
                     {
                         Some(ident.value.clone())
                     }
-                    _ => None,
+                    sp::Expr::Identifier(_) | sp::Expr::CompoundIdentifier(_) => None,
+                    _ => {
+                        if let Some(raw) = raw_text {
+                            if !raw.is_empty() {
+                                Some(raw.to_string())
+                            } else {
+                                None
+                            }
+                        } else if let sp::Expr::Function(f) = expr {
+                            let raw_name = f.name.to_string();
+                            let is_user_fn = raw_name.contains('.')
+                                || !crate::executor::eval::is_builtin_function(
+                                    &raw_name.trim_matches('`').to_ascii_uppercase(),
+                                );
+                            if is_user_fn {
+                                Some(f.to_string())
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    }
                 };
                 Ok(ResolvedSelectItem::Expr {
                     expr: self.resolve_expr(expr, scope)?,
@@ -5051,8 +5134,12 @@ impl<'a> Resolver<'a> {
                                     }
                                 }
                                 sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Wildcard) => {
-                                    // COUNT(*) - use a placeholder
-                                    result.push(ResolvedExpr::Literal(Literal::Null));
+                                    if !name.eq_ignore_ascii_case("COUNT") {
+                                        return Err(SqlError::Parse(format!(
+                                            "Wildcard '*' is only allowed in COUNT(*), not in {name}(*)"
+                                        )));
+                                    }
+                                    // COUNT(*) is represented by empty `args` (distinct from COUNT(NULL)).
                                 }
                                 _ => {
                                     return Err(SqlError::Unsupported(
@@ -6683,11 +6770,18 @@ fn derive_columns_from_select(select: &ResolvedSelect) -> Vec<ColumnDef> {
                 let data_type = expr.data_type();
                 let nullable = expr.is_nullable();
                 let col_id = expr.expr_collation(crate::collation::CollationId::DEFAULT);
-                columns.push(
-                    ColumnDef::new(name, data_type)
-                        .nullable(nullable)
-                        .collation(col_id),
-                );
+                let mut col = ColumnDef::new(name, data_type)
+                    .nullable(nullable)
+                    .collation(col_id);
+                if !nullable
+                    && matches!(
+                        expr,
+                        ResolvedExpr::Function { name, .. } if name == "RELEASE_ALL_LOCKS"
+                    )
+                {
+                    col = col.default("0");
+                }
+                columns.push(col);
             }
             ResolvedSelectItem::Columns(cols) => {
                 for col in cols {
@@ -8909,9 +9003,8 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         "ORD" | "ASCII" | "CHARACTER_LENGTH" | "OCTET_LENGTH" | "BIT_LENGTH" | "FIELD"
         | "LOCATE" | "INSTR" | "FIND_IN_SET" | "POSITION" => Ok(DataType::BigInt),
         "ELT" | "MAKE_SET" | "EXPORT_SET" | "SUBSTRING_INDEX" => Ok(DataType::Text),
-        "GET_LOCK" | "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK" | "RELEASE_ALL_LOCKS" => {
-            Ok(DataType::BigInt)
-        }
+        "GET_LOCK" | "RELEASE_LOCK" | "IS_FREE_LOCK" => Ok(DataType::Int),
+        "IS_USED_LOCK" | "RELEASE_ALL_LOCKS" => Ok(DataType::BigIntUnsigned),
         "INET_NTOA" | "INET6_NTOA" => Ok(DataType::Text),
         "INET_ATON" | "INET6_ATON" => Ok(DataType::BigInt),
         "GREATEST" | "LEAST" => {

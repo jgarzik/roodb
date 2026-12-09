@@ -1,7 +1,7 @@
 DROP TABLE IF EXISTS t1;
 create table t1 (nr int not null auto_increment, b varchar(255), str char(10), primary key (nr));
 select count(*) from t1;
-COUNT(NULL)
+count(*)
 0
 select * from t1;
 nr	b	str

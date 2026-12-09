@@ -29,26 +29,26 @@ result
 
 # The function should return NULL if len is negative.
 SELECT LPAD('a', -1, 'x');
-LPAD('a',-1,'x')
+LPAD('a', -1, 'x')
 NULL
 # The function should do nothing if str is of length len.
 SELECT LPAD('12345', 5, 'x');
-LPAD('12345',5,'x')
+LPAD('12345', 5, 'x')
 12345
 # The function should chop the string if len is shorter than the length
 # of str.
 SELECT LPAD('123456787890', 1, 'x');
-LPAD('123456787890',1,'x')
+LPAD('123456787890', 1, 'x')
 1
 SELECT LPAD('123456787890', 5, 'x');
-LPAD('123456787890',5,'x')
+LPAD('123456787890', 5, 'x')
 12345
 # The function should left pad with padstr so that the string is len
 # bytes long if str is shorter than len.
 SELECT LPAD('123', 5, 'x');
-LPAD('123',5,'x')
+LPAD('123', 5, 'x')
 xx123
 # The function should repeat padstr also if it has multiple characters.
 SELECT LPAD('a', 5, 'xy');
-LPAD('a',5,'xy')
+LPAD('a', 5, 'xy')
 xyxya

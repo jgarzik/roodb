@@ -451,7 +451,7 @@ impl<'a> RowMutator<'a> {
                 let msg = format!(
                     "Duplicate entry '{}' for key '{}.PRIMARY'",
                     format_pk_duplicate_values(self.pk_column_indices, &row),
-                    self.table
+                    self.table.table
                 );
                 if opts.ignore {
                     if opts.collect_warnings {
@@ -880,7 +880,7 @@ impl<'a> RowMutator<'a> {
                 let msg = format!(
                     "Duplicate entry '{}' for key '{}.PRIMARY'",
                     format_pk_duplicate_values(self.pk_column_indices, &new_row),
-                    self.table
+                    self.table.table
                 );
                 if ignore {
                     warnings.push((1062, msg));

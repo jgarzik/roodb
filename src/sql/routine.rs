@@ -1387,6 +1387,168 @@ pub fn extract_select_into(sql: &str) -> RoutineParseResult<Option<SelectIntoPar
     }))
 }
 
+/// Extract the trimmed raw SQL text of each top-level `SELECT` projection item
+/// so unaliased expressions preserve their exact MySQL source text and casing
+/// (e.g. `GET_LOCK('t', 0)`, `f1()`, `COUNT(*)`).
+///
+/// Handles leading parentheses (`(SELECT ...) UNION ...`), `WITH ... AS (...)`
+/// CTEs, and `CREATE [TEMPORARY] TABLE ... [AS] SELECT ...`.
+pub fn extract_select_item_raw_texts(sql: &str) -> Option<Vec<String>> {
+    let normalized = crate::sql::Parser::normalize_conditional_comments(sql);
+    let sql = normalized.as_ref();
+    let toks = tokenize_with_byte_spans(sql).ok()?;
+    if toks.is_empty() {
+        return None;
+    }
+
+    // Locate the starting token of the outermost SELECT list.
+    let mut pos = 0usize;
+    while matches!(toks.get(pos), Some((Token::LParen, _, _))) {
+        pos += 1;
+    }
+    let is_kw = |idx: usize, kw: &str| -> bool {
+        matches!(
+            toks.get(idx),
+            Some((Token::Word(w), _, _)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw)
+        )
+    };
+
+    if is_kw(pos, "WITH") {
+        // Skip CTE definitions at paren-depth 0 until the main SELECT.
+        pos += 1;
+        let mut depth = 0usize;
+        while pos < toks.len() {
+            match &toks[pos].0 {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                Token::Word(w)
+                    if depth == 0
+                        && w.quote_style.is_none()
+                        && w.value.eq_ignore_ascii_case("SELECT") =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+    } else if is_kw(pos, "CREATE") {
+        // CREATE [TEMPORARY] TABLE ... [AS] SELECT ...
+        let mut depth = 0usize;
+        while pos < toks.len() {
+            match &toks[pos].0 {
+                Token::LParen => depth += 1,
+                Token::RParen => depth = depth.saturating_sub(1),
+                Token::Word(w)
+                    if depth == 0
+                        && w.quote_style.is_none()
+                        && w.value.eq_ignore_ascii_case("SELECT") =>
+                {
+                    break;
+                }
+                _ => {}
+            }
+            pos += 1;
+        }
+    }
+
+    if !is_kw(pos, "SELECT") {
+        return None;
+    }
+    pos += 1;
+
+    // Skip SELECT modifiers (DISTINCT, ALL, SQL_CALC_FOUND_ROWS, etc.).
+    while pos < toks.len() {
+        let is_mod = matches!(
+            &toks[pos].0,
+            Token::Word(w)
+                if w.quote_style.is_none()
+                    && (w.value.eq_ignore_ascii_case("DISTINCT")
+                        || w.value.eq_ignore_ascii_case("DISTINCTROW")
+                        || w.value.eq_ignore_ascii_case("ALL")
+                        || w.value.eq_ignore_ascii_case("HIGH_PRIORITY")
+                        || w.value.eq_ignore_ascii_case("STRAIGHT_JOIN")
+                        || w.value.eq_ignore_ascii_case("SQL_SMALL_RESULT")
+                        || w.value.eq_ignore_ascii_case("SQL_BIG_RESULT")
+                        || w.value.eq_ignore_ascii_case("SQL_BUFFER_RESULT")
+                        || w.value.eq_ignore_ascii_case("SQL_NO_CACHE")
+                        || w.value.eq_ignore_ascii_case("SQL_CACHE")
+                        || w.value.eq_ignore_ascii_case("SQL_CALC_FOUND_ROWS"))
+        );
+        if is_mod {
+            pos += 1;
+        } else {
+            break;
+        }
+    }
+
+    let is_clause_end = |tok: &Token| -> bool {
+        match tok {
+            Token::SemiColon | Token::RParen => true,
+            Token::Word(w) if w.quote_style.is_none() => {
+                w.value.eq_ignore_ascii_case("FROM")
+                    || w.value.eq_ignore_ascii_case("WHERE")
+                    || w.value.eq_ignore_ascii_case("GROUP")
+                    || w.value.eq_ignore_ascii_case("HAVING")
+                    || w.value.eq_ignore_ascii_case("WINDOW")
+                    || w.value.eq_ignore_ascii_case("ORDER")
+                    || w.value.eq_ignore_ascii_case("LIMIT")
+                    || w.value.eq_ignore_ascii_case("INTO")
+                    || w.value.eq_ignore_ascii_case("UNION")
+                    || w.value.eq_ignore_ascii_case("INTERSECT")
+                    || w.value.eq_ignore_ascii_case("EXCEPT")
+                    || w.value.eq_ignore_ascii_case("FOR")
+                    || w.value.eq_ignore_ascii_case("LOCK")
+            }
+            _ => false,
+        }
+    };
+
+    let mut items = Vec::new();
+    let mut item_start = pos;
+    let mut depth = 0usize;
+    let mut case_depth = 0usize;
+    while pos < toks.len() {
+        if depth == 0 && case_depth == 0 {
+            if matches!(toks[pos].0, Token::Comma) {
+                if pos > item_start {
+                    let s = toks[item_start].1;
+                    let e = toks[pos - 1].2;
+                    items.push(sql[s..e].trim().to_string());
+                }
+                pos += 1;
+                item_start = pos;
+                continue;
+            }
+            if is_clause_end(&toks[pos].0) {
+                break;
+            }
+        }
+        match &toks[pos].0 {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("CASE") => {
+                case_depth += 1;
+            }
+            Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("END") => {
+                case_depth = case_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    if pos > item_start {
+        let s = toks[item_start].1;
+        let e = toks[pos - 1].2;
+        items.push(sql[s..e].trim().to_string());
+    }
+    if items.is_empty() {
+        None
+    } else {
+        Some(items)
+    }
+}
+
 /// Parse `CREATE [DEFINER = ...] {PROCEDURE | FUNCTION} name (params) [RETURNS type] [chars...] body`.
 ///
 /// Returns `Ok(None)` if `sql` is not a `CREATE PROCEDURE` or `CREATE FUNCTION` statement.
@@ -2088,5 +2250,31 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(f_set.returns_type.as_deref(), Some("SET('a','b')"));
+    }
+
+    #[test]
+    fn test_extract_select_item_raw_texts() {
+        assert_eq!(
+            extract_select_item_raw_texts("SELECT COUNT(*), f1(), GET_LOCK('t', 0) FROM t"),
+            Some(vec![
+                "COUNT(*)".to_string(),
+                "f1()".to_string(),
+                "GET_LOCK('t', 0)".to_string(),
+            ])
+        );
+        assert_eq!(
+            extract_select_item_raw_texts(
+                "WITH c AS (SELECT 1, 2) SELECT a + 1, CONCAT(a, ' ', b) FROM c"
+            ),
+            Some(vec!["a + 1".to_string(), "CONCAT(a, ' ', b)".to_string(),])
+        );
+        assert_eq!(
+            extract_select_item_raw_texts("select 1 /*!32301 +1 */, 1 /*!999999 +1 */;"),
+            Some(vec!["1   +1".to_string(), "1".to_string()])
+        );
+        assert_eq!(
+            extract_select_item_raw_texts("(SELECT f1(1, 2)) UNION (SELECT f2(3, 4))"),
+            Some(vec!["f1(1, 2)".to_string()])
+        );
     }
 }

@@ -81,7 +81,7 @@ ERROR HY000: Variable 'timestamp' is a SESSION variable and can't be used with S
 #------------------------------------------------------------------------
 SET SESSION transaction_read_only = 0;
 SELECT @@transaction_read_only = 0, @@session.transaction_read_only != 1, @@global.autocommit + 10;
-@@transaction_read_only = 0	@@session.transaction_read_only <> 1	@@global.autocommit + 10
+@@transaction_read_only = 0	@@session.transaction_read_only != 1	@@global.autocommit + 10
 1	1	11
 CREATE TABLE t_sv (id INT PRIMARY KEY);
 INSERT INTO t_sv VALUES (0), (1), (2);

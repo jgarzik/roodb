@@ -4,20 +4,20 @@ SELECT JSON_ARRAY();
 JSON_ARRAY()
 []
 SELECT JSON_ARRAY(1, 2, 3);
-JSON_ARRAY(1,2,3)
+JSON_ARRAY(1, 2, 3)
 [1,2,3]
 SELECT JSON_ARRAY('a', 'b', 'c');
-JSON_ARRAY('a','b','c')
+JSON_ARRAY('a', 'b', 'c')
 ["a","b","c"]
 SELECT JSON_ARRAY(1, 'abc', NULL, TRUE, FALSE);
-JSON_ARRAY(1,'abc',NULL,TRUE,FALSE)
+JSON_ARRAY(1, 'abc', NULL, TRUE, FALSE)
 [1,"abc",null,true,false]
 # --- JSON_OBJECT ---
 SELECT JSON_OBJECT('key1', 1, 'key2', 'abc');
-JSON_OBJECT('key1',1,'key2','abc')
+JSON_OBJECT('key1', 1, 'key2', 'abc')
 {"key1":1,"key2":"abc"}
 SELECT JSON_OBJECT('a', JSON_ARRAY(1, 2));
-JSON_OBJECT('a',JSON_ARRAY(1,2))
+JSON_OBJECT('a', JSON_ARRAY(1, 2))
 {"a":[1,2]}
 # --- JSON_QUOTE / JSON_UNQUOTE ---
 SELECT JSON_QUOTE('hello');

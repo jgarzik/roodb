@@ -390,7 +390,7 @@ SELECT * FROM t1 WHERE NOT (NULL XOR (a > 7));
 a
 delete from t1 where a > 3;
 select a, not(not(a)) from t1;
-a	NOT NOT a
+a	not(not(a))
 NULL	NULL
 0	0
 1	1

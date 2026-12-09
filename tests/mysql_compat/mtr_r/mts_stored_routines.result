@@ -81,7 +81,7 @@ BEGIN
 SET y = x * 7;
 END//
 CALL p_dup();
-ERROR 23000: Duplicate entry '1' for key 'test.sp_t.PRIMARY'
+ERROR 23000: Duplicate entry '1' for key 'sp_t.PRIMARY'
 CALL p_prec();
 result
 errno-block,done

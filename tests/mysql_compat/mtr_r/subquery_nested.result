@@ -103,16 +103,16 @@ A	30
 B	70
 # --- Comparison with subqueries on both sides ---
 SELECT (SELECT MIN(val) FROM t1) < (SELECT MAX(val) FROM t1);
-(SELECT ...) < (SELECT ...)
+(SELECT MIN(val) FROM t1) < (SELECT MAX(val) FROM t1)
 1
 SELECT (SELECT MIN(val) FROM t1) = (SELECT MAX(val) FROM t1);
-(SELECT ...) = (SELECT ...)
+(SELECT MIN(val) FROM t1) = (SELECT MAX(val) FROM t1)
 0
 SELECT (SELECT COUNT(*) FROM t1) >= (SELECT COUNT(*) FROM t2);
-(SELECT ...) >= (SELECT ...)
+(SELECT COUNT(*) FROM t1) >= (SELECT COUNT(*) FROM t2)
 1
 SELECT (SELECT SUM(val) FROM t1) > (SELECT SUM(amount) FROM t2);
-(SELECT ...) > (SELECT ...)
+(SELECT SUM(val) FROM t1) > (SELECT SUM(amount) FROM t2)
 0
 # --- Subquery in HAVING with separate subquery in WHERE ---
 SELECT grp, COUNT(*) AS cnt, SUM(val) AS total FROM t1
@@ -189,7 +189,7 @@ id	val	grp
 4	40	B
 # --- Truly nested subqueries (subquery inside subquery) ---
 SELECT (SELECT MAX(val) FROM t1 WHERE val > (SELECT MIN(val) FROM t1));
-(SELECT ...)
+(SELECT MAX(val) FROM t1 WHERE val > (SELECT MIN(val) FROM t1))
 40
 SELECT id, val FROM t1
 WHERE val > (SELECT AVG(val) FROM t1 WHERE val > (SELECT MIN(val) FROM t1))
@@ -197,7 +197,7 @@ ORDER BY id;
 id	val
 4	40
 SELECT (SELECT MAX(val) FROM t1 WHERE val > (SELECT AVG(val) FROM t1 WHERE val > (SELECT MIN(val) FROM t1)));
-(SELECT ...)
+(SELECT MAX(val) FROM t1 WHERE val > (SELECT AVG(val) FROM t1 WHERE val > (SELECT MIN(val) FROM t1)))
 40
 SELECT id, val FROM t1
 WHERE val IN (SELECT val FROM t1 WHERE val > (SELECT AVG(val) FROM t1))
