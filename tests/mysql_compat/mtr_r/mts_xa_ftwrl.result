@@ -1,0 +1,99 @@
+CREATE DATABASE mts_p5_db;
+USE mts_p5_db;
+CREATE TABLE t1 (id INT PRIMARY KEY, v VARCHAR(32));
+INSERT INTO t1 VALUES (1, 'init');
+# 1. FLUSH TABLES WITH READ LOCK (self-conflict 1223, LOCK TABLES 1192, READ allowed)
+LOCK TABLE t1 WRITE;
+FLUSH TABLES WITH READ LOCK;
+ERROR HY000: Can't execute the given command because you have active locked tables or an active transaction
+UNLOCK TABLES;
+FLUSH TABLES WITH READ LOCK;
+SELECT * FROM t1;
+id	v
+1	init
+INSERT INTO t1 VALUES (2, 'blocked');
+ERROR HY000: Can't execute the query because you have a conflicting read lock
+CREATE TABLE t2 (a INT);
+ERROR HY000: Can't execute the query because you have a conflicting read lock
+LOCK TABLE t1 WRITE;
+ERROR HY000: Can't execute the query because you have a conflicting read lock
+LOCK TABLE t1 READ;
+LOCK TABLE t1 WRITE;
+ERROR HY000: Can't execute the query because you have a conflicting read lock
+UNLOCK TABLES;
+INSERT INTO t1 VALUES (2, 'after_unlock');
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	init
+2	after_unlock
+# 2. Multi-connection FTWRL blocks concurrent write & COMMIT until UNLOCK TABLES
+FLUSH TABLES WITH READ LOCK;
+INSERT INTO t1 VALUES (3, 'waited_for_ftwrl');
+UNLOCK TABLES;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	init
+2	after_unlock
+3	waited_for_ftwrl
+BEGIN;
+INSERT INTO t1 VALUES (4, 'open_txn');
+FLUSH TABLES WITH READ LOCK;
+COMMIT;
+UNLOCK TABLES;
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	init
+2	after_unlock
+3	waited_for_ftwrl
+4	open_txn
+# 3. XA full lifecycle: START, END, PREPARE, RECOVER, COMMIT, ROLLBACK, ONE PHASE
+XA START 'tx1';
+INSERT INTO t1 VALUES (10, 'xa_rollback');
+COMMIT;
+ERROR XAE07: XAER_RMFAIL: The command cannot be executed when global transaction is in the  ACTIVE state
+XA PREPARE 'tx1';
+ERROR XAE07: XAER_RMFAIL: The command cannot be executed when global transaction is in the  ACTIVE state
+XA END 'tx1';
+SELECT * FROM t1;
+ERROR XAE07: XAER_RMFAIL: The command cannot be executed when global transaction is in the  IDLE state
+XA COMMIT 'tx1';
+ERROR XAE07: XAER_RMFAIL: The command cannot be executed when global transaction is in the  IDLE state
+XA PREPARE 'tx1';
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+1	3	0	tx1
+XA RECOVER CONVERT XID;
+formatID	gtrid_length	bqual_length	data
+1	3	0	0x747831
+XA ROLLBACK 'tx1';
+SELECT * FROM t1 WHERE id = 10;
+id	v
+XA START 'tx_1p';
+INSERT INTO t1 VALUES (11, 'xa_one_phase');
+XA END 'tx_1p';
+XA COMMIT 'tx_1p' ONE PHASE;
+SELECT * FROM t1 WHERE id = 11;
+id	v
+11	xa_one_phase
+XA START 0x7465737462, 0x2030405060, 0xb;
+INSERT INTO t1 VALUES (12, 'xa_prepared_hex');
+XA END 'testb', ' 0@P`', 11;
+XA START 'testb', ' 0@P`', 99;
+ERROR XAE08: XAER_DUPID: The XID already exists
+XA PREPARE 'testb', 0x2030405060, 11;
+XA RECOVER;
+formatID	gtrid_length	bqual_length	data
+11	5	5	testb 0@P`
+XA COMMIT 'testb', 0x2030405060, 11;
+XA COMMIT 'testb', 0x2030405060, 11;
+ERROR XAE04: XAER_NOTA: Unknown XID
+SELECT * FROM t1 ORDER BY id;
+id	v
+1	init
+2	after_unlock
+3	waited_for_ftwrl
+4	open_txn
+11	xa_one_phase
+12	xa_prepared_hex
+USE test;
+DROP DATABASE mts_p5_db;

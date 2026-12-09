@@ -46,11 +46,11 @@ WHERE e.active = 1
 AND e.salary > (SELECT AVG(salary) FROM employees WHERE active = 1);
 SELECT * FROM bonuses ORDER BY emp_id;
 emp_id	bonus
-1	9500.0000
-2	8500.0000
-7	9000.0000
+1	9500.00
+2	8500.00
+7	9000.00
 # --- UPDATE with scalar subquery ---
-UPDATE employees SET salary = (SELECT AVG(salary) FROM employees WHERE dept_id = 3)
+UPDATE employees SET salary = (SELECT AVG(e.salary) FROM (SELECT salary, dept_id FROM employees) e WHERE e.dept_id = 3)
 WHERE id = 8;
 SELECT id, name, salary FROM employees WHERE dept_id = 3 ORDER BY id;
 id	name	salary
@@ -88,15 +88,15 @@ id	name	salary
 DELETE FROM bonuses WHERE emp_id NOT IN (SELECT id FROM employees WHERE dept_id = 1);
 SELECT * FROM bonuses ORDER BY emp_id;
 emp_id	bonus
-1	9500.0000
-2	8500.0000
-7	9000.0000
+1	9500.00
+2	8500.00
+7	9000.00
 # --- DELETE with scalar subquery ---
 DELETE FROM bonuses WHERE bonus < (SELECT AVG(b.bonus) FROM (SELECT bonus FROM bonuses) b);
 SELECT * FROM bonuses ORDER BY emp_id;
 emp_id	bonus
-1	9500.0000
-7	9000.0000
+1	9500.00
+7	9000.00
 # --- Verify data integrity after all DML ---
 SELECT COUNT(*) AS emp_count FROM employees;
 emp_count
@@ -130,6 +130,9 @@ JOIN (SELECT dept_id, AVG(salary) AS avg_sal FROM employees WHERE active = 1 GRO
 ON d.id = sub.dept_id;
 SELECT * FROM audit_log ORDER BY dept_name;
 dept_name	avg_salary
+Engineering	90000.00
+Marketing	72500.00
+Sales	68333.33
 # --- DELETE all from table with subquery validation ---
 DELETE FROM salaries WHERE emp_id IN (SELECT id FROM employees WHERE active = 1);
 SELECT COUNT(*) AS remaining FROM salaries;

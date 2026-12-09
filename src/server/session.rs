@@ -130,6 +130,17 @@ pub struct TxnView {
     pub catalog_version: u64,
 }
 
+/// Active or idle XA transaction attached to a session (detached on `XA PREPARE`).
+#[derive(Debug, Clone)]
+pub struct SessionXaState {
+    pub xid: crate::txn::XaXid,
+    pub idle: bool,
+    /// Set when the XA transaction's underlying local txn was rolled back by
+    /// deadlock (1213), requiring `XA ROLLBACK` and rejecting other work with
+    /// `1614 XA_RBDEADLOCK`.
+    pub rollback_only: bool,
+}
+
 /// Per-connection session state
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -170,6 +181,13 @@ pub struct Session {
     /// `UNLOCK TABLES`, another `LOCK TABLES`, `START TRANSACTION`, a
     /// reset or the end of the connection.
     pub locked_tables: Option<LockedTables>,
+    /// Whether this session currently holds `FLUSH TABLES WITH READ LOCK`
+    /// (`SharedReadOnly` on [`crate::txn::global_read_lock_name()`] under
+    /// `owner::global_read_lock(connection_id)`).
+    pub global_read_lock: bool,
+    /// Currently attached XA transaction branch (`ACTIVE` or `IDLE`); `None`
+    /// outside an XA transaction or once detached by `XA PREPARE`.
+    pub xa_state: Option<SessionXaState>,
     /// Whether autocommit is enabled (default: true)
     pub autocommit: bool,
     /// Whether foreign key checks are enforced for this session
@@ -259,6 +277,8 @@ impl Session {
             txn_view: None,
             savepoints: Vec::new(),
             locked_tables: None,
+            global_read_lock: false,
+            xa_state: None,
             autocommit: true,
             foreign_key_checks: true,
             isolation_level: IsolationLevel::default(),
@@ -606,6 +626,11 @@ impl Session {
     /// table dropped while they were uncommitted).
     pub fn forget_writes_in(&self, start: &[u8], end: &[u8]) {
         self.writes.lock().forget_range(start, end);
+    }
+
+    /// Clone every uncommitted change without clearing the write set.
+    pub fn clone_pending_changes(&self) -> Vec<RowChange> {
+        self.writes.lock().snapshot_changes()
     }
 
     /// Take every change, in the order made (to commit them).

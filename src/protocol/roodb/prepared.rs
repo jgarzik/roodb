@@ -56,6 +56,17 @@ pub fn decode_execute_params(
     num_params: u16,
     prev_types: Option<&[ColumnType]>,
 ) -> ProtocolResult<(Vec<Datum>, Vec<ColumnType>)> {
+    decode_execute_params_with_long_data(payload, num_params, prev_types, None)
+}
+
+/// Like [`decode_execute_params`], applying any parameters previously streamed
+/// via `COM_STMT_SEND_LONG_DATA` (whose wire bytes are omitted in `COM_STMT_EXECUTE`).
+pub fn decode_execute_params_with_long_data(
+    payload: &[u8],
+    num_params: u16,
+    prev_types: Option<&[ColumnType]>,
+    long_data: Option<&std::collections::HashMap<u16, Vec<u8>>>,
+) -> ProtocolResult<(Vec<Datum>, Vec<ColumnType>)> {
     if num_params == 0 {
         return Ok((vec![], vec![]));
     }
@@ -115,6 +126,24 @@ pub fn decode_execute_params(
     // Decode parameter values
     let mut params = Vec::with_capacity(num_params as usize);
     for (i, &tc) in type_codes.iter().enumerate().take(num_params as usize) {
+        // Parameters streamed via COM_STMT_SEND_LONG_DATA omit value bytes in COM_STMT_EXECUTE.
+        if let Some(bytes) = long_data.and_then(|m| m.get(&(i as u16))) {
+            let is_text = matches!(
+                tc,
+                ColumnType::VarString | ColumnType::String | ColumnType::Varchar
+            );
+            let datum = if is_text {
+                match std::str::from_utf8(bytes) {
+                    Ok(s) => Datum::String(s.to_string()),
+                    Err(_) => Datum::Bytes(bytes.clone()),
+                }
+            } else {
+                Datum::Bytes(bytes.clone())
+            };
+            params.push(datum);
+            continue;
+        }
+
         // Check null bitmap (offset=0 for params)
         let byte_idx = i / 8;
         let bit_idx = i % 8;

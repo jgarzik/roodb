@@ -89,30 +89,30 @@ SELECT @sum;
 SET @a = NULL;
 SET @b = 42;
 SELECT COALESCE(@a, @b);
-COALESCE(@a,@b)
+COALESCE(@a, @b)
 42
 SELECT COALESCE(@a, NULL, @b);
-COALESCE(@a,NULL,@b)
+COALESCE(@a, NULL, @b)
 42
 SET @flag = 1;
 SELECT IF(@flag, 'yes', 'no');
-IF(@flag,'yes','no')
+IF(@flag, 'yes', 'no')
 yes
 SET @flag = 0;
 SELECT IF(@flag, 'yes', 'no');
-IF(@flag,'yes','no')
+IF(@flag, 'yes', 'no')
 no
 SET @flag = NULL;
 SELECT IF(@flag, 'yes', 'no');
-IF(@flag,'yes','no')
+IF(@flag, 'yes', 'no')
 no
 SET @val = 2;
 SELECT CASE @val WHEN 1 THEN 'one' WHEN 2 THEN 'two' WHEN 3 THEN 'three' ELSE 'other' END;
-CASE
+CASE @val WHEN 1 THEN 'one' WHEN 2 THEN 'two' WHEN 3 THEN 'three' ELSE 'other' END
 two
 SET @val = 99;
 SELECT CASE @val WHEN 1 THEN 'one' WHEN 2 THEN 'two' WHEN 3 THEN 'three' ELSE 'other' END;
-CASE
+CASE @val WHEN 1 THEN 'one' WHEN 2 THEN 'two' WHEN 3 THEN 'three' ELSE 'other' END
 other
 CREATE TABLE t1 (id INT, val VARCHAR(20));
 INSERT INTO t1 VALUES (1, 'alpha'), (2, 'beta'), (3, 'gamma');

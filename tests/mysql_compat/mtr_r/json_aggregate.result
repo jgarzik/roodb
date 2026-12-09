@@ -17,11 +17,11 @@ grp	JSON_ARRAYAGG(val)
 DROP TABLE t2;
 # --- JSON functions combined ---
 SELECT JSON_TYPE(JSON_EXTRACT('{"a": [1, 2, 3]}', '$.a'));
-JSON_TYPE(JSON_EXTRACT('{"a": [1, 2, 3]}','$.a'))
+JSON_TYPE(JSON_EXTRACT('{"a": [1, 2, 3]}', '$.a'))
 ARRAY
 SELECT JSON_LENGTH(JSON_EXTRACT('{"a": [1, 2, 3]}', '$.a'));
-JSON_LENGTH(JSON_EXTRACT('{"a": [1, 2, 3]}','$.a'))
+JSON_LENGTH(JSON_EXTRACT('{"a": [1, 2, 3]}', '$.a'))
 3
 SELECT JSON_VALID(JSON_OBJECT('key', JSON_ARRAY(1, 2)));
-JSON_VALID(JSON_OBJECT('key',JSON_ARRAY(1,2)))
+JSON_VALID(JSON_OBJECT('key', JSON_ARRAY(1, 2)))
 1

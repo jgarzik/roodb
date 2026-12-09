@@ -1,9 +1,9 @@
 DROP TABLE IF EXISTS t1;
 SELECT IF(NULL AND 1, 1, 2), IF(1 AND NULL, 1, 2);
-IF(NULL AND 1,1,2)	IF(1 AND NULL,1,2)
+IF(NULL AND 1, 1, 2)	IF(1 AND NULL, 1, 2)
 2	2
 SELECT NULL AND 1, 1 AND NULL, 0 AND NULL, NULL and 0;
-NULL AND 1	1 AND NULL	0 AND NULL	NULL AND 0
+NULL AND 1	1 AND NULL	0 AND NULL	NULL and 0
 NULL	NULL	0	0
 create table t1 (a int);
 insert into t1 values (0),(1),(NULL);
@@ -41,12 +41,12 @@ a
 0
 1
 select a, a is false, a is true, a is unknown from t1;
-a	a IS IsFalse	a IS IsTrue	a IS IsUnknown
+a	a is false	a is true	a is unknown
 0	1	0	0
 1	0	1	0
 NULL	0	0	1
 select a, a is not false, a is not true, a is not unknown from t1;
-a	a IS IsNotFalse	a IS IsNotTrue	a IS IsNotUnknown
+a	a is not false	a is not true	a is not unknown
 0	0	1	1
 1	1	0	1
 NULL	1	1	0

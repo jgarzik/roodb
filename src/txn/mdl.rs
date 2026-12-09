@@ -92,6 +92,21 @@ pub use crate::catalog::TableName;
 /// are a namespace of their own.
 pub const USER_LOCK_DATABASE: &str = "\0user-level lock";
 
+/// The database of the global read lock (`FLUSH TABLES WITH READ LOCK`):
+/// no database can have this name, so it is a namespace of its own.
+pub const GLOBAL_READ_LOCK_DATABASE: &str = "\0global";
+
+/// The metadata-lock name for `FLUSH TABLES WITH READ LOCK`.
+/// Writers take `SharedWrite` (fast-side `NameGate`); `FLUSH TABLES WITH
+/// READ LOCK` takes `SharedReadOnly` (multiple FTWRL holders are mutually
+/// compatible and conflict with all `SharedWrite` writers/DDL/commits).
+pub fn global_read_lock_name() -> TableName {
+    TableName {
+        database: GLOBAL_READ_LOCK_DATABASE.to_string(),
+        table: "global_read_lock".to_string(),
+    }
+}
+
 /// The name a user-level lock called `name` is taken on.
 fn user_lock_name(name: &str) -> TableName {
     TableName {
@@ -335,6 +350,16 @@ impl MdlSession {
             }
         }
         self.locks.lock_all(owner, names, timeout).await
+    }
+
+    /// Detach `owner` from this session without releasing its metadata locks:
+    /// any fast-side locks held by `owner` are promoted into the lock table,
+    /// and `owner` is removed from the session's tracking lists so dropping or
+    /// resetting this session will not release `owner`'s locks (used by
+    /// `XA PREPARE`). Later `XA COMMIT` / `XA ROLLBACK` releases `owner` via
+    /// [`MetadataLocks::release_all`].
+    pub fn detach_owner(&self, owner: u64) {
+        self.locks.detach_owner(&self.state, owner);
     }
 
     /// Release everything `owner` holds, and abandon anything it waits
@@ -613,9 +638,14 @@ impl Table {
                 blockers.push(holder);
             }
         }
-        // A holder asking for more is upgrading, and waits for the other
-        // holders only: the requests queued before it wait for it.
-        if self.held_by(owner).is_none() {
+        // A holder (or another owner on the same connection, e.g. TABLE_LOCKS
+        // beside STATEMENT) asking for more is upgrading, and waits for the
+        // other holders only: the requests queued before it wait for it.
+        let session_holds = self
+            .holders
+            .iter()
+            .any(|&(h, _)| h == owner || same_connection(h, owner));
+        if !session_holds {
             for waiter in &self.waiters {
                 if Some(waiter.id) == before {
                     break;
@@ -1008,6 +1038,37 @@ impl MetadataLocks {
         Ok(())
     }
 
+    /// Promote any fast-side locks of `owner` from `session_state` into the
+    /// lock table and stop tracking `owner` in `session_state`, keeping its
+    /// locks alive independently of the session (used by `XA PREPARE`).
+    fn detach_owner(&self, session_state: &SessionState, owner: u64) {
+        // Lock order: `self.state` first, then `session_state.held`.
+        let mut state = self.state.lock();
+        let promoted: Vec<(TableName, MdlMode)> = {
+            let mut held = session_state.held.lock();
+            let SessionLocks {
+                known,
+                fast,
+                in_table,
+            } = &mut *held;
+            let mut moved = Vec::new();
+            fast.retain(|&(o, slot, mode)| {
+                if o == owner {
+                    known[slot].gate.leave();
+                    moved.push((known[slot].name.clone(), mode));
+                    false
+                } else {
+                    true
+                }
+            });
+            in_table.retain(|&o| o != owner);
+            moved
+        };
+        for (name, mode) in promoted {
+            state.grant(owner, &name, mode);
+        }
+    }
+
     /// Release everything `owner` holds, and abandon anything it is
     /// waiting for (that request then fails as timed out). Called when the
     /// transaction commits, rolls back, or its session ends. Other owners'
@@ -1186,6 +1247,8 @@ impl MetadataLocks {
         // or when the connection's work is interrupted.
         let waiting = crate::executor::cancel::waiting(if name.database == USER_LOCK_DATABASE {
             crate::executor::cancel::Wait::UserLock
+        } else if name.database == GLOBAL_READ_LOCK_DATABASE {
+            crate::executor::cancel::Wait::GlobalReadLock
         } else {
             crate::executor::cancel::Wait::TableMetadataLock
         });

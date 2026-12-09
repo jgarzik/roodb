@@ -75,7 +75,7 @@ SELECT t1.name, t2.name, t2.id FROM t1 LEFT JOIN t2 ON (t1.id = t2.owner) WHERE 
 name	name	id
 Lilliana Angelovska	NULL	NULL
 SELECT COUNT(*) FROM t1 LEFT JOIN t2 ON (t1.id = t2.owner);
-COUNT(NULL)
+COUNT(*)
 4
 SELECT t1.name, t2.name, t2.id FROM t2 RIGHT JOIN t1 ON (t1.id = t2.owner) ORDER BY t1.name, t2.name;
 name	name	id
@@ -87,7 +87,7 @@ SELECT t1.name, t2.name, t2.id FROM t2 RIGHT JOIN t1 ON (t1.id = t2.owner) WHERE
 name	name	id
 Lilliana Angelovska	NULL	NULL
 SELECT COUNT(*) FROM t2 RIGHT JOIN t1 ON (t1.id = t2.owner);
-COUNT(NULL)
+COUNT(*)
 4
 SELECT t1.name, t2.name, t2.id, t3.id FROM t2 RIGHT JOIN t1 ON (t1.id = t2.owner) LEFT JOIN t1 AS t3 ON t3.id = t2.owner ORDER BY t1.name, t2.name;
 name	name	id	id

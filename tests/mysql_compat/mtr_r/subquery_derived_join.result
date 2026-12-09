@@ -65,6 +65,12 @@ GROUP BY dept_id
 WHERE e.salary > d.avg_sal
 ORDER BY e.id;
 name	dept_name	avg_sal
+Alice	Alice	108333.333333333328483
+Charlie	Alice	108333.333333333328483
+Diana	Diana	77500
+Frank	Frank	81666.666666666671517
+Grace	Frank	81666.666666666671517
+Jack	Irene	66500
 # --- Multiple derived tables in JOIN ---
 SELECT ds.dept_name, ds.emp_count, dp.proj_count
 FROM (
@@ -80,6 +86,10 @@ GROUP BY dept_id
 ) dp ON ds.dept_id = dp.dept_id
 ORDER BY ds.dept_id;
 dept_name	emp_count	proj_count
+Alice	3	2
+Diana	2	1
+Frank	3	1
+Irene	2	1
 # --- Derived table with regular table in JOIN ---
 SELECT d.name AS dept, sub.total_hours
 FROM departments d
@@ -91,6 +101,10 @@ GROUP BY p.dept_id
 ) sub ON d.id = sub.dept_id
 ORDER BY d.id;
 dept	total_hours
+Engineering	400
+Marketing	90
+Sales	255
+Support	210
 # --- LEFT JOIN with derived table ---
 SELECT d.name AS dept, COALESCE(sub.total_hours, 0) AS total_hours
 FROM departments d
@@ -102,10 +116,10 @@ GROUP BY p.dept_id
 ) sub ON d.id = sub.dept_id
 ORDER BY d.id;
 dept	total_hours
-Engineering	0
-Marketing	0
-Sales	0
-Support	0
+Engineering	400
+Marketing	90
+Sales	255
+Support	210
 # --- Derived table with WHERE filter ---
 SELECT e.name, e.salary, top_d.max_sal
 FROM employees e
@@ -117,6 +131,10 @@ GROUP BY dept_id
 ) top_d ON e.dept_id = top_d.dept_id AND e.salary = top_d.max_sal
 ORDER BY e.id;
 name	salary	max_sal
+Bob	95000.00	95000.00
+Diana	80000.00	80000.00
+Frank	85000.00	85000.00
+Jack	68000.00	68000.00
 # --- Nested derived tables ---
 SELECT outer_d.dept_id, outer_d.senior_count
 FROM (
@@ -150,6 +168,10 @@ GROUP BY p.dept_id
 ) proj_stats ON d.id = proj_stats.dept_id
 ORDER BY d.id;
 department	avg_salary	total_hours
+Engineering	108333.330000000001746	400
+Marketing	77500	90
+Sales	81666.669999999998254	255
+Support	66500	210
 # --- Derived table with HAVING ---
 SELECT d.name, sub.high_earners
 FROM departments d
@@ -162,6 +184,8 @@ HAVING COUNT(*) >= 2
 ) sub ON d.id = sub.dept_id
 ORDER BY d.id;
 name	high_earners
+Engineering	3
+Sales	2
 # --- Derived table with WHERE filter (top 2 budgets) ---
 SELECT e.name, e.salary
 FROM employees e
@@ -170,6 +194,12 @@ SELECT id AS dept_id FROM departments WHERE budget >= 300000.00
 ) big_depts ON e.dept_id = big_depts.dept_id
 ORDER BY e.salary DESC;
 name	salary
+Alice	120000.00
+Charlie	110000.00
+Bob	95000.00
+Grace	90000.00
+Frank	85000.00
+Henry	70000.00
 # --- Scalar subquery alongside derived table JOIN ---
 SELECT e.name, e.salary,
 e.salary - (SELECT AVG(salary) FROM employees) AS diff_from_avg,
@@ -183,6 +213,12 @@ GROUP BY dept_id
 WHERE e.salary > ds.dept_avg
 ORDER BY e.id;
 name	salary	diff_from_avg	dept_avg
+Alice	120000.00	34200	108333.330000000001746
+Charlie	110000.00	24200	108333.330000000001746
+Diana	80000.00	-5800	77500
+Frank	85000.00	-800	81666.669999999998254
+Grace	90000.00	4200	81666.669999999998254
+Jack	68000.00	-17800	66500
 # --- Derived table with DISTINCT ---
 SELECT DISTINCT sub.dept_id, sub.project_name
 FROM (

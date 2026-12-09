@@ -2047,6 +2047,9 @@ impl LogicalPlanBuilder {
         match expr {
             ResolvedExpr::Column(col) => col.name.clone(),
             ResolvedExpr::Function { name, args, .. } => {
+                if name.eq_ignore_ascii_case("COUNT") && args.is_empty() {
+                    return "COUNT(*)".to_string();
+                }
                 let arg_strs: Vec<String> = args.iter().map(Self::expr_to_sql).collect();
                 // Undo internal name mangling for display; preserve original casing
                 let display_name = if let Some(stripped) = name.strip_prefix("_ROODB_") {

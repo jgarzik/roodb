@@ -11,7 +11,6 @@ multi-core machines.
 | Code | Phase |
 |------|-------|
 | MIG | Data directory format versions and migration |
-| MTS | MySQL test suite |
 | OPT | Deep CPU and adaptive performance |
 
 ---
@@ -70,63 +69,12 @@ upgrade ever needs a dump and reload.
     and the MSI, verified with `signtool verify /pa` (needs owner setup of
     the Azure side and repository secrets).
 
-## MTS — MySQL test suite
-
-Run the MySQL test suite shipped with Debian and Ubuntu and fix what it
-finds. Known already, from an audit of SQL.md against a running server:
-
-**Statements**
-- A table can be created under the name of a view.
-- `KILL` takes a literal ID only: `KILL @id` is a syntax error.
-- A temporary table used twice in one query (`FROM tt a, tt b`, or in a
-  subquery too) is allowed; MySQL refuses it (1137, Can't reopen table).
-- `REPAIR TABLE` and `OPTIMIZE TABLE` are not parsed (InnoDB answers each
-  with a result row: a note that it does not repair; recreate and analyze).
-- The `mysql.time_zone*` tables do not exist, nor `LOCK TABLES`' rule for
-  system tables (1428: one locked `WRITE` means all, and only those).
-- Most native functions do not check their argument count (MySQL's 1582);
-  only the user-lock functions and `SLEEP` are in the resolver's arity
-  table.
-- A write prepared in a `READ ONLY` transaction is refused (1792) when it
-  is executed; MySQL refuses the `PREPARE`.
-- Not parsed (found by implicit_commit.test): `SHOW TRIGGERS`,
-  `SHOW OPEN TABLES`, `SHOW ENGINE ...`,
-  `SHOW CREATE TRIGGER`, `SHOW PROFILE`, `SHOW EVENTS`,
-  `ALTER VIEW`, `ALTER PROCEDURE`, `ALTER FUNCTION`,
-  `CACHE INDEX`, `LOAD INDEX INTO CACHE`, `HELP`, events, tablespaces.
-  Those that change something commit implicitly in MySQL, before and
-  after (`commits_around` in the engine).
-
-**Session and metadata**
-- `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
-- A stored function call is labelled in capitals (`F1()` for `f1()`).
-- An unaliased expression is labelled with its parsed form, not its text:
-  `GET_LOCK('t',0)` for `GET_LOCK('t', 0)`.
-- A duplicate key is named `db.table.key` in 1062's message; MySQL says
-  `table.key`.
-- An unknown column in `ORDER BY` is `Column 'x' not found`; MySQL says
-  `Unknown column 'x' in 'order clause'`.
-- `CREATE TABLE ... SELECT` gives `GET_LOCK` and the other user-lock
-  functions `BIGINT NOT NULL` columns (MySQL: `int`, `bigint unsigned`,
-  nullable).
-- `INSERT ... SELECT` evaluates every source row before a duplicate key
-  stops it (MySQL stops evaluating at the failing row).
-
-**Protocol and interruption**
-- `LOAD DATA LOCAL INFILE` (`0xFB` client file request and `local_infile`).
-- `COM_STMT_SEND_LONG_DATA` is answered with an error, which breaks the
-  exchange (it takes no reply).
-- An unknown command byte closes the connection without an error packet.
-- `XA` transactions.
-- `FLUSH TABLES WITH READ LOCK`.
-
 ## OPT — Deep CPU and adaptive performance
 
-Deferred from issue #27 until MTS passes and real profiles justify each
-item.
+Deferred from issue #27 until real profiles justify each item.
 
 - Specialized typed expression opcodes / compact bytecode interpreter in
-  `ExecExpr` (once MTS freezes remaining coercion rules; no JIT).
+  `ExecExpr` (no JIT).
 - Columnar vectorized execution (`ColumnBatch`, selection bitmasks, SIMD)
   for analytical scans, filters and aggregates, preserving the scalar fast
   path for point queries.
@@ -134,8 +82,7 @@ item.
 - Automatic background statistics, column histograms and lightweight
   cost-model calibration.
 - MySQL optimizer comment hints (`/*+ INDEX(...) */`, `/*+ NO_INDEX(...) */`).
-- Correlated-subquery memoization and `EXISTS` semi-join rewrites (pull
-  earlier only if an MTS test hits a timeout).
+- Correlated-subquery memoization and `EXISTS` semi-join rewrites.
 - Mid-query adaptive algorithm switching and moving connections to quieter
   connection threads between statements.
 - Lock-free read path for storage: the engine's read state (memtables,
@@ -182,13 +129,6 @@ runs alternated on the same machine, which is shared)
   so a secondary that is briefly behind may be sent the whole database
   where a few entries would do.
 
-- **Prepared statements: `SELECT *` column metadata.**
-  `handle_stmt_prepare()` derives result columns from the projections in the
-  syntax tree only. `SELECT *` (and qualified wildcards) need the catalog to
-  resolve column names and types, so `select_column_names()` returns `None`
-  and `COM_STMT_PREPARE_OK` reports `num_columns = 0`. `mysql_async`
-  tolerates this; the C client library may hang or misbehave. The fix is to
-  run the resolver against the catalog at prepare time.
 - Reads that are guaranteed current on a follower (linearizable or
   lease-based reads).
 - Network I/O through io_uring.

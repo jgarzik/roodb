@@ -65,6 +65,25 @@ impl CharsetId {
         }
     }
 
+    /// Parse a SQL character set name for `CONVERT(... USING charset)` and
+    /// charset introducers (`_charset 'lit'`), accepting both RooDB's native
+    /// charsets and MySQL 8.0's legacy character set names (mapped to `Utf8mb4`)
+    /// while still rejecting unknown names with error 1115.
+    pub fn from_compat_name(name: &str) -> Option<Self> {
+        if let Some(cs) = Self::from_name(name) {
+            return Some(cs);
+        }
+        let lower = name.trim().to_ascii_lowercase();
+        match lower.as_str() {
+            "ucs2" | "utf16" | "utf16le" | "utf32" | "eucjpms" | "ujis" | "sjis" | "cp932"
+            | "latin2" | "latin5" | "latin7" | "cp1250" | "cp1251" | "cp1256" | "cp1257"
+            | "koi8r" | "koi8u" | "gbk" | "gb2312" | "gb18030" | "big5" | "euckr" | "tis620"
+            | "greek" | "hebrew" | "macce" | "macroman" | "cp850" | "cp852" | "cp866" | "dec8"
+            | "hp8" | "keybcs2" | "swe7" | "armscii8" | "geostd8" => Some(Self::Utf8mb4),
+            _ => None,
+        }
+    }
+
     /// Canonical SQL name.
     pub const fn sql_name(self) -> &'static str {
         match self {

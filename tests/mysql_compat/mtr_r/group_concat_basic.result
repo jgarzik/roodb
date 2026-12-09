@@ -11,13 +11,13 @@ grp	GROUP_CONCAT(val)
 3	only
 # --- GROUP_CONCAT with custom separator ---
 SELECT grp, GROUP_CONCAT(val SEPARATOR '; ') FROM t1 GROUP BY grp ORDER BY grp;
-grp	GROUP_CONCAT(val)
+grp	GROUP_CONCAT(val SEPARATOR '; ')
 1	a; b; c
 2	x; y
 3	only
 # --- GROUP_CONCAT with empty separator ---
 SELECT grp, GROUP_CONCAT(val SEPARATOR '') FROM t1 GROUP BY grp ORDER BY grp;
-grp	GROUP_CONCAT(val)
+grp	GROUP_CONCAT(val SEPARATOR '')
 1	abc
 2	xy
 3	only
@@ -27,7 +27,7 @@ CREATE TABLE t1 (grp INT, val VARCHAR(10));
 INSERT INTO t1 VALUES (1, 'a'), (1, 'a'), (1, 'b'), (1, 'b'), (1, 'c');
 INSERT INTO t1 VALUES (2, 'x'), (2, 'x');
 SELECT grp, GROUP_CONCAT(DISTINCT val) FROM t1 GROUP BY grp ORDER BY grp;
-grp	GROUP_CONCAT(val)
+grp	GROUP_CONCAT(DISTINCT val)
 1	a,b,c
 2	x
 # --- GROUP_CONCAT with NULLs (should skip NULLs) ---

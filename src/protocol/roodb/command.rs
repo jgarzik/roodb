@@ -138,6 +138,13 @@ pub enum ParsedCommand {
         /// Raw payload bytes after the statement ID (flags, iteration-count, params)
         raw_payload: Vec<u8>,
     },
+    /// COM_STMT_SEND_LONG_DATA (0x18): append raw bytes to a prepared statement parameter.
+    /// Per the MySQL protocol, the server sends NO reply packet.
+    StmtSendLongData {
+        statement_id: u32,
+        param_id: u16,
+        data: Vec<u8>,
+    },
     /// COM_STMT_CLOSE with statement ID
     StmtClose(u32),
     /// COM_STMT_RESET with statement ID
@@ -153,8 +160,10 @@ pub enum ParsedCommand {
     },
     /// COM_PROCESS_KILL with the connection ID to end
     ProcessKill(u32),
-    /// Unsupported command
+    /// Unsupported known command
     Unsupported(Command),
+    /// Unrecognized command byte (answered with MySQL error 1047 without closing)
+    Unknown(u8),
 }
 
 /// Parse a command packet
@@ -165,7 +174,9 @@ pub fn parse_command(packet: &[u8]) -> ProtocolResult<ParsedCommand> {
         ));
     }
 
-    let cmd = Command::try_from(packet[0])?;
+    let Ok(cmd) = Command::try_from(packet[0]) else {
+        return Ok(ParsedCommand::Unknown(packet[0]));
+    };
     let payload = &packet[1..];
 
     match cmd {
@@ -204,6 +215,22 @@ pub fn parse_command(packet: &[u8]) -> ProtocolResult<ParsedCommand> {
             Ok(ParsedCommand::StmtExecute {
                 statement_id,
                 raw_payload,
+            })
+        }
+
+        Command::StmtSendLongData => {
+            if payload.len() < 6 {
+                return Err(ProtocolError::InvalidPacket(
+                    "STMT_SEND_LONG_DATA too short".to_string(),
+                ));
+            }
+            let statement_id = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let param_id = u16::from_le_bytes([payload[4], payload[5]]);
+            let data = payload[6..].to_vec();
+            Ok(ParsedCommand::StmtSendLongData {
+                statement_id,
+                param_id,
+                data,
             })
         }
 

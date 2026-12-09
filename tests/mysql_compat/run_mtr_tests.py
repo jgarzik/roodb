@@ -378,6 +378,10 @@ TIERS = {
         "mts_stored_functions",               # async StoredFunctionHost: compound functions, return coercion, autocommit DML, 1422/1442/1321, DROP FUNCTION 1305, LOCK TABLES prelocking
         "mts_select_into_signal",             # multi-var SELECT...INTO (1172/1222/1327/1329), SIGNAL/RESIGNAL (1644/1645), compound triggers with IF/DECLARE/SIGNAL/SET NEW
     ],
+    49: [
+        "mts_statements_metadata",            # MTS Pillar 4: projection headers, COUNT(*), view collision 1050, temp reopen 1137, arity 1582, READ ONLY PREPARE 1792, admin DDL, Events/Tablespaces, time_zone 1428
+        "mts_xa_ftwrl",                       # MTS Pillar 5: FLUSH TABLES WITH READ LOCK (1192/1223/concurrent write & commit wait) + XA full lifecycle & cross-session recovery
+    ],
 }
 
 

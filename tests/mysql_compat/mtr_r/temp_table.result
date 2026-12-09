@@ -10,7 +10,7 @@ DROP TABLE t1;
 CREATE TABLE t1 (pkCrash INT PRIMARY KEY, strCrash VARCHAR(255));
 INSERT INTO t1 (pkCrash, strCrash) VALUES (1, '1');
 SELECT CONCAT_WS(pkCrash, strCrash) FROM t1;
-CONCAT_WS(pkCrash,strCrash)
+CONCAT_WS(pkCrash, strCrash)
 1
 DROP TABLE t1;
 CREATE TABLE t1 (x INT);
@@ -66,7 +66,7 @@ CREATE TABLE t1 (a INT, b VARCHAR(20));
 INSERT INTO t1 VALUES (1, 'val1'), (2, 'val2'), (3, 'val3');
 DELETE FROM t1 WHERE a = 1;
 SELECT COUNT(*) FROM t1;
-COUNT(NULL)
+COUNT(*)
 2
 DELETE FROM t1;
 SELECT * FROM t1;
@@ -90,7 +90,7 @@ a
 2
 3
 SELECT COUNT(*) FROM t1;
-COUNT(NULL)
+COUNT(*)
 3
 SELECT SUM(a) FROM t1;
 SUM(a)

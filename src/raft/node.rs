@@ -66,6 +66,7 @@ pub struct RaftNode {
     alone: Arc<AtomicBool>,
     auto_increment: Arc<crate::txn::AutoIncrement>,
     acl_store: Arc<crate::sql::AclStore>,
+    xa_registry: Arc<crate::txn::XaRegistry>,
     /// Log size, in bytes, above which a checkpoint is requested.
     log_budget: Arc<AtomicU64>,
     /// The task that requests checkpoints.
@@ -279,6 +280,7 @@ impl RaftNode {
         let stored_members = state_machine.member_count();
         let auto_increment = state_machine.auto_increment();
         let acl_store = state_machine.acl_store();
+        let xa_registry = state_machine.xa_registry();
 
         let network = RaftNetworkFactoryImpl::new(tls_config.clone());
 
@@ -354,6 +356,7 @@ impl RaftNode {
             alone,
             auto_increment,
             acl_store,
+            xa_registry,
             log_budget,
             checkpointer,
             row_id_reserver: parking_lot::Mutex::new(Some(row_id_reserver)),
@@ -370,6 +373,11 @@ impl RaftNode {
     /// The Raft-synchronized ACL store kept in step with auth system tables.
     pub fn acl_store(&self) -> Arc<crate::sql::AclStore> {
         self.acl_store.clone()
+    }
+
+    /// The Raft-synchronized prepared XA transaction registry.
+    pub fn xa_registry(&self) -> Arc<crate::txn::XaRegistry> {
+        self.xa_registry.clone()
     }
 
     /// Change how much log may accumulate before a checkpoint is requested.

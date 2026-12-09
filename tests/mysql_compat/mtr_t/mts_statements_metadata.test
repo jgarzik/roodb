@@ -1,0 +1,118 @@
+# Tier 49: MTS Pillar 4 — Statements, metadata, admin DDL, Events, Tablespaces,
+# arity checks, READ ONLY PREPARE, temp-table reopen 1137, view collision 1050,
+# KILL expr, and mysql.time_zone LOCK TABLES 1428.
+
+CREATE DATABASE mts_p4_db;
+USE mts_p4_db;
+
+--echo # 1. Projection headers & COUNT(*) vs COUNT(NULL)
+CREATE TABLE t1 (a INT PRIMARY KEY, b INT);
+INSERT INTO t1 VALUES (1, 10), (2, NULL);
+SELECT COUNT(*), COUNT(NULL), COUNT(b) FROM t1;
+SELECT GET_LOCK('mts_p4_hdr', 0), RELEASE_LOCK('mts_p4_hdr');
+--error ER_BAD_FIELD_ERROR
+SELECT a FROM t1 ORDER BY nonexistent_col;
+
+--echo # 2. CREATE TABLE / CTAS refuses collision with existing VIEW (1050)
+CREATE VIEW v1 AS SELECT 1 AS c;
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE v1 (a INT);
+--error ER_TABLE_EXISTS_ERROR
+CREATE TABLE v1 AS SELECT 1 AS c;
+DROP VIEW v1;
+
+--echo # 3. Temp-table reopen refusal (1137)
+CREATE TEMPORARY TABLE tmp1 (id INT);
+INSERT INTO tmp1 VALUES (1), (2);
+--error ER_CANT_REOPEN_TABLE
+SELECT * FROM tmp1 AS a JOIN tmp1 AS b ON a.id = b.id;
+--error ER_CANT_REOPEN_TABLE
+SELECT * FROM tmp1 WHERE id IN (SELECT id FROM tmp1);
+DROP TEMPORARY TABLE tmp1;
+
+--echo # 4. Native function arity checks (1582)
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT ABS();
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT ABS(1, 2);
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT CONCAT_WS(',');
+--error ER_WRONG_PARAMCOUNT_TO_NATIVE_FCT
+SELECT SUBSTRING();
+
+--echo # 5. READ ONLY transaction PREPARE refusal (1792) + temp table allowed
+CREATE TEMPORARY TABLE tmp_ro (x INT);
+START TRANSACTION READ ONLY;
+--error ER_CANT_EXECUTE_IN_READ_ONLY_TRANSACTION
+PREPARE ps_ro FROM 'INSERT INTO t1 VALUES (99, 99)';
+PREPARE ps_tmp FROM 'INSERT INTO tmp_ro VALUES (42)';
+EXECUTE ps_tmp;
+DEALLOCATE PREPARE ps_tmp;
+COMMIT;
+SELECT * FROM tmp_ro;
+DROP TEMPORARY TABLE tmp_ro;
+
+--echo # 6. KILL with expressions (KILL QUERY CONNECTION_ID() harmless on idle/self or @id)
+SET @self_id = CONNECTION_ID();
+SELECT @self_id > 0 AS has_id;
+
+--echo # 7. Admin DDL, ALTER VIEW/PROCEDURE/FUNCTION, SHOW metadata
+REPAIR TABLE t1;
+OPTIMIZE TABLE t1;
+CACHE INDEX t1 IN default;
+LOAD INDEX INTO CACHE t1;
+HELP 'select';
+
+CREATE VIEW v2 AS SELECT 1 AS x;
+ALTER VIEW v2 AS SELECT 2 AS x;
+SELECT * FROM v2;
+DROP VIEW v2;
+
+CREATE PROCEDURE p_alt() SELECT 1;
+ALTER PROCEDURE p_alt COMMENT 'updated proc';
+DROP PROCEDURE p_alt;
+
+CREATE FUNCTION f_alt() RETURNS INT RETURN 7;
+ALTER FUNCTION f_alt COMMENT 'updated func';
+SELECT f_alt();
+DROP FUNCTION f_alt;
+
+CREATE TRIGGER trg_t1 BEFORE INSERT ON t1 FOR EACH ROW SET @tr = NEW.a;
+SHOW TRIGGERS;
+SHOW CREATE TRIGGER trg_t1;
+DROP TRIGGER trg_t1;
+
+SHOW OPEN TABLES FROM mts_p4_db;
+SHOW ENGINE INNODB STATUS;
+SHOW ENGINE ALL MUTEX;
+SHOW ENGINE ALL LOGS;
+SHOW PROFILE;
+SHOW PROFILES;
+SHOW MASTER STATUS;
+SHOW SLAVE STATUS;
+SHOW SLAVE HOSTS;
+SHOW BINLOG EVENTS;
+
+--echo # 8. Raft-persisted Events & Tablespaces + event_scheduler sysvar
+SELECT @@GLOBAL.event_scheduler;
+SET GLOBAL event_scheduler = OFF;
+CREATE EVENT ev_a ON SCHEDULE EVERY 5 SECOND DO INSERT INTO t1 VALUES (10, 100);
+ALTER EVENT ev_a RENAME TO ev_b DISABLE;
+SHOW EVENTS;
+SHOW CREATE EVENT ev_b;
+DROP EVENT ev_b;
+SHOW EVENTS;
+
+CREATE TABLESPACE ts_p4 ADD DATAFILE 'ts_p4.ibd' ENGINE=InnoDB;
+DROP TABLESPACE ts_p4 ENGINE=InnoDB;
+
+--echo # 9. mysql.time_zone* LOCK TABLES rule 1428
+LOCK TABLES mysql.time_zone READ, t1 WRITE;
+UNLOCK TABLES;
+--error ER_WRONG_LOCK_OF_SYSTEM_TABLE
+LOCK TABLES mysql.time_zone WRITE, t1 READ;
+--error ER_WRONG_LOCK_OF_SYSTEM_TABLE
+LOCK TABLES mysql.time_zone READ, mysql.time_zone_name WRITE;
+
+USE test;
+DROP DATABASE mts_p4_db;

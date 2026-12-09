@@ -52,8 +52,9 @@ impl RooDbServer {
         catalog: Arc<RwLock<Catalog>>,
         raft_node: Arc<RaftNode>,
     ) -> Self {
-        let txn_manager = Arc::new(TransactionManager::with_auto_increment(
+        let txn_manager = Arc::new(TransactionManager::with_auto_increment_and_xa(
             raft_node.auto_increment(),
+            raft_node.xa_registry(),
         ));
         Self {
             addr,

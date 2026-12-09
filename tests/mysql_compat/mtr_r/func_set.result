@@ -1,5 +1,5 @@
 SELECT FIELD('IBM','NCA','ICL','SUN','IBM','DIGITAL'), FIELD('A','B','C'), ELT(2,'ONE','TWO','THREE'), ELT(1,1,2,3)|0;
-FIELD('IBM','NCA','ICL','SUN','IBM','DIGITAL')	FIELD('A','B','C')	ELT(2,'ONE','TWO','THREE')	ELT(1,1,2,3) | 0
+FIELD('IBM','NCA','ICL','SUN','IBM','DIGITAL')	FIELD('A','B','C')	ELT(2,'ONE','TWO','THREE')	ELT(1,1,2,3)|0
 4	0	TWO	1
 SELECT FIND_IN_SET('b','a,b,c'), FIND_IN_SET('c','a,b,c'), FIND_IN_SET('dd','a,bbb,dd'), FIND_IN_SET('bbb','a,bbb,dd');
 FIND_IN_SET('b','a,b,c')	FIND_IN_SET('c','a,b,c')	FIND_IN_SET('dd','a,bbb,dd')	FIND_IN_SET('bbb','a,bbb,dd')
@@ -11,10 +11,10 @@ SELECT ELT(2,1), FIELD(NULL,'a','b','c');
 ELT(2,1)	FIELD(NULL,'a','b','c')
 NULL	0
 SELECT FIELD('b','a',NULL), FIELD(1,0,NULL)+0;
-FIELD('b','a',NULL)	FIELD(1,0,NULL) + 0
+FIELD('b','a',NULL)	FIELD(1,0,NULL)+0
 0	0
 SELECT FIELD(NULL,'a',NULL), FIELD(NULL,0,NULL)+0;
-FIELD(NULL,'a',NULL)	FIELD(NULL,0,NULL) + 0
+FIELD(NULL,'a',NULL)	FIELD(NULL,0,NULL)+0
 0	0
 SELECT FIND_IN_SET('','a,b,c'), FIND_IN_SET('','a,b,c,'), FIND_IN_SET('',',a,b,c');
 FIND_IN_SET('','a,b,c')	FIND_IN_SET('','a,b,c,')	FIND_IN_SET('',',a,b,c')
@@ -27,7 +27,7 @@ CREATE TABLE t2 (id int NOT NULL PRIMARY KEY, val int NOT NULL);
 INSERT INTO t1 VALUES (1),(2),(4);
 INSERT INTO t2 VALUES (1,1),(2,1),(3,1),(4,2);
 SELECT one.id, ELT(two.val,'one','two') FROM t1 one, t2 two WHERE two.id=one.id ORDER BY one.id;
-id	ELT(val,'one','two')
+id	ELT(two.val,'one','two')
 1	one
 2	one
 4	two
@@ -49,37 +49,37 @@ SELECT * FROM t1 WHERE FIND_IN_SET(NULL, NULL) ORDER BY days;
 days
 DROP TABLE t1;
 SELECT FIELD('hello', 'world', 'hello', 'test');
-FIELD('hello','world','hello','test')
+FIELD('hello', 'world', 'hello', 'test')
 2
 SELECT FIELD(2, 1, 2, 3, 4);
-FIELD(2,1,2,3,4)
+FIELD(2, 1, 2, 3, 4)
 2
 SELECT FIELD('abc', 'def', 'ghi');
-FIELD('abc','def','ghi')
+FIELD('abc', 'def', 'ghi')
 0
 SELECT FIELD(NULL, 'a', 'b', 'c');
-FIELD(NULL,'a','b','c')
+FIELD(NULL, 'a', 'b', 'c')
 0
 SELECT ELT(1, 'a', 'b', 'c');
-ELT(1,'a','b','c')
+ELT(1, 'a', 'b', 'c')
 a
 SELECT ELT(2, 'a', 'b', 'c');
-ELT(2,'a','b','c')
+ELT(2, 'a', 'b', 'c')
 b
 SELECT ELT(3, 'a', 'b', 'c');
-ELT(3,'a','b','c')
+ELT(3, 'a', 'b', 'c')
 c
 SELECT ELT(0, 'a', 'b', 'c');
-ELT(0,'a','b','c')
+ELT(0, 'a', 'b', 'c')
 NULL
 SELECT ELT(4, 'a', 'b', 'c');
-ELT(4,'a','b','c')
+ELT(4, 'a', 'b', 'c')
 NULL
 SELECT ELT(NULL, 'a', 'b', 'c');
-ELT(NULL,'a','b','c')
+ELT(NULL, 'a', 'b', 'c')
 NULL
 SELECT ELT(1, NULL);
-ELT(1,NULL)
+ELT(1, NULL)
 NULL
 CREATE TABLE t1 (
 c varchar(40),

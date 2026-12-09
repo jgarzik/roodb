@@ -371,7 +371,8 @@ multi-table `DELETE`):
   and its triggers commit together; inside a transaction they commit or roll
   back with it. Explicit or implicit commits inside a trigger are refused
   with error 1422 (temporary tables and trigger-local savepoints are allowed).
-  There is no `SHOW TRIGGERS` or `SHOW CREATE TRIGGER`; query `mysql.triggers`.
+  `SHOW TRIGGERS` and `SHOW CREATE TRIGGER` inspect triggers (as does
+  `mysql.triggers`).
 
 ### Stored procedures
 
@@ -690,8 +691,12 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
   from the table counter, emits MySQL warnings (`1261`, `1262`, `1263`, `1264`,
   `1366`) and OK info (`Records: N  Deleted: M  Skipped: S  Warnings: W`), and
   requires `INSERT` (plus `DELETE` for `REPLACE`) privileges.
-- `LOAD DATA LOCAL INFILE` (`0xFB` client file transfer) is not yet supported
-  (refused with error 1235).
+- `LOAD DATA LOCAL INFILE` (`0xFB` client file transfer) is supported and
+  matches MySQL 8.0 defaults: `@@GLOBAL.local_infile` defaults to `OFF`
+  (refused with error 3948), can be enabled dynamically via
+  `SET GLOBAL local_infile = ON`, requires the client to negotiate
+  `CLIENT_LOCAL_FILES` (else error 1148), and requires `INSERT` (plus `DELETE`
+  for `REPLACE`) without requiring `FILE`.
 
 ### Other statements
 
@@ -701,13 +706,16 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 | `ANALYZE TABLE t` | Computes table row/data size and per-index distinct-prefix cardinalities in `mysql.table_statistics` and `mysql.index_statistics` (used by `SHOW INDEX` and cost-based planning); returns a status row |
 | `CHECK TABLE [db.]t [, ...]` | Verifies every public secondary index against table rows in both directions (missing entries, orphan entries, non-empty payloads, duplicate `UNIQUE` prefixes); returns `OK` or `Corrupt` (and `Operation failed` on missing tables) |
 | `CHECKSUM TABLE t` | Returns a fixed `OK` status row |
-| `FLUSH ...` | Commits implicitly, refused with error 1100 under `LOCK TABLES`, and requires `RELOAD` / `SUPER` (or the matching `FLUSH_TABLES` / `FLUSH_STATUS` / `FLUSH_OPTIMIZER_COSTS` / `FLUSH_USER_RESOURCES` dynamic privilege). `FLUSH PRIVILEGES` reloads the in-memory `AclStore` from the auth system tables |
+| `FLUSH ...` | Commits implicitly, enforces `LOCK TABLES` rules (1099/1100/1192), and requires `RELOAD` / `SUPER` (or the matching `FLUSH_TABLES` / `FLUSH_STATUS` / `FLUSH_OPTIMIZER_COSTS` / `FLUSH_USER_RESOURCES` dynamic privilege). `FLUSH PRIVILEGES` reloads `AclStore`. `FLUSH TABLE[S] WITH READ LOCK` acquires the global read lock (blocking concurrent writes, DDL, `LOCK TABLES ... WRITE`, and write commits in `"Waiting for global read lock"`, refusing self-writes/DDL with 1223 and calls under `LOCK TABLES` with 1192) until `UNLOCK TABLES` or disconnect |
 | `ALTER CLUSTER REMOVE NODE id` | Takes a node out of the cluster. On the primary; requires `SUPER`. The node stops by itself. See [admin.md](admin.md#deployment-modes) |
 | `ALTER CLUSTER SET PRIMARY id` | Hands the primary role to another voting node; returns when that node is the primary. On the primary; requires `SUPER`. Open transactions on the old primary are rolled back. If another node was elected instead (possible when the request reaches the chosen node late), the statement fails naming the node that leads now: repeat it there |
-| `LOCK TABLE[S] t [[AS] alias] {READ [LOCAL] \| [LOW_PRIORITY] WRITE} [, ...]` | As MySQL's (see [Table locks](#table-locks)) |
-| `UNLOCK TABLE[S]` | Gives up the session's table locks, committing the open transaction if it held any |
-| `KILL [CONNECTION \| QUERY] id` | `KILL QUERY` stops the statement the connection is running: it fails with error 1317, except that a `SLEEP` it interrupts returns `1`. `KILL` and `KILL CONNECTION` end the connection, rolling back its transaction; the client sees the connection lost. A user may kill connections owned by their own `user@host` account; killing others requires `CONNECTION_ADMIN` or `SUPER`. An unknown `id` is error 1094, another account's 1095. Stopping happens between result rows, inside `SLEEP`, and while waiting for a row or metadata lock. The `id` is `CONNECTION_ID()` on the MySQL port and `@@SPID` over TDS, one numbering for both |
-| `OPTIMIZE TABLE`, `REPAIR TABLE`, `HANDLER`, `XA` | Not supported |
+| `LOCK TABLE[S] t [[AS] alias] {READ [LOCAL] \| [LOW_PRIORITY] WRITE} [, ...]` | As MySQL's (see [Table locks](#table-locks)), including `mysql.time_zone*` system-table locking rule 1428 |
+| `UNLOCK TABLE[S]` | Gives up the session's table locks and global read lock (`FLUSH TABLES WITH READ LOCK`), committing the open transaction if table locks were held |
+| `KILL [CONNECTION \| QUERY] expr` | Accepts any integer expression (literals, `@var`, `CONNECTION_ID()`, arithmetic). `KILL QUERY` stops the statement the connection is running (error 1317, or `SLEEP` returns `1`). `KILL` and `KILL CONNECTION` end the connection, rolling back its transaction. A user may kill connections owned by their own `user@host` account; killing others requires `CONNECTION_ADMIN` or `SUPER`. Unknown `id` is error 1094, another account's 1095 |
+| `XA {START\|BEGIN\|END\|PREPARE\|COMMIT [ONE PHASE]\|ROLLBACK\|RECOVER [CONVERT XID]}` | Full MySQL 8.0 XA state machine (1397/1398/1399/1400/1440). `XA PREPARE` persists the branch's changeset via Raft (`xa:*` keys) and detaches its locks so it survives both client disconnect and server restart; `XA COMMIT` atomically applies the changes and deletes the prepared marker in a single Raft proposal |
+| `REPAIR TABLE`, `OPTIMIZE TABLE`, `CACHE INDEX`, `LOAD INDEX INTO CACHE`, `HELP` | InnoDB-compatible responses (`REPAIR`/`CACHE`/`LOAD INDEX` note rows; `OPTIMIZE` recreate + analyze + `OK`; `HELP` result set) with MySQL implicit-commit semantics |
+| `CREATE/ALTER/DROP EVENT`, `SHOW EVENTS`, `SHOW CREATE EVENT`, `CREATE/DROP TABLESPACE`, `ALTER VIEW/PROCEDURE/FUNCTION` | Raft-persisted catalog metadata (`event_scheduler` defaults to `OFF`), implicit commits, and `SHOW TRIGGERS`/`SHOW CREATE TRIGGER`/`SHOW OPEN TABLES`/`SHOW ENGINE`/`SHOW PROFILE[S]`/`SHOW MASTER\|SLAVE\|BINLOG` metadata queries |
+| `HANDLER` | Not supported |
 
 ### Table locks
 
@@ -1281,8 +1289,7 @@ functions, triggers, `LOAD DATA INFILE`, `SET GLOBAL`, `LOCK TABLES`,
 `SHOW CREATE PROCEDURE/FUNCTION` filter output by the caller's effective
 privileges.
 
-Not supported: `SHOW TABLES LIKE`, `SHOW TRIGGERS`,
-`SHOW CREATE TRIGGER`, `SHOW PLUGINS`, `EXPLAIN table`.
+Not supported: `SHOW TABLES LIKE`, `SHOW PLUGINS`, `EXPLAIN table`.
 
 ### `information_schema` and `performance_schema`
 
@@ -1554,7 +1561,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
   `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
   way) and by locking reads.
-- No `XA`.
+- `XA` transactions (`START`, `END`, `PREPARE`, `COMMIT [ONE PHASE]`,
+  `ROLLBACK`, `RECOVER`) persist prepared branches through Raft.
 - DDL (including `TRUNCATE`) is not transactional (as in MySQL, it commits
   the open transaction).
 
@@ -1574,7 +1582,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
   a view is not yet supported); view definitions are not validated against the
   catalog when created.
 - No generated columns, `ON UPDATE CURRENT_TIMESTAMP`,
-  partitioning, `FULLTEXT`, `SPATIAL`, or functional indexes, or events.
+  partitioning, `FULLTEXT`, `SPATIAL`, or functional indexes.
 
 **Administration through SQL**
 
@@ -1586,6 +1594,11 @@ unknown function, duplicate view or procedure) are reported as 1105.
   storage counters (`Roodb_snapshots`, `Roodb_history_length`,
   `Roodb_tombstones`, `Roodb_tombstone_compactions`) and the open
   connections (`Threads_connected`).
-- `LOAD DATA LOCAL INFILE` is not yet supported; server-side `LOAD DATA INFILE`
-  requires `--secure-file-priv` to be configured (default `NULL` refuses loads
-  with error 1290).
+- `LOAD DATA LOCAL INFILE` (`0xFB` client transfer) defaults to `local_infile = OFF`
+  (error 3948) and can be enabled dynamically via `SET GLOBAL local_infile = ON`;
+  server-side `LOAD DATA INFILE` requires `--secure-file-priv` (default `NULL`
+  refuses loads with error 1290).
+- Binary prepared statements support `COM_STMT_PREPARE` catalog-resolved
+  column metadata (including `SELECT *`), `COM_STMT_SEND_LONG_DATA` (no reply
+  packet), and unknown command bytes return error 1047 without closing the
+  connection.

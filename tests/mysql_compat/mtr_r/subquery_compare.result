@@ -194,16 +194,16 @@ id	val
 2	20
 # --- Edge case: comparison both sides are subqueries ---
 SELECT (SELECT MIN(val) FROM t1) < (SELECT MAX(val) FROM t1);
-(SELECT ...) < (SELECT ...)
+(SELECT MIN(val) FROM t1) < (SELECT MAX(val) FROM t1)
 1
 SELECT (SELECT MIN(val) FROM t1) = (SELECT MAX(val) FROM t1);
-(SELECT ...) = (SELECT ...)
+(SELECT MIN(val) FROM t1) = (SELECT MAX(val) FROM t1)
 0
 SELECT (SELECT COUNT(*) FROM t1) >= (SELECT COUNT(*) FROM t2);
-(SELECT ...) >= (SELECT ...)
+(SELECT COUNT(*) FROM t1) >= (SELECT COUNT(*) FROM t2)
 1
 SELECT (SELECT AVG(val) FROM t1) <> (SELECT AVG(amount) FROM t2);
-(SELECT ...) <> (SELECT ...)
+(SELECT AVG(val) FROM t1) <> (SELECT AVG(amount) FROM t2)
 1
 # --- Cleanup ---
 DROP TABLE t1, t2, t3;

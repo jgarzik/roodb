@@ -3,11 +3,11 @@ CREATE TABLE t1 (a integer, b integer, c1 CHAR(10));
 INSERT INTO t1 (a) VALUES (1),(2);
 TRUNCATE TABLE t1;
 SELECT count(*) FROM t1;
-COUNT(NULL)
+count(*)
 0
 INSERT INTO t1 VALUES(1,2,"test");
 SELECT count(*) FROM t1;
-COUNT(NULL)
+count(*)
 1
 DELETE FROM t1;
 SELECT * FROM t1;

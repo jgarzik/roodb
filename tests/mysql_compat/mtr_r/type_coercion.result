@@ -66,7 +66,7 @@ SELECT NULL + '1';
 NULL + '1'
 NULL
 SELECT CONCAT(NULL, 'abc');
-CONCAT(NULL,'abc')
+CONCAT(NULL, 'abc')
 NULL
 SELECT NULL = 0;
 NULL = 0
@@ -152,13 +152,13 @@ dt
 2025-01-15
 2025-06-30
 SELECT CONCAT(i, ' - ', d) FROM t1 ORDER BY i;
-CONCAT(i,' - ',d)
+CONCAT(i, ' - ', d)
 1 - 1.50
 2 - 2.75
 3 - 3.00
 100 - 100.00
 SELECT CONCAT(i, d, v) FROM t1 ORDER BY i;
-CONCAT(i,d,v)
+CONCAT(i, d, v)
 11.50100
 22.75200
 33.00abc

@@ -45,12 +45,18 @@ pub struct TransactionManager {
 
     /// The next AUTO_INCREMENT value of each table.
     auto_increment: Arc<crate::txn::AutoIncrement>,
+
+    /// Node-wide registry of active, idle, and prepared XA transaction branches.
+    xa_registry: Arc<crate::txn::XaRegistry>,
 }
 
 impl TransactionManager {
     /// Create a new transaction manager
     pub fn new() -> Self {
-        Self::with_auto_increment(Arc::new(crate::txn::AutoIncrement::new()))
+        Self::with_auto_increment_and_xa(
+            Arc::new(crate::txn::AutoIncrement::new()),
+            Arc::new(crate::txn::XaRegistry::new()),
+        )
     }
 
     /// The AUTO_INCREMENT counters of this node's tables.
@@ -58,9 +64,23 @@ impl TransactionManager {
         &self.auto_increment
     }
 
+    /// The node-wide XA transaction branch registry.
+    pub fn xa_registry(&self) -> &Arc<crate::txn::XaRegistry> {
+        &self.xa_registry
+    }
+
     /// A transaction manager sharing the AUTO_INCREMENT counters with the
     /// state machine, which drops a table's counter with the table.
     pub fn with_auto_increment(auto_increment: Arc<crate::txn::AutoIncrement>) -> Self {
+        Self::with_auto_increment_and_xa(auto_increment, Arc::new(crate::txn::XaRegistry::new()))
+    }
+
+    /// A transaction manager sharing both AUTO_INCREMENT counters and the
+    /// crash-durable XA registry with the Raft state machine.
+    pub fn with_auto_increment_and_xa(
+        auto_increment: Arc<crate::txn::AutoIncrement>,
+        xa_registry: Arc<crate::txn::XaRegistry>,
+    ) -> Self {
         let locks = LockManager::new();
         Self {
             // Start at 1 so 0 can be used as "no transaction"
@@ -71,6 +91,7 @@ impl TransactionManager {
             metadata_locks: crate::txn::MetadataLocks::new(locks.clone()),
             locks,
             auto_increment,
+            xa_registry,
             defaults: parking_lot::Mutex::new(crate::txn::SessionDefaults::default()),
         }
     }
@@ -119,6 +140,12 @@ impl TransactionManager {
             .map(|(id, _)| id)
             .collect();
         for &txn_id in &aborted {
+            self.locks.release_all(txn_id);
+        }
+        // Release detached MDL and row locks held by any prepared/active/idle
+        // XA branches on this node when stepping down from leadership.
+        for txn_id in self.xa_registry.abort_all_on_stepdown() {
+            self.metadata_locks.release_all(txn_id);
             self.locks.release_all(txn_id);
         }
         aborted.len()

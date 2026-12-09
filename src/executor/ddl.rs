@@ -2067,18 +2067,19 @@ impl CreateTable {
             return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
         }
 
-        // Check if table exists (catalog read)
+        // Check if table or view exists (catalog read)
         {
             let catalog = self.catalog.read();
-            if catalog.get_table(&self.name).is_some() {
+            if catalog.get_table(&self.name).is_some() || catalog.view_exists(&self.name) {
                 if self.if_not_exists {
                     self.done = true;
                     return Ok(Some(Row::new(vec![Datum::Int(0)])));
                 }
-                return Err(ExecutorError::Internal(format!(
-                    "table '{}' already exists",
-                    self.name
-                )));
+                return Err(ExecutorError::mysql(
+                    1050,
+                    "42S01",
+                    format!("Table '{}' already exists", self.name.table),
+                ));
             }
         }
 
@@ -4351,7 +4352,7 @@ impl DropDatabase {
         if let (Some(raft_node), Some(mvcc)) = (&self.raft_node, &self.mvcc) {
             use crate::catalog::store::{delete_keyed, delete_row, scan_rows};
             use crate::catalog::system_tables::{
-                SYSTEM_DATABASES, SYSTEM_PROCEDURES, SYSTEM_VIEWS,
+                SYSTEM_DATABASES, SYSTEM_EVENTS, SYSTEM_PROCEDURES, SYSTEM_VIEWS,
             };
             let internal = |e: crate::storage::StorageError| ExecutorError::Internal(e.to_string());
 
@@ -4387,6 +4388,16 @@ impl DropDatabase {
                 if matches!(routine.row.values().first(), Some(Datum::String(database)) if *database == self.name)
                 {
                     changeset.push(delete_row(&routine));
+                }
+            }
+            // Its events likewise.
+            for ev in scan_rows(mvcc.inner().as_ref(), SYSTEM_EVENTS)
+                .await
+                .map_err(internal)?
+            {
+                if matches!(ev.row.values().first(), Some(Datum::String(database)) if database.eq_ignore_ascii_case(&self.name))
+                {
+                    changeset.push(delete_row(&ev));
                 }
             }
             // The database's own row is keyed by its name.
@@ -4510,17 +4521,18 @@ impl CreateTableAs {
             return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
         }
 
-        // Check if table exists
+        // Check if table or view exists
         {
             let catalog = self.catalog.read();
-            if catalog.get_table(&self.name).is_some() {
+            if catalog.get_table(&self.name).is_some() || catalog.view_exists(&self.name) {
                 if self.if_not_exists {
                     return Ok(None);
                 }
-                return Err(ExecutorError::Internal(format!(
-                    "table '{}' already exists",
-                    self.name
-                )));
+                return Err(ExecutorError::mysql(
+                    1050,
+                    "42S01",
+                    format!("Table '{}' already exists", self.name.table),
+                ));
             }
         }
 

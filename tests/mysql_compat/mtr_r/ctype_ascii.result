@@ -1,8 +1,8 @@
 select 'e'='`';
-'e' = '`'
+'e'='`'
 0
 select 'y'='~';
-'y' = '~'
+'y'='~'
 0
 create table t1 (a char(1));
 insert into t1 (a) values (' '), ('a'), ('b'), ('c'), ('d'), ('e'), ('f'),
@@ -16,7 +16,7 @@ insert into t1 (a) values (' '), ('a'), ('b'), ('c'), ('d'), ('e'), ('f'),
 ('7'), ('8'), ('9'), ('0'), ('['), (']'), ('|'), ('}'), ('{'), ('"'),
 (':'), (';'), ('/'), ('.'), (','), ('?'), ('>'), ('<');
 select count(*) from t1;
-COUNT(NULL)
+count(*)
 91
 select t1a.a, t1b.a from t1 as t1a, t1 as t1b where t1a.a=t1b.a order by t1a.a, t1b.a;
 a	a

@@ -30,6 +30,12 @@ pub struct Project {
     user_variables: UserVariables,
     /// Reusable input batch buffer
     in_batch: Vec<Row>,
+    /// Next unread row index in `in_batch` (used in `row_by_row` mode)
+    in_pos: usize,
+    /// When true (projections contain side-effectful calls such as `GET_LOCK`
+    /// or stored functions), evaluate 1 row per `next_batch` so downstream
+    /// `InsertSelect` / `Limit` stop evaluating at the exact failing/limit row.
+    row_by_row: bool,
 }
 
 impl Project {
@@ -53,12 +59,15 @@ impl Project {
         params: Arc<[Datum]>,
         user_variables: UserVariables,
     ) -> Self {
+        let row_by_row = expressions.iter().any(|e| e.has_side_effects());
         Project {
             input,
             expressions,
             params,
             user_variables,
             in_batch: Vec::new(),
+            in_pos: 0,
+            row_by_row,
         }
     }
 }
@@ -67,10 +76,32 @@ impl Project {
 impl Executor for Project {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.in_batch.clear();
+        self.in_pos = 0;
         self.input.open().await
     }
 
     async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if self.row_by_row {
+            if self.in_pos >= self.in_batch.len() {
+                self.in_batch.clear();
+                self.in_pos = 0;
+                self.input.next_batch(&mut self.in_batch).await?;
+                if self.in_batch.is_empty() {
+                    return Ok(());
+                }
+            }
+            let input_row =
+                std::mem::replace(&mut self.in_batch[self.in_pos], Row::new(Vec::new()));
+            self.in_pos += 1;
+            let strict = StrictFlags::from_vars(&self.user_variables);
+            let ctx = EvalCtx::with_strict(&input_row, &self.params, &self.user_variables, strict);
+            let mut values = Vec::with_capacity(self.expressions.len());
+            for expr in &self.expressions {
+                values.push(eval!(expr, &ctx)?);
+            }
+            out.push(Row::new(values));
+            return Ok(());
+        }
         self.in_batch.clear();
         self.input.next_batch(&mut self.in_batch).await?;
         if self.in_batch.is_empty() {
@@ -91,6 +122,7 @@ impl Executor for Project {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.in_batch.clear();
+        self.in_pos = 0;
         self.input.close().await
     }
 }

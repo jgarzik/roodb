@@ -10,7 +10,7 @@ c
 hello
 world
 select length(c) from t1 order by c;
-LENGTH(c)
+length(c)
 5
 5
 drop table t1;
@@ -22,7 +22,7 @@ c
 hello world
 test
 select length(c) from t1 order by c;
-LENGTH(c)
+length(c)
 11
 4
 drop table t1;

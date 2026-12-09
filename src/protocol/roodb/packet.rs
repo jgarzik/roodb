@@ -106,6 +106,63 @@ impl<R: AsyncRead + Unpin> PacketReader<R> {
         Ok(payload)
     }
 
+    /// Read a complete (possibly multi-packet) message starting at whatever
+    /// sequence number the client sends, validating sequential continuity
+    /// across continuation frames, and return `(first_seq, next_seq, payload)`.
+    /// Used by the post-login reader task so both normal commands (`first_seq == 0`)
+    /// and `LOAD DATA LOCAL INFILE` client chunks (`first_seq == 2, 3, ...`)
+    /// can be validated strictly by the connection loop.
+    pub async fn read_packet_with_seq(&mut self) -> ProtocolResult<(u8, u8, Vec<u8>)> {
+        let mut payload = Vec::new();
+        let mut first_seq: Option<u8> = None;
+
+        loop {
+            let mut header = [0u8; 4];
+            match self.reader.read_exact(&mut header).await {
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                    return Err(ProtocolError::ConnectionClosed);
+                }
+                Err(e) => return Err(e.into()),
+            }
+
+            let length = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+            let seq = header[3];
+
+            if first_seq.is_none() {
+                first_seq = Some(seq);
+                self.sequence_id = seq.wrapping_add(1);
+            } else {
+                if seq != self.sequence_id {
+                    return Err(ProtocolError::InvalidPacket(format!(
+                        "sequence mismatch: expected {}, got {}",
+                        self.sequence_id, seq
+                    )));
+                }
+                self.sequence_id = self.sequence_id.wrapping_add(1);
+            }
+
+            if length > 0 {
+                let new_size = payload.len().saturating_add(length);
+                if new_size > self.max_payload {
+                    return Err(ProtocolError::InvalidPacket(format!(
+                        "Payload exceeds maximum size of {} bytes",
+                        self.max_payload
+                    )));
+                }
+                let start = payload.len();
+                payload.resize(start + length, 0);
+                self.reader.read_exact(&mut payload[start..]).await?;
+            }
+
+            if length < MAX_PACKET_SIZE {
+                break;
+            }
+        }
+
+        Ok((first_seq.unwrap_or(0), self.sequence_id, payload))
+    }
+
     /// Get mutable reference to inner reader
     pub fn get_mut(&mut self) -> &mut R {
         &mut self.reader

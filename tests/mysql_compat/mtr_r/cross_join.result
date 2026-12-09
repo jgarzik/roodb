@@ -16,7 +16,7 @@ a	x
 3	10
 3	20
 SELECT COUNT(*) FROM t1 CROSS JOIN t2;
-COUNT(NULL)
+COUNT(*)
 6
 SELECT t1.a, t2.x FROM t1, t2 ORDER BY t1.a, t2.x;
 a	x
@@ -27,17 +27,17 @@ a	x
 3	10
 3	20
 SELECT COUNT(*) FROM t1, t2;
-COUNT(NULL)
+COUNT(*)
 6
 SELECT t1.a, t1.b, t2.x, t2.y FROM t1, t2 WHERE t1.a * 10 = t2.x ORDER BY t1.a;
 a	b	x	y
 1	one	10	ten
 2	two	20	twenty
 SELECT COUNT(*) FROM t1 CROSS JOIN t2 CROSS JOIN t3;
-COUNT(NULL)
+COUNT(*)
 18
 SELECT COUNT(*) FROM t1, t2, t3;
-COUNT(NULL)
+COUNT(*)
 18
 SELECT a.a, b.a FROM t1 AS a CROSS JOIN t1 AS b WHERE a.a < b.a ORDER BY a.a, b.a;
 a	a
@@ -64,7 +64,7 @@ a	cnt
 3	2
 CREATE TABLE t4 (z INT);
 SELECT COUNT(*) FROM t1 CROSS JOIN t4;
-COUNT(NULL)
+COUNT(*)
 0
 SELECT * FROM t1 CROSS JOIN t4;
 a	b	z

@@ -299,7 +299,7 @@ impl Parser {
     ///
     /// sqlparser's `tokenize_comment_hints` incorrectly strips ALL leading digits
     /// (not just exactly 5), so we must handle this before sqlparser sees the SQL.
-    fn normalize_conditional_comments(sql: &str) -> Cow<'_, str> {
+    pub(crate) fn normalize_conditional_comments(sql: &str) -> Cow<'_, str> {
         if !sql.contains("/*!") {
             return Cow::Borrowed(sql);
         }

@@ -1,9 +1,9 @@
 drop table if exists t1;
 select 0x41;
-blob
+0x41
 A
 select x'31';
-blob
+x'31'
 1
 create table t1 (x INT, xx INT);
 insert into t1 values (1, 2);
@@ -12,19 +12,19 @@ x	xx
 1	2
 drop table t1;
 select b'01000001';
-65
+b'01000001'
 65
 select 0x41;
-blob
+0x41
 A
 select x'41';
-blob
+x'41'
 A
 select '', length('');
-''	LENGTH('')
+''	length('')
 	0
 select b'', 0+b'';
-0	0 + 0
+b''	0+b''
 0	0
 create TABLE t1(a INT, b VARBINARY(4), c VARBINARY(4));
 INSERT INTO t1 VALUES

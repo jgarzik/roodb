@@ -105,6 +105,8 @@ pub struct LsmRaftStorage {
     auto_increment: Arc<crate::txn::AutoIncrement>,
     /// Lock-free-read ACL store kept in sync with auth system tables.
     acl_store: Arc<crate::sql::AclStore>,
+    /// Crash-durable XA prepared transaction registry synced with `xa:*` keys.
+    xa_registry: Arc<crate::txn::XaRegistry>,
     /// The version of each stored table's definition, by the table's ID,
     /// as the log applied so far leaves it. Kept from the table records
     /// alone (not from the catalog, which also holds each node's sessions'
@@ -136,6 +138,12 @@ enum StatsOp {
     Set(TableId, crate::catalog::TableStats),
 }
 
+/// Deferred in-memory `XaRegistry` mutation applied only after storage write succeeds.
+enum XaOp {
+    Put(crate::txn::PreparedXaRecord),
+    Delete(crate::txn::XaXid),
+}
+
 #[derive(Default)]
 struct ChangesetPlan {
     writes: Vec<WriteOp>,
@@ -152,6 +160,8 @@ struct ChangesetPlan {
     auto_inc_ops: Vec<AutoIncOp>,
     /// In-memory `TableStats` updates to apply after `storage.write_batch`.
     stats_ops: Vec<StatsOp>,
+    /// In-memory `XaRegistry` updates to apply after `storage.write_batch`.
+    xa_ops: Vec<XaOp>,
     /// Whether this changeset mutated any auth system table (`mysql.users`,
     /// `mysql.grants`, `mysql.roles`, `mysql.role_grants`).
     acl_dirty: bool,
@@ -193,6 +203,7 @@ impl LsmRaftStorage {
             cached_membership: Arc::new(RwLock::new(StoredMembership::default())),
             auto_increment: Arc::new(crate::txn::AutoIncrement::new()),
             acl_store: Arc::new(crate::sql::AclStore::new()),
+            xa_registry: Arc::new(crate::txn::XaRegistry::new()),
             table_versions: Default::default(),
         };
 
@@ -238,6 +249,11 @@ impl LsmRaftStorage {
     /// The Raft-synchronized ACL store, shared with the server and sessions.
     pub fn acl_store(&self) -> Arc<crate::sql::AclStore> {
         self.acl_store.clone()
+    }
+
+    /// The Raft-synchronized prepared XA transaction registry.
+    pub fn xa_registry(&self) -> Arc<crate::txn::XaRegistry> {
+        self.xa_registry.clone()
     }
 
     /// The state machine's position as flushed to disk: what a restart would
@@ -369,6 +385,24 @@ impl LsmRaftStorage {
                 .iter()
                 .filter_map(|stored| row_to_trigger_def(&stored.row))
                 .collect();
+        let event_defs: Vec<crate::catalog::EventDef> = scan_rows(
+            self.storage.as_ref(),
+            crate::catalog::system_tables::SYSTEM_EVENTS,
+        )
+        .await
+        .map_err(read_err)?
+        .iter()
+        .filter_map(|stored| crate::catalog::system_tables::row_to_event_def(&stored.row))
+        .collect();
+        let tablespace_defs: Vec<crate::catalog::TablespaceDef> = scan_rows(
+            self.storage.as_ref(),
+            crate::catalog::system_tables::SYSTEM_TABLESPACES,
+        )
+        .await
+        .map_err(read_err)?
+        .iter()
+        .filter_map(|stored| crate::catalog::system_tables::row_to_tablespace_def(&stored.row))
+        .collect();
         let index_stat_rows: Vec<_> = scan_rows(
             self.storage.as_ref(),
             crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS,
@@ -409,6 +443,35 @@ impl LsmRaftStorage {
                 }
             }
         }
+
+        // Load persisted prepared XA transactions (`xa:<xid>`) so they survive
+        // server restart and snapshot install.
+        let mut loaded_xa = Vec::new();
+        {
+            let mut xa_scan = self
+                .storage
+                .open_scan(
+                    Some(crate::txn::XA_KEY_PREFIX.to_vec()),
+                    Some(crate::txn::XA_KEY_END.to_vec()),
+                )
+                .await
+                .map_err(read_err)?;
+            loop {
+                let chunk = xa_scan
+                    .next_chunk(crate::storage::DEFAULT_SCAN_CHUNK_BYTES)
+                    .await
+                    .map_err(read_err)?;
+                if chunk.is_empty() {
+                    break;
+                }
+                for (_key, value) in chunk {
+                    if let Some(rec) = crate::txn::PreparedXaRecord::decode(&value) {
+                        loaded_xa.push(rec);
+                    }
+                }
+            }
+        }
+        self.xa_registry.replace_recovered(loaded_xa);
 
         self.acl_store
             .reload_from_storage(self.storage.as_ref())
@@ -467,6 +530,16 @@ impl LsmRaftStorage {
         for view_def in view_defs {
             tracing::debug!(view = %view_def.name, "Rebuilding view from snapshot");
             catalog.register_view(view_def);
+        }
+
+        // Rebuild events & tablespaces
+        catalog.clear_events();
+        for ev in event_defs {
+            catalog.replace_event(ev);
+        }
+        catalog.clear_tablespaces();
+        for ts in tablespace_defs {
+            catalog.replace_tablespace(ts);
         }
 
         // Apply loaded per-table live statistics (`stats:<tid>`)
@@ -888,6 +961,11 @@ impl LsmRaftStorage {
 
                     plan.writes
                         .push(WriteOp::Put(change.key.clone(), value.clone()));
+                    if change.key.starts_with(crate::txn::XA_KEY_PREFIX) {
+                        if let Some(rec) = crate::txn::PreparedXaRecord::decode(value) {
+                            plan.xa_ops.push(XaOp::Put(rec));
+                        }
+                    }
                     let prev = live.insert(change.key.as_slice(), true);
                     if track_row_insert_write {
                         if let Some(cp) = active_insert.as_mut() {
@@ -945,6 +1023,25 @@ impl LsmRaftStorage {
                 (ChangeOp::Delete, value) => {
                     active_insert = None;
                     skipped_insert = None;
+                    if change.key.starts_with(crate::txn::XA_KEY_PREFIX) {
+                        // Guard against concurrent/stale-leader double XA COMMIT or
+                        // commit-after-rollback: the prepared marker MUST still exist!
+                        let exists = match live.get(change.key.as_slice()) {
+                            Some(&is_live) => is_live,
+                            None => self
+                                .storage
+                                .get(&change.key)
+                                .await
+                                .map_err(read_err)?
+                                .is_some(),
+                        };
+                        if !exists {
+                            return Ok(Err("XAER_NOTA: Unknown XID".to_string()));
+                        }
+                        if let Some(xid) = crate::txn::XaXid::decode_key(&change.key) {
+                            plan.xa_ops.push(XaOp::Delete(xid));
+                        }
+                    }
                     plan.writes.push(WriteOp::Delete(change.key.clone()));
                     live.insert(change.key.as_slice(), false);
                     if change.table() == Some(system_table_id(SYSTEM_TABLES)) {
@@ -1410,6 +1507,29 @@ impl LsmRaftStorage {
                     }
                 }
             }
+        } else if table == system_table_id(crate::catalog::system_tables::SYSTEM_EVENTS) {
+            if let Some(row) = crate::catalog::store::decode_by_id(table, value) {
+                if is_delete {
+                    if let [crate::executor::Datum::String(db), crate::executor::Datum::String(name), ..] =
+                        row.values()
+                    {
+                        let _ = self.catalog.write().drop_event(db, name);
+                    }
+                } else if let Some(ev) = crate::catalog::system_tables::row_to_event_def(&row) {
+                    self.catalog.write().replace_event(ev);
+                }
+            }
+        } else if table == system_table_id(crate::catalog::system_tables::SYSTEM_TABLESPACES) {
+            if let Some(row) = crate::catalog::store::decode_by_id(table, value) {
+                if is_delete {
+                    if let [crate::executor::Datum::String(name), ..] = row.values() {
+                        let _ = self.catalog.write().drop_tablespace(name);
+                    }
+                } else if let Some(ts) = crate::catalog::system_tables::row_to_tablespace_def(&row)
+                {
+                    self.catalog.write().replace_tablespace(ts);
+                }
+            }
         } else if table == system_table_id(crate::catalog::system_tables::SYSTEM_INDEX_STATISTICS) {
             if let Some(row) = crate::catalog::store::decode_by_id(table, value) {
                 if let Some((tid, idx_id, prefix_len, n_diff)) =
@@ -1467,6 +1587,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             let mut dropped_tables: Vec<TableId> = Vec::new();
             let mut auto_inc_ops: Vec<AutoIncOp> = Vec::new();
             let mut stats_ops: Vec<StatsOp> = Vec::new();
+            let mut xa_ops: Vec<XaOp> = Vec::new();
             let mut membership_change = None;
             let mut reserved_row_ids = None;
             let mut seeded = false;
@@ -1572,6 +1693,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                             dropped_tables = plan.dropped_tables;
                             auto_inc_ops = plan.auto_inc_ops;
                             stats_ops = plan.stats_ops;
+                            xa_ops = plan.xa_ops;
                             acl_dirty = plan.acl_dirty;
                             CommandResponse::Ok(None)
                         }
@@ -1618,6 +1740,12 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                         }
                         StatsOp::Set(table, stats) => catalog.set_table_stats(table, stats),
                     }
+                }
+            }
+            for op in xa_ops {
+                match op {
+                    XaOp::Put(rec) => self.xa_registry.apply_storage_put(rec),
+                    XaOp::Delete(xid) => self.xa_registry.apply_storage_delete(&xid),
                 }
             }
             // The seed brings rows of the system tables with it: let the

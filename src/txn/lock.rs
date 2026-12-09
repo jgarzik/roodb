@@ -67,6 +67,8 @@ pub mod owner {
     const USER_LOCKS: u64 = 1 << 61;
     /// The bit of the owner of a session's table locks (`LOCK TABLES`).
     const TABLE_LOCKS: u64 = 1 << 60;
+    /// The bit of the owner of a session's global read lock (`FLUSH TABLES WITH READ LOCK`).
+    const GLOBAL_READ_LOCK: u64 = 1 << 59;
 
     /// The owner of `connection`'s statements outside a transaction.
     pub fn statement(connection: u32) -> u64 {
@@ -83,16 +85,22 @@ pub mod owner {
         TABLE_LOCKS | u64::from(connection)
     }
 
-    /// The connection a statement, user-lock or table-lock owner belongs
-    /// to.
+    /// The owner of `connection`'s global read lock (`FLUSH TABLES WITH READ LOCK`).
+    pub fn global_read_lock(connection: u32) -> u64 {
+        GLOBAL_READ_LOCK | u64::from(connection)
+    }
+
+    /// The connection a statement, user-lock, table-lock, or global-read-lock
+    /// owner belongs to.
     pub fn connection(owner: u64) -> Option<u32> {
-        (owner & (STATEMENT | USER_LOCKS | TABLE_LOCKS) != 0).then_some(owner as u32)
+        (owner & (STATEMENT | USER_LOCKS | TABLE_LOCKS | GLOBAL_READ_LOCK) != 0)
+            .then_some(owner as u32)
     }
 
     /// Whether `owner` holds locks that outlive transactions: a session's
-    /// user-level or table locks.
+    /// user-level, table, or global read locks.
     pub fn outlives_transactions(owner: u64) -> bool {
-        owner & (USER_LOCKS | TABLE_LOCKS) != 0
+        owner & (USER_LOCKS | TABLE_LOCKS | GLOBAL_READ_LOCK) != 0
     }
 
     /// Whether `a` and `b` are owners of one connection's that its
@@ -717,6 +725,14 @@ impl LockManager {
             .lock()
             .sessions
             .insert(txn, session_key(connection));
+    }
+
+    /// Detach transaction `txn` from its originating connection's session
+    /// (used by `XA PREPARE` so subsequent transactions on that connection are
+    /// not falsely merged with the detached prepared branch during deadlock
+    /// detection).
+    pub fn unbind_session(&self, txn: u64) {
+        self.state.lock().sessions.remove(&txn);
     }
 
     /// Record that `txn` is about to wait, outside this table, for

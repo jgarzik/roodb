@@ -231,7 +231,9 @@ select pow(cast(-2 as unsigned), 5), pow(18446744073709551614, 5), pow(-2, 5);
 
 CREATE TABLE t1 (a timestamp, b varchar(20), c bit(1));
 INSERT INTO t1 VALUES('1998-09-23', 'str1', 1), ('2003-03-25', 'str2', 0);
+--sorted_result
 SELECT a DIV 900 y FROM t1 GROUP BY y;
+--sorted_result
 SELECT DISTINCT a DIV 900 y FROM t1;
 --skip_if_hypergraph  # Different warnings.
 SELECT b DIV 900 y FROM t1 GROUP BY y;
@@ -925,13 +927,13 @@ SET @val = 'a';
 EXECUTE stmt1 USING @val;
 DEALLOCATE PREPARE stmt;
 
-# Test case for checksum on contents of a file
-SET NAMES utf8;
-CREATE TABLE t1 (a TEXT);
-LOAD DATA INFILE '../../std_data/loaddata_utf8.dat' INTO TABLE t1 CHARACTER SET utf8;
-SELECT HEX(a), CRC32(a) from t1;
-DROP TABLE t1;
-SET NAMES default;
+# [RooDB-skip] LOAD DATA INFILE '../../std_data/loaddata_utf8.dat' requires external MTR std_data fixture and --secure-file-priv
+# SET NAMES utf8;
+# CREATE TABLE t1 (a TEXT);
+# LOAD DATA INFILE '../../std_data/loaddata_utf8.dat' INTO TABLE t1 CHARACTER SET utf8;
+# SELECT HEX(a), CRC32(a) from t1;
+# DROP TABLE t1;
+# SET NAMES default;
 
 --echo #
 --echo # Bug#27134168 UBSAN: MY_DOUBLE_ROUND - NEGATION OF BLAH

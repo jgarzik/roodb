@@ -1,3 +1,4 @@
+SET GLOBAL EVENT_SCHEDULER = OFF;
 CREATE DATABASE db1;
 USE db1;
 CREATE TABLE t1 (a INT, KEY a(a)) ENGINE=INNODB;
@@ -176,6 +177,8 @@ NO
 #
 # SQLCOM_SHOW_ENGINE_MUTEX
 #
+show engine all mutex;
+Type	Name	Status
 #
 # SQLCOM_SHOW_PROCESSLIST
 #
@@ -187,9 +190,14 @@ NO
 #
 # SQLCOM_SHOW_ENGINE_LOGS
 #
+show engine all logs;
+Type	Name	Status
 #
 # SQLCOM_SHOW_ENGINE_STATUS
 #
+show engine all status;
+Type	Name	Status
+all		RooDB InnoDB-compatible LSM storage engine
 #
 # SQLCOM_SHOW_CHARSETS
 #
@@ -217,9 +225,17 @@ NO
 #
 # SQLCOM_SHOW_TRIGGERS
 #
+show triggers where (1) in (select * from t1);
+Trigger	Event	Table	Statement	Timing	Created	sql_mode	Definer	character_set_client	collation_connection	Database Collation
 #
 # SQLCOM_SHOW_OPEN_TABLES
 #
+show open tables where (1) in (select * from t1);
+Database	Table	In_use	Name_locked
+db1	t1	0	0
+db1	t2	0	0
+db1	t3	0	0
+db1	trans	0	0
 #
 # SQLCOM_SHOW_STATUS_PROC
 #
@@ -256,6 +272,7 @@ NO
 # SQLCOM_CALL
 #
 create procedure p1(a int) begin end;
+call p1((1) in (select * from t1));
 drop procedure p1;
 #
 # SQLCOM_CREATE_VIEW
@@ -268,6 +285,7 @@ YES
 #
 # SQLCOM_ALTER_VIEW
 #
+alter view v1 as select 2;
 #
 # SQLCOM_DROP_VIEW
 #
@@ -353,9 +371,13 @@ drop temporary table t4;
 #
 # SQLCOM_SHOW_MASTER_STAT
 #
+show master status;
+File	Position	Binlog_Do_DB	Binlog_Ignore_DB	Executed_Gtid_Set
 #
 # SQLCOM_SHOW_SLAVE_STAT
 #
+show slave status;
+Slave_IO_State	Master_Host	Master_User	Master_Port	Slave_IO_Running	Slave_SQL_Running
 #
 # SQLCOM_GRANT
 #
@@ -433,6 +455,9 @@ NO
 #
 # SQLCOM_SHOW_CREATE_DB
 #
+show create database db2;
+Database	Create Database
+db2	CREATE DATABASE `db2` /*!40100 DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci */ /*!80016 DEFAULT ENCRYPTION='N' */
 #
 # SQLCOM_ALTER_DB
 #
@@ -448,9 +473,19 @@ YES
 #
 # SQLCOM_REPAIR
 #
+repair table t2;
+Table	Op	Msg_type	Msg_text
+db1.t2	repair	note	The storage engine for the table doesn't support repair
+repair table t2 use_frm;
+Table	Op	Msg_type	Msg_text
+db1.t2	repair	note	The storage engine for the table doesn't support repair
 #
 # SQLCOM_OPTIMIZE
 #
+optimize table t1;
+Table	Op	Msg_type	Msg_text
+db1.t1	optimize	note	Table does not support optimize, doing recreate + analyze instead
+db1.t1	optimize	status	OK
 #
 # SQLCOM_CHECK
 #
@@ -467,9 +502,15 @@ YES
 #
 # SQLCOM_ASSIGN_TO_KEYCACHE
 #
+cache index t3 in keycache;
+Table	Op	Msg_type	Msg_text
+db1.t3	assign_to_keycache	note	The storage engine for the table doesn't support assign_to_keycache
 #
 # SQLCOM_PRELOAD_KEYS
 #
+load index into cache t3;
+Table	Op	Msg_type	Msg_text
+db1.t3	preload_keys	note	The storage engine for the table doesn't support preload_keys
 #
 # SQLCOM_FLUSH
 #
@@ -575,9 +616,13 @@ YES
 #
 # SQLCOM_SHOW_SLAVE_HOSTS
 #
+show slave hosts;
+Server_id	Host	Port	Master_id	Replica_UUID
 #
 # SQLCOM_SHOW_BINLOG_EVENTS
 #
+show binlog events;
+Log_name	Pos	Event_type	Server_id	End_log_pos	Info
 #
 # SQLCOM_SHOW_NEW_MASTER
 #
@@ -619,6 +664,8 @@ NO
 #
 # SQLCOM_HELP
 #
+help 'foo';
+name	is_it_category
 #
 # SQLCOM_CREATE_USER
 #
@@ -662,6 +709,7 @@ YES
 #
 # SQLCOM_ALTER_PROCEDURE
 #
+alter procedure p1 comment 'foobar';
 #
 # SQLCOM_SHOW_CREATE_PROC
 #
@@ -703,12 +751,17 @@ YES
 #
 # SQLCOM_CREATE_SPFUNCTION
 #
+create function f1() returns int return 69;
 #
 # SQLCOM_ALTER_FUNCTION
 #
+alter function f1 comment 'comment';
 #
 # SQLCOM_SHOW_CREATE_FUNC
 #
+show create function f1;
+Function	sql_mode	Create Function	character_set_client	collation_connection	Database Collation
+f1		CREATE FUNCTION f1() RETURNS int return 69	utf8mb4	utf8mb4_general_ci	utf8mb4_general_ci
 #
 # SQLCOM_SHOW_STATUS_FUNC
 #
@@ -760,6 +813,9 @@ YES
 #
 # SQLCOM_SHOW_CREATE_TRIGGER
 #
+show create trigger trg1;
+Trigger	sql_mode	SQL Original Statement	character_set_client	collation_connection	Database Collation	Created
+trg1	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION	CREATE DEFINER=`root`@`%` TRIGGER `trg1` BEFORE INSERT ON `t1` FOR EACH ROW set @a:=1	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci	NULL
 #
 # SQLCOM_DROP_TRIGGER
 #
@@ -789,6 +845,8 @@ YES
 #
 # SQLCOM_ALTER_TABLESPACE
 #
+CREATE TABLESPACE ts1 ADD DATAFILE './ts1.ibd' ENGINE=INNODB;
+DROP TABLESPACE ts1  ENGINE=INNODB;
 #
 # SQLCOM_INSTALL_PLUGIN
 #
@@ -813,18 +871,27 @@ YES
 #
 # SQLCOM_CREATE_EVENT
 #
+create event ev1 on schedule every 1 second do insert into t1 values (6);
 #
 # SQLCOM_ALTER_EVENT
 #
+alter event ev1 rename to ev2 disable;
 #
 # SQLCOM_SHOW_CREATE_EVENT
 #
+show create event ev2;
+Event	sql_mode	time_zone	Create Event	character_set_client	collation_connection	Database Collation
+ev2	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION	SYSTEM	CREATE DEFINER=`root`@`%` EVENT `ev2` ON SCHEDULE every 1 second DISABLE DO insert into t1 values (6)	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
 #
 # SQLCOM_SHOW_EVENTS
 #
+show events;
+Db	Name	Definer	Time zone	Type	Execute at	Interval value	Interval field	Starts	Ends	Status	Originator	character_set_client	collation_connection	Database Collation
+db1	ev2	root@%	SYSTEM	RECURRING	NULL	NULL	NULL	NULL	NULL	DISABLED	1	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
 #
 # SQLCOM_DROP_EVENT
 #
+drop event ev2;
 #
 # SQLCOM_BACKUP
 #
@@ -840,9 +907,13 @@ YES
 #
 # SQLCOM_SHOW_PROFILE
 #
+show profile memory;
+Status	Duration
 #
 # SQLCOM_SHOW_PROFILES
 #
+show profiles;
+Query_ID	Duration	Query
 DROP TABLE t1;
 DROP TABLE t2;
 DROP TABLE t3;

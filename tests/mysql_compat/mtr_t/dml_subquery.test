@@ -60,8 +60,8 @@ SELECT * FROM bonuses ORDER BY emp_id;
 
 --echo # --- UPDATE with scalar subquery ---
 
-# Give everyone in dept 3 salary equal to dept average
-UPDATE employees SET salary = (SELECT AVG(salary) FROM employees WHERE dept_id = 3)
+# Give employee 8 salary equal to dept 3 average (derived table per MySQL 1093)
+UPDATE employees SET salary = (SELECT AVG(e.salary) FROM (SELECT salary, dept_id FROM employees) e WHERE e.dept_id = 3)
 WHERE id = 8;
 SELECT id, name, salary FROM employees WHERE dept_id = 3 ORDER BY id;
 

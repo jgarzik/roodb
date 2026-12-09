@@ -327,11 +327,11 @@ id	name
 8	theta
 # WHERE 1=1 (always true)
 SELECT COUNT(*) FROM t1 WHERE 1=1;
-COUNT(NULL)
+COUNT(*)
 10
 # WHERE 1=0 (always false)
 SELECT COUNT(*) FROM t1 WHERE 1=0;
-COUNT(NULL)
+COUNT(*)
 0
 # WHERE with string comparison
 SELECT id, name FROM t1 WHERE name > 'eta' ORDER BY name;

@@ -472,9 +472,7 @@ impl CompiledAggregate {
         separator: Option<String>,
         collation: CollationId,
     ) -> Self {
-        let is_count_star = name.eq_ignore_ascii_case("COUNT")
-            && (args.is_empty()
-                || (args.len() == 1 && matches!(args[0].as_ref(), ExecExpr::Literal(Datum::Null))));
+        let is_count_star = name.eq_ignore_ascii_case("COUNT") && args.is_empty();
         Self {
             name,
             args,

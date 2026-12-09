@@ -19,18 +19,18 @@ PRIMARY KEY (pk)
 );
 INSERT INTO t2 VALUES (1,1,1);
 SELECT COUNT(*) FROM t1, t2;
-COUNT(NULL)
+COUNT(*)
 1
 SELECT t1.pk, t2.pk FROM t1 JOIN t2 ON t1.pk = t2.pk;
 pk	pk
 SELECT COUNT(*) FROM t1 JOIN t2 ON t1.pk = t2.pk;
-COUNT(NULL)
+COUNT(*)
 0
 SELECT MIN(t1.a), MAX(t2.b) FROM t1 JOIN t2 ON t1.pk = t2.pk;
-MIN(a)	MAX(b)
+MIN(t1.a)	MAX(t2.b)
 NULL	NULL
 SELECT SUM(t1.a + t2.b) FROM t1 JOIN t2 ON t1.pk = t2.pk;
-SUM(a + b)
+SUM(t1.a + t2.b)
 NULL
 DROP TABLE t1, t2;
 #
@@ -57,7 +57,7 @@ pk	col_int	pk_1	col_int
 2	3	2	4
 SELECT COUNT(*), SUM(t1.col_int + t2.col_int)
 FROM t1 JOIN t2 ON t1.pk = t2.pk_1;
-COUNT(NULL)	SUM(col_int + col_int)
+COUNT(*)	SUM(t1.col_int + t2.col_int)
 1	7
 DROP TABLE t1, t2;
 #
@@ -70,16 +70,16 @@ INSERT INTO t2 VALUES(0),(0);
 CREATE TABLE t3(x INT);
 INSERT INTO t3 VALUES(10),(20),(30);
 SELECT COUNT(*) FROM t1, t2;
-COUNT(NULL)
+COUNT(*)
 6
 SELECT COUNT(*) FROM t1, t2, t3;
-COUNT(NULL)
+COUNT(*)
 18
 SELECT COUNT(*) FROM t1 JOIN t2 ON t1.c1 = t2.b;
-COUNT(NULL)
+COUNT(*)
 4
 SELECT t1.c1, COUNT(*) FROM t1, t2 GROUP BY t1.c1 ORDER BY t1.c1;
-c1	COUNT(NULL)
+c1	COUNT(*)
 0	4
 1	2
 DROP TABLE t1, t2, t3;
@@ -96,7 +96,7 @@ c1	c2	c3
 x		
 x		
 SELECT COUNT(*) FROM t1 JOIN t2 ON t1.c1 = t2.c1;
-COUNT(NULL)
+COUNT(*)
 2
 UPDATE t2 SET c2 = 'y', c3 = 'y' WHERE c1 = 'x';
 SELECT * FROM t2;
@@ -129,11 +129,11 @@ id	val	ref_id	status
 3	30	NULL	NULL
 SELECT COUNT(*), SUM(t1.val), AVG(t1.val)
 FROM t1 JOIN t2 ON t1.id = t2.ref_id;
-COUNT(NULL)	SUM(val)	AVG(val)
+COUNT(*)	SUM(t1.val)	AVG(t1.val)
 2	30	15
 SELECT t2.status, COUNT(*), SUM(t1.val)
 FROM t1 JOIN t2 ON t1.id = t2.ref_id
 GROUP BY t2.status;
-status	COUNT(NULL)	SUM(val)
+status	COUNT(*)	SUM(t1.val)
 0	2	30
 DROP TABLE t1, t2;

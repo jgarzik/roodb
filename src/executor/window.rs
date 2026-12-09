@@ -886,12 +886,7 @@ impl Executor for Window {
                             frame,
                             &eval_row,
                         );
-                        let is_count_star = name_upper == "COUNT"
-                            && (args.is_empty()
-                                || matches!(
-                                    args.first().map(|a| a.as_ref()),
-                                    Some(ExecExpr::Literal(Datum::Null))
-                                ));
+                        let is_count_star = name_upper == "COUNT" && args.is_empty();
 
                         if is_count_star {
                             for (pos, &row_idx) in partition.iter().enumerate() {

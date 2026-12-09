@@ -921,14 +921,14 @@ async fn test_load_data_default_secure_file_priv_null_and_local_refused() {
         other => panic!("expected server error 1290, got {other:?}"),
     }
 
-    // LOAD DATA LOCAL INFILE is refused with 1235 (deferred to MTS)
+    // LOAD DATA LOCAL INFILE is refused with 3948 when @@GLOBAL.local_infile = OFF (MySQL 8.0 default)
     let err = conn
         .query_drop("LOAD DATA LOCAL INFILE 'a.csv' INTO TABLE ld_denied")
         .await
         .unwrap_err();
     match err {
-        mysql_async::Error::Server(se) => assert_eq!(se.code, 1235, "expected 1235, got {se:?}"),
-        other => panic!("expected server error 1235, got {other:?}"),
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 3948, "expected 3948, got {se:?}"),
+        other => panic!("expected server error 3948, got {other:?}"),
     }
 
     conn.query_drop("DROP TABLE ld_denied").await.unwrap();

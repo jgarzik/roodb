@@ -81,6 +81,46 @@ pub async fn execute_load_data(
     trigger_host: Option<&Arc<dyn TriggerHost>>,
     constraints: &TableConstraints,
 ) -> ExecutorResult<LoadDataReport> {
+    let file = File::open(resolved_path).map_err(|e| {
+        ExecutorError::Internal(format!(
+            "Can't read file '{}': {e}",
+            resolved_path.display()
+        ))
+    })?;
+    execute_load_data_reader(
+        stmt,
+        BufReader::with_capacity(64 * 1024, file),
+        table,
+        table_def,
+        layout,
+        indexes,
+        compiled_sets,
+        user_variables,
+        mvcc,
+        ctx,
+        trigger_host,
+        constraints,
+    )
+    .await
+}
+
+/// Stream records from an arbitrary `BufRead` source (server file or client
+/// `LOAD DATA LOCAL INFILE` buffer) and load rows into `table`.
+#[allow(clippy::too_many_arguments)]
+pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
+    stmt: &LoadDataStmt,
+    source: R,
+    table: &TableName,
+    table_def: &TableDef,
+    layout: &TableLayout,
+    indexes: &TableIndexes,
+    compiled_sets: &[(usize, Arc<ExecExpr>)],
+    user_variables: &UserVariables,
+    mvcc: &MvccStorage,
+    ctx: &mut TransactionContext,
+    trigger_host: Option<&Arc<dyn TriggerHost>>,
+    constraints: &TableConstraints,
+) -> ExecutorResult<LoadDataReport> {
     // Resolve target columns / @user_vars from optional `(col, @v, ...)` list.
     let resolved_targets: Vec<ResolvedTarget> = if stmt.targets.is_empty() {
         (0..table_def.columns.len())
@@ -131,13 +171,7 @@ pub async fn execute_load_data(
         })
         .collect();
 
-    let file = File::open(resolved_path).map_err(|e| {
-        ExecutorError::Internal(format!(
-            "Can't read file '{}': {e}",
-            resolved_path.display()
-        ))
-    })?;
-    let mut reader = LoadDataReader::new(BufReader::with_capacity(64 * 1024, file), stmt);
+    let mut reader = LoadDataReader::new(source, stmt);
 
     let _strict_guard = StrictDmlGuard::new(user_variables);
     let strict = StrictFlags::from_vars(user_variables);
@@ -182,7 +216,7 @@ pub async fn execute_load_data(
             super::cancel::yield_checkpoint().await?;
         }
         let chunk = reader.next_chunk(LOAD_DATA_CHUNK_SIZE).map_err(|e| {
-            ExecutorError::Internal(format!("Error reading '{}': {e}", resolved_path.display()))
+            ExecutorError::Internal(format!("Error reading '{}': {e}", stmt.file_path))
         })?;
         if chunk.is_empty() {
             break;
