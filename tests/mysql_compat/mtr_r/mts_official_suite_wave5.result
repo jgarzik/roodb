@@ -1,0 +1,266 @@
+# === 1. SHOW STATUS Questions, Sort_*, and FLUSH STATUS ===
+FLUSH STATUS;
+SHOW STATUS LIKE 'Questions';
+Variable_name	Value
+Questions	1
+SELECT 1;
+1
+1
+SHOW STATUS LIKE 'Questions';
+Variable_name	Value
+Questions	3
+CREATE TABLE t_sort (id INT PRIMARY KEY, v INT);
+INSERT INTO t_sort VALUES (1, 30), (2, 10), (3, 20);
+FLUSH STATUS;
+SELECT id, v FROM t_sort ORDER BY v;
+id	v
+2	10
+3	20
+1	30
+SHOW STATUS LIKE 'Sort_scan';
+Variable_name	Value
+Sort_scan	1
+SHOW STATUS LIKE 'Sort_rows';
+Variable_name	Value
+Sort_rows	3
+SHOW STATUS LIKE 'Sort_range';
+Variable_name	Value
+Sort_range	0
+SHOW STATUS LIKE 'Sort_merge_passes';
+Variable_name	Value
+Sort_merge_passes	0
+FLUSH STATUS;
+SHOW STATUS LIKE 'Sort_scan';
+Variable_name	Value
+Sort_scan	0
+SHOW STATUS LIKE 'Sort_rows';
+Variable_name	Value
+Sort_rows	0
+CREATE PROCEDURE p_q()
+BEGIN
+DECLARE x INT DEFAULT 0;
+SET x = 1;
+SET x = x + 1;
+SELECT x;
+END//
+FLUSH STATUS;
+CALL p_q();
+x
+2
+SHOW STATUS LIKE 'Questions';
+Variable_name	Value
+Questions	2
+DROP PROCEDURE p_q;
+DROP TABLE t_sort;
+# === 2. HIGH_NOT_PRECEDENCE SQL mode ===
+CREATE TABLE t_hnp (a INT);
+INSERT INTO t_hnp VALUES (0), (1), (2), (3);
+SET sql_mode = '';
+SELECT a, NOT a BETWEEN 2 AND 3, NOT (a BETWEEN 2 AND 3), NOT a IN (0, 2) FROM t_hnp ORDER BY a;
+a	NOT a BETWEEN 2 AND 3	NOT (a BETWEEN 2 AND 3)	NOT a IN (0, 2)
+0	1	1	0
+1	1	1	1
+2	0	0	0
+3	0	0	1
+SET sql_mode = 'HIGH_NOT_PRECEDENCE';
+SELECT a, NOT a BETWEEN 2 AND 3, NOT (a BETWEEN 2 AND 3), NOT a IN (0, 2) FROM t_hnp ORDER BY a;
+a	NOT a BETWEEN 2 AND 3	NOT (a BETWEEN 2 AND 3)	NOT a IN (0, 2)
+0	0	1	0
+1	0	1	1
+2	0	0	1
+3	0	0	1
+SET sql_mode = DEFAULT;
+DROP TABLE t_hnp;
+# === 3. Warning 1287 on expression := vs clean SET @var ===
+SET @w5_a = 0, @w5_b = 1;
+SHOW WARNINGS;
+Level	Code	Message
+SELECT @w5_a := 42;
+@w5_a := 42
+42
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+SELECT 1 WHERE (@w5_b := 99) > 0;
+1
+1
+Warnings:
+Warning	1287	Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.
+# === 4. DROP VIEW 1051 and SHOW CREATE VIEW DEFINER / SQL SECURITY ===
+DROP VIEW v_missing_w5;
+ERROR 42S02: Unknown table 'test.v_missing_w5'
+DROP VIEW IF EXISTS v_missing_w5;
+Warnings:
+Note	1051	Unknown table 'test.v_missing_w5'
+CREATE TABLE t_view_w5 (a INT);
+CREATE SQL SECURITY DEFINER VIEW v_def_w5 AS SELECT a FROM t_view_w5;
+CREATE SQL SECURITY INVOKER VIEW v_inv_w5 AS SELECT a FROM t_view_w5;
+SHOW CREATE VIEW v_def_w5;
+View	Create View	character_set_client	collation_connection
+v_def_w5	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY DEFINER VIEW `v_def_w5` AS SELECT a FROM t_view_w5	utf8mb4	utf8mb4_0900_ai_ci
+SHOW CREATE VIEW v_inv_w5;
+View	Create View	character_set_client	collation_connection
+v_inv_w5	CREATE ALGORITHM=UNDEFINED DEFINER=`root`@`%` SQL SECURITY INVOKER VIEW `v_inv_w5` AS SELECT a FROM t_view_w5	utf8mb4	utf8mb4_0900_ai_ci
+DROP VIEW v_def_w5, v_inv_w5;
+DROP TABLE t_view_w5;
+# === 5. Generated-column error codes (3763, 3765, 3102, 1111, 1221, 3106, 3108) ===
+CREATE TABLE t_g1 (a INT, b INT GENERATED ALWAYS AS (RAND()) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: rand.
+CREATE TABLE t_g2 (a INT, b DATE GENERATED ALWAYS AS (CURDATE()) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: curdate.
+CREATE TABLE t_g3 (a INT, b DATETIME GENERATED ALWAYS AS (NOW()) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: now.
+CREATE TABLE t_g4 (a INT, b VARCHAR(64) GENERATED ALWAYS AS (VERSION()) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: version().
+CREATE TABLE t_g5 (a INT, b VARCHAR(64) GENERATED ALWAYS AS (DATABASE()) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: database.
+CREATE TABLE t_g6 (a INT, b VARCHAR(64) GENERATED ALWAYS AS (USER()) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: user.
+CREATE TABLE t_g7 (a INT, b INT GENERATED ALWAYS AS (UNIX_TIMESTAMP()) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: unix_timestamp.
+CREATE TABLE t_g8 (a JSON, b JSON GENERATED ALWAYS AS (JSON_MERGE(a, '{}')) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: json_merge_preserve.
+CREATE TABLE t_g9 (a INT, b INT GENERATED ALWAYS AS (no_such_udf(a)) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: `no_such_udf`.
+CREATE TABLE t_g10 (a INT, b INT GENERATED ALWAYS AS (@w5_a + a) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' cannot refer user or system variables.
+CREATE TABLE t_g11 (a INT, b VARCHAR(64) GENERATED ALWAYS AS (@@sql_mode) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' cannot refer user or system variables.
+CREATE TABLE t_g12 (a INT, b INT GENERATED ALWAYS AS ((SELECT 1)) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function.
+CREATE TABLE t_g13 (a INT, b INT GENERATED ALWAYS AS (NAME_CONST('x', 1)) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function.
+CREATE TABLE t_g14 (a INT, b INT GENERATED ALWAYS AS (SUM(a)) VIRTUAL);
+ERROR HY000: Invalid use of group function
+CREATE TABLE t_g15 (a DATETIME, b DATETIME GENERATED ALWAYS AS (a) STORED ON UPDATE CURRENT_TIMESTAMP);
+ERROR HY000: Incorrect usage of ON UPDATE and generated column
+CREATE TABLE t_g16 (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL PRIMARY KEY);
+ERROR HY000: 'Defining a virtual generated column as primary key' is not supported for generated columns.
+CREATE TABLE t_g_ok (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED PRIMARY KEY);
+ALTER TABLE t_g_ok DROP COLUMN a;
+ERROR HY000: Column 'a' has a generated column dependency.
+DROP TABLE t_g_ok;
+# === 6. Unquoted DEFAULT in DML + SERIAL DEFAULT VALUE + column CHARSET ===
+CREATE TABLE t_g_sdv (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL SERIAL DEFAULT VALUE);
+ERROR HY000: Incorrect usage of AUTO_INCREMENT and generated column
+CREATE TABLE t_g_dml (
+id INT SERIAL DEFAULT VALUE,
+a INT DEFAULT 5,
+b INT GENERATED ALWAYS AS (a * 10) VIRTUAL,
+s VARCHAR(20) CHARSET utf8mb4 DEFAULT 'hi'
+);
+INSERT INTO t_g_dml (a, b) VALUES (3, DEFAULT);
+INSERT INTO t_g_dml SET a = 4, b = DEFAULT;
+INSERT INTO t_g_dml (id, a, b) VALUES (1, 7, DEFAULT) ON DUPLICATE KEY UPDATE a = 7, b = DEFAULT;
+SELECT id, a, b, s FROM t_g_dml ORDER BY id;
+id	a	b	s
+1	7	70	hi
+2	4	40	hi
+UPDATE t_g_dml SET a = 8, b = DEFAULT WHERE id = 2;
+SELECT id, a, b FROM t_g_dml ORDER BY id;
+id	a	b
+1	7	70
+2	8	80
+CREATE TABLE t_g_dml2 (id INT PRIMARY KEY, delta INT);
+INSERT INTO t_g_dml2 VALUES (1, 100), (2, 200);
+UPDATE t_g_dml JOIN t_g_dml2 ON t_g_dml.id = t_g_dml2.id
+SET t_g_dml.a = t_g_dml2.delta, t_g_dml.b = DEFAULT;
+SELECT id, a, b FROM t_g_dml ORDER BY id;
+id	a	b
+1	100	1000
+2	200	2000
+DROP TABLE t_g_dml, t_g_dml2;
+# === 7. JSON column coercion (3140, 3144) & prepared statement ===
+CREATE TABLE t_json_w5 (id INT PRIMARY KEY, j JSON);
+INSERT INTO t_json_w5 VALUES (1, '{"k": 1}'), (2, '[1, 2]'), (3, 'null'), (4, NULL);
+INSERT INTO t_json_w5 VALUES (5, 'not valid json');
+ERROR 22032: Invalid JSON text: "Invalid value." at position 0 in value for column 'j'.
+INSERT INTO t_json_w5 VALUES (6, 123);
+ERROR 22032: Invalid JSON text: "Invalid value." at position 0 in value for column 'j'.
+INSERT INTO t_json_w5 VALUES (7, x'cafe');
+ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+SET @j_int = 42;
+PREPARE ps_j FROM 'INSERT INTO t_json_w5 VALUES (8, ?)';
+EXECUTE ps_j USING @j_int;
+ERROR 22032: Invalid JSON text: "Invalid value." at position 0 in value for column 'j'.
+DEALLOCATE PREPARE ps_j;
+SELECT id, j FROM t_json_w5 ORDER BY id;
+id	j
+1	{"k":1}
+2	[1,2]
+3	null
+4	NULL
+CREATE TABLE t_json_alt (txt TEXT);
+INSERT INTO t_json_alt VALUES ('not json');
+ALTER TABLE t_json_alt MODIFY COLUMN txt JSON;
+ERROR 22032: Invalid JSON text: "Invalid value." at position 0 in value for column 'txt'.
+DROP TABLE t_json_w5, t_json_alt;
+# === 8. CAST temporal & binary AS JSON ===
+SELECT CAST(DATE'2025-01-15' AS JSON);
+CAST(DATE'2025-01-15' AS JSON)
+"2025-01-15"
+SELECT CAST(DATETIME'2025-01-15 12:30:00' AS JSON);
+CAST(DATETIME'2025-01-15 12:30:00' AS JSON)
+"2025-01-15 12:30:00"
+SELECT CAST(TIME'12:30:00' AS JSON);
+CAST(TIME'12:30:00' AS JSON)
+"12:30:00"
+SELECT JSON_VALID(CAST(CURDATE() AS JSON));
+JSON_VALID(CAST(CURDATE() AS JSON))
+1
+SELECT CAST(x'cafe' AS JSON);
+CAST(x'cafe' AS JSON)
+"base64:type15:yv4="
+# === 9. JSON_SCHEMA_VALID / JSON_SCHEMA_VALIDATION_REPORT 3853 ===
+SELECT JSON_SCHEMA_VALID('[1, 2]', '{}');
+ERROR 22032: Invalid JSON type in argument 1 to function json_schema_valid; an object is required.
+SELECT JSON_SCHEMA_VALIDATION_REPORT('123', '{}');
+ERROR 22032: Invalid JSON type in argument 1 to function json_schema_validation_report; an object is required.
+SELECT JSON_SCHEMA_VALID('{"type": "object"}', '{"a": 1}');
+JSON_SCHEMA_VALID('{"type": "object"}', '{"a": 1}')
+1
+# === 10. JSON_VALUE 3141/3143, scalar extraction, and RETURNING ===
+SELECT JSON_VALUE('not json', '$');
+ERROR 22032: Invalid JSON text in argument 1 to function json_value: "Invalid value." at position 0.
+SELECT JSON_VALUE('{"a": 1}', 'bad_path');
+ERROR 42000: Invalid JSON path expression. The error is around character position 1.
+SELECT JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.obj') AS obj_val,
+JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.arr') AS arr_val,
+JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.b') AS bool_val,
+JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.n') AS num_val;
+obj_val	arr_val	bool_val	num_val
+NULL	NULL	true	42
+SELECT JSON_VALUE('{"b": true}', '$.b' RETURNING SIGNED) AS b_signed,
+JSON_VALUE('{"b": false}', '$.b' RETURNING SIGNED) AS f_signed,
+JSON_VALUE('{"d": 123.45}', '$.d' RETURNING DECIMAL(10,2)) AS d_dec,
+JSON_VALUE('{"s": "abc"}', '$.s' RETURNING CHAR CHARSET utf8mb4) AS s_char,
+JSON_VALUE('{"a": [1, 2]}', '$.a' RETURNING JSON) AS j_arr;
+b_signed	f_signed	d_dec	s_char	j_arr
+1	0	123.45	abc	[1,2]
+# === 11. Quoted charset names & CAST(... AS CHAR CHARACTER SET cs) ===
+CREATE TABLE t_qcs (a VARCHAR(20) CHARACTER SET 'utf8mb4', b VARBINARY(10));
+INSERT INTO t_qcs VALUES (CAST('hello' AS CHAR CHARACTER SET 'ascii'), x'4142');
+SELECT a FROM t_qcs;
+a
+hello
+DROP TABLE t_qcs;
+# === 12. Single-table parenthesized JOIN (t3) ===
+CREATE TABLE t_j1 (a INT);
+CREATE TABLE t_j2 (a INT);
+CREATE TABLE t_j3 (a INT, b VARCHAR(10));
+INSERT INTO t_j1 VALUES (1), (2);
+INSERT INTO t_j2 VALUES (1);
+INSERT INTO t_j3 VALUES (1, 'one'), (2, 'two');
+SELECT t_j1.a, t_j3.b FROM t_j1 LEFT JOIN (t_j3) ON t_j1.a = t_j3.a ORDER BY t_j1.a;
+a	b
+1	one
+2	two
+SELECT t_j1.a, x.b FROM t_j1 JOIN (t_j3 AS x) ON t_j1.a = x.a ORDER BY t_j1.a;
+a	b
+1	one
+2	two
+DROP TABLE t_j1, t_j2, t_j3;
+# === 13. SHOW PROCEDURE|FUNCTION CODE 1289 (ER_FEATURE_DISABLED) ===
+SHOW PROCEDURE CODE foo;
+ERROR HY000: The 'SHOW PROCEDURE|FUNCTION CODE' feature is disabled; you need MySQL built with '--with-debug' to have it working
+SHOW FUNCTION CODE foo;
+ERROR HY000: The 'SHOW PROCEDURE|FUNCTION CODE' feature is disabled; you need MySQL built with '--with-debug' to have it working

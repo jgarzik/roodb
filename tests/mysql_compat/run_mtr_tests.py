@@ -394,6 +394,9 @@ TIERS = {
     53: [
         "mts_official_suite_wave4",           # Official MTR wave 4: Note 1050/Warning 1681/3702/1301/1292, Unknown table 1051, raw-case @@GLOBAL headers, SHOW TABLES/COLUMNS LIKE & EXPLAIN table, SP ROW_COUNT(), schema v13 DEFAULT (expr)/ON UPDATE CURRENT_TIMESTAMP/view column lists & DESCRIBE view/GENERATED ALWAYS AS VIRTUAL|STORED (1221/3102/3105/3106/3107/3109), bool-num compare, exact DECIMAL `/` + div_precision_increment, nested comma-joins, WINDOW RANGE decimal, temporal 1525, DROP INDEX `PRIMARY`, utf16le + 12 collations, 15 compat SysVars, deterministic GROUP BY
     ],
+    54: [
+        "mts_official_suite_wave5",           # Official MTR wave 5: SHOW STATUS Questions/Sort_* + FLUSH STATUS, HIGH_NOT_PRECEDENCE, Warning 1287 on expression :=, DROP VIEW 1051 + SHOW CREATE VIEW DEFINER/SQL SECURITY, gcol 3763/3765/3102/1111/1221/3106/3108 + unquoted DEFAULT in DML + SERIAL DEFAULT VALUE + column CHARSET, JSON 3140/3144 coercion + CAST temporal/binary AS JSON + JSON_SCHEMA_* 3853 + JSON_VALUE 3141/3143/RETURNING, quoted charsets, paren JOIN (t3), SHOW PROCEDURE|FUNCTION CODE 1289
+    ],
 }
 
 

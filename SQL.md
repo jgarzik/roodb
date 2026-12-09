@@ -152,7 +152,7 @@ is done: the query's rows are not stored.
 | `FOREIGN KEY` (table-level) | Enforced on `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA`, `ALTER TABLE`, `DROP TABLE` (3730), and `TRUNCATE TABLE` (1701). Supports `ON DELETE`/`ON UPDATE` `RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` (recursive cascades up to depth 15; `SET DEFAULT` refused with 1215), self-referencing and composite keys, `MATCH SIMPLE`/`FULL`/`PARTIAL`, and `@@foreign_key_checks` (forward-referenced parents created under `foreign_key_checks = 0` re-bind automatically when the parent table is created). Requires an existing index on the referenced parent columns (1822), auto-creates a supporting child index if absent, protects supporting indexes from `DROP INDEX`/`DROP PRIMARY KEY` (1553), and tracks parent table/column renames and `ALGORITHM=COPY` table rebuilds by ID. Inline column-level `REFERENCES` is parsed and ignored, matching MySQL 8.0. Not supported on temporary tables (1215). |
 | `CHECK` (table-level and column-level) | Enforced on all writes (`INSERT`, `UPDATE`, `REPLACE`, `ODKU`, `LOAD DATA`, multi-table DML, temporary tables, and `CREATE TABLE ... LIKE`), evaluated after `BEFORE` triggers using SQL three-valued logic (`TRUE` and `NULL` pass; `FALSE` fails with 3819; `IGNORE` skips the row). Supports `[NOT] ENFORCED`, `ALTER TABLE ... ALTER CHECK ... [NOT] ENFORCED`, `ALTER TABLE ... DROP CHECK`, and MySQL 8.0 validation error codes (3812–3823, 3940, 3959). |
 | `KEY` / `INDEX` / `UNIQUE KEY` inside `CREATE TABLE` | Recorded as per-table secondary indexes (including prefix lengths, `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`). |
-| Generated columns (`GENERATED ALWAYS AS (expr) [VIRTUAL \| STORED]`) | Validated and evaluated on `INSERT`, `UPDATE`, `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA`, `CREATE TABLE ... AS SELECT`, and `ALTER TABLE` table rebuilds (with chained generated columns evaluated in column order). Enforces MySQL 8.0 errors 1221 (`DEFAULT`/`AUTO_INCREMENT` conflict), 3102 (disallowed functions/subqueries/variables), 3105 (non-`DEFAULT` write to generated column), 3106 (flipping `VIRTUAL` ↔ `STORED`), 3107 (self/forward generated reference), and 3109 (`AUTO_INCREMENT` reference). Reported in `SHOW [FULL] COLUMNS`, `DESCRIBE`, `SHOW CREATE TABLE`, and `INFORMATION_SCHEMA.COLUMNS` (`EXTRA` and `GENERATION_EXPRESSION`). Secondary indexes on generated columns are not yet supported. |
+| Generated columns (`GENERATED ALWAYS AS (expr) [VIRTUAL \| STORED]`) | Validated and evaluated on `INSERT`, `UPDATE`, `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA`, `CREATE TABLE ... AS SELECT`, and `ALTER TABLE` table rebuilds (with chained generated columns evaluated in column order); unquoted `DEFAULT` is accepted in `INSERT VALUES`, `INSERT SET`, `UPDATE`, multi-table `UPDATE`, and `ON DUPLICATE KEY UPDATE`. Enforces MySQL 8.0 errors 1111 (aggregates), 1221 (`DEFAULT`/`AUTO_INCREMENT`/`ON UPDATE`/`SERIAL DEFAULT VALUE` conflict), 3102 (subqueries/`NAME_CONST`), 3105 (non-`DEFAULT` write to generated column), 3106 (flipping `VIRTUAL` ↔ `STORED`, or `PRIMARY KEY` on `VIRTUAL`), 3107 (self/forward generated reference), 3108 (`ALTER TABLE ... DROP COLUMN` referenced by a generated column), 3109 (`AUTO_INCREMENT` reference), 3763 (named disallowed functions with canonical MySQL names), and 3765 (user/system variables). Reported in `SHOW [FULL] COLUMNS`, `DESCRIBE`, `SHOW CREATE TABLE`, and `INFORMATION_SCHEMA.COLUMNS` (`EXTRA` and `GENERATION_EXPRESSION`). Secondary indexes on generated columns are not yet supported. |
 | `ON UPDATE CURRENT_TIMESTAMP` | Persisted and evaluated automatically on `UPDATE`, multi-table `UPDATE`, and `INSERT ... ON DUPLICATE KEY UPDATE` whenever the column is not explicitly assigned in the update. |
 
 `CREATE TABLE ... LIKE` copies columns, indexes, and `CHECK` constraints (not
@@ -284,10 +284,12 @@ returns error 1348. Explicit column lists validate duplicate names (error 1060)
 and column count parity (error 1353). The query is only
 checked for syntax at creation, so a view on a
 missing table is created and fails when used. A view cannot be defined on a
-temporary table (error 1352). `SHOW CREATE VIEW [db.]view`,
-`SHOW CREATE TABLE [db.]view`, `DESCRIBE [db.]view`, `EXPLAIN [db.]view`, and
-`SHOW [FULL] COLUMNS FROM [db.]view` report the view definition and columns.
-Views appear in `SHOW [FULL] TABLES`.
+temporary table (error 1352). Dropping a missing view returns error 1051 (or
+`Note 1051` with `IF EXISTS`). `SHOW CREATE VIEW [db.]view` (including
+`DEFINER` and `SQL SECURITY DEFINER|INVOKER`), `SHOW CREATE TABLE [db.]view`,
+`DESCRIBE [db.]view`, `EXPLAIN [db.]view`, and `SHOW [FULL] COLUMNS FROM
+[db.]view` report the view definition and columns. Views appear in `SHOW [FULL]
+TABLES`.
 
 ### Temporary tables
 
@@ -933,13 +935,17 @@ need: `COALESCE` stops at the first that is not `NULL`.
 ### JSON
 
 `JSON_ARRAY`, `JSON_OBJECT`, `JSON_QUOTE`, `JSON_UNQUOTE`, `JSON_EXTRACT`,
-`JSON_VALUE`, `JSON_KEYS`, `JSON_TYPE`, `JSON_VALID`, `JSON_LENGTH`,
+`JSON_VALUE` (including `RETURNING <type> [CHARSET cs] [ON EMPTY|ERROR]` and
+errors 3141/3143), `JSON_KEYS`, `JSON_TYPE`, `JSON_VALID`, `JSON_LENGTH`,
 `JSON_DEPTH`, `JSON_PRETTY`, `JSON_STORAGE_SIZE`, `JSON_STORAGE_FREE`,
 `JSON_SET`, `JSON_INSERT`, `JSON_REPLACE`, `JSON_REMOVE`,
 `JSON_ARRAY_APPEND`, `JSON_ARRAY_INSERT`, `JSON_MERGE_PRESERVE`,
 `JSON_MERGE_PATCH`, `JSON_CONTAINS`, `JSON_CONTAINS_PATH`, `JSON_SEARCH`,
-`JSON_OVERLAPS`, `JSON_SCHEMA_VALID`, `JSON_SCHEMA_VALIDATION_REPORT` (the
-last two check only the schema's `type`)
+`JSON_OVERLAPS`, `JSON_SCHEMA_VALID`, `JSON_SCHEMA_VALIDATION_REPORT` (enforces
+error 3853 for non-object schemas and checks the schema's `type`). `JSON`
+columns validate incoming values with MySQL errors 3140 (invalid JSON text /
+non-JSON non-string value) and 3144 (binary charset); `CAST(temporal AS JSON)`
+and `CAST(x'...' AS JSON)` produce JSON string / base64-opaque values.
 
 ### Hashing, encryption, compression
 
@@ -1283,16 +1289,16 @@ functions, triggers, `LOAD DATA INFILE`, `SET GLOBAL`, `LOCK TABLES`,
 | `SHOW TABLE STATUS [{FROM \| IN} db] [LIKE 'pattern']` | 18-column MySQL table status with live committed `Rows`, `Avg_row_length`, `Data_length`, `Index_length`, and `Auto_increment` maintained at Raft apply |
 | `SHOW CREATE {DATABASE \| SCHEMA} name` | Reconstructed `CREATE DATABASE` statement with `DEFAULT CHARACTER SET` and `COLLATE` |
 | `SHOW CREATE TABLE [db.]name` | Reconstructed `CREATE [TEMPORARY] TABLE` (columns with non-default charset/collation, keys, prefixes, `DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, `DEFAULT CHARSET=... COLLATE=...`, live `AUTO_INCREMENT=n`), or the view definition |
-| `SHOW CREATE VIEW [db.]name` | 4-column MySQL 8.0 output (`View`, `Create View`, `character_set_client`, `collation_connection`; error 1347 if `name` is a base table) |
+| `SHOW CREATE VIEW [db.]name` | 4-column MySQL 8.0 output (`View`, `Create View` with `DEFINER` and `SQL SECURITY DEFINER\|INVOKER`, `character_set_client`, `collation_connection`; error 1347 if `name` is a base table) |
 | `DESCRIBE [db.]t [col \| 'pat']`, `DESC [db.]t [col \| 'pat']`, `EXPLAIN [db.]t [col \| 'pat']`, `SHOW [FULL] {COLUMNS \| FIELDS} {FROM \| IN} [db.]t [{FROM \| IN} db] [LIKE 'pat']` | 6 columns (`Field`, `Type`, `Null`, `Key`, `Default`, `Extra`), or 9 columns with `FULL` (adds real `Collation` — `NULL` for non-string columns — plus `Privileges`, `Comment`); supports base tables, temporary tables, views, and `information_schema` virtual tables, with `LIKE`/column filtering; `DESC`/`DESCRIBE`/`EXPLAIN` followed by a DML/query statement or `FORMAT=...` passes through to query `EXPLAIN` |
 | `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
-| `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
+| `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | (`SHOW PROCEDURE CODE` / `SHOW FUNCTION CODE` return error 1289 `ER_FEATURE_DISABLED`, matching MySQL 8.0 release builds) |
 | `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
 | `SHOW WARNINGS [LIMIT [off,] n]`, `SHOW ERRORS [LIMIT [off,] n]`, `SHOW COUNT(*) WARNINGS`, `SHOW COUNT(*) ERRORS` | Unified session `DiagnosticsArea` recording warnings, notes, and errors from the previous non-diagnostic statement (including failed queries and failed `COM_STMT_PREPARE` 1295), capped by `max_error_count` while `@@warning_count` / `@@error_count` and typed `BIGINT` `SHOW COUNT(*)` report exact totals. Diagnostic statements leave the diagnostics area untouched and cannot be prepared (1295) |
 | `SHOW ENGINES` | Supported storage engine (`RooDB`) |
 | `SHOW CHARACTER SET [LIKE 'pattern']`, `SHOW CHARSET [LIKE 'pattern']` | Supported character sets (`utf8mb4`, `utf8mb3`, `latin1`, `ascii`, `binary`, `utf16`, `utf16le`, `utf32`, `ucs2`, `koi8r`, `latin2`, `cp1251`, `cp1250`, `latin5`, `cp866`, `filename`) with default collation and maxlen |
 | `SHOW COLLATION [LIKE 'pattern']` | All supported collations with charset, MySQL ID, default flag, sortlen, and `PAD SPACE` / `NO PAD` attribute |
-| `SHOW [GLOBAL \| SESSION] VARIABLES [LIKE 'pattern']`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` lists all registered typed system variables at the requested scope; `STATUS` reports live lock and storage counters |
+| `SHOW [GLOBAL \| SESSION] VARIABLES [LIKE 'pattern']`, `SHOW [GLOBAL \| SESSION] STATUS [LIKE 'pattern']` | `VARIABLES` lists all registered typed system variables at the requested scope; `STATUS` reports live lock, storage, session `Questions`, and `Sort_*` (`Sort_scan`, `Sort_rows`, `Sort_range`, `Sort_merge_passes`) counters (resettable per session via `FLUSH STATUS`) |
 | `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement, without the `;` it was sent with, passwords shown as `<secret>`; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. Shows connections owned by the caller's `user@host` account, or all connections with `PROCESS` or `SUPER`. Also `information_schema.PROCESSLIST` |
 | `SHOW GRANTS [FOR 'u'@'h' [USING role [, ...]]]` | Effective `GRANT` statements for the current or named account |
 | `SHOW PRIVILEGES` | Supported privileges, contexts, and descriptions |
@@ -1336,7 +1342,9 @@ SELECT @name, @name := expr
 Per session; an unset variable is `NULL`. A name that needs quoting is
 quoted with backquotes, single quotes or double quotes (`` @`c d` ``,
 `@'c d'`, `@"c d"`), wherever a plain `@name` may stand; names ignore
-case, and `@a`, `` @`A` `` and `@'a'` are one variable. `SET` evaluates its
+case, and `@a`, `` @`A` `` and `@'a'` are one variable. Assigning with `:=`
+inside expressions emits MySQL deprecation warning `1287` (`SET @name = expr`
+does not). `SET` evaluates its
 expressions in order, each seeing the assignments before it, as a query
 does (subqueries read in the session's transaction); an expression that
 fails fails the statement with its error, and later assignments are not
@@ -1349,7 +1357,7 @@ made.
 | `SET autocommit = ...` | See [Transaction Control](#transaction-control) |
 | `SET [SESSION] TRANSACTION ISOLATION LEVEL ...` | See [Transaction Control](#transaction-control) |
 | `SET {GLOBAL \| SESSION \| LOCAL} var = value`, `SET @@[global. \| session. \| local.]var = value` for `autocommit`, `transaction_isolation`, `transaction_read_only`, `completion_type`, `foreign_key_checks` | As in MySQL. `SESSION` (also `LOCAL` and no scope) for the session; `GLOBAL` (requires `SUPER` or `SYSTEM_VARIABLES_ADMIN`, else 1227) for sessions that start later and after a reset. `SET @@transaction_isolation` and `SET @@transaction_read_only` without a scope are for the next transaction only, as `SET TRANSACTION` is (1568 inside one). A scope keyword holds for the assignments after it. Values: `transaction_isolation` `'READ-UNCOMMITTED'`, `'READ-COMMITTED'`, `'REPEATABLE-READ'`, `'SERIALIZABLE'` or 0–3; `transaction_read_only` and `foreign_key_checks` `ON`/`OFF`/0/1; `completion_type` `NO_CHAIN`/`CHAIN`/`RELEASE` or 0–2; `DEFAULT` (the GLOBAL value; at GLOBAL scope the server's default); an expression is evaluated. Every assignment is checked (value, 1568, 1227, 1445) before any is made: a value a variable does not take is error 1231, a fraction 1232. Mixed with other variables in one `SET`, these are set first and the others then run as a `SET` of their own |
-| `SET [SESSION \| GLOBAL] sql_mode = '...'` | Parsed into typed `SqlMode` bitflags (supports composite modes `ANSI`, `TRADITIONAL`, `DEFAULT`, and `''`; unknown modes return error 1231). Enforces `STRICT_TRANS_TABLES`, `STRICT_ALL_TABLES`, `ONLY_FULL_GROUP_BY`, `NO_UNSIGNED_SUBTRACTION`, `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, and `NO_AUTO_VALUE_ON_ZERO`; invalidates cached prepared plans when changed |
+| `SET [SESSION \| GLOBAL] sql_mode = '...'` | Parsed into typed `SqlMode` bitflags (supports composite modes `ANSI`, `TRADITIONAL`, `DEFAULT`, and `''`; unknown modes return error 1231). Enforces `STRICT_TRANS_TABLES`, `STRICT_ALL_TABLES`, `ONLY_FULL_GROUP_BY`, `NO_UNSIGNED_SUBTRACTION`, `ERROR_FOR_DIVISION_BY_ZERO`, `NO_ZERO_DATE`, `NO_ZERO_IN_DATE`, `NO_AUTO_VALUE_ON_ZERO`, `PIPES_AS_CONCAT`, and `HIGH_NOT_PRECEDENCE`; invalidates cached prepared plans when changed |
 | `SET GLOBAL activate_all_roles_on_login = {ON \| OFF \| 0 \| 1}` | Controls whether all granted roles are activated automatically on login (default `OFF`; requires `SUPER` or `SYSTEM_VARIABLES_ADMIN`) |
 | `SET NAMES {charset \| DEFAULT} [COLLATE collation]`, `SET {CHARACTER SET \| CHARSET} {charset \| DEFAULT}` | Updates session `character_set_client`, `character_set_results`, and `collation_connection` (affecting string literal collation and prepared-statement cache); unknown charset is error 1115, unknown collation 1273, mismatched charset/collation 1253 |
 | `SET [SESSION \| @@] {collation_connection \| character_set_client \| character_set_connection \| character_set_results} = value` | Updates the session's character set / collation variable |
@@ -1618,11 +1626,12 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - System variables are validated against the typed `SysVar` registry
   (`SET` rejects unknown variables with error 1193, scope mismatches with
   1228/1229, and read-only variables with 1238); `SHOW STATUS` reports
-  lock counts (`Innodb_row_lock_current_waits`, `Roodb_row_locks`,
-  `Roodb_gap_locks`, `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`),
-  storage counters (`Roodb_snapshots`, `Roodb_history_length`,
-  `Roodb_tombstones`, `Roodb_tombstone_compactions`) and the open
-  connections (`Threads_connected`).
+  session statement and sort counters (`Questions`, `Sort_scan`, `Sort_rows`,
+  `Sort_range`, `Sort_merge_passes`, reset via `FLUSH STATUS`), lock counts
+  (`Innodb_row_lock_current_waits`, `Roodb_row_locks`, `Roodb_gap_locks`,
+  `Roodb_metadata_locks`, `Roodb_metadata_lock_waits`), storage counters
+  (`Roodb_snapshots`, `Roodb_history_length`, `Roodb_tombstones`,
+  `Roodb_tombstone_compactions`), and open connections (`Threads_connected`).
 - `LOAD DATA LOCAL INFILE` (`0xFB` client transfer) defaults to `local_infile = OFF`
   (error 3948) and can be enabled dynamically via `SET GLOBAL local_infile = ON`;
   server-side `LOAD DATA INFILE` requires `--secure-file-priv` (default `NULL`
