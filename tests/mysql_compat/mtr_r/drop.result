@@ -28,4 +28,4 @@ x
 42
 DROP TABLE t1;
 SELECT * FROM t1;
-ERROR 42S02: Table 'test.t1' not found
+ERROR 42S02: Table 'test.t1' doesn't exist

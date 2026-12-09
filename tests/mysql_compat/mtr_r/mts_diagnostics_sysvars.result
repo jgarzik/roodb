@@ -62,7 +62,7 @@ DROP TABLE t_diag;
 #------------------------------------------------------------------------
 DO 1 + 1;
 DO (SELECT a FROM nonexistent_do_table);
-ERROR 42S02: Table 'test.nonexistent_do_table' not found
+ERROR 42S02: Table 'test.nonexistent_do_table' doesn't exist
 #------------------------------------------------------------------------
 # Typed SysVar registry: strict SET errors (1193/1228/1229/1238)
 #------------------------------------------------------------------------

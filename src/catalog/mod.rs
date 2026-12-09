@@ -1802,7 +1802,7 @@ impl std::fmt::Display for CatalogError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             CatalogError::TableExists(name) => write!(f, "Table '{}' already exists", name),
-            CatalogError::TableNotFound(name) => write!(f, "Table '{}' not found", name),
+            CatalogError::TableNotFound(name) => write!(f, "Table '{}' doesn't exist", name),
             CatalogError::IndexExists(name) => write!(f, "Index '{}' already exists", name),
             CatalogError::IndexNotFound(name) => write!(f, "Index '{}' not found", name),
             CatalogError::ColumnNotFound(table, col) => {

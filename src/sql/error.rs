@@ -59,7 +59,7 @@ impl fmt::Display for SqlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             SqlError::Parse(msg) => write!(f, "Parse error: {}", msg),
-            SqlError::TableNotFound(name) => write!(f, "Table '{}' not found", name),
+            SqlError::TableNotFound(name) => write!(f, "Table '{}' doesn't exist", name),
             SqlError::NoDatabaseSelected => write!(f, "No database selected"),
             SqlError::UnknownDatabase(name) => write!(f, "Unknown database '{}'", name),
             SqlError::ColumnNotFound(name) => write!(f, "Column '{}' not found", name),
