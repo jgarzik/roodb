@@ -1119,6 +1119,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let col1 = ResolvedExpr::Column(ResolvedColumn {
             table: "t".into(),
@@ -1130,6 +1131,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let wf = WindowFuncDesc {
             output_idx: 0,
@@ -1176,6 +1178,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let wfs = vec![
             // Default running RANGE SUM with ORDER BY v (peers 20,20 both get 50)

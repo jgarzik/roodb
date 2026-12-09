@@ -10,7 +10,11 @@ use crate::storage::{StorageEngine, StorageResult};
 /// Current schema version. 10: typed [`crate::catalog::ColumnTypeMeta`] on
 /// `ColumnDef` (unsigned bounds, MEDIUMINT 24-bit bounds, YEAR, BINARY/VARBINARY
 /// byte lengths, integer display widths, and ZEROFILL).
-pub const CURRENT_SCHEMA_VERSION: u32 = 10;
+/// Current on-disk schema version.
+///
+/// v11: `ColumnDef::enum_set` (`EnumSetDef`) persisted for typed `ENUM(...)` and
+///      `SET(...)` member lists, index/bitmask coercion, and `I_S.COLUMNS` metadata.
+pub const CURRENT_SCHEMA_VERSION: u32 = 11;
 
 /// Key for schema version marker in storage
 pub const SCHEMA_VERSION_KEY: &[u8] = b"m:schema_version";

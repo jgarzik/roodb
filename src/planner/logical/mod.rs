@@ -163,6 +163,8 @@ pub struct ResolvedColumn {
     pub collation: crate::collation::CollationId,
     /// Fine-grained MySQL type metadata (unsigned, MEDIUMINT, YEAR, binary length, ZEROFILL).
     pub type_meta: crate::catalog::ColumnTypeMeta,
+    /// Declared member list for `ENUM(...)` or `SET(...)` columns.
+    pub enum_set: Option<std::sync::Arc<crate::catalog::EnumSetDef>>,
 }
 
 /// Resolved expression with type information
@@ -1073,6 +1075,7 @@ pub enum AlterTableOp {
         place: Option<crate::catalog::ColumnPlace>,
         collation: Option<crate::collation::CollationId>,
         type_meta: crate::catalog::ColumnTypeMeta,
+        enum_set: Option<crate::catalog::EnumSetDef>,
     },
     ChangeColumn {
         old_name: String,
@@ -1086,6 +1089,7 @@ pub enum AlterTableOp {
         place: Option<crate::catalog::ColumnPlace>,
         collation: Option<crate::collation::CollationId>,
         type_meta: crate::catalog::ColumnTypeMeta,
+        enum_set: Option<crate::catalog::EnumSetDef>,
     },
     RenameColumn {
         old_name: String,

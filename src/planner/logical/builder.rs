@@ -838,6 +838,7 @@ impl LogicalPlanBuilder {
                 is_outer_ref: false,
                 collation: col,
                 type_meta: Default::default(),
+                enum_set: None,
             });
             return;
         }
@@ -1458,6 +1459,7 @@ impl LogicalPlanBuilder {
                     is_outer_ref: false,
                     collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                     type_meta: Default::default(),
+                    enum_set: None,
                 });
             }
         }
@@ -1480,6 +1482,7 @@ impl LogicalPlanBuilder {
                 is_outer_ref: false,
                 collation: expr.expr_collation(crate::collation::CollationId::DEFAULT),
                 type_meta,
+                enum_set: None,
             });
         }
 
@@ -1502,6 +1505,7 @@ impl LogicalPlanBuilder {
                         is_outer_ref: false,
                         collation: col.collation,
                         type_meta: col.type_meta,
+                        enum_set: None,
                     });
                 }
             }
@@ -2235,6 +2239,7 @@ impl LogicalPlanBuilder {
                                 collation: expr
                                     .expr_collation(crate::collation::CollationId::DEFAULT),
                                 type_meta: Default::default(),
+                                enum_set: None,
                             });
                         }
                         output_idx += 1;
@@ -2270,6 +2275,7 @@ impl LogicalPlanBuilder {
                                         is_outer_ref: false,
                                         collation: col.collation,
                                         type_meta: Default::default(),
+                                        enum_set: None,
                                     });
                                 }
                             }
@@ -2293,6 +2299,7 @@ impl LogicalPlanBuilder {
                                         is_outer_ref: false,
                                         collation: col.collation,
                                         type_meta: Default::default(),
+                                        enum_set: None,
                                     });
                                 }
                                 output_idx += 1;

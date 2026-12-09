@@ -1044,6 +1044,7 @@ impl FkRuntimeHost {
                 is_outer_ref: false,
                 collation: c.effective_collation(),
                 type_meta: c.type_meta,
+                enum_set: c.enum_set.clone().map(std::sync::Arc::new),
             })
             .collect();
         let pk_indices: Vec<usize> = child_def

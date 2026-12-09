@@ -732,10 +732,9 @@ impl Executor for MultiUpdate {
                     };
 
                     let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
-                    let mut new_val = match super::coerce::coerce_for_column(
+                    let mut new_val = match super::coerce::coerce_for_column_def(
                         raw_val,
-                        &col.data_type,
-                        &col.type_meta,
+                        col,
                         super::coerce::CoerceContext {
                             col_name: &col.name,
                             row_num: matched_row_num,

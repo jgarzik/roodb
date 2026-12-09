@@ -335,6 +335,7 @@ pub fn apply_alter_table_ops(
                 place,
                 collation,
                 type_meta,
+                enum_set,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -347,6 +348,7 @@ pub fn apply_alter_table_ops(
                         || existing.type_meta.is_year != type_meta.is_year
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
+                        || existing.enum_set != *enum_set
                     {
                         return Err(needs_rebuild(format!(
                             "changing type attributes of column '{}'",
@@ -375,6 +377,7 @@ pub fn apply_alter_table_ops(
                     col.default = default.clone();
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
+                    col.enum_set = enum_set.clone();
                     (col.id, col.name.clone(), old_c)
                 };
                 if let Some(new_collation) = collation {
@@ -452,6 +455,7 @@ pub fn apply_alter_table_ops(
                 place,
                 collation,
                 type_meta,
+                enum_set,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -464,6 +468,7 @@ pub fn apply_alter_table_ops(
                         || existing.type_meta.is_year != type_meta.is_year
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
+                        || existing.enum_set != *enum_set
                     {
                         return Err(needs_rebuild(format!(
                             "changing type attributes of column '{}'",
@@ -496,6 +501,7 @@ pub fn apply_alter_table_ops(
                     col.default = default.clone();
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
+                    col.enum_set = enum_set.clone();
                     (col.id, old_c)
                 };
                 if let Some(new_collation) = collation {
@@ -1109,6 +1115,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 place,
                 collation,
                 type_meta,
+                enum_set,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type_rebuild(name, data_type.clone())
@@ -1138,6 +1145,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 col.default = default.clone();
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
+                col.enum_set = enum_set.clone();
                 if let Some(new_col) = collation {
                     col.collation = *new_col;
                 }
@@ -1211,6 +1219,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 place,
                 collation,
                 type_meta,
+                enum_set,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type_rebuild(old_name, data_type.clone())
@@ -1243,6 +1252,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 col.default = default.clone();
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
+                col.enum_set = enum_set.clone();
                 if let Some(new_col) = collation {
                     col.collation = *new_col;
                 }
@@ -1707,10 +1717,9 @@ pub(crate) fn convert_datum_for_rebuild(
     } else {
         crate::sql::SqlMode::EMPTY
     };
-    let outcome = super::coerce::coerce_for_column(
+    let outcome = super::coerce::coerce_for_column_def(
         val,
-        &col.data_type,
-        &col.type_meta,
+        col,
         super::coerce::CoerceContext {
             col_name: &col.name,
             row_num,
@@ -3146,7 +3155,12 @@ pub fn reconstruct_create_table(
 
     let tbl_cs = td.default_collation.charset();
     for col in &td.columns {
-        let mut col_str = format!("`{}` {}", col.name, data_type_to_string(&col.data_type));
+        let type_str = col
+            .enum_set
+            .as_ref()
+            .map(|es| es.format_sql_type())
+            .unwrap_or_else(|| data_type_to_string(&col.data_type));
+        let mut col_str = format!("`{}` {}", col.name, type_str);
         if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
             let col_coll = col.effective_collation();
             if col_coll != td.default_collation {

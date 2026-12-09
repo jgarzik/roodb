@@ -1020,6 +1020,7 @@ impl<'a> Resolver<'a> {
                     let opts = extract_alter_column_options(options);
                     let (new_type, type_meta) =
                         convert_data_type_with_meta(data_type, opts.zerofill)?;
+                    let enum_set = extract_enum_set_def(data_type, &col_name.value)?;
                     let collation = resolve_alter_column_collation(
                         &new_type,
                         opts.charset.as_deref(),
@@ -1039,6 +1040,7 @@ impl<'a> Resolver<'a> {
                             .map(|p| convert_column_place(Some(p))),
                         collation,
                         type_meta,
+                        enum_set,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -1059,6 +1061,7 @@ impl<'a> Resolver<'a> {
                     let opts = extract_alter_column_options(options);
                     let (new_type, type_meta) =
                         convert_data_type_with_meta(data_type, opts.zerofill)?;
+                    let enum_set = extract_enum_set_def(data_type, &new_name.value)?;
                     let collation = resolve_alter_column_collation(
                         &new_type,
                         opts.charset.as_deref(),
@@ -1079,6 +1082,7 @@ impl<'a> Resolver<'a> {
                             .map(|p| convert_column_place(Some(p))),
                         collation,
                         type_meta,
+                        enum_set,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -1452,6 +1456,7 @@ impl<'a> Resolver<'a> {
                         is_outer_ref: false,
                         collation: col_def.effective_collation(),
                         type_meta: col_def.type_meta,
+                        enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
                     })
                     .collect();
 
@@ -1541,6 +1546,7 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
                 type_meta: col_def.type_meta,
+                enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             });
         }
 
@@ -1810,6 +1816,7 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
                 type_meta: col_def.type_meta,
+                enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             });
         }
 
@@ -2224,6 +2231,7 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
                 type_meta: col_def.type_meta,
+                enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             };
             let value = self.resolve_expr(&assign.value, &scope)?;
             check_target_not_in_subqueries(&target_tables, &value)?;
@@ -2758,6 +2766,7 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
                 type_meta: col_def.type_meta,
+                enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             };
             let value = self.resolve_expr(&assign.value, &scope)?;
             check_target_not_in_subqueries(&target_base_vec, &value)?;
@@ -3445,6 +3454,7 @@ impl<'a> Resolver<'a> {
                         is_outer_ref: false,
                         collation: *coll,
                         type_meta: Default::default(),
+                        enum_set: None,
                     }),
                     alias: Some(name.clone()),
                 })
@@ -3635,6 +3645,7 @@ impl<'a> Resolver<'a> {
                                             is_outer_ref: false,
                                             collation,
                                             type_meta: Default::default(),
+                                            enum_set: None,
                                         }),
                                         ascending: item.options.asc.unwrap_or(true),
                                     });
@@ -4924,6 +4935,7 @@ impl<'a> Resolver<'a> {
                                 .get(local_idx)
                                 .copied()
                                 .unwrap_or_default(),
+                            enum_set: None,
                         });
                     }
                 }
@@ -4959,6 +4971,7 @@ impl<'a> Resolver<'a> {
                                 .get(local_idx)
                                 .copied()
                                 .unwrap_or_default(),
+                            enum_set: None,
                         }
                     })
                     .collect();
@@ -5411,6 +5424,7 @@ impl<'a> Resolver<'a> {
                             is_outer_ref: false,
                             collation: *collation,
                             type_meta: Default::default(),
+                            enum_set: None,
                         }));
                     }
                 }
@@ -6192,6 +6206,7 @@ impl<'a> Resolver<'a> {
                         is_outer_ref: is_outer,
                         collation: *collation,
                         type_meta: Default::default(),
+                        enum_set: None,
                     }));
                 }
             }
@@ -6220,6 +6235,7 @@ impl<'a> Resolver<'a> {
                     .get(local_idx)
                     .copied()
                     .unwrap_or_default(),
+                enum_set: None,
             }))
         } else {
             let mut found: Option<(
@@ -6292,6 +6308,7 @@ impl<'a> Resolver<'a> {
                         is_outer_ref: is_outer,
                         collation,
                         type_meta,
+                        enum_set: None,
                     }))
                 }
                 None => Err(SqlError::ColumnNotFound(name.to_string())),
@@ -6433,6 +6450,7 @@ impl<'a> Resolver<'a> {
                             is_outer_ref: false,
                             collation: col_info.3,
                             type_meta: Default::default(),
+                            enum_set: None,
                         });
                     }
                 }
@@ -6472,6 +6490,7 @@ impl<'a> Resolver<'a> {
                 is_outer_ref: false,
                 collation: r_col_info.3,
                 type_meta: Default::default(),
+                enum_set: None,
             };
 
             // Suppress the shadowed side from `SELECT *` and unqualified lookups.
@@ -7227,8 +7246,11 @@ fn convert_column_def_with_default(
         }
     }
     let (data_type, type_meta) = convert_data_type_with_meta(&col.data_type, zerofill)?;
+    let enum_set = extract_enum_set_def(&col.data_type, &name)?;
 
-    let mut col_def = ColumnDef::new(name, data_type.clone()).type_meta(type_meta);
+    let mut col_def = ColumnDef::new(name, data_type.clone())
+        .type_meta(type_meta)
+        .enum_set(enum_set);
     let mut col_charset: Option<String> = None;
     let mut col_collation: Option<String> = None;
 
@@ -7315,6 +7337,44 @@ pub fn convert_data_type_with_meta(
 
 fn opt_u64_to_width(w: &Option<u64>) -> Option<u8> {
     w.map(|n| n.min(255) as u8)
+}
+
+/// Extract typed `ENUM(...)` / `SET(...)` member lists from a parsed SQL column type,
+/// enforcing MySQL's 64-element limit on `SET` and 65,535-element limit on `ENUM` (error 1097).
+fn extract_enum_set_def(
+    dt: &sp::DataType,
+    col_name: &str,
+) -> SqlResult<Option<crate::catalog::EnumSetDef>> {
+    match dt {
+        sp::DataType::Enum(values, _) => {
+            if values.len() > 65_535 {
+                return Err(SqlError::mysql(
+                    1097,
+                    "HY000",
+                    format!("Too many strings for column {col_name} and ENUM"),
+                ));
+            }
+            let members = values
+                .iter()
+                .map(|m| match m {
+                    sp::EnumMember::Name(s) => s.clone(),
+                    sp::EnumMember::NamedValue(s, _) => s.clone(),
+                })
+                .collect();
+            Ok(Some(crate::catalog::EnumSetDef::Enum(members)))
+        }
+        sp::DataType::Set(values) => {
+            if values.len() > 64 {
+                return Err(SqlError::mysql(
+                    1097,
+                    "HY000",
+                    format!("Too many strings for column {col_name} and SET"),
+                ));
+            }
+            Ok(Some(crate::catalog::EnumSetDef::Set(values.clone())))
+        }
+        _ => Ok(None),
+    }
 }
 
 fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {

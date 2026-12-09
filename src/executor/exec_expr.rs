@@ -3558,6 +3558,7 @@ mod tests {
             is_outer_ref: false,
             collation: CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let regex_expr = ResolvedExpr::Function {
             name: "REGEXP".to_string(),
@@ -3617,6 +3618,7 @@ mod tests {
             is_outer_ref: false,
             collation: CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let in_expr = ResolvedExpr::InList {
             expr: Box::new(col),

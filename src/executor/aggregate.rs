@@ -999,6 +999,7 @@ mod tests {
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
                     type_meta: Default::default(),
+                    enum_set: None,
                 })],
                 distinct: false,
                 result_type: DataType::Double,
@@ -1040,6 +1041,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         })];
 
         let aggregates = vec![(
@@ -1055,6 +1057,7 @@ mod tests {
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
                     type_meta: Default::default(),
+                    enum_set: None,
                 })],
                 distinct: false,
                 result_type: DataType::Double,
@@ -1106,6 +1109,7 @@ mod tests {
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
                     type_meta: Default::default(),
+                    enum_set: None,
                 })],
                 distinct: true, // COUNT(DISTINCT c)
                 result_type: DataType::BigInt,
@@ -1152,6 +1156,7 @@ mod tests {
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
                     type_meta: Default::default(),
+                    enum_set: None,
                 })],
                 distinct: true, // SUM(DISTINCT c)
                 result_type: DataType::Double,
@@ -1193,6 +1198,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
 
         let aggregates = vec![
@@ -1267,6 +1273,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let aggregates = vec![(
             AggregateFunc {
@@ -1311,6 +1318,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let col_b = ResolvedExpr::Column(ResolvedColumn {
             table: "t".to_string(),
@@ -1322,6 +1330,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let aggregates = vec![(
             AggregateFunc {

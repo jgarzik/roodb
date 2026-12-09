@@ -920,6 +920,7 @@ impl ExecutorEngine {
                     is_outer_ref: false,
                     collation: c.effective_collation(),
                     type_meta: c.type_meta,
+                    enum_set: c.enum_set.clone().map(std::sync::Arc::new),
                 })
                 .collect()
         };
@@ -2456,6 +2457,7 @@ mod tests {
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
                     type_meta: Default::default(),
+                    enum_set: None,
                 })),
                 op: BinaryOp::Gt,
                 right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -2479,6 +2481,7 @@ mod tests {
                     is_outer_ref: false,
                     collation: crate::collation::CollationId::DEFAULT,
                     type_meta: Default::default(),
+                    enum_set: None,
                 }),
                 "id".to_string(),
             )],

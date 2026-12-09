@@ -186,10 +186,9 @@ impl InsertSelect {
                     Datum::Null
                 };
                 if let Some(col) = self.columns.get(target_idx) {
-                    let outcome = super::coerce::coerce_for_column(
+                    let outcome = super::coerce::coerce_for_column_def(
                         d,
-                        &col.data_type,
-                        &col.type_meta,
+                        col,
                         super::coerce::CoerceContext {
                             col_name: &col.name,
                             row_num,
@@ -209,10 +208,9 @@ impl InsertSelect {
                 } else {
                     Datum::Null
                 };
-                let outcome = super::coerce::coerce_for_column(
+                let outcome = super::coerce::coerce_for_column_def(
                     d,
-                    &col.data_type,
-                    &col.type_meta,
+                    col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
                         row_num,

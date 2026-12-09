@@ -481,10 +481,9 @@ impl EngineTriggerHost {
                                 let sql_mode = crate::executor::coerce::sql_mode_from_vars(
                                     &self.user_variables,
                                 );
-                                let outcome = crate::executor::coerce::coerce_for_column(
+                                let outcome = crate::executor::coerce::coerce_for_column_def(
                                     raw_val,
-                                    &col.data_type,
-                                    &col.type_meta,
+                                    col,
                                     crate::executor::coerce::CoerceContext {
                                         col_name: &col.name,
                                         row_num: 1,

@@ -365,6 +365,52 @@ impl ColumnTypeMeta {
     }
 }
 
+/// Persisted member list for MySQL `ENUM(...)` and `SET(...)` columns.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum EnumSetDef {
+    /// `ENUM('a', 'b', ...)`: 1-based member index (`0` = empty/error value in non-strict mode).
+    Enum(Vec<String>),
+    /// `SET('a', 'b', ...)`: up to 64 bitmask members (bit `i` = `members[i]`).
+    Set(Vec<String>),
+}
+
+impl EnumSetDef {
+    /// Lowercase `INFORMATION_SCHEMA.COLUMNS.DATA_TYPE` label (`"enum"` or `"set"`).
+    pub const fn data_type_name(&self) -> &'static str {
+        match self {
+            Self::Enum(_) => "enum",
+            Self::Set(_) => "set",
+        }
+    }
+
+    /// MySQL `COLUMN_TYPE` formatting, e.g. `enum('a','b')` or `set('x','y')`.
+    pub fn format_sql_type(&self) -> String {
+        let (kw, members) = match self {
+            Self::Enum(m) => ("enum", m),
+            Self::Set(m) => ("set", m),
+        };
+        let mut out = String::with_capacity(kw.len() + 2 + members.len() * 6);
+        out.push_str(kw);
+        out.push('(');
+        for (i, m) in members.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            out.push('\'');
+            for ch in m.chars() {
+                if ch == '\'' {
+                    out.push_str("''");
+                } else {
+                    out.push(ch);
+                }
+            }
+            out.push('\'');
+        }
+        out.push(')');
+        out
+    }
+}
+
 /// Column definition
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -397,6 +443,9 @@ pub struct ColumnDef {
     /// Fine-grained MySQL type attributes (unsigned, MEDIUMINT, YEAR, binary length, ZEROFILL).
     #[serde(default)]
     pub type_meta: ColumnTypeMeta,
+    /// Declared member list for `ENUM(...)` or `SET(...)` columns.
+    #[serde(default)]
+    pub enum_set: Option<EnumSetDef>,
 }
 
 fn default_schema_collation() -> CollationId {
@@ -424,6 +473,7 @@ impl ColumnDef {
                 unsigned,
                 ..Default::default()
             },
+            enum_set: None,
         }
     }
 
@@ -431,6 +481,13 @@ impl ColumnDef {
     #[must_use]
     pub fn type_meta(mut self, type_meta: ColumnTypeMeta) -> Self {
         self.type_meta = type_meta;
+        self
+    }
+
+    /// Set `ENUM(...)` or `SET(...)` member metadata.
+    #[must_use]
+    pub fn enum_set(mut self, enum_set: Option<EnumSetDef>) -> Self {
+        self.enum_set = enum_set;
         self
     }
 

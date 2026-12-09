@@ -4358,6 +4358,7 @@ mod tests {
             is_outer_ref: true,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let eq_filter = ResolvedExpr::BinaryOp {
             left: Box::new(outer_col.clone()),
@@ -4391,6 +4392,7 @@ mod tests {
             is_outer_ref: false,
             collation: crate::collation::CollationId::DEFAULT,
             type_meta: Default::default(),
+            enum_set: None,
         });
         let filter = ResolvedExpr::BinaryOp {
             left: Box::new(ResolvedExpr::BinaryOp {

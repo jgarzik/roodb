@@ -398,10 +398,9 @@ impl Update {
                     });
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
-                let coerced = super::coerce::coerce_for_column(
+                let coerced = super::coerce::coerce_for_column_def(
                     new_value,
-                    &col.data_type,
-                    &col.type_meta,
+                    col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
                         row_num: 1,
@@ -499,10 +498,9 @@ impl Update {
                     });
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
-                let coerced = super::coerce::coerce_for_column(
+                let coerced = super::coerce::coerce_for_column_def(
                     new_value,
-                    &col.data_type,
-                    &col.type_meta,
+                    col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
                         row_num: matched_row_num,
@@ -857,10 +855,9 @@ impl Update {
                     });
                     new_value = super::datum::Datum::default_for_type(&col.data_type);
                 }
-                let coerced = super::coerce::coerce_for_column(
+                let coerced = super::coerce::coerce_for_column_def(
                     new_value,
-                    &col.data_type,
-                    &col.type_meta,
+                    col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
                         row_num: (row_idx + 1) as u64,
@@ -1003,6 +1000,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             })),
             op: BinaryOp::Eq,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -1020,6 +1018,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             },
             ResolvedExpr::Literal(Literal::String("alice_updated".to_string())),
         )];
@@ -1088,6 +1087,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             })),
             op: BinaryOp::Eq,
             right: Box::new(ResolvedExpr::Literal(Literal::Integer(1))),
@@ -1105,6 +1105,7 @@ mod tests {
                 is_outer_ref: false,
                 collation: crate::collation::CollationId::DEFAULT,
                 type_meta: Default::default(),
+                enum_set: None,
             },
             ResolvedExpr::Literal(Literal::Integer(10)),
         )];

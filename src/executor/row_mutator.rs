@@ -620,10 +620,9 @@ impl<'a> RowMutator<'a> {
                 Err(e) => return Err(e),
             };
             let mut new_val = if let Some(col) = self.columns.get(*col_idx) {
-                let coerced = super::coerce::coerce_for_column(
+                let coerced = super::coerce::coerce_for_column_def(
                     raw_val,
-                    &col.data_type,
-                    &col.type_meta,
+                    col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
                         row_num: 1,
