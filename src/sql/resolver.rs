@@ -66,6 +66,8 @@ pub struct Resolver<'a> {
     /// exact MySQL header text and function casing for unaliased expressions
     /// (e.g. `GET_LOCK('t', 0)`, `f1()`, `COUNT(*)`).
     raw_sql: Option<&'a str>,
+    /// Active session SQL mode (used for `PIPES_AS_CONCAT`, etc.).
+    sql_mode: crate::sql::SqlMode,
 }
 
 impl<'a> Resolver<'a> {
@@ -87,6 +89,7 @@ impl<'a> Resolver<'a> {
             connection_collation: crate::collation::CollationId::DEFAULT,
             routine_locals: None,
             raw_sql: None,
+            sql_mode: crate::sql::SqlMode::DEFAULT,
         }
     }
 
@@ -108,7 +111,14 @@ impl<'a> Resolver<'a> {
             connection_collation: crate::collation::CollationId::DEFAULT,
             routine_locals: None,
             raw_sql: None,
+            sql_mode: crate::sql::SqlMode::DEFAULT,
         }
+    }
+
+    /// Set the session SQL mode used during resolution (e.g. `PIPES_AS_CONCAT`).
+    pub fn with_sql_mode(mut self, sql_mode: crate::sql::SqlMode) -> Self {
+        self.sql_mode = sql_mode;
+        self
     }
 
     /// Provide the original SQL text so top-level unaliased projection items
@@ -2223,6 +2233,7 @@ impl<'a> Resolver<'a> {
                 connection_collation: self.connection_collation,
                 routine_locals: None,
                 raw_sql: None,
+                sql_mode: self.sql_mode,
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
             let (base_name, base_def, _inner_sec, inner_filter, inner_map, inner_order) =
@@ -5317,6 +5328,7 @@ impl<'a> Resolver<'a> {
                         connection_collation: self.connection_collation,
                         routine_locals: None,
                         raw_sql: None,
+                        sql_mode: self.sql_mode,
                     };
                     // The view is used, and through it whatever its query
                     // uses.
@@ -5432,6 +5444,14 @@ impl<'a> Resolver<'a> {
                         Some(ident.value.clone())
                     }
                     sp::Expr::Identifier(_) | sp::Expr::CompoundIdentifier(_) => None,
+                    sp::Expr::Value(sp::ValueWithSpan {
+                        value: sp::Value::Null,
+                        ..
+                    }) => Some("NULL".to_string()),
+                    sp::Expr::Value(sp::ValueWithSpan {
+                        value: sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s),
+                        ..
+                    }) => Some(s.clone()),
                     _ => {
                         if let Some(raw) = raw_text {
                             if !raw.is_empty() {
@@ -5636,7 +5656,20 @@ impl<'a> Resolver<'a> {
             sp::Expr::BinaryOp { left, op, right } => {
                 let l = self.resolve_expr_with_aliases(left, scope, select_columns)?;
                 let r = self.resolve_expr_with_aliases(right, scope, select_columns)?;
+                if matches!(op, sp::BinaryOperator::StringConcat)
+                    && self.sql_mode.contains(crate::sql::SqlMode::PIPES_AS_CONCAT)
+                {
+                    return Ok(ResolvedExpr::Function {
+                        name: "CONCAT".to_string(),
+                        args: vec![l, r],
+                        distinct: false,
+                        result_type: DataType::Text,
+                        separator: None,
+                        order_by: Vec::new(),
+                    });
+                }
                 let binary_op = convert_binary_op(op)?;
+                let (l, r) = normalize_temporal_comparison_pair(binary_op, l, r);
                 let result_type = infer_binary_result_type(binary_op, &l, &r)?;
                 Ok(ResolvedExpr::BinaryOp {
                     left: Box::new(l),
@@ -5908,6 +5941,18 @@ impl<'a> Resolver<'a> {
             sp::Expr::BinaryOp { left, op, right } => {
                 let resolved_left = self.resolve_expr(left, scope)?;
                 let resolved_right = self.resolve_expr(right, scope)?;
+                if matches!(op, sp::BinaryOperator::StringConcat)
+                    && self.sql_mode.contains(crate::sql::SqlMode::PIPES_AS_CONCAT)
+                {
+                    return Ok(ResolvedExpr::Function {
+                        name: "CONCAT".to_string(),
+                        args: vec![resolved_left, resolved_right],
+                        distinct: false,
+                        result_type: DataType::Text,
+                        separator: None,
+                        order_by: Vec::new(),
+                    });
+                }
                 // Rewrite expr +/- INTERVAL to DATE_ADD/DATE_SUB
                 if matches!(op, sp::BinaryOperator::Plus | sp::BinaryOperator::Minus) {
                     let is_interval = matches!(&resolved_right, ResolvedExpr::Function { name, .. } if name == "__INTERVAL");
@@ -5928,6 +5973,8 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 let binary_op = convert_binary_op(op)?;
+                let (resolved_left, resolved_right) =
+                    normalize_temporal_comparison_pair(binary_op, resolved_left, resolved_right);
                 if matches!(
                     binary_op,
                     BinaryOp::Eq
@@ -6942,6 +6989,7 @@ impl<'a> Resolver<'a> {
         } else {
             let mut found: Option<(
                 String,
+                String,
                 usize,
                 DataType,
                 bool,
@@ -6962,8 +7010,18 @@ impl<'a> Resolver<'a> {
                     if found.is_some() {
                         return Err(SqlError::AmbiguousColumn(name.to_string()));
                     }
+                    let display_col_name = if table_info
+                        .database
+                        .as_deref()
+                        .is_some_and(crate::catalog::info_schema::is_info_schema_db)
+                    {
+                        col_info.0.clone()
+                    } else {
+                        name.to_string()
+                    };
                     found = Some((
                         table_alias.clone(),
+                        display_col_name,
                         global_idx,
                         col_info.1.clone(),
                         col_info.2,
@@ -6989,6 +7047,7 @@ impl<'a> Resolver<'a> {
                                 .row_alias
                                 .clone()
                                 .unwrap_or_else(|| display_name.clone()),
+                            display_name.clone(),
                             odku_new.offset + *col_idx,
                             data_type.clone(),
                             *nullable,
@@ -6999,10 +7058,10 @@ impl<'a> Resolver<'a> {
                 }
             }
             match found {
-                Some((tbl, index, data_type, nullable, collation, type_meta)) => {
+                Some((tbl, col_name, index, data_type, nullable, collation, type_meta)) => {
                     Ok(ResolvedExpr::Column(ResolvedColumn {
                         table: tbl,
-                        name: name.to_string(),
+                        name: col_name,
                         index,
                         data_type,
                         nullable,
@@ -8663,10 +8722,90 @@ fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
             fixed_binary: false,
             ..Default::default()
         },
-        sp::DataType::Custom(name, _) if name.to_string().eq_ignore_ascii_case("YEAR") => {
-            ColumnTypeMeta {
-                is_year: true,
-                ..Default::default()
+        sp::DataType::Char(_) | sp::DataType::Character(_) => ColumnTypeMeta {
+            fixed_char: true,
+            ..Default::default()
+        },
+        sp::DataType::TinyText => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Tiny,
+            ..Default::default()
+        },
+        sp::DataType::Text => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Regular,
+            ..Default::default()
+        },
+        sp::DataType::MediumText => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Medium,
+            ..Default::default()
+        },
+        sp::DataType::LongText => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Long,
+            ..Default::default()
+        },
+        sp::DataType::Time(_, _) => ColumnTypeMeta {
+            text_kind: crate::catalog::TextKind::Time,
+            ..Default::default()
+        },
+        sp::DataType::TinyBlob => ColumnTypeMeta {
+            blob_kind: crate::catalog::BlobKind::Tiny,
+            ..Default::default()
+        },
+        sp::DataType::Blob(_) => ColumnTypeMeta {
+            blob_kind: crate::catalog::BlobKind::Regular,
+            ..Default::default()
+        },
+        sp::DataType::MediumBlob => ColumnTypeMeta {
+            blob_kind: crate::catalog::BlobKind::Medium,
+            ..Default::default()
+        },
+        sp::DataType::LongBlob => ColumnTypeMeta {
+            blob_kind: crate::catalog::BlobKind::Long,
+            ..Default::default()
+        },
+        sp::DataType::Date | sp::DataType::Date32 => ColumnTypeMeta {
+            temporal_kind: crate::catalog::TemporalKind::Date,
+            ..Default::default()
+        },
+        sp::DataType::Datetime(_) | sp::DataType::Datetime64(_, _) => ColumnTypeMeta {
+            temporal_kind: crate::catalog::TemporalKind::DateTime,
+            ..Default::default()
+        },
+        sp::DataType::Timestamp(_, _) | sp::DataType::TimestampNtz(_) => ColumnTypeMeta {
+            temporal_kind: crate::catalog::TemporalKind::Timestamp,
+            ..Default::default()
+        },
+        sp::DataType::Custom(name, _) => {
+            let upper = name.to_string().to_ascii_uppercase();
+            match upper.as_str() {
+                "YEAR" => ColumnTypeMeta {
+                    is_year: true,
+                    ..Default::default()
+                },
+                "TINYTEXT" => ColumnTypeMeta {
+                    text_kind: crate::catalog::TextKind::Tiny,
+                    ..Default::default()
+                },
+                "MEDIUMTEXT" => ColumnTypeMeta {
+                    text_kind: crate::catalog::TextKind::Medium,
+                    ..Default::default()
+                },
+                "LONGTEXT" => ColumnTypeMeta {
+                    text_kind: crate::catalog::TextKind::Long,
+                    ..Default::default()
+                },
+                "TINYBLOB" => ColumnTypeMeta {
+                    blob_kind: crate::catalog::BlobKind::Tiny,
+                    ..Default::default()
+                },
+                "MEDIUMBLOB" => ColumnTypeMeta {
+                    blob_kind: crate::catalog::BlobKind::Medium,
+                    ..Default::default()
+                },
+                "LONGBLOB" => ColumnTypeMeta {
+                    blob_kind: crate::catalog::BlobKind::Long,
+                    ..Default::default()
+                },
+                _ => ColumnTypeMeta::default(),
             }
         }
         _ => ColumnTypeMeta::default(),
@@ -10311,6 +10450,60 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| ()))
         .collect()
+}
+
+/// When comparing a `DATETIME`/`TIMESTAMP` column against a date-only string literal
+/// (`"YYYY-MM-DD"`), normalize the literal to `"YYYY-MM-DD 00:00:00"` so equality,
+/// range predicates, and index lookups match MySQL temporal semantics.
+fn normalize_temporal_comparison_pair(
+    op: BinaryOp,
+    mut left: ResolvedExpr,
+    mut right: ResolvedExpr,
+) -> (ResolvedExpr, ResolvedExpr) {
+    use crate::catalog::TemporalKind;
+    if !matches!(
+        op,
+        BinaryOp::Eq
+            | BinaryOp::NotEq
+            | BinaryOp::Lt
+            | BinaryOp::LtEq
+            | BinaryOp::Gt
+            | BinaryOp::GtEq
+            | BinaryOp::Spaceship
+    ) {
+        return (left, right);
+    }
+    let is_datetime_col = |e: &ResolvedExpr| {
+        matches!(
+            e,
+            ResolvedExpr::Column(c)
+                if c.data_type == DataType::Timestamp
+                    && matches!(
+                        c.type_meta.temporal_kind,
+                        TemporalKind::DateTime | TemporalKind::Timestamp
+                    )
+        )
+    };
+    let normalize_date_lit = |e: &mut ResolvedExpr| {
+        if let ResolvedExpr::Literal(Literal::String(s)) = e {
+            let t = s.trim();
+            if t.len() == 10
+                && t.as_bytes()[4] == b'-'
+                && t.as_bytes()[7] == b'-'
+                && t[0..4].bytes().all(|b| b.is_ascii_digit())
+                && t[5..7].bytes().all(|b| b.is_ascii_digit())
+                && t[8..10].bytes().all(|b| b.is_ascii_digit())
+            {
+                *s = format!("{t} 00:00:00");
+            }
+        }
+    };
+    if is_datetime_col(&left) {
+        normalize_date_lit(&mut right);
+    } else if is_datetime_col(&right) {
+        normalize_date_lit(&mut left);
+    }
+    (left, right)
 }
 
 /// Convert binary operator

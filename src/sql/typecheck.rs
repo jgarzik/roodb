@@ -412,12 +412,30 @@ impl TypeChecker {
         determined
     }
 
-    fn format_col_for_ofgb(col: &ResolvedColumn) -> String {
+    fn format_col_for_ofgb(select: &ResolvedSelect, col: &ResolvedColumn) -> String {
         if col.table.is_empty() {
-            col.name.clone()
-        } else {
-            format!("{}.{}", col.table, col.name)
+            return col.name.clone();
         }
+        if !col.is_outer_ref {
+            let mut offset = 0usize;
+            for tbl in select
+                .from
+                .iter()
+                .chain(select.joins.iter().map(|j| &j.table))
+            {
+                let width = tbl.columns.len();
+                if col.index >= offset && col.index < offset + width {
+                    if let Some(ref tn) = tbl.table {
+                        if !tn.database.is_empty() {
+                            return format!("{}.{}.{}", tn.database, col.table, col.name);
+                        }
+                    }
+                    break;
+                }
+                offset += width;
+            }
+        }
+        format!("{}.{}", col.table, col.name)
     }
 
     fn check_only_full_group_by(select: &ResolvedSelect) -> SqlResult<()> {
@@ -447,7 +465,7 @@ impl TypeChecker {
                                      contains nonaggregated column '{}'; this is incompatible with \
                                      sql_mode=only_full_group_by",
                                     pos,
-                                    Self::format_col_for_ofgb(col)
+                                    Self::format_col_for_ofgb(select, col)
                                 ),
                             ));
                         }
@@ -464,7 +482,7 @@ impl TypeChecker {
                                          contains nonaggregated column '{}'; this is incompatible with \
                                          sql_mode=only_full_group_by",
                                         pos,
-                                        Self::format_col_for_ofgb(col)
+                                        Self::format_col_for_ofgb(select, col)
                                     ),
                                 ));
                             }
@@ -481,7 +499,7 @@ impl TypeChecker {
                             "In aggregated query without GROUP BY, HAVING clause contains \
                              nonaggregated column '{}'; this is incompatible with \
                              sql_mode=only_full_group_by",
-                            Self::format_col_for_ofgb(col)
+                            Self::format_col_for_ofgb(select, col)
                         ),
                     ));
                 }
@@ -496,7 +514,7 @@ impl TypeChecker {
                              contains nonaggregated column '{}'; this is incompatible with \
                              sql_mode=only_full_group_by",
                             idx + 1,
-                            Self::format_col_for_ofgb(col)
+                            Self::format_col_for_ofgb(select, col)
                         ),
                     ));
                 }
@@ -523,7 +541,7 @@ impl TypeChecker {
                                  columns in GROUP BY clause; this is incompatible with \
                                  sql_mode=only_full_group_by",
                                 pos,
-                                Self::format_col_for_ofgb(col)
+                                Self::format_col_for_ofgb(select, col)
                             ),
                         ));
                     }
@@ -541,7 +559,7 @@ impl TypeChecker {
                                      columns in GROUP BY clause; this is incompatible with \
                                      sql_mode=only_full_group_by",
                                     pos,
-                                    Self::format_col_for_ofgb(col)
+                                    Self::format_col_for_ofgb(select, col)
                                 ),
                             ));
                         }
@@ -558,7 +576,7 @@ impl TypeChecker {
                         "HAVING clause is not in GROUP BY clause and contains nonaggregated \
                          column '{}' which is not functionally dependent on columns in GROUP BY \
                          clause; this is incompatible with sql_mode=only_full_group_by",
-                        Self::format_col_for_ofgb(col)
+                        Self::format_col_for_ofgb(select, col)
                     ),
                 ));
             }
@@ -575,7 +593,7 @@ impl TypeChecker {
                          columns in GROUP BY clause; this is incompatible with \
                          sql_mode=only_full_group_by",
                         idx + 1,
-                        Self::format_col_for_ofgb(col)
+                        Self::format_col_for_ofgb(select, col)
                     ),
                 ));
             }

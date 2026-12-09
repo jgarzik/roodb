@@ -1920,6 +1920,7 @@ impl QueryEngine {
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
                 .with_connection_collation(self.session.collation_connection)
+                .with_sql_mode(self.session.sql_mode())
                 .with_routine_locals(self.routine_locals.as_ref())
                 .with_raw_sql(effective_trimmed);
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
@@ -9998,7 +9999,7 @@ fn executor_error_code_and_state(
 
 /// Generate `SHOW FULL COLUMNS` rows from a `TableDef` (9 columns, preserving SQL NULLs).
 fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::row::Row> {
-    use crate::catalog::system_tables::data_type_to_string;
+    use crate::catalog::system_tables::column_type_to_string;
     use crate::catalog::DataType;
 
     let pk_col_ids: std::collections::HashSet<u32> = td
@@ -10016,10 +10017,7 @@ fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::ro
     td.columns
         .iter()
         .map(|col| {
-            let type_str = col.enum_set.as_ref().map_or_else(
-                || data_type_to_string(&col.data_type),
-                |es| es.format_sql_type(),
-            );
+            let type_str = column_type_to_string(col);
             let collation = if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
                 Datum::String(col.effective_collation().sql_name().to_string())
             } else {
@@ -10114,7 +10112,7 @@ fn extract_show_where_eq(sql_trimmed: &str, col_name: &str) -> Option<String> {
 
 /// Generate DESCRIBE output rows from a TableDef
 fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
-    use crate::catalog::system_tables::data_type_to_string;
+    use crate::catalog::system_tables::column_type_to_string;
 
     // Collect primary key column IDs
     let pk_col_ids: std::collections::HashSet<u32> = td
@@ -10134,10 +10132,7 @@ fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
         .iter()
         .map(|col| {
             let field = col.name.clone();
-            let type_str = col.enum_set.as_ref().map_or_else(
-                || data_type_to_string(&col.data_type),
-                |es| es.format_sql_type(),
-            );
+            let type_str = column_type_to_string(col);
             let null_str = if col.nullable { "YES" } else { "NO" };
             let key = if pk_col_ids.contains(&col.id) {
                 "PRI"

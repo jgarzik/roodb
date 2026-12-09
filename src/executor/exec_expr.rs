@@ -902,6 +902,14 @@ impl ExecExpr {
                             let attr = args[0].collation_attr(conn_col);
                             return ExecExpr::Literal(Datum::Int(attr.coercibility as i64));
                         }
+                        "UNIX_TIMESTAMP" if !matches!(args[0], ResolvedExpr::Literal(_)) => {
+                            return ExecExpr::Function {
+                                name: "__UNIX_TIMESTAMP_FSP".to_string(),
+                                name_upper: "__UNIX_TIMESTAMP_FSP".to_string(),
+                                args: vec![Self::compile_with_collation(&args[0], conn_col)],
+                                collation: conn_col,
+                            };
+                        }
                         _ => {}
                     }
                 }

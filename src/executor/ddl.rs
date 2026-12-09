@@ -3149,17 +3149,13 @@ pub fn reconstruct_create_table(
     next_auto_increment: Option<u64>,
     catalog: Option<&Catalog>,
 ) -> String {
-    use crate::catalog::system_tables::data_type_to_string;
+    use crate::catalog::system_tables::column_type_to_string;
 
     let mut parts = Vec::new();
 
     let tbl_cs = td.default_collation.charset();
     for col in &td.columns {
-        let type_str = col
-            .enum_set
-            .as_ref()
-            .map(|es| es.format_sql_type())
-            .unwrap_or_else(|| data_type_to_string(&col.data_type));
+        let type_str = column_type_to_string(col);
         let mut col_str = format!("`{}` {}", col.name, type_str);
         if matches!(col.data_type, DataType::Varchar(_) | DataType::Text) {
             let col_coll = col.effective_collation();
@@ -3537,7 +3533,12 @@ impl ShowCreateTable {
                 "CREATE ALGORITHM=UNDEFINED VIEW `{}` AS {}",
                 vd.name.table, vd.query_sql
             );
-            Row::new(vec![Datum::String(vd.name.table), Datum::String(ddl)])
+            Row::new(vec![
+                Datum::String(vd.name.table),
+                Datum::String(ddl),
+                Datum::String("utf8mb4".to_string()),
+                Datum::String("utf8mb4_0900_ai_ci".to_string()),
+            ])
         } else {
             return Err(ExecutorError::mysql(
                 1146,

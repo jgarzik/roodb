@@ -2643,6 +2643,25 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() || args[1].is_null() {
                 return Ok(Datum::Null);
             }
+            if let Datum::Bytes(b) = &args[0] {
+                let n = match parse_bounded_string_len(&args[1]) {
+                    BoundedStringLen::Negative | BoundedStringLen::Bounded(0) => {
+                        return Ok(Datum::Bytes(Vec::new()));
+                    }
+                    BoundedStringLen::Overflow => {
+                        return Ok(if b.is_empty() {
+                            Datum::Bytes(Vec::new())
+                        } else {
+                            Datum::Null
+                        });
+                    }
+                    BoundedStringLen::Bounded(v) => v,
+                };
+                if b.len().saturating_mul(n) > MAX_STRING_ALLOC_BYTES {
+                    return Ok(Datum::Null);
+                }
+                return Ok(Datum::Bytes(b.repeat(n)));
+            }
             let s = args[0].to_display_string();
             let n = match parse_bounded_string_len(&args[1]) {
                 BoundedStringLen::Negative | BoundedStringLen::Bounded(0) => {
@@ -4117,7 +4136,11 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             let ts = args[0].as_int().unwrap_or(0);
-            let p = DateTimeParts::from_unix_seconds(ts);
+            if ts < 0 {
+                return Ok(Datum::Null);
+            }
+            let tz_offset = session_time_zone_offset_secs(vars);
+            let p = DateTimeParts::from_unix_seconds(ts + tz_offset);
             if args.len() == 2 {
                 if args[1].is_null() {
                     return Ok(Datum::Null);
@@ -4404,7 +4427,7 @@ pub(crate) fn eval_function_upper(
         }
 
         // ── Conversion/constructor functions ──
-        "UNIX_TIMESTAMP" => {
+        "UNIX_TIMESTAMP" | "__UNIX_TIMESTAMP_FSP" => {
             if args.is_empty() {
                 // 0-arg: current Unix timestamp (respects SET timestamp and statement-fixed clock)
                 return Ok(Datum::Int(session_now_unix_secs(vars)));
@@ -4417,8 +4440,21 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
+            let force_fsp = name == "__UNIX_TIMESTAMP_FSP";
+            let tz_offset = session_time_zone_offset_secs(vars);
             match parse_to_parts(&args[0].to_display_string()) {
-                Some(p) => Ok(Datum::Int(p.to_unix_seconds())),
+                Some(p) => {
+                    let secs = p.to_unix_seconds() - tz_offset;
+                    if force_fsp || p.microsecond != 0 {
+                        let scaled = i128::from(secs) * 1_000_000 + i128::from(p.microsecond);
+                        Ok(Datum::Decimal {
+                            value: scaled,
+                            scale: 6,
+                        })
+                    } else {
+                        Ok(Datum::Int(secs))
+                    }
+                }
                 None => Ok(Datum::Null),
             }
         }
@@ -6456,6 +6492,93 @@ fn parse_microseconds(frac: &str) -> u32 {
     padded.parse().unwrap_or(0)
 }
 
+/// Return the session's `@@time_zone` offset in seconds east of UTC.
+fn session_time_zone_offset_secs(vars: Option<&UserVariables>) -> i64 {
+    let Some(vars) = vars else {
+        return 0;
+    };
+    let guard = vars.read();
+    let Some(Datum::String(tz)) = guard.get("__sys_time_zone") else {
+        return 0;
+    };
+    parse_tz_offset_secs(tz).unwrap_or(0)
+}
+
+/// Parse a MySQL time zone string (`UTC`, `SYSTEM`, `+HH:MM`, `-HH:MM`, `GMT+N`, `GMT-N`).
+fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
+    let s = tz.trim();
+    if s.eq_ignore_ascii_case("UTC")
+        || s.eq_ignore_ascii_case("GMT")
+        || s.eq_ignore_ascii_case("SYSTEM")
+    {
+        return Some(0);
+    }
+    if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
+        let sign: i64 = if s.starts_with('-') { -1 } else { 1 };
+        let (hh, mm) = rest.split_once(':')?;
+        let h: i64 = hh.parse().ok()?;
+        let m: i64 = mm.parse().ok()?;
+        if (0..=14).contains(&h) && (0..60).contains(&m) {
+            return Some(sign * (h * 3600 + m * 60));
+        }
+    }
+    None
+}
+
+/// Split `"YYYY-M-D[ H:M:S[.fff]]"` into `(date_part, Option<time_part>)`.
+fn split_date_time_str(s: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(idx) = s.find([' ', 'T']) {
+        let date_part = &s[..idx];
+        let time_part = s[idx + 1..].trim();
+        Some((
+            date_part,
+            if time_part.is_empty() {
+                None
+            } else {
+                Some(time_part)
+            },
+        ))
+    } else {
+        Some((s, None))
+    }
+}
+
+/// Parse `"YYYY-M[M]-D[D]"` (also accepting `'/'` or `'.'` separators).
+fn parse_flexible_date(s: &str) -> Option<(i64, u32, u32)> {
+    let sep = if s.contains('-') {
+        '-'
+    } else if s.contains('/') {
+        '/'
+    } else if s.contains('.') {
+        '.'
+    } else {
+        return None;
+    };
+    let mut parts = s.split(sep);
+    let y_str = parts.next()?;
+    let m_str = parts.next()?;
+    let d_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if y_str.is_empty() || y_str.len() > 4 || !y_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if m_str.is_empty() || m_str.len() > 2 || !m_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if d_str.is_empty() || d_str.len() > 2 || !d_str.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = y_str.parse().ok()?;
+    let month: u32 = m_str.parse().ok()?;
+    let day: u32 = d_str.parse().ok()?;
+    if month > 12 || day > 31 {
+        return None;
+    }
+    Some((year, month, day))
+}
+
 /// Parse MySQL date/time/datetime input string into parts
 fn parse_to_parts(input: &str) -> Option<DateTimeParts> {
     let s = input.trim();
@@ -6463,42 +6586,31 @@ fn parse_to_parts(input: &str) -> Option<DateTimeParts> {
         return None;
     }
 
-    // Try "YYYY-MM-DD HH:MM:SS[.ffffff]"
-    if s.len() >= 19 && s.as_bytes()[4] == b'-' && s.as_bytes()[10] == b' ' {
-        let year: i64 = s[0..4].parse().ok()?;
-        let month: u32 = s[5..7].parse().ok()?;
-        let day: u32 = s[8..10].parse().ok()?;
-        let hour: u32 = s[11..13].parse().ok()?;
-        let minute: u32 = s[14..16].parse().ok()?;
-        let second: u32 = s[17..19].parse().ok()?;
-        let microsecond = if s.len() > 20 && s.as_bytes()[19] == b'.' {
-            parse_microseconds(&s[20..])
-        } else {
-            0
-        };
-        return Some(DateTimeParts {
-            year,
-            month,
-            day,
-            hour,
-            minute,
-            second,
-            microsecond,
-            ..Default::default()
-        });
-    }
-
-    // Try "YYYY-MM-DD"
-    if s.len() >= 10 && s.as_bytes()[4] == b'-' && s.as_bytes()[7] == b'-' {
-        let year: i64 = s[0..4].parse().ok()?;
-        let month: u32 = s[5..7].parse().ok()?;
-        let day: u32 = s[8..10].parse().ok()?;
-        return Some(DateTimeParts {
-            year,
-            month,
-            day,
-            ..Default::default()
-        });
+    // Flexible "YYYY-M[M]-D[D][ H[H]:M[M]:S[S][.ffffff]]" (accepts '-' or '/' or '.' or 'T')
+    if let Some((date_part, time_opt)) = split_date_time_str(s) {
+        if let Some((year, month, day)) = parse_flexible_date(date_part) {
+            if let Some(time_str) = time_opt {
+                if let Some(tp) = parse_time_parts(time_str) {
+                    return Some(DateTimeParts {
+                        year,
+                        month,
+                        day,
+                        hour: tp.hour,
+                        minute: tp.minute,
+                        second: tp.second,
+                        microsecond: tp.microsecond,
+                        ..Default::default()
+                    });
+                }
+                return None;
+            }
+            return Some(DateTimeParts {
+                year,
+                month,
+                day,
+                ..Default::default()
+            });
+        }
     }
 
     // Try negative time "-HH:MM:SS"

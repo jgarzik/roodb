@@ -850,31 +850,64 @@ impl PhysicalPlan {
                 },
             ],
 
-            // SHOW CREATE TABLE returns (Table, Create Table) or (View, Create View)
+            // SHOW CREATE TABLE returns (Table, Create Table);
+            // SHOW CREATE VIEW returns MySQL 8.0's 4 columns.
             PhysicalPlan::ShowCreateTable { is_view, .. } => {
-                let (c0, c1) = if *is_view {
-                    ("View", "Create View")
+                if *is_view {
+                    vec![
+                        OutputColumn {
+                            id: 0,
+                            name: "View".to_string(),
+                            data_type: DataType::Varchar(64),
+                            nullable: false,
+                            collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                            type_meta: Default::default(),
+                        },
+                        OutputColumn {
+                            id: 1,
+                            name: "Create View".to_string(),
+                            data_type: DataType::Text,
+                            nullable: false,
+                            collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                            type_meta: Default::default(),
+                        },
+                        OutputColumn {
+                            id: 2,
+                            name: "character_set_client".to_string(),
+                            data_type: DataType::Varchar(32),
+                            nullable: false,
+                            collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                            type_meta: Default::default(),
+                        },
+                        OutputColumn {
+                            id: 3,
+                            name: "collation_connection".to_string(),
+                            data_type: DataType::Varchar(64),
+                            nullable: false,
+                            collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                            type_meta: Default::default(),
+                        },
+                    ]
                 } else {
-                    ("Table", "Create Table")
-                };
-                vec![
-                    OutputColumn {
-                        id: 0,
-                        name: c0.to_string(),
-                        data_type: DataType::Varchar(64),
-                        nullable: false,
-                        collation: crate::collation::CollationId::Utf8mb3GeneralCi,
-                        type_meta: Default::default(),
-                    },
-                    OutputColumn {
-                        id: 1,
-                        name: c1.to_string(),
-                        data_type: DataType::Text,
-                        nullable: false,
-                        collation: crate::collation::CollationId::Utf8mb3GeneralCi,
-                        type_meta: Default::default(),
-                    },
-                ]
+                    vec![
+                        OutputColumn {
+                            id: 0,
+                            name: "Table".to_string(),
+                            data_type: DataType::Varchar(64),
+                            nullable: false,
+                            collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                            type_meta: Default::default(),
+                        },
+                        OutputColumn {
+                            id: 1,
+                            name: "Create Table".to_string(),
+                            data_type: DataType::Text,
+                            nullable: false,
+                            collation: crate::collation::CollationId::Utf8mb3GeneralCi,
+                            type_meta: Default::default(),
+                        },
+                    ]
+                }
             }
 
             // EXPLAIN returns MySQL-format 12-column result set (TRADITIONAL)

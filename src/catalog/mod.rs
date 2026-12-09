@@ -217,6 +217,39 @@ impl std::fmt::Display for AlterError {
     }
 }
 
+/// Declared MySQL `TEXT` / `TIME` subtype stored as [`DataType::Text`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TextKind {
+    #[default]
+    Default,
+    Tiny,
+    Regular,
+    Medium,
+    Long,
+    Time,
+}
+
+/// Declared MySQL `BLOB` subtype stored as [`DataType::Blob`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum BlobKind {
+    #[default]
+    Default,
+    Tiny,
+    Regular,
+    Medium,
+    Long,
+}
+
+/// Declared MySQL temporal subtype stored as [`DataType::Timestamp`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TemporalKind {
+    #[default]
+    Default,
+    Date,
+    DateTime,
+    Timestamp,
+}
+
 /// Fine-grained MySQL column type metadata persisted alongside [`DataType`]
 /// without altering row binary encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -242,6 +275,18 @@ pub struct ColumnTypeMeta {
     /// Column declared `ZEROFILL` (implies `unsigned` and left-pads output with `'0'`).
     #[serde(default)]
     pub zerofill: bool,
+    /// Declared `TINYTEXT` / `TEXT` / `MEDIUMTEXT` / `LONGTEXT` / `TIME` subtype.
+    #[serde(default)]
+    pub text_kind: TextKind,
+    /// Declared `TINYBLOB` / `BLOB` / `MEDIUMBLOB` / `LONGBLOB` subtype.
+    #[serde(default)]
+    pub blob_kind: BlobKind,
+    /// Declared `DATE` / `DATETIME` / `TIMESTAMP` subtype.
+    #[serde(default)]
+    pub temporal_kind: TemporalKind,
+    /// True for fixed-length `CHAR(n)` (stored as `DataType::Varchar(n)`).
+    #[serde(default)]
+    pub fixed_char: bool,
 }
 
 impl ColumnTypeMeta {

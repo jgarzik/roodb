@@ -560,11 +560,14 @@ async fn qualified_db_table_in_check_describe_show_and_ddl() {
         .expect_err("unknown db must error");
     assert_eq!(code(&err), 1049, "{err}");
 
-    // SHOW CREATE VIEW [db.]v (and 1347 on base table, 1146 on missing)
-    let scv: Vec<(String, String)> = conn.query("SHOW CREATE VIEW `dbs_q1`.`v1`").await.unwrap();
+    // SHOW CREATE VIEW [db.]v (MySQL 8.0 4-column format, and 1347 on base table, 1146 on missing)
+    let scv: Vec<(String, String, String, String)> =
+        conn.query("SHOW CREATE VIEW `dbs_q1`.`v1`").await.unwrap();
     assert_eq!(scv.len(), 1);
     assert_eq!(scv[0].0, "v1");
     assert!(scv[0].1.contains("VIEW `v1`"), "{}", scv[0].1);
+    assert_eq!(scv[0].2, "utf8mb4");
+    assert_eq!(scv[0].3, "utf8mb4_0900_ai_ci");
 
     let err = conn
         .query_drop("SHOW CREATE VIEW dbs_q1.t1")

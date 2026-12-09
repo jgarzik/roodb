@@ -344,12 +344,12 @@ CREATE TABLE t1 (a timestamp, b varchar(20), c bit(1));
 INSERT INTO t1 VALUES('1998-09-23', 'str1', 1), ('2003-03-25', 'str2', 0);
 SELECT a DIV 900 y FROM t1 GROUP BY y;
 y
-22201
-22255
+22201025555
+22255916666
 SELECT DISTINCT a DIV 900 y FROM t1;
 y
-22201
-22255
+22201025555
+22255916666
 SELECT b DIV 900 y FROM t1 GROUP BY y;
 y
 0
@@ -1883,8 +1883,8 @@ a	b
 # Bug#33142010: Failure on complex const argument to string functions
 CREATE VIEW v AS SELECT -(1 NOT IN (0)) AS c;
 SHOW CREATE TABLE v;
-View	Create View
-v	CREATE ALGORITHM=UNDEFINED VIEW `v` AS SELECT -(1 NOT IN (0)) AS c
+View	Create View	character_set_client	collation_connection
+v	CREATE ALGORITHM=UNDEFINED VIEW `v` AS SELECT -(1 NOT IN (0)) AS c	utf8mb4	utf8mb4_0900_ai_ci
 SELECT * FROM v;
 c
 -1

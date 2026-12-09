@@ -997,6 +997,8 @@ impl QueryEngine {
                 if global {
                     self.global_sysvars.write().time_zone = tz;
                 } else {
+                    self.session
+                        .set_user_variable("__sys_time_zone", Datum::String(tz.clone()));
                     self.session.time_zone = tz;
                 }
                 Ok(())

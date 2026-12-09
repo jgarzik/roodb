@@ -1403,7 +1403,9 @@ struct ColumnTypeMeta {
 fn column_type_metadata(
     dt: &DataType,
     col_collation: crate::collation::CollationId,
+    type_meta: &crate::catalog::ColumnTypeMeta,
 ) -> ColumnTypeMeta {
+    use crate::catalog::{BlobKind, TemporalKind, TextKind};
     let (
         data_type,
         column_type,
@@ -1426,7 +1428,11 @@ fn column_type_metadata(
         ),
         DataType::TinyInt => (
             "tinyint",
-            "tinyint".to_string(),
+            if type_meta.unsigned {
+                "tinyint unsigned".to_string()
+            } else {
+                "tinyint".to_string()
+            },
             None,
             None,
             Some(3),
@@ -1434,9 +1440,23 @@ fn column_type_metadata(
             None,
             None,
         ),
+        DataType::SmallInt if type_meta.is_year => (
+            "year",
+            "year".to_string(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        ),
         DataType::SmallInt => (
             "smallint",
-            "smallint".to_string(),
+            if type_meta.unsigned {
+                "smallint unsigned".to_string()
+            } else {
+                "smallint".to_string()
+            },
             None,
             None,
             Some(5),
@@ -1444,9 +1464,27 @@ fn column_type_metadata(
             None,
             None,
         ),
+        DataType::Int if type_meta.medium_int => (
+            "mediumint",
+            if type_meta.unsigned {
+                "mediumint unsigned".to_string()
+            } else {
+                "mediumint".to_string()
+            },
+            None,
+            None,
+            Some(7),
+            Some(0),
+            None,
+            None,
+        ),
         DataType::Int => (
             "int",
-            "int".to_string(),
+            if type_meta.unsigned {
+                "int unsigned".to_string()
+            } else {
+                "int".to_string()
+            },
             None,
             None,
             Some(10),
@@ -1476,7 +1514,11 @@ fn column_type_metadata(
         ),
         DataType::Float => (
             "float",
-            "float".to_string(),
+            if type_meta.unsigned {
+                "float unsigned".to_string()
+            } else {
+                "float".to_string()
+            },
             None,
             None,
             Some(12),
@@ -1486,7 +1528,11 @@ fn column_type_metadata(
         ),
         DataType::Double => (
             "double",
-            "double".to_string(),
+            if type_meta.unsigned {
+                "double unsigned".to_string()
+            } else {
+                "double".to_string()
+            },
             None,
             None,
             Some(22),
@@ -1496,9 +1542,14 @@ fn column_type_metadata(
         ),
         DataType::Varchar(n) => {
             let cs = col_collation.charset();
+            let (dt_name, col_t) = if type_meta.fixed_char {
+                ("char", format!("char({n})"))
+            } else {
+                ("varchar", format!("varchar({n})"))
+            };
             (
-                "varchar",
-                format!("varchar({n})"),
+                dt_name,
+                col_t,
                 Some(*n as i64),
                 Some((*n as i64) * i64::from(cs.max_len())),
                 None,
@@ -1509,27 +1560,95 @@ fn column_type_metadata(
         }
         DataType::Text => {
             let cs = col_collation.charset();
-            (
-                "text",
-                "text".to_string(),
-                Some(65535),
-                Some(65535),
-                None,
-                None,
-                Some(cs.sql_name()),
-                Some(col_collation.sql_name()),
-            )
+            match type_meta.text_kind {
+                TextKind::Time => (
+                    "time",
+                    "time".to_string(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                TextKind::Tiny => (
+                    "tinytext",
+                    "tinytext".to_string(),
+                    Some(255),
+                    Some(255),
+                    None,
+                    None,
+                    Some(cs.sql_name()),
+                    Some(col_collation.sql_name()),
+                ),
+                TextKind::Medium => (
+                    "mediumtext",
+                    "mediumtext".to_string(),
+                    Some(16_777_215),
+                    Some(16_777_215),
+                    None,
+                    None,
+                    Some(cs.sql_name()),
+                    Some(col_collation.sql_name()),
+                ),
+                TextKind::Long => (
+                    "longtext",
+                    "longtext".to_string(),
+                    Some(4_294_967_295),
+                    Some(4_294_967_295),
+                    None,
+                    None,
+                    Some(cs.sql_name()),
+                    Some(col_collation.sql_name()),
+                ),
+                TextKind::Default | TextKind::Regular => (
+                    "text",
+                    "text".to_string(),
+                    Some(65535),
+                    Some(65535),
+                    None,
+                    None,
+                    Some(cs.sql_name()),
+                    Some(col_collation.sql_name()),
+                ),
+            }
         }
-        DataType::Blob => (
-            "blob",
-            "blob".to_string(),
-            Some(65535),
-            Some(65535),
-            None,
-            None,
-            None,
-            None,
-        ),
+        DataType::Blob => {
+            if let Some(len) = type_meta.binary_len {
+                let (dt_name, col_t) = if type_meta.fixed_binary {
+                    ("binary", format!("binary({len})"))
+                } else {
+                    ("varbinary", format!("varbinary({len})"))
+                };
+                (
+                    dt_name,
+                    col_t,
+                    Some(len as i64),
+                    Some(len as i64),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                let (dt_name, max_len) = match type_meta.blob_kind {
+                    BlobKind::Tiny => ("tinyblob", 255i64),
+                    BlobKind::Medium => ("mediumblob", 16_777_215i64),
+                    BlobKind::Long => ("longblob", 4_294_967_295i64),
+                    BlobKind::Default | BlobKind::Regular => ("blob", 65535i64),
+                };
+                (
+                    dt_name,
+                    dt_name.to_string(),
+                    Some(max_len),
+                    Some(max_len),
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+        }
         DataType::Bit(n) => (
             "bit",
             format!("bit({n})"),
@@ -1540,19 +1659,30 @@ fn column_type_metadata(
             None,
             None,
         ),
-        DataType::Timestamp => (
-            "timestamp",
-            "timestamp".to_string(),
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-        ),
+        DataType::Timestamp => {
+            let dt_name = match type_meta.temporal_kind {
+                TemporalKind::Date => "date",
+                TemporalKind::DateTime => "datetime",
+                TemporalKind::Default | TemporalKind::Timestamp => "timestamp",
+            };
+            (
+                dt_name,
+                dt_name.to_string(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
         DataType::Decimal { precision, scale } => (
             "decimal",
-            format!("decimal({precision},{scale})"),
+            if type_meta.unsigned {
+                format!("decimal({precision},{scale}) unsigned")
+            } else {
+                format!("decimal({precision},{scale})")
+            },
             None,
             None,
             Some(*precision as i64),
@@ -1632,7 +1762,11 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
     // Columns of virtual information_schema tables
     for &vt in InfoSchemaTable::all() {
         for (pos, (cname, dt, nullable)) in vt.columns().into_iter().enumerate() {
-            let meta = column_type_metadata(&dt, crate::collation::CollationId::Utf8mb3GeneralCi);
+            let meta = column_type_metadata(
+                &dt,
+                crate::collation::CollationId::Utf8mb3GeneralCi,
+                &crate::catalog::ColumnTypeMeta::default(),
+            );
             rows.push(Row::new(vec![
                 s("def"),
                 s(INFO_SCHEMA_DB),
@@ -1663,7 +1797,8 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
     // Columns of all permanent tables
     for def in sorted_tables(catalog) {
         for (pos, col) in def.columns.iter().enumerate() {
-            let meta = column_type_metadata(&col.data_type, col.effective_collation());
+            let meta =
+                column_type_metadata(&col.data_type, col.effective_collation(), &col.type_meta);
             let data_type_str = col
                 .enum_set
                 .as_ref()

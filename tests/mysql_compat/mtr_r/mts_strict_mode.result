@@ -9,7 +9,7 @@ ERROR 42000: Variable 'sql_mode' can't be set to the value of 'NO_SUCH_SQL_MODE'
 SET sql_mode = 'ANSI';
 SELECT @@sql_mode;
 @@sql_mode
-REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY
+REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI
 SET sql_mode = 'TRADITIONAL';
 SELECT @@sql_mode;
 @@sql_mode
