@@ -21,7 +21,8 @@ pub use auto_inc::AutoIncrement;
 pub use lock::{owner, LockError, LockManager, LockMode, DEFAULT_LOCK_WAIT_SECS};
 pub use manager::TransactionManager;
 pub use mdl::{
-    MdlError, MdlMode, MdlSession, MdlTarget, MetadataLocks, DEFAULT_METADATA_LOCK_WAIT_SECS,
+    global_read_lock_name, MdlError, MdlMode, MdlSession, MdlTarget, MetadataLocks,
+    DEFAULT_METADATA_LOCK_WAIT_SECS,
 };
 pub use mvcc_storage::{MvccScan, MvccStorage, MvccVersionedScan};
 pub use read_view::ReadView;

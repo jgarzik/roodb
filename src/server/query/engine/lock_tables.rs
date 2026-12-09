@@ -47,6 +47,16 @@ pub(super) fn locked_or_active() -> QueryError {
     )
 }
 
+/// MySQL's error 1223: write/DDL refused because this session holds
+/// `FLUSH TABLES WITH READ LOCK`.
+pub(super) fn global_read_lock_conflict() -> QueryError {
+    QueryError::new(
+        1223,
+        states::GENERAL_ERROR,
+        "Can't execute the query because you have a conflicting read lock",
+    )
+}
+
 /// MySQL's error 1314, for `LOCK` or `UNLOCK` in a stored routine.
 pub(super) fn not_in_routine(what: &str) -> QueryError {
     QueryError::new(
@@ -348,6 +358,54 @@ impl QueryEngine {
         crate::txn::owner::table_locks(self.connection_id)
     }
 
+    /// The owner of this connection's global read lock (`FLUSH TABLES WITH READ LOCK`).
+    pub(super) fn global_read_lock_owner(&self) -> u64 {
+        crate::txn::owner::global_read_lock(self.connection_id)
+    }
+
+    /// Acquire `FLUSH TABLES WITH READ LOCK`: refuse with 1192 if the session
+    /// holds `LOCK TABLES`, otherwise acquire `SharedReadOnly` on the global
+    /// read lock name so concurrent FTWRL holders are mutually compatible while
+    /// all writers/DDL/commits wait in `"Waiting for global read lock"`.
+    pub(super) async fn acquire_global_read_lock(&mut self) -> Result<(), QueryError> {
+        if self.session.locked_tables.is_some() {
+            return Err(locked_or_active());
+        }
+        if self.session.global_read_lock {
+            return Ok(());
+        }
+        let wait = self.session.metadata_lock_wait;
+        let gname = crate::txn::global_read_lock_name();
+        if let Err(e) = self
+            .mdl
+            .lock_all(
+                self.global_read_lock_owner(),
+                &[(gname, crate::txn::MdlMode::SharedReadOnly)],
+                wait,
+            )
+            .await
+        {
+            let (code, state, message) = match metadata_lock_error(e) {
+                ProtocolError::Executor(e) => executor_error_code_and_state(&e),
+                other => (
+                    codes::ER_UNKNOWN_ERROR,
+                    std::borrow::Cow::Borrowed(states::GENERAL_ERROR),
+                    other.to_string(),
+                ),
+            };
+            return Err(QueryError::new(code, state, message));
+        }
+        self.session.global_read_lock = true;
+        Ok(())
+    }
+
+    /// Release `FLUSH TABLES WITH READ LOCK` if this session holds it.
+    pub(super) fn release_global_read_lock(&mut self) {
+        if std::mem::take(&mut self.session.global_read_lock) {
+            self.mdl.release(self.global_read_lock_owner());
+        }
+    }
+
     /// `name` as the catalog knows it, a bare name taken to be in
     /// `database` (the session's, if `None`). `None` if it cannot be
     /// (no database selected: the statement fails on that elsewhere).
@@ -368,7 +426,11 @@ impl QueryEngine {
         &mut self,
         specs: Vec<TableLockSpec>,
     ) -> Result<(), QueryError> {
-        if specs.iter().any(|spec| spec.write) && self.read_only() {
+        let has_write = specs.iter().any(|spec| spec.write);
+        if has_write && self.session.global_read_lock {
+            return Err(global_read_lock_conflict());
+        }
+        if has_write && self.read_only() {
             return Err(QueryError::new(1290, states::GENERAL_ERROR, NOT_PRIMARY));
         }
         if let Err(e) = self.commit_open_transaction().await {
@@ -418,18 +480,21 @@ impl QueryEngine {
         let _auth = self
             .authorize_requirements(&required)
             .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
-        let names: Vec<(TableName, crate::txn::MdlMode)> = locks
-            .iter()
-            .filter(|lock| !lock.temporary)
-            .map(|lock| {
-                let mode = if lock.write {
-                    crate::txn::MdlMode::SharedNoReadWrite
-                } else {
-                    crate::txn::MdlMode::SharedReadOnly
-                };
-                (lock.table.clone(), mode)
-            })
-            .collect();
+        let mut names: Vec<(TableName, crate::txn::MdlMode)> = Vec::new();
+        if locks.iter().any(|lock| lock.write && !lock.temporary) {
+            names.push((
+                crate::txn::global_read_lock_name(),
+                crate::txn::MdlMode::SharedWrite,
+            ));
+        }
+        for lock in locks.iter().filter(|lock| !lock.temporary) {
+            let mode = if lock.write {
+                crate::txn::MdlMode::SharedNoReadWrite
+            } else {
+                crate::txn::MdlMode::SharedReadOnly
+            };
+            names.push((lock.table.clone(), mode));
+        }
         let wait = self.session.metadata_lock_wait;
         if let Err(e) = self
             .mdl
@@ -1063,17 +1128,21 @@ impl QueryEngine {
         tables
     }
 
-    /// `UNLOCK TABLES`: if the session holds table locks, commit the open
-    /// transaction and give them up; otherwise nothing.
+    /// `UNLOCK TABLES`: if the session holds table locks or `FLUSH TABLES WITH
+    /// READ LOCK`, commit the open transaction (when table locks are held) and
+    /// give them all up; otherwise nothing.
     pub(super) async fn unlock_tables(&mut self) -> Result<(), QueryError> {
-        if self.session.locked_tables.is_none() {
+        if self.session.locked_tables.is_none() && !self.session.global_read_lock {
             return Ok(());
         }
-        if let Err(e) = self.commit_open_transaction().await {
-            let (code, state, message) = commit_error(&e);
-            return Err(QueryError::new(code, state, message));
+        if self.session.locked_tables.is_some() {
+            if let Err(e) = self.commit_open_transaction().await {
+                let (code, state, message) = commit_error(&e);
+                return Err(QueryError::new(code, state, message));
+            }
         }
         self.release_table_locks();
+        self.release_global_read_lock();
         Ok(())
     }
 
@@ -1085,11 +1154,14 @@ impl QueryEngine {
     }
 
     /// The owners whose metadata locks outlive the statement: the open
-    /// transaction's, and the table locks'.
+    /// transaction's, the table locks', and the global read lock's.
     pub(super) fn lasting_lock_owners(&self) -> Vec<u64> {
         let mut owners: Vec<u64> = self.session.current_txn.into_iter().collect();
         if self.session.locked_tables.is_some() {
             owners.push(self.table_lock_owner());
+        }
+        if self.session.global_read_lock {
+            owners.push(self.global_read_lock_owner());
         }
         owners
     }

@@ -805,12 +805,22 @@ fn stage_of(sql: &str) -> &'static str {
 
 /// The MySQL error for a commit that failed with `e`.
 fn commit_error(e: &str) -> (u16, &'static str, String) {
-    if e.contains("Write conflict") {
+    if e.contains("Write conflict") || e.contains("Deadlock found") {
         (
             codes::ER_LOCK_DEADLOCK,
             "40001",
-            COMMIT_CONFLICT.to_string(),
+            if e.contains("Deadlock found") {
+                e.to_string()
+            } else {
+                COMMIT_CONFLICT.to_string()
+            },
         )
+    } else if e.contains("Lock wait timeout exceeded") {
+        (1205, states::GENERAL_ERROR, e.to_string())
+    } else if e.contains("Query execution was interrupted") {
+        (1317, "70100", e.to_string())
+    } else if e.contains("conflicting read lock") {
+        (1223, states::GENERAL_ERROR, e.to_string())
     } else if e.contains("Duplicate key") || e.contains("Duplicate entry") {
         (codes::ER_DUP_ENTRY, "23000", e.to_string())
     } else {
@@ -1551,11 +1561,20 @@ impl QueryEngine {
             return self.send_ok().await;
         }
         // FLUSH requires RELOAD (or every matching granular FLUSH_* privilege),
-        // commits implicitly AFTER authorization succeeds, and reloads AclStore
-        // on FLUSH PRIVILEGES. (LOCK TABLES rules for FLUSH — 1099/1100/1192 —
-        // are enforced earlier by `check_locked_tables`.)
+        // commits implicitly AFTER authorization succeeds, reloads AclStore on
+        // FLUSH PRIVILEGES, and acquires the Global Read Lock on
+        // FLUSH TABLE[S] WITH READ LOCK.
         if starts_with_ci("FLUSH ") {
             let flush_upper = trimmed.to_ascii_uppercase();
+            let flush_words: Vec<&str> = flush_upper.split_whitespace().collect();
+            let with_read_lock = flush_words
+                .windows(3)
+                .any(|w| w == ["WITH", "READ", "LOCK"]);
+            let is_tables = flush_words.iter().any(|w| *w == "TABLES" || *w == "TABLE");
+            if with_read_lock && self.session.locked_tables.is_some() {
+                let e = lock_tables::locked_or_active();
+                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            }
             let mut reqs: Vec<crate::sql::PrivilegeRequirement> = Vec::new();
             if flush_upper.contains("PRIVILEGES") {
                 reqs.push(crate::sql::PrivilegeRequirement::AnyOf(vec![
@@ -1563,7 +1582,7 @@ impl QueryEngine {
                     RequiredPrivilege::global(Privilege::Super),
                 ]));
             }
-            if flush_upper.contains("TABLES") {
+            if is_tables {
                 reqs.push(crate::sql::PrivilegeRequirement::AnyOf(vec![
                     RequiredPrivilege::global(Privilege::Reload),
                     RequiredPrivilege::global(Privilege::FlushTables),
@@ -1602,6 +1621,12 @@ impl QueryEngine {
             }
             if !self.commit_implicitly().await? {
                 return Ok(());
+            }
+            if with_read_lock {
+                if let Err(e) = self.acquire_global_read_lock().await {
+                    return self.send_error(e.code, &e.sqlstate, &e.message).await;
+                }
+                return self.send_ok().await;
             }
             if flush_upper.contains("PRIVILEGES") {
                 if let Err(e) = self.reload_privileges().await {
@@ -5045,6 +5070,25 @@ impl QueryEngine {
                 }
             }
         }
+        let needs_global_write = to_lock
+            .iter()
+            .any(|(_, mode)| *mode == crate::txn::MdlMode::SharedWrite);
+        if needs_global_write {
+            if self.session.global_read_lock {
+                let e = lock_tables::global_read_lock_conflict();
+                return Err(ProtocolError::Executor(
+                    crate::executor::ExecutorError::mysql(e.code, e.sqlstate, e.message),
+                ));
+            }
+            self.mdl
+                .lock_shared_write(
+                    self.lock_owner(),
+                    &crate::txn::global_read_lock_name(),
+                    wait,
+                )
+                .await
+                .map_err(metadata_lock_error)?;
+        }
         for (name, mode) in to_lock {
             let res = match mode {
                 crate::txn::MdlMode::Metadata => self.mdl.lock_metadata(owner, &name, wait).await,
@@ -5322,6 +5366,11 @@ impl QueryEngine {
         auth: &crate::sql::Authorized,
         names: Vec<(TableName, crate::txn::MdlMode)>,
     ) -> ProtocolResult<bool> {
+        if self.session.global_read_lock {
+            let e = lock_tables::global_read_lock_conflict();
+            self.send_error(e.code, &e.sqlstate, &e.message).await?;
+            return Ok(false);
+        }
         if !self.commit_implicitly().await? {
             return Ok(false);
         }
@@ -5332,7 +5381,13 @@ impl QueryEngine {
             self.send_error(e.code, &e.sqlstate, &e.message).await?;
             return Ok(false);
         }
-        match self.lock_schema_change(auth, &names).await {
+        let mut all_names = Vec::with_capacity(names.len() + 1);
+        all_names.push((
+            crate::txn::global_read_lock_name(),
+            crate::txn::MdlMode::SharedWrite,
+        ));
+        all_names.extend(names);
+        match self.lock_schema_change(auth, &all_names).await {
             Ok(()) => Ok(true),
             Err(e) => {
                 self.send_error_from_protocol_error(&e).await?;
@@ -5428,6 +5483,25 @@ impl QueryEngine {
             // back may have taken locks afterwards; let go of those too.
             self.txn_manager.locks().release_all(txn_id);
             return Err(ROLLED_BACK_BY_FAILOVER.to_string());
+        }
+        // Acquire global write intent before proposing pending changes so
+        // `FLUSH TABLES WITH READ LOCK` blocks `COMMIT` of write transactions.
+        if self.session.has_pending_changes() {
+            if self.session.global_read_lock {
+                return Err(lock_tables::global_read_lock_conflict().message);
+            }
+            let wait = self.session.metadata_lock_wait;
+            if let Err(e) = self
+                .mdl
+                .lock_shared_write(
+                    self.lock_owner(),
+                    &crate::txn::global_read_lock_name(),
+                    wait,
+                )
+                .await
+            {
+                return Err(metadata_lock_error(e).to_string());
+            }
         }
         // First, propose any pending changes to Raft
         let changes = self.session.take_pending_changes();
@@ -8375,6 +8449,9 @@ impl QueryEngine {
             ));
         }
         let is_temp = self.temp.is_temp_table(&table);
+        if !is_temp && self.session.global_read_lock {
+            return Err(lock_tables::global_read_lock_conflict());
+        }
         self.check_locked_write(&table)?;
         if !is_temp && self.statement_read_only() {
             return Err(read_only_transaction_error());
@@ -8533,7 +8610,26 @@ impl QueryEngine {
             self.lock_owner()
         };
         if !is_temp {
+            if self.session.global_read_lock {
+                self.abandon_statement(start).await;
+                let e = lock_tables::global_read_lock_conflict();
+                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            }
             let wait = self.session.metadata_lock_wait;
+            if let Err(e) = self
+                .mdl
+                .lock_shared_write(
+                    self.lock_owner(),
+                    &crate::txn::global_read_lock_name(),
+                    wait,
+                )
+                .await
+            {
+                self.abandon_statement(start).await;
+                return self
+                    .send_error_from_protocol_error(&metadata_lock_error(e))
+                    .await;
+            }
             if let Err(e) = self.mdl.lock_shared_write(mdl_owner, &table, wait).await {
                 self.abandon_statement(start).await;
                 return self
@@ -9367,9 +9463,10 @@ impl QueryEngine {
         }
         self.cleanup_temp_tables().await;
         self.prepared_stmts.clear();
-        // As at a reconnect, user-level locks (GET_LOCK) and table locks go.
+        // As at a reconnect, user-level locks (GET_LOCK), table locks, and global read lock go.
         self.mdl.release_user_locks();
         self.release_table_locks();
+        self.release_global_read_lock();
         self.session.reset();
         // Restore default login roles (never leak elevated SET ROLE state across pooled borrowers).
         if let Some(ref acct) = self.session.account.clone() {

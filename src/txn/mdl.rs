@@ -92,6 +92,21 @@ pub use crate::catalog::TableName;
 /// are a namespace of their own.
 pub const USER_LOCK_DATABASE: &str = "\0user-level lock";
 
+/// The database of the global read lock (`FLUSH TABLES WITH READ LOCK`):
+/// no database can have this name, so it is a namespace of its own.
+pub const GLOBAL_READ_LOCK_DATABASE: &str = "\0global";
+
+/// The metadata-lock name for `FLUSH TABLES WITH READ LOCK`.
+/// Writers take `SharedWrite` (fast-side `NameGate`); `FLUSH TABLES WITH
+/// READ LOCK` takes `SharedReadOnly` (multiple FTWRL holders are mutually
+/// compatible and conflict with all `SharedWrite` writers/DDL/commits).
+pub fn global_read_lock_name() -> TableName {
+    TableName {
+        database: GLOBAL_READ_LOCK_DATABASE.to_string(),
+        table: "global_read_lock".to_string(),
+    }
+}
+
 /// The name a user-level lock called `name` is taken on.
 fn user_lock_name(name: &str) -> TableName {
     TableName {
@@ -1186,6 +1201,8 @@ impl MetadataLocks {
         // or when the connection's work is interrupted.
         let waiting = crate::executor::cancel::waiting(if name.database == USER_LOCK_DATABASE {
             crate::executor::cancel::Wait::UserLock
+        } else if name.database == GLOBAL_READ_LOCK_DATABASE {
+            crate::executor::cancel::Wait::GlobalReadLock
         } else {
             crate::executor::cancel::Wait::TableMetadataLock
         });

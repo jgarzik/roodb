@@ -170,6 +170,10 @@ pub struct Session {
     /// `UNLOCK TABLES`, another `LOCK TABLES`, `START TRANSACTION`, a
     /// reset or the end of the connection.
     pub locked_tables: Option<LockedTables>,
+    /// Whether this session currently holds `FLUSH TABLES WITH READ LOCK`
+    /// (`SharedReadOnly` on [`crate::txn::global_read_lock_name()`] under
+    /// `owner::global_read_lock(connection_id)`).
+    pub global_read_lock: bool,
     /// Whether autocommit is enabled (default: true)
     pub autocommit: bool,
     /// Whether foreign key checks are enforced for this session
@@ -259,6 +263,7 @@ impl Session {
             txn_view: None,
             savepoints: Vec::new(),
             locked_tables: None,
+            global_read_lock: false,
             autocommit: true,
             foreign_key_checks: true,
             isolation_level: IsolationLevel::default(),

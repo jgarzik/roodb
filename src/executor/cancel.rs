@@ -67,6 +67,8 @@ pub enum Wait {
     UserSleep = 2,
     /// `GET_LOCK`: a user-level lock another connection holds.
     UserLock = 3,
+    /// `FLUSH TABLES WITH READ LOCK`: waiting for or blocked by the global read lock.
+    GlobalReadLock = 4,
 }
 
 impl Wait {
@@ -75,6 +77,7 @@ impl Wait {
             1 => Some(Self::TableMetadataLock),
             2 => Some(Self::UserSleep),
             3 => Some(Self::UserLock),
+            4 => Some(Self::GlobalReadLock),
             _ => None,
         }
     }
@@ -85,6 +88,7 @@ impl Wait {
             Self::TableMetadataLock => "Waiting for table metadata lock",
             Self::UserSleep => "User sleep",
             Self::UserLock => "User lock",
+            Self::GlobalReadLock => "Waiting for global read lock",
         }
     }
 }
