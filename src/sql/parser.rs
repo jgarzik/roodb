@@ -462,6 +462,17 @@ fn unwrap_single_paren_join_tables(sql: &str) -> Cow<'_, str> {
             if !word.eq_ignore_ascii_case("JOIN") && !word.eq_ignore_ascii_case("STRAIGHT_JOIN") {
                 continue;
             }
+            // Do not unwrap index hint lists like `USE INDEX FOR JOIN (idx_b)`.
+            if word.eq_ignore_ascii_case("JOIN") {
+                let before = sql[..start].trim_end();
+                let prev_word = before
+                    .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                    .next()
+                    .unwrap_or("");
+                if prev_word.eq_ignore_ascii_case("FOR") {
+                    continue;
+                }
+            }
             let mut p = i;
             while p < len && bytes[p].is_ascii_whitespace() {
                 p += 1;
