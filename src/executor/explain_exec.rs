@@ -862,6 +862,35 @@ fn collect_explain_rows(
             ctx.select_type = saved_type;
         }
 
+        PhysicalPlan::RecursiveCte {
+            seed, recursive, ..
+        } => {
+            let saved_type = ctx.select_type;
+            ctx.select_type = "DERIVED";
+            collect_explain_rows(seed, ctx, rows, extra);
+            ctx.query_id += 1;
+            ctx.select_type = "UNION";
+            collect_explain_rows(recursive, ctx, rows, extra);
+            ctx.select_type = saved_type;
+        }
+
+        PhysicalPlan::CteWorkTable { name, .. } => {
+            rows.push(make_explain_row([
+                &qid,
+                sel_type,
+                name.as_str(),
+                "NULL",
+                "ALL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "1",
+                "100.00",
+                "Recursive",
+            ]));
+        }
+
         PhysicalPlan::Window { input, .. } => {
             collect_explain_rows(input, ctx, rows, extra);
         }
@@ -1205,6 +1234,34 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
             );
             format_tree_node(left, view, indent + 1, out);
             format_tree_node(right, view, indent + 1, out);
+        }
+        PhysicalPlan::RecursiveCte {
+            name,
+            seed,
+            recursive,
+            all,
+            ..
+        } => {
+            let kind = if *all {
+                "Recursive union all"
+            } else {
+                "Recursive union distinct"
+            };
+            let _ = writeln!(
+                out,
+                "{pad}-> {kind} ({name}) (cost={:.2} rows={:.0})",
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(seed, view, indent + 1, out);
+            format_tree_node(recursive, view, indent + 1, out);
+        }
+        PhysicalPlan::CteWorkTable { name, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Table scan on {name} (recursive) (cost={:.2} rows=1)",
+                cost.total()
+            );
         }
 
         PhysicalPlan::Window { input, .. } => {

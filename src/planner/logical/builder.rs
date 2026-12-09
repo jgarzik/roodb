@@ -667,6 +667,48 @@ impl LogicalPlanBuilder {
         match query {
             ResolvedQuery::Select(select) => Self::build_select(*select),
             ResolvedQuery::Union(u) => Self::build_union(u),
+            ResolvedQuery::RecursiveCte(r) => {
+                let seed = Self::build_query(*r.seed)?;
+                let recursive = Self::build_query(*r.recursive)?;
+                let columns: Vec<OutputColumn> = r
+                    .columns
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, data_type, nullable, collation))| OutputColumn {
+                        id: i,
+                        name,
+                        data_type,
+                        nullable,
+                        collation,
+                        type_meta: Default::default(),
+                    })
+                    .collect();
+                Ok(LogicalPlan::RecursiveCte {
+                    name: r.name,
+                    seed: Box::new(seed),
+                    recursive: Box::new(recursive),
+                    all: r.all,
+                    columns,
+                })
+            }
+            ResolvedQuery::CteWorkTable { name, columns } => {
+                let out_cols = columns
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, (name, data_type, nullable, collation))| OutputColumn {
+                        id: i,
+                        name,
+                        data_type,
+                        nullable,
+                        collation,
+                        type_meta: Default::default(),
+                    })
+                    .collect();
+                Ok(LogicalPlan::CteWorkTable {
+                    name,
+                    columns: out_cols,
+                })
+            }
         }
     }
 

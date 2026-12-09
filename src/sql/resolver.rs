@@ -3610,6 +3610,9 @@ impl<'a> Resolver<'a> {
         match self.resolve_query_with_raw(query, None, raw_texts.as_deref())? {
             ResolvedQuery::Select(select) => Ok(ResolvedStatement::Select(*select)),
             ResolvedQuery::Union(union) => Ok(ResolvedStatement::Union(union)),
+            ResolvedQuery::RecursiveCte(_) | ResolvedQuery::CteWorkTable { .. } => Err(
+                SqlError::Unsupported("Unexpected top-level recursive CTE node".to_string()),
+            ),
         }
     }
 
@@ -3629,19 +3632,158 @@ impl<'a> Resolver<'a> {
         outer_scope: Option<&Scope>,
         raw_texts: Option<&[String]>,
     ) -> SqlResult<ResolvedQuery> {
-        // Process CTEs (WITH ... AS) — resolve each CTE body and register it
+        // Process CTEs (WITH [RECURSIVE] ... AS) — resolve each CTE body and register it
         if let Some(ref with) = query.with {
             for cte in &with.cte_tables {
                 let cte_name = cte.alias.name.value.to_lowercase();
-                let mut cte_query = self.resolve_query_inner(&cte.query, outer_scope)?;
-                // Apply explicit CTE column list: `WITH cte(c1, c2) AS (SELECT ...)`
-                if !cte.alias.columns.is_empty() {
-                    let alias_names: Vec<String> = cte
-                        .alias
-                        .columns
-                        .iter()
-                        .map(|c| c.name.value.clone())
-                        .collect();
+                let alias_names: Vec<String> = cte
+                    .alias
+                    .columns
+                    .iter()
+                    .map(|c| c.name.value.clone())
+                    .collect();
+
+                let mut cte_query = if with.recursive {
+                    if let sp::SetExpr::SetOperation {
+                        op: sp::SetOperator::Union,
+                        set_quantifier,
+                        left,
+                        right,
+                    } = cte.query.body.as_ref()
+                    {
+                        if Self::set_expr_references_table(right, &cte_name) {
+                            let all = matches!(set_quantifier, sp::SetQuantifier::All);
+                            let seed_ast = sp::Query {
+                                with: None,
+                                body: left.clone(),
+                                order_by: None,
+                                limit_clause: None,
+                                fetch: None,
+                                locks: Vec::new(),
+                                for_clause: None,
+                                settings: None,
+                                format_clause: None,
+                                pipe_operators: Vec::new(),
+                            };
+                            let mut seed_resolved =
+                                self.resolve_query_inner(&seed_ast, outer_scope)?;
+                            if !alias_names.is_empty() {
+                                let col_count = seed_resolved
+                                    .output_columns_meta(self.connection_collation)
+                                    .len();
+                                if alias_names.len() != col_count {
+                                    return Err(SqlError::mysql(
+                                        1353,
+                                        "HY000",
+                                        "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
+                                    ));
+                                }
+                                Self::apply_cte_column_aliases(&mut seed_resolved, &alias_names);
+                            }
+                            let columns =
+                                seed_resolved.output_columns_meta(self.connection_collation);
+                            self.ctes.borrow_mut().insert(
+                                cte_name.clone(),
+                                ResolvedQuery::CteWorkTable {
+                                    name: cte_name.clone(),
+                                    columns: columns.clone(),
+                                },
+                            );
+                            let rec_ast = sp::Query {
+                                with: None,
+                                body: right.clone(),
+                                order_by: None,
+                                limit_clause: None,
+                                fetch: None,
+                                locks: Vec::new(),
+                                for_clause: None,
+                                settings: None,
+                                format_clause: None,
+                                pipe_operators: Vec::new(),
+                            };
+                            let rec_resolved = self.resolve_query_inner(&rec_ast, outer_scope)?;
+                            let rec_col_count = rec_resolved
+                                .output_columns_meta(self.connection_collation)
+                                .len();
+                            if rec_col_count != columns.len() {
+                                return Err(SqlError::mysql(
+                                    1222,
+                                    "21000",
+                                    "The used SELECT statements have a different number of columns",
+                                ));
+                            }
+                            let mut rec_cte = ResolvedQuery::RecursiveCte(Box::new(
+                                crate::planner::logical::ResolvedRecursiveCte {
+                                    name: cte_name.clone(),
+                                    seed: Box::new(seed_resolved),
+                                    recursive: Box::new(rec_resolved),
+                                    all,
+                                    columns: columns.clone(),
+                                },
+                            ));
+                            if cte.query.order_by.is_some() || cte.query.limit_clause.is_some() {
+                                let select_items: Vec<ResolvedSelectItem> = columns
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(i, (name, dt, nullable, coll))| {
+                                        ResolvedSelectItem::Expr {
+                                            expr: ResolvedExpr::Column(ResolvedColumn {
+                                                table: cte_name.clone(),
+                                                name: name.clone(),
+                                                index: i,
+                                                data_type: dt.clone(),
+                                                nullable: *nullable,
+                                                default_value: None,
+                                                is_outer_ref: false,
+                                                collation: *coll,
+                                                type_meta: Default::default(),
+                                                enum_set: None,
+                                            }),
+                                            alias: Some(name.clone()),
+                                        }
+                                    })
+                                    .collect();
+                                let derived_ref = ResolvedTableRef {
+                                    name: cte_name.clone(),
+                                    table: None,
+                                    alias: Some(cte_name.clone()),
+                                    columns,
+                                    inner_query: Some(Box::new(rec_cte)),
+                                    index_hints: Vec::new(),
+                                    view_security: None,
+                                    include_storage_key: false,
+                                    unique_not_null_keys: Vec::new(),
+                                    scan_lock: None,
+                                };
+                                let mut wrap = ResolvedSelect {
+                                    distinct: false,
+                                    columns: select_items,
+                                    from: vec![derived_ref],
+                                    joins: Vec::new(),
+                                    filter: None,
+                                    group_by: Vec::new(),
+                                    with_rollup: false,
+                                    having: None,
+                                    order_by: Vec::new(),
+                                    limit: None,
+                                    offset: None,
+                                    suppressed_cols: Vec::new(),
+                                };
+                                self.resolve_query_order_limit(&mut wrap, &cte.query, outer_scope)?;
+                                rec_cte = ResolvedQuery::Select(Box::new(wrap));
+                            }
+                            rec_cte
+                        } else {
+                            self.resolve_query_inner(&cte.query, outer_scope)?
+                        }
+                    } else {
+                        self.resolve_query_inner(&cte.query, outer_scope)?
+                    }
+                } else {
+                    self.resolve_query_inner(&cte.query, outer_scope)?
+                };
+
+                if !alias_names.is_empty() && !matches!(cte_query, ResolvedQuery::RecursiveCte(_)) {
                     let col_count = cte_query
                         .output_columns_meta(self.connection_collation)
                         .len();
@@ -3671,6 +3813,7 @@ impl<'a> Resolver<'a> {
             ResolvedQuery::Union(u) => {
                 !u.order_by.is_empty() || u.limit.is_some() || u.offset.is_some()
             }
+            ResolvedQuery::RecursiveCte(_) | ResolvedQuery::CteWorkTable { .. } => false,
         };
         if matches!(query.body.as_ref(), sp::SetExpr::Query(_)) && outer_has_ol && inner_has_ol {
             let cols_meta = rq.output_columns_meta(self.connection_collation);
@@ -3727,6 +3870,7 @@ impl<'a> Resolver<'a> {
             ResolvedQuery::Union(union) => {
                 self.resolve_union_order_limit(union, query, outer_scope)?;
             }
+            ResolvedQuery::RecursiveCte(_) | ResolvedQuery::CteWorkTable { .. } => {}
         }
         Ok(rq)
     }
@@ -4324,6 +4468,12 @@ impl<'a> Resolver<'a> {
                     let r = apply_named_to_query(&mut u.right, of_name, scan_lock);
                     l || r
                 }
+                ResolvedQuery::RecursiveCte(r) => {
+                    let s = apply_named_to_query(&mut r.seed, of_name, scan_lock);
+                    let rec = apply_named_to_query(&mut r.recursive, of_name, scan_lock);
+                    s || rec
+                }
+                ResolvedQuery::CteWorkTable { .. } => false,
             }
         }
 
@@ -4378,6 +4528,11 @@ impl<'a> Resolver<'a> {
                 Self::apply_scan_lock_to_query(&mut u.left, lock);
                 Self::apply_scan_lock_to_query(&mut u.right, lock);
             }
+            ResolvedQuery::RecursiveCte(r) => {
+                Self::apply_scan_lock_to_query(&mut r.seed, lock);
+                Self::apply_scan_lock_to_query(&mut r.recursive, lock);
+            }
+            ResolvedQuery::CteWorkTable { .. } => {}
         }
     }
 
@@ -4845,7 +5000,9 @@ impl<'a> Resolver<'a> {
                 let inner = self.resolve_query_inner(inner_query, outer_scope)?;
                 match inner {
                     ResolvedQuery::Select(resolved) => Ok(*resolved),
-                    ResolvedQuery::Union(_) => Err(SqlError::Unsupported(
+                    ResolvedQuery::Union(_)
+                    | ResolvedQuery::RecursiveCte(_)
+                    | ResolvedQuery::CteWorkTable { .. } => Err(SqlError::Unsupported(
                         "Unexpected UNION inside single-SELECT body".to_string(),
                     )),
                 }
@@ -7071,6 +7228,51 @@ impl<'a> Resolver<'a> {
         match rq {
             ResolvedQuery::Select(s) => rename_select(s, alias_names),
             ResolvedQuery::Union(u) => Self::apply_cte_column_aliases(&mut u.left, alias_names),
+            ResolvedQuery::RecursiveCte(r) => {
+                for (col, new_name) in r.columns.iter_mut().zip(alias_names.iter()) {
+                    col.0 = new_name.clone();
+                }
+                Self::apply_cte_column_aliases(&mut r.seed, alias_names);
+            }
+            ResolvedQuery::CteWorkTable { columns, .. } => {
+                for (col, new_name) in columns.iter_mut().zip(alias_names.iter()) {
+                    col.0 = new_name.clone();
+                }
+            }
+        }
+    }
+
+    /// Check whether a `SetExpr` references a table/CTE named `target_lower` in its FROM/JOIN clauses.
+    fn set_expr_references_table(expr: &sp::SetExpr, target_lower: &str) -> bool {
+        fn factor_refs(factor: &sp::TableFactor, target: &str) -> bool {
+            match factor {
+                sp::TableFactor::Table { name, .. } => {
+                    name.0.len() == 1
+                        && name.0[0]
+                            .as_ident()
+                            .is_some_and(|i| i.value.eq_ignore_ascii_case(target))
+                }
+                sp::TableFactor::Derived { subquery, .. } => {
+                    Resolver::set_expr_references_table(subquery.body.as_ref(), target)
+                }
+                sp::TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => twj_refs(table_with_joins, target),
+                _ => false,
+            }
+        }
+        fn twj_refs(twj: &sp::TableWithJoins, target: &str) -> bool {
+            factor_refs(&twj.relation, target)
+                || twj.joins.iter().any(|j| factor_refs(&j.relation, target))
+        }
+        match expr {
+            sp::SetExpr::Select(s) => s.from.iter().any(|twj| twj_refs(twj, target_lower)),
+            sp::SetExpr::Query(q) => Self::set_expr_references_table(q.body.as_ref(), target_lower),
+            sp::SetExpr::SetOperation { left, right, .. } => {
+                Self::set_expr_references_table(left, target_lower)
+                    || Self::set_expr_references_table(right, target_lower)
+            }
+            _ => false,
         }
     }
 
@@ -9665,6 +9867,11 @@ fn check_query_for_target_1093(targets: &[TableName], query: &ResolvedQuery) -> 
             check_query_for_target_1093(targets, &u.left)?;
             check_query_for_target_1093(targets, &u.right)
         }
+        ResolvedQuery::RecursiveCte(r) => {
+            check_query_for_target_1093(targets, &r.seed)?;
+            check_query_for_target_1093(targets, &r.recursive)
+        }
+        ResolvedQuery::CteWorkTable { .. } => Ok(()),
     }
 }
 

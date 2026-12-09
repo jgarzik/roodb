@@ -7364,6 +7364,11 @@ pub(crate) fn substitute_outer_refs_in_query(
                 substitute_outer_refs(&mut ob.expr, row);
             }
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            substitute_outer_refs_in_query(&mut r.seed, row);
+            substitute_outer_refs_in_query(&mut r.recursive, row);
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => {}
     }
 }
 

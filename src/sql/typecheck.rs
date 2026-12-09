@@ -253,6 +253,11 @@ impl TypeChecker {
                 Self::check_select(select, sql_mode)
             }
             crate::planner::logical::ResolvedQuery::Union(u) => Self::check_union(u, sql_mode),
+            crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+                Self::check_query(&r.seed, sql_mode)?;
+                Self::check_query(&r.recursive, sql_mode)
+            }
+            crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => Ok(()),
         }
     }
 

@@ -10745,6 +10745,11 @@ fn query_privileges(
         crate::planner::logical::ResolvedQuery::Union(u) => {
             union_privileges(u, temp, catalog, session_db, required);
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            query_privileges(&r.seed, temp, catalog, session_db, required);
+            query_privileges(&r.recursive, temp, catalog, session_db, required);
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => {}
     }
 }
 

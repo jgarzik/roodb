@@ -2109,6 +2109,11 @@ fn collect_sysvars_in_query(
                 collect_sysvars_in_resolved_expr(&o.expr, out);
             }
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            collect_sysvars_in_query(&r.seed, out);
+            collect_sysvars_in_query(&r.recursive, out);
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => {}
     }
 }
 
@@ -2171,6 +2176,11 @@ fn collect_outer_refs_in_query(
                 collect_resolved_expr_columns_inner(&o.expr, true, out);
             }
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            collect_outer_refs_in_query(&r.seed, out);
+            collect_outer_refs_in_query(&r.recursive, out);
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => {}
     }
 }
 
@@ -3051,6 +3061,15 @@ impl CompiledPlan {
         for e in &exprs {
             e.collect_sysvars(&mut referenced_sysvars);
         }
+        if plan_has_recursive_cte(&physical) {
+            let entry = (
+                crate::sql::SysVarScope::Session,
+                crate::sql::SysVar::CteMaxRecursionDepth,
+            );
+            if !referenced_sysvars.contains(&entry) {
+                referenced_sysvars.push(entry);
+            }
+        }
         Self {
             physical,
             output_columns,
@@ -3060,6 +3079,27 @@ impl CompiledPlan {
             has_awaiting,
             referenced_sysvars,
         }
+    }
+}
+
+fn plan_has_recursive_cte(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::RecursiveCte { .. } => true,
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::HashDistinct { input }
+        | PhysicalPlan::Materialize { input }
+        | PhysicalPlan::Window { input, .. } => plan_has_recursive_cte(input),
+        PhysicalPlan::NestedLoopJoin { left, right, .. }
+        | PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::Union { left, right, .. } => {
+            plan_has_recursive_cte(left) || plan_has_recursive_cte(right)
+        }
+        PhysicalPlan::InsertSelect { source, .. } => plan_has_recursive_cte(source),
+        _ => false,
     }
 }
 
@@ -3210,6 +3250,12 @@ fn compile_plan_exprs(
             compile_plan_exprs(left, conn_col, out, has_subqueries, has_param_in);
             compile_plan_exprs(right, conn_col, out, has_subqueries, has_param_in);
         }
+        PhysicalPlan::RecursiveCte {
+            seed, recursive, ..
+        } => {
+            compile_plan_exprs(seed, conn_col, out, has_subqueries, has_param_in);
+            compile_plan_exprs(recursive, conn_col, out, has_subqueries, has_param_in);
+        }
         PhysicalPlan::Window {
             input,
             window_funcs,
@@ -3353,7 +3399,8 @@ fn compile_plan_exprs(
         | PhysicalPlan::ShowIndex { .. }
         | PhysicalPlan::ShowCreateTable { .. }
         | PhysicalPlan::AnalyzeTable { .. }
-        | PhysicalPlan::CheckTable { .. } => {}
+        | PhysicalPlan::CheckTable { .. }
+        | PhysicalPlan::CteWorkTable { .. } => {}
     }
 }
 
@@ -3495,6 +3542,11 @@ fn resolved_query_has_stored_function(
                     .iter()
                     .any(|o| resolved_expr_has_stored_function(&o.expr, is_stored_fn))
         }
+        crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+            resolved_query_has_stored_function(&r.seed, is_stored_fn)
+                || resolved_query_has_stored_function(&r.recursive, is_stored_fn)
+        }
+        crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => false,
     }
 }
 

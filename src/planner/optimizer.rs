@@ -150,6 +150,20 @@ impl PredicatePushdown {
                 all,
             },
 
+            LogicalPlan::RecursiveCte {
+                name,
+                seed,
+                recursive,
+                all,
+                columns,
+            } => LogicalPlan::RecursiveCte {
+                name,
+                seed: Box::new(self.transform(*seed)),
+                recursive: Box::new(self.transform(*recursive)),
+                all,
+                columns,
+            },
+
             LogicalPlan::DerivedTable { input, alias } => LogicalPlan::DerivedTable {
                 input: Box::new(self.transform(*input)),
                 alias,
@@ -337,6 +351,20 @@ impl FilterMerge {
                 left: Box::new(self.transform(*left)),
                 right: Box::new(self.transform(*right)),
                 all,
+            },
+
+            LogicalPlan::RecursiveCte {
+                name,
+                seed,
+                recursive,
+                all,
+                columns,
+            } => LogicalPlan::RecursiveCte {
+                name,
+                seed: Box::new(self.transform(*seed)),
+                recursive: Box::new(self.transform(*recursive)),
+                all,
+                columns,
             },
 
             LogicalPlan::DerivedTable { input, alias } => LogicalPlan::DerivedTable {
@@ -556,6 +584,20 @@ impl PredicateNormalize {
                 left: Box::new(self.transform(*left)),
                 right: Box::new(self.transform(*right)),
                 all,
+            },
+
+            LogicalPlan::RecursiveCte {
+                name,
+                seed,
+                recursive,
+                all,
+                columns,
+            } => LogicalPlan::RecursiveCte {
+                name,
+                seed: Box::new(self.transform(*seed)),
+                recursive: Box::new(self.transform(*recursive)),
+                all,
+                columns,
             },
 
             LogicalPlan::DerivedTable { input, alias } => LogicalPlan::DerivedTable {

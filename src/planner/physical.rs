@@ -283,6 +283,21 @@ pub enum PhysicalPlan {
         all: bool,
     },
 
+    /// Recursive CTE (`WITH RECURSIVE`)
+    RecursiveCte {
+        name: String,
+        seed: Box<PhysicalPlan>,
+        recursive: Box<PhysicalPlan>,
+        all: bool,
+        columns: Vec<OutputColumn>,
+    },
+
+    /// Current iteration's working table for a recursive CTE
+    CteWorkTable {
+        name: String,
+        columns: Vec<OutputColumn>,
+    },
+
     /// Single empty row (TABLE_DEE)
     SingleRow,
 
@@ -675,6 +690,8 @@ impl PhysicalPlan {
                 cols
             }
             PhysicalPlan::Materialize { input } => input.output_columns_with_collation(conn_col),
+            PhysicalPlan::RecursiveCte { columns, .. }
+            | PhysicalPlan::CteWorkTable { columns, .. } => columns.clone(),
             PhysicalPlan::Window { input, .. } => input.output_columns_with_collation(conn_col),
             PhysicalPlan::SingleRow => vec![],
 
@@ -991,6 +1008,10 @@ impl PhysicalPlan {
                     }
                     acc
                 }
+                crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+                    merge(query_lock_mode(&r.seed), query_lock_mode(&r.recursive))
+                }
+                crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => None,
             }
         }
         fn select_lock_mode(sel: &crate::planner::logical::ResolvedSelect) -> Option<LockMode> {
@@ -1172,6 +1193,9 @@ impl PhysicalPlan {
             PhysicalPlan::Union { left, right, .. } => {
                 merge(left.max_scan_lock_mode(), right.max_scan_lock_mode())
             }
+            PhysicalPlan::RecursiveCte {
+                seed, recursive, ..
+            } => merge(seed.max_scan_lock_mode(), recursive.max_scan_lock_mode()),
             PhysicalPlan::HashAggregate {
                 input,
                 group_by,
@@ -1380,6 +1404,11 @@ impl PhysicalPlan {
                         collect_expr(&o.expr, out);
                     }
                 }
+                crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+                    collect_query(&r.seed, out);
+                    collect_query(&r.recursive, out);
+                }
+                crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => {}
             }
         }
         fn collect_select(s: &crate::planner::logical::ResolvedSelect, out: &mut Vec<TableName>) {
@@ -1567,6 +1596,12 @@ impl PhysicalPlan {
                     collect_plan(left, out);
                     collect_plan(right, out);
                 }
+                PhysicalPlan::RecursiveCte {
+                    seed, recursive, ..
+                } => {
+                    collect_plan(seed, out);
+                    collect_plan(recursive, out);
+                }
                 PhysicalPlan::Empty {
                     locked_table: Some(lt),
                     ..
@@ -1695,6 +1730,10 @@ impl PhysicalPlan {
                         || query_has_unlocked(&u.right)
                         || u.order_by.iter().any(|o| expr_has_unlocked(&o.expr))
                 }
+                crate::planner::logical::ResolvedQuery::RecursiveCte(r) => {
+                    query_has_unlocked(&r.seed) || query_has_unlocked(&r.recursive)
+                }
+                crate::planner::logical::ResolvedQuery::CteWorkTable { .. } => false,
             }
         }
         fn select_has_unlocked(s: &crate::planner::logical::ResolvedSelect) -> bool {
@@ -1811,6 +1850,9 @@ impl PhysicalPlan {
             PhysicalPlan::Union { left, right, .. } => {
                 left.has_unlocked_scan() || right.has_unlocked_scan()
             }
+            PhysicalPlan::RecursiveCte {
+                seed, recursive, ..
+            } => seed.has_unlocked_scan() || recursive.has_unlocked_scan(),
             _ => false,
         }
     }
@@ -3629,6 +3671,24 @@ impl PhysicalPlanner {
                     right: Box::new(Self::plan_node(*right, catalog, branch_needed, None)?),
                     all,
                 })
+            }
+
+            LogicalPlan::RecursiveCte {
+                name,
+                seed,
+                recursive,
+                all,
+                columns,
+            } => Ok(PhysicalPlan::RecursiveCte {
+                name,
+                seed: Box::new(Self::plan_node(*seed, catalog, None, None)?),
+                recursive: Box::new(Self::plan_node(*recursive, catalog, None, None)?),
+                all,
+                columns,
+            }),
+
+            LogicalPlan::CteWorkTable { name, columns } => {
+                Ok(PhysicalPlan::CteWorkTable { name, columns })
             }
 
             LogicalPlan::SingleRow => Ok(PhysicalPlan::SingleRow),
