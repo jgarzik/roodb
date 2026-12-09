@@ -54,6 +54,11 @@ pub struct Resolver<'a> {
     used: std::cell::RefCell<Vec<TableName>>,
     /// Session connection collation (defaults to `CollationId::DEFAULT`).
     connection_collation: crate::collation::CollationId,
+    /// Active stored-routine local variables and parameters (lowercased keys).
+    /// Unqualified identifiers check this map before table columns so locals
+    /// shadow columns and resolve as typed constant literals (e.g. `ORDER BY a`
+    /// where `a = 5` sorts by constant `5`, never as column position 5).
+    routine_locals: Option<&'a std::collections::HashMap<String, crate::executor::datum::Datum>>,
 }
 
 impl<'a> Resolver<'a> {
@@ -72,6 +77,7 @@ impl<'a> Resolver<'a> {
             database: None,
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
+            routine_locals: None,
         }
     }
 
@@ -90,12 +96,22 @@ impl<'a> Resolver<'a> {
             database: None,
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
+            routine_locals: None,
         }
     }
 
     /// Override the session connection collation used for string literals and coercibility.
     pub fn with_connection_collation(mut self, collation: crate::collation::CollationId) -> Self {
         self.connection_collation = collation;
+        self
+    }
+
+    /// Bind active stored-routine local variables / parameters for identifier resolution.
+    pub fn with_routine_locals(
+        mut self,
+        locals: Option<&'a std::collections::HashMap<String, crate::executor::datum::Datum>>,
+    ) -> Self {
+        self.routine_locals = locals;
         self
     }
 
@@ -1937,6 +1953,7 @@ impl<'a> Resolver<'a> {
                 database: Some(view_db),
                 used: Default::default(),
                 connection_collation: self.connection_collation,
+                routine_locals: None,
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
             let (base_name, base_def, _inner_sec, inner_filter, inner_map) =
@@ -3430,8 +3447,45 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Resolve a `LIMIT` or `OFFSET` expression (integer literal or routine local).
+    fn resolve_limit_value(&self, expr: &sp::Expr, label: &str) -> SqlResult<Option<u64>> {
+        match expr {
+            sp::Expr::Value(val_with_span) => {
+                if let sp::Value::Number(ref n, _) = val_with_span.value {
+                    let parsed = n.parse::<u64>().map_err(|_| {
+                        SqlError::InvalidOperation(format!("Invalid {label} value: '{n}'"))
+                    })?;
+                    return Ok(Some(parsed));
+                }
+                Ok(None)
+            }
+            sp::Expr::Identifier(ident) if !matches!(ident.quote_style, Some('\'') | Some('"')) => {
+                if let Some(val) = self
+                    .routine_locals
+                    .and_then(|m| m.get(&ident.value.to_ascii_lowercase()))
+                {
+                    let n = val.as_int().ok_or_else(|| {
+                        SqlError::InvalidOperation(format!(
+                            "Invalid {label} value: '{}'",
+                            val.to_display_string()
+                        ))
+                    })?;
+                    if n < 0 {
+                        return Err(SqlError::InvalidOperation(format!(
+                            "Invalid {label} value: '{n}'"
+                        )));
+                    }
+                    return Ok(Some(n as u64));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Parse LIMIT and OFFSET values from a `sp::LimitClause`.
     fn parse_limit_clause(
+        &self,
         limit_clause: &Option<sp::LimitClause>,
     ) -> SqlResult<(Option<u64>, Option<u64>)> {
         let mut limit_val = None;
@@ -3439,41 +3493,16 @@ impl<'a> Resolver<'a> {
         if let Some(ref lc) = limit_clause {
             match lc {
                 sp::LimitClause::LimitOffset { limit, offset, .. } => {
-                    if let Some(sp::Expr::Value(ref val_with_span)) = limit {
-                        if let sp::Value::Number(ref n, _) = val_with_span.value {
-                            limit_val = Some(n.parse().map_err(|_| {
-                                SqlError::InvalidOperation(format!("Invalid LIMIT value: '{}'", n))
-                            })?);
-                        }
+                    if let Some(lim_expr) = limit {
+                        limit_val = self.resolve_limit_value(lim_expr, "LIMIT")?;
                     }
                     if let Some(ref off) = offset {
-                        if let sp::Expr::Value(ref val_with_span) = off.value {
-                            if let sp::Value::Number(ref n, _) = val_with_span.value {
-                                offset_val = Some(n.parse().map_err(|_| {
-                                    SqlError::InvalidOperation(format!(
-                                        "Invalid OFFSET value: '{}'",
-                                        n
-                                    ))
-                                })?);
-                            }
-                        }
+                        offset_val = self.resolve_limit_value(&off.value, "OFFSET")?;
                     }
                 }
                 sp::LimitClause::OffsetCommaLimit { offset, limit } => {
-                    if let sp::Expr::Value(ref val_with_span) = limit {
-                        if let sp::Value::Number(ref n, _) = val_with_span.value {
-                            limit_val = Some(n.parse().map_err(|_| {
-                                SqlError::InvalidOperation(format!("Invalid LIMIT value: '{}'", n))
-                            })?);
-                        }
-                    }
-                    if let sp::Expr::Value(ref val_with_span) = offset {
-                        if let sp::Value::Number(ref n, _) = val_with_span.value {
-                            offset_val = Some(n.parse().map_err(|_| {
-                                SqlError::InvalidOperation(format!("Invalid OFFSET value: '{}'", n))
-                            })?);
-                        }
-                    }
+                    limit_val = self.resolve_limit_value(limit, "LIMIT")?;
+                    offset_val = self.resolve_limit_value(offset, "OFFSET")?;
                 }
             }
         }
@@ -3538,7 +3567,7 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let (lim, off) = Self::parse_limit_clause(&query.limit_clause)?;
+        let (lim, off) = self.parse_limit_clause(&query.limit_clause)?;
         if lim.is_some() {
             union.limit = lim;
         }
@@ -3663,7 +3692,7 @@ impl<'a> Resolver<'a> {
         }
 
         // Handle LIMIT/OFFSET
-        let (lim, off) = Self::parse_limit_clause(&query.limit_clause)?;
+        let (lim, off) = self.parse_limit_clause(&query.limit_clause)?;
         if lim.is_some() {
             result.limit = lim;
         }
@@ -4051,6 +4080,14 @@ impl<'a> Resolver<'a> {
                                     }
                                 }
                             }
+                            // Routine local variables shadow aliases and columns in GROUP BY
+                            // (evaluated as constant expressions, never column ordinals).
+                            if let sp::Expr::Identifier(ident) = expr {
+                                if let Some(lit) = self.resolve_routine_local(ident) {
+                                    resolved_group_by.push(lit);
+                                    continue;
+                                }
+                            }
                             // For simple identifiers, check SELECT aliases first (MySQL behavior)
                             if let sp::Expr::Identifier(ident) = expr {
                                 let name = &ident.value;
@@ -4418,6 +4455,7 @@ impl<'a> Resolver<'a> {
                         used_info_schema: Cell::new(false),
                         used: Default::default(),
                         connection_collation: self.connection_collation,
+                        routine_locals: None,
                     };
                     // The view is used, and through it whatever its query
                     // uses.
@@ -4514,10 +4552,25 @@ impl<'a> Resolver<'a> {
         scope: &Scope,
     ) -> SqlResult<ResolvedSelectItem> {
         match item {
-            sp::SelectItem::UnnamedExpr(expr) => Ok(ResolvedSelectItem::Expr {
-                expr: self.resolve_expr(expr, scope)?,
-                alias: None,
-            }),
+            sp::SelectItem::UnnamedExpr(expr) => {
+                // Preserve the identifier name as column header when a routine
+                // local resolves to a constant literal (MySQL `SELECT s1` -> header `s1`).
+                let alias = match expr {
+                    sp::Expr::Identifier(ident)
+                        if !matches!(ident.quote_style, Some('\'') | Some('"'))
+                            && self.routine_locals.is_some_and(|m| {
+                                m.contains_key(&ident.value.to_ascii_lowercase())
+                            }) =>
+                    {
+                        Some(ident.value.clone())
+                    }
+                    _ => None,
+                };
+                Ok(ResolvedSelectItem::Expr {
+                    expr: self.resolve_expr(expr, scope)?,
+                    alias,
+                })
+            }
             sp::SelectItem::ExprWithAlias { expr, alias } => Ok(ResolvedSelectItem::Expr {
                 expr: self.resolve_expr(expr, scope)?,
                 alias: Some(alias.value.clone()),
@@ -4595,7 +4648,6 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// Resolve expression with SELECT alias fallback (for HAVING/ORDER BY).
     /// Resolve expression with SELECT alias fallback (for HAVING).
     /// Identifiers that match SELECT aliases are replaced with the aliased expression.
     /// Recurses into BinaryOp/UnaryOp to handle `HAVING s <> 0` where `s` is an alias.
@@ -4605,8 +4657,12 @@ impl<'a> Resolver<'a> {
         scope: &Scope,
         select_columns: &[ResolvedSelectItem],
     ) -> SqlResult<ResolvedExpr> {
-        // First check if this is a plain identifier matching a SELECT alias
+        // First check routine local variables (shadowing aliases and columns),
+        // then check if this is a plain identifier matching a SELECT alias.
         if let sp::Expr::Identifier(ident) = expr {
+            if let Some(lit) = self.resolve_routine_local(ident) {
+                return Ok(lit);
+            }
             if !ident.value.starts_with('@') {
                 let alias_name = &ident.value;
                 for col_item in select_columns {
@@ -4720,6 +4776,19 @@ impl<'a> Resolver<'a> {
         })
     }
 
+    /// Look up an unqualified identifier in active stored-routine locals,
+    /// returning a typed `ResolvedExpr::Literal` if matched.
+    fn resolve_routine_local(&self, ident: &sp::Ident) -> Option<ResolvedExpr> {
+        if matches!(ident.quote_style, Some('\'') | Some('"')) || ident.value.starts_with('@') {
+            return None;
+        }
+        let locals = self.routine_locals?;
+        let val = locals.get(&ident.value.to_ascii_lowercase())?;
+        Some(ResolvedExpr::Literal(
+            crate::executor::eval::datum_to_literal(val),
+        ))
+    }
+
     /// Resolve expression
     fn resolve_expr(&self, expr: &sp::Expr, scope: &Scope) -> SqlResult<ResolvedExpr> {
         match expr {
@@ -4733,7 +4802,13 @@ impl<'a> Resolver<'a> {
                     name: crate::sql::parser::user_variable_key(&ident.value[1..]),
                 })
             }
-            sp::Expr::Identifier(ident) => self.resolve_column(None, &ident.value, scope),
+            sp::Expr::Identifier(ident) => {
+                if let Some(lit) = self.resolve_routine_local(ident) {
+                    Ok(lit)
+                } else {
+                    self.resolve_column(None, &ident.value, scope)
+                }
+            }
             sp::Expr::CompoundIdentifier(idents) => {
                 if idents.len() == 2 && idents[0].value.starts_with("@@") {
                     let raw_scope = &idents[0].value[2..];

@@ -1599,16 +1599,19 @@ pub enum TriggerEvent {
     Delete,
 }
 
-/// Trigger definition — stores the parsed body as AST statement(s)
+/// Trigger definition — stores the parsed compound `RoutineStmt` body AST
+/// plus pre-parsed SQL fragments for `LOCK TABLES` prelocking.
 #[derive(Debug, Clone)]
 pub struct TriggerDef {
     pub name: String,
     pub table_name: TableName,
     pub timing: TriggerTiming,
     pub event: TriggerEvent,
-    /// First statement in the trigger body (kept for single-statement convenience)
-    pub body: sqlparser::ast::Statement,
-    /// All statements in the trigger body (1 for single-statement bodies, N for `BEGIN ... END`)
+    /// Raw trigger body SQL (used for `information_schema.TRIGGERS.ACTION_STATEMENT`).
+    pub body_sql: String,
+    /// Parsed compound-program AST (`BEGIN ... END`, `IF`, `WHILE`, `SIGNAL`, handlers, or single SQL).
+    pub body_ast: crate::sql::routine::RoutineStmt,
+    /// Pre-parsed plain SQL statements extracted from `body_ast` (used for `LOCK TABLES` prelocking).
     pub body_stmts: Vec<sqlparser::ast::Statement>,
     /// Original SQL for SHOW CREATE TRIGGER
     pub create_sql: String,
@@ -1617,7 +1620,7 @@ pub struct TriggerDef {
 }
 
 impl TriggerDef {
-    /// All parsed statements in this trigger's body.
+    /// All pre-parsed SQL statements in this trigger's body (for prelocking analysis).
     pub fn statements(&self) -> &[sqlparser::ast::Statement] {
         &self.body_stmts
     }
@@ -1658,115 +1661,57 @@ impl TriggerDef {
             "DELETE" => TriggerEvent::Delete,
             other => return Err(format!("Expected INSERT, UPDATE, or DELETE, got '{other}'")),
         };
-        let body_stmts = parse_trigger_body(body_sql)?;
-        let body = body_stmts[0].clone();
+        let body_ast = crate::sql::routine::parse_routine_body(body_sql)
+            .map_err(|e| format!("Parse error in trigger body: {}", e.message))?;
+        if let Some(what) = crate::sql::routine::contains_lock_tables(&body_ast) {
+            return Err(format!(
+                "{what} TABLES is not allowed in stored function or trigger"
+            ));
+        }
+        if crate::sql::routine::contains_return(&body_ast) {
+            return Err("RETURN is only allowed in a FUNCTION".to_string());
+        }
+        // Validate single-statement SQL bodies at CREATE TRIGGER time (matches MySQL
+        // parse validation) and collect plain SQL + expression fragments for
+        // LOCK TABLES prelocking.
+        let mut fragments = Vec::new();
+        crate::sql::routine::collect_routine_sql_fragments(&body_ast, &mut fragments);
+        let mut body_stmts = Vec::new();
+        for frag in fragments {
+            match crate::sql::Parser::parse_one(frag) {
+                Ok(stmt) => body_stmts.push(stmt),
+                Err(err) => {
+                    if matches!(&body_ast, crate::sql::routine::RoutineStmt::Sql(_)) {
+                        // Single non-compound body that failed sqlparser (excluding txn_stmt/acl_stmt
+                        // which have their own parsers and will be checked at runtime for 1422).
+                        if crate::sql::txn_stmt::parse(frag).is_none()
+                            && crate::sql::acl_stmt::parse(frag).is_none()
+                        {
+                            return Err(format!("Parse error in trigger body: {err}"));
+                        }
+                    } else if let Ok(expr_stmt) =
+                        crate::sql::Parser::parse_one(&format!("SELECT ({frag})"))
+                    {
+                        // Preserve expression fragments (IF/WHILE/CASE/DECLARE DEFAULT/SIGNAL)
+                        // so LOCK TABLES prelocks any stored functions invoked in them.
+                        body_stmts.push(expr_stmt);
+                    }
+                }
+            }
+        }
 
         Ok(Self {
             name,
             table_name,
             timing,
             event,
-            body,
+            body_sql: body_sql.to_string(),
+            body_ast,
             body_stmts,
             create_sql: sql.to_string(),
             definer: crate::sql::AccountId::root(),
         })
     }
-}
-
-/// Parse a trigger body: either a single SQL statement or a `BEGIN stmt1; stmt2; END` block.
-fn parse_trigger_body(body_sql: &str) -> Result<Vec<sqlparser::ast::Statement>, String> {
-    let trimmed = body_sql.trim();
-    let upper = trimmed.to_uppercase();
-    if upper.starts_with("BEGIN")
-        && trimmed
-            .as_bytes()
-            .get(5)
-            .is_some_and(|b| b.is_ascii_whitespace())
-        && upper.ends_with("END")
-        && trimmed.len() >= 9
-        && trimmed
-            .as_bytes()
-            .get(trimmed.len() - 4)
-            .is_some_and(|b| b.is_ascii_whitespace() || *b == b';')
-    {
-        let inner = trimmed[5..trimmed.len() - 3].trim();
-        let parts = split_trigger_statements(inner);
-        if parts.is_empty() {
-            return Err("Empty BEGIN ... END block in trigger body".to_string());
-        }
-        let mut stmts = Vec::with_capacity(parts.len());
-        for part in parts {
-            let stmt = crate::sql::Parser::parse_one(&part)
-                .map_err(|e| format!("Parse error in trigger body: {e}"))?;
-            stmts.push(stmt);
-        }
-        return Ok(stmts);
-    }
-
-    let stmt = crate::sql::Parser::parse_one(trimmed)
-        .map_err(|e| format!("Parse error in trigger body: {e}"))?;
-    Ok(vec![stmt])
-}
-
-/// Split `;`-delimited SQL statements in a trigger `BEGIN ... END` block,
-/// respecting string literals and backtick-quoted identifiers.
-fn split_trigger_statements(sql: &str) -> Vec<String> {
-    let bytes = sql.as_bytes();
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut in_backtick = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if in_single {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'\'' {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-        } else if in_double {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == b'"' {
-                in_double = false;
-            }
-        } else if in_backtick {
-            if b == b'`' {
-                in_backtick = false;
-            }
-        } else {
-            match b {
-                b'\'' => in_single = true,
-                b'"' => in_double = true,
-                b'`' => in_backtick = true,
-                b';' => {
-                    let piece = sql[start..i].trim();
-                    if !piece.is_empty() {
-                        out.push(piece.to_string());
-                    }
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    let tail = sql[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
-    }
-    out
 }
 
 /// Catalog error
@@ -2738,6 +2683,20 @@ impl Catalog {
     pub fn functions(&self) -> impl Iterator<Item = &ProcedureDef> {
         self.procedures
             .values()
+            .filter(|p| p.returns_type.is_some())
+    }
+
+    /// Fast O(1)-when-empty check for whether any stored function is registered.
+    pub fn has_stored_functions(&self) -> bool {
+        self.procedures.values().any(|p| p.returns_type.is_some())
+    }
+
+    /// Look up a stored function (`returns_type.is_some()`) by database and
+    /// case-insensitive name.
+    pub fn get_stored_function(&self, database: &str, name: &str) -> Option<&ProcedureDef> {
+        let lower = name.to_ascii_lowercase();
+        self.procedures
+            .get(&(database.to_string(), lower))
             .filter(|p| p.returns_type.is_some())
     }
 

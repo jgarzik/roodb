@@ -156,8 +156,8 @@ Schema metadata cache. The catalog is an in-memory cache of schema metadata, reb
 The system tables are the only durable copy of the schema. A schema statement
 writes rows to them through Raft; the catalog changes when those rows are
 applied (on every node), and is rebuilt in full from them at startup. Stored
-functions are copied from the catalog into each session when the catalog's
-schema version changes.
+functions resolve directly against the live catalog via `StoredFunctionHost`
+and `ExecExpr::StoredFunction` (no per-session variable copy).
 
 Temporary tables are the exception: both their definitions (including row
 layouts and indexes) and their rows live exclusively in the owning session's
@@ -258,24 +258,25 @@ Scans and streaming operators (`TableScan`, `RangeScan`, `MultiGet`, `MultiRange
 **Expression Eval** (`exec_expr.rs`, `eval.rs`): Plans are compiled once into thin `ExecExpr` trees (`CompiledPlan`), pre-building 3-tier `PreparedInSet` structures (`Single` / `SortedArray <= 32` / `HashSet > 32` with memory cap), compiling constant `REGEXP` patterns once, and reading `?` parameters directly from `&[Datum]` without cloning plans on prepared-statement execution. Iterative `AND`/`OR` short-circuiting prevents stack overflow on wide predicates.
 
 **Expressions that wait**: evaluation is synchronous except for expressions
-that may wait (`ExecExpr::contains_awaiting`): a correlated subquery, or a
-call of `SLEEP`. When the executor tree is built (`ExecutorEngine::build_compiled[_async]`),
+that may wait (`ExecExpr::contains_awaiting`): a correlated subquery, a call
+of `SLEEP` / `GET_LOCK`, or a stored function call (`ExecExpr::StoredFunction`).
+When the executor tree is built (`ExecutorEngine::build_compiled[_async]`),
 uncorrelated subqueries are run once and replaced by their results,
-correlated ones are bound to a `StatementEnv` (the statement's engine:
-storage, catalog, temporary tables, transaction context, variables; and
-its parameters) as `ExecExpr::Correlated`, and the root of every expression
-that may wait is marked `ExecExpr::Awaits`. Operators evaluate with the
-`eval!` macro, which checks only the root: unmarked expressions take the
+correlated subqueries and stored function calls are bound to a `StatementEnv`
+(the statement's engine: storage, catalog, temporary tables, transaction
+context, variables, `StoredFunctionHost`, and parameters) as
+`ExecExpr::Correlated` / `ExecExpr::StoredFunction`, and the root of every
+expression that may wait is marked `ExecExpr::Awaits`. Operators evaluate with
+the `eval!` macro, which checks only the root: unmarked expressions take the
 synchronous `evaluate` as a plain call (an `async fn` wrapper cost 3.5% CPU
-on scans), marked ones the boxed `evaluate_awaiting`,
-which mirrors `evaluate` node for node (as lazily) and awaits only the
-parts that wait. A correlated subquery runs inline on the statement's task
-for each row; `SLEEP` awaits `cancel::sleep`, `GET_LOCK` the metadata
-lock table (`executor/user_lock.rs`). The evaluator of stored routine
-bodies is synchronous: its `SLEEP` and `GET_LOCK` wait through
-`cancel::block_on`, which hands the connection thread's worker over
-(`block_in_place`) and runs the wait to its end, interruptible as an
-awaited one.
+on scans), marked ones the boxed `evaluate_awaiting`, which mirrors `evaluate`
+node for node (as lazily) and awaits only the parts that wait. A correlated
+subquery runs inline on the statement's task for each row; `SLEEP` awaits
+`cancel::sleep`, `GET_LOCK` awaits the metadata lock table
+(`executor/user_lock.rs`), and `ExecExpr::StoredFunction` awaits
+`StoredFunctionHost::call_stored_function` (backed by `EngineTriggerHost` and
+the shared typed `RoutineStmt` compound-program runner used by stored
+procedures, stored functions, and compound triggers).
 `SET @a = expr, ...` runs as the query `SELECT @a := expr, ...`, its result
 set reported as an OK (`QueryEngine::rows_as_ok`).
 

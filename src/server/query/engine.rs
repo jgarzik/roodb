@@ -9,8 +9,8 @@ use tracing::{debug, warn};
 
 use super::{OkCommand, OkInfo, QueryError, ResponseSink, Status};
 use crate::catalog::system_tables::SYSTEM_PROCEDURES;
+use crate::catalog::Catalog;
 use crate::catalog::TableName;
-use crate::catalog::{Catalog, ParamMode, ProcedureDef, ProcedureParam};
 use crate::executor::cancel::{reason, Interrupt};
 use crate::executor::engine::ExecutorEngine;
 use crate::executor::{Datum, Executor, TransactionContext};
@@ -72,9 +72,6 @@ pub struct QueryEngine {
     /// This session's view of storage: its temporary tables' rows are kept
     /// here in memory, everything else is the shared engine.
     temp: Arc<SessionStorage>,
-    /// Catalog version the session's copy of the stored functions was taken
-    /// at (see `sync_functions`).
-    functions_seen: Option<(u64, Option<String>)>,
     /// Whether BEGIN inside a transaction commits it and starts another
     /// (MySQL), or opens a nested level (the TDS front-end: in T-SQL only
     /// the outermost COMMIT commits).
@@ -105,6 +102,11 @@ pub struct QueryEngine {
     /// How many triggers are running, one inside another: while any is,
     /// nothing may commit (MySQL 1422).
     trigger_depth: u32,
+    /// Nested stored-routine call depth (guards unbounded recursion).
+    routine_depth: u32,
+    /// True while executing a `CALL` via binary `COM_STMT_EXECUTE` so multi-result
+    /// checks enforce `CLIENT_PS_MULTI_RESULTS` rather than `CLIENT_MULTI_RESULTS`.
+    in_prepared_call: bool,
     /// How many times the statement now being run has been planned again
     /// (see `MAX_REPLANS`).
     replans: u8,
@@ -126,6 +128,9 @@ pub struct QueryEngine {
     secure_file_priv: Option<String>,
     /// Replicated primary-driven online DDL / rebuild job runner
     ddl_jobs: Arc<crate::server::ddl_jobs::DdlJobRunner>,
+    /// Active stored-routine local variables/parameters for native `Resolver`
+    /// binding (shadows unqualified columns and avoids ordinal misparsing).
+    routine_locals: Option<std::collections::HashMap<String, Datum>>,
 }
 
 /// How a statement uses the tables of its plan, for their metadata
@@ -251,6 +256,7 @@ use crate::raft::NOT_PRIMARY;
 
 mod acl;
 mod lock_tables;
+mod routine;
 mod sysvar;
 mod trigger_host;
 
@@ -468,13 +474,6 @@ fn commits_around(plan: &PhysicalPlan) -> Option<CommitsAround> {
 
 /// MySQL's error 1422: a trigger (or what it calls) may not end or start a
 /// transaction, explicitly or by a statement that commits implicitly.
-/// A `SET [scope] TRANSACTION` statement's text: what a body's carrier of
-/// it (`@__roodb_txn__`, see `normalize_declare_stmts`) may run.
-static RE_SET_TRANSACTION_TEXT: std::sync::LazyLock<regex::Regex> =
-    std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"(?is)^\s*SET\s+(?:(?:GLOBAL|SESSION|LOCAL)\s+)?TRANSACTION\b").unwrap()
-    });
-
 const COMMIT_IN_TRIGGER: &str =
     "Explicit or implicit commit is not allowed in stored function or trigger.";
 
@@ -548,7 +547,6 @@ impl QueryEngine {
             prepared_stmts: PreparedStatementManager::new(),
             mvcc,
             temp,
-            functions_seen: None,
             begin_commits_open: true,
             nested_begins: 0,
             rows_as_ok: false,
@@ -557,12 +555,15 @@ impl QueryEngine {
             mdl,
             close_after_reply: false,
             trigger_depth: 0,
+            routine_depth: 0,
+            in_prepared_call: false,
             replans: 0,
             ran_as_transaction: false,
             catalog_version: ctx.catalog.read().version_cell(),
             out,
             secure_file_priv: ctx.secure_file_priv.clone(),
             ddl_jobs: ctx.ddl_jobs.clone(),
+            routine_locals: None,
         }
     }
 
@@ -757,7 +758,6 @@ impl QueryEngine {
         statement_id: u32,
         params: &[Datum],
     ) -> ProtocolResult<()> {
-        self.sync_functions();
         let Some(ps) = self.prepared_stmts.get(statement_id) else {
             return self
                 .send_error(
@@ -889,6 +889,27 @@ impl QueryEngine {
                         .await;
                 };
                 return self.handle_query(&bound).await;
+            }
+            sqlparser::ast::Statement::Call(_) => {
+                let text = self
+                    .prepared_stmts
+                    .get(statement_id)
+                    .map(|ps| ps.sql.clone())
+                    .unwrap_or_else(|| parsed_stmt.to_string());
+                let Some(bound) = bind_placeholders(&text, params) else {
+                    return self
+                        .send_error(
+                            codes::ER_UNSUPPORTED_PS,
+                            states::GENERAL_ERROR,
+                            "Cannot bind parameters for prepared CALL statement",
+                        )
+                        .await;
+                };
+                let prev = self.in_prepared_call;
+                self.in_prepared_call = true;
+                let res = self.handle_call_sql(&bound).await;
+                self.in_prepared_call = prev;
+                return res;
             }
             _ => {}
         }
@@ -1197,8 +1218,6 @@ impl QueryEngine {
 
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
     async fn handle_query_inner(&mut self, sql: &str) -> ProtocolResult<()> {
-        self.sync_functions();
-
         // Handle MySQL account, role, grant, revoke, SET PASSWORD/ROLE, and
         // SHOW GRANTS/PRIVILEGES BEFORE transaction/SET variable parsing so
         // `SET ROLE`, `SET DEFAULT ROLE`, and `SET PASSWORD` are never eaten
@@ -1244,6 +1263,43 @@ impl QueryEngine {
                 && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
         };
 
+        // Handle top-level `SELECT ... INTO @a, @b` (multi-variable, quoted names,
+        // pre-FROM or trailing position, comments/newlines/parentheses) before sqlparser sees it.
+        if trimmed
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"into"))
+        {
+            let starts_select_like = crate::sql::routine::tokenize_with_byte_spans(trimmed)
+                .ok()
+                .and_then(|ts| ts.into_iter().next())
+                .is_some_and(|(t, _, _)| match t {
+                    sqlparser::tokenizer::Token::LParen => true,
+                    sqlparser::tokenizer::Token::Word(w) if w.quote_style.is_none() => {
+                        w.value.eq_ignore_ascii_case("SELECT")
+                            || w.value.eq_ignore_ascii_case("WITH")
+                    }
+                    _ => false,
+                });
+            if starts_select_like {
+                match crate::sql::routine::extract_select_into(trimmed) {
+                    Ok(Some(parts)) => {
+                        return match self
+                            .execute_select_into(&parts.select_sql, &parts.targets, false, None)
+                            .await
+                        {
+                            Ok(_) => self.send_ok().await,
+                            Err(e) => self.send_error(e.code, &e.sqlstate, &e.message).await,
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return self.send_error(e.code, e.sqlstate, &e.message).await;
+                    }
+                }
+            }
+        }
+
         // Handle DO statement — evaluate expression(s), discard result, send OK.
         // Errors propagate with their exact MySQL error code, SQLSTATE, and diagnostics.
         if starts_with_ci("DO ") {
@@ -1284,7 +1340,32 @@ impl QueryEngine {
                 .handle_drop_procedure(name, if_exists, crate::sql::RoutineKind::Function)
                 .await;
         }
-        // Extract optional DEFINER / SQL SECURITY from CREATE VIEW / PROCEDURE / FUNCTION / TRIGGER
+        // Handle CREATE PROCEDURE / CREATE FUNCTION via tokenizer-driven RoutineStmt parser
+        if starts_with_ci("CREATE ")
+            || starts_with_ci("CREATE\t")
+            || starts_with_ci("CREATE\n")
+            || starts_with_ci("CREATE\r")
+        {
+            match crate::sql::routine::parse_create_routine(trimmed) {
+                Ok(Some(parsed)) => {
+                    return self.handle_create_routine(parsed).await;
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    return self.send_error(e.code, e.sqlstate, &e.message).await;
+                }
+            }
+        }
+        // Handle CALL via unified typed RoutineRunner (supports subqueries in args,
+        // compound blocks, handlers, SIGNAL/RESIGNAL, cursors, multi-result sets).
+        if starts_with_ci("CALL ")
+            || starts_with_ci("CALL\t")
+            || starts_with_ci("CALL\n")
+            || starts_with_ci("CALL\r")
+        {
+            return self.handle_call_sql(trimmed).await;
+        }
+        // Extract optional DEFINER / SQL SECURITY from CREATE VIEW / TRIGGER
         let (extracted_definer, extracted_security, cleaned_create_sql) =
             if starts_with_ci("CREATE ") {
                 match crate::sql::acl_stmt::extract_definer_and_security(trimmed) {
@@ -1304,15 +1385,6 @@ impl QueryEngine {
                 && effective_trimmed.as_bytes()[..prefix.len()]
                     .eq_ignore_ascii_case(prefix.as_bytes())
         };
-        if eff_starts_with_ci("CREATE FUNCTION ") {
-            return self
-                .handle_create_function_text(
-                    effective_trimmed,
-                    extracted_definer,
-                    extracted_security,
-                )
-                .await;
-        }
         if starts_with_ci("LOAD DATA ") {
             return self.handle_load_data(sql).await;
         }
@@ -1462,12 +1534,6 @@ impl QueryEngine {
         // Handle parsed statements that are no-ops or intercepted
         // Extract data from the statement before calling mutable methods
         enum Intercept {
-            CreateProc {
-                name: sqlparser::ast::ObjectName,
-                params: Option<Vec<sqlparser::ast::ProcedureParam>>,
-                body: sqlparser::ast::ConditionalStatements,
-                raw_sql: String,
-            },
             DropProc {
                 name: String,
                 if_exists: bool,
@@ -1481,8 +1547,6 @@ impl QueryEngine {
                 names: Vec<String>,
                 if_exists: bool,
             },
-            // CreateFunc handled via text intercept
-            Call(sqlparser::ast::Function),
             Kill {
                 id: u64,
                 query_only: bool,
@@ -1493,14 +1557,6 @@ impl QueryEngine {
         let action = {
             use sqlparser::ast::Statement as S;
             match stmt {
-                S::CreateProcedure {
-                    name, params, body, ..
-                } => Intercept::CreateProc {
-                    name,
-                    params,
-                    body,
-                    raw_sql: sql.to_string(),
-                },
                 S::DropProcedure {
                     if_exists,
                     proc_desc,
@@ -1532,8 +1588,6 @@ impl QueryEngine {
                         if_exists,
                     }
                 }
-                // CREATE FUNCTION handled via text intercept above
-                S::Call(func) => Intercept::Call(func),
                 S::Kill { modifier, id } => Intercept::Kill {
                     id,
                     query_only: matches!(modifier, Some(sqlparser::ast::KillType::Query)),
@@ -1552,29 +1606,11 @@ impl QueryEngine {
                     }
                 };
             }
-            Intercept::CreateProc {
-                name,
-                params,
-                body,
-                raw_sql,
-            } => {
-                return self
-                    .handle_create_procedure(
-                        &name,
-                        params.as_deref(),
-                        &body,
-                        &raw_sql,
-                        extracted_definer,
-                        extracted_security,
-                    )
-                    .await;
-            }
             Intercept::DropProc { name, if_exists } => {
                 return self
                     .handle_drop_procedure(&name, if_exists, crate::sql::RoutineKind::Procedure)
                     .await;
             }
-            // CreateFunc handled via text intercept before parsing
             Intercept::CreateViewRaft {
                 name,
                 query_sql,
@@ -1593,34 +1629,6 @@ impl QueryEngine {
             Intercept::DropViewRaft { names, if_exists } => {
                 return self.handle_drop_view_raft(&names, if_exists).await;
             }
-            Intercept::Call(func) => {
-                let proc_name = func.name.to_string();
-                let call_args: Vec<sqlparser::ast::Expr> = match func.args {
-                    sqlparser::ast::FunctionArguments::List(arg_list) => arg_list
-                        .args
-                        .into_iter()
-                        .map(|arg| match arg {
-                            sqlparser::ast::FunctionArg::Unnamed(
-                                sqlparser::ast::FunctionArgExpr::Expr(e),
-                            ) => e,
-                            sqlparser::ast::FunctionArg::Named { arg, .. } => {
-                                if let sqlparser::ast::FunctionArgExpr::Expr(e) = arg {
-                                    e
-                                } else {
-                                    sqlparser::ast::Expr::Value(
-                                        sqlparser::ast::Value::Null.with_empty_span(),
-                                    )
-                                }
-                            }
-                            _ => sqlparser::ast::Expr::Value(
-                                sqlparser::ast::Value::Null.with_empty_span(),
-                            ),
-                        })
-                        .collect(),
-                    _ => vec![],
-                };
-                return self.handle_call(&proc_name, &call_args).await;
-            }
             Intercept::Continue(stmt) => *stmt,
         };
 
@@ -1634,7 +1642,8 @@ impl QueryEngine {
 
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
-                .with_connection_collation(self.session.collation_connection);
+                .with_connection_collation(self.session.collation_connection)
+                .with_routine_locals(self.routine_locals.as_ref());
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
             let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
@@ -1775,11 +1784,13 @@ impl QueryEngine {
         required_privileges_for_stmt(stmt, &self.temp, catalog, db)
     }
 
-    /// Build a runtime [`TriggerHost`] for a DML statement whose tables are `active_tables`.
+    /// Build a runtime [`EngineTriggerHost`] (implementing both [`TriggerHost`]
+    /// and [`StoredFunctionHost`]) for a statement whose tables are `active_tables`.
     fn make_trigger_host(
-        &self,
+        &mut self,
         active_tables: std::collections::HashSet<TableName>,
-    ) -> Arc<dyn crate::executor::trigger::TriggerHost> {
+    ) -> Arc<trigger_host::EngineTriggerHost> {
+        let caller_privs = Arc::new(self.session.effective_privileges(&self.acl_store).clone());
         Arc::new(trigger_host::EngineTriggerHost {
             catalog: Arc::clone(&self.catalog),
             mvcc: Arc::clone(&self.mvcc),
@@ -1796,10 +1807,41 @@ impl QueryEngine {
             trigger_depth: self.trigger_depth + 1,
             active_tables: Arc::new(active_tables),
             read_only_txn: self.session.active.read_only,
+            read_only_server: self.read_only(),
+            session_db: self.session.database.clone(),
+            caller_privs,
             activity: self
                 .connections
                 .get(u64::from(self.connection_id))
                 .map(|e| e.activity),
+        })
+    }
+
+    /// Check whether `compiled` invokes any catalog stored function (O(1) fast
+    /// path when no stored functions exist).
+    fn compiled_calls_stored_function(
+        &self,
+        compiled: &crate::executor::exec_expr::CompiledPlan,
+    ) -> bool {
+        let catalog = self.catalog.read();
+        if !catalog.has_stored_functions() {
+            return false;
+        }
+        let session_db = self.session.database.as_deref();
+        compiled.has_stored_function_call(&|raw_name| {
+            if let Some((db, func)) = raw_name.rsplit_once('.') {
+                catalog
+                    .get_stored_function(db.trim().trim_matches('`'), func.trim().trim_matches('`'))
+                    .is_some()
+            } else if let Some(db) = session_db {
+                let clean = raw_name.trim().trim_matches('`');
+                if crate::executor::eval::is_builtin_function(&clean.to_ascii_uppercase()) {
+                    return false;
+                }
+                catalog.get_stored_function(db, clean).is_some()
+            } else {
+                false
+            }
         })
     }
 
@@ -1852,7 +1894,7 @@ impl QueryEngine {
                 TempDrop::Done => return self.send_ok().await,
                 TempDrop::Error(err) => {
                     let (code, state, msg) = executor_error_code_and_state(&err);
-                    return self.send_error(code, state, &msg).await;
+                    return self.send_error(code, &state, &msg).await;
                 }
             }
         } else {
@@ -1894,11 +1936,15 @@ impl QueryEngine {
         // A schema change runs outside any transaction; anything else in
         // the transaction `begin_statement` gives it.
         let start = self.statement_start();
+        let calls_stored_fn = !is_ddl && self.compiled_calls_stored_function(compiled);
         let (txn_context, implicit_txn_id) = if is_ddl {
             (None, None)
         } else {
             self.autocommit_statement = commits.is_some();
-            let begun = self.begin_statement(!returns_rows, locking_read);
+            let begun = self.begin_statement(
+                !returns_rows || (calls_stored_fn && !self.read_only()),
+                locking_read,
+            );
             self.autocommit_statement = false;
             let (context, implicit) = begun?;
             (Some(context), implicit)
@@ -2035,6 +2081,9 @@ impl QueryEngine {
         }
 
         if returns_rows {
+            let active_tables: std::collections::HashSet<TableName> =
+                plan_use.used.iter().map(|(name, _)| name.clone()).collect();
+            let host = self.make_trigger_host(active_tables);
             // Build and execute (with Raft for DDL replication)
             let engine = ExecutorEngine::with_raft(
                 mvcc,
@@ -2046,7 +2095,9 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
-            .with_collation(self.session.collation_connection);
+            .with_collation(self.session.collation_connection)
+            .with_trigger_host(host.clone())
+            .with_stored_fn_host(host);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
             self.send_result_set(&compiled.output_columns, &mut *executor, start)
@@ -2082,7 +2133,8 @@ impl QueryEngine {
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
             .with_collation(self.session.collation_connection)
-            .with_trigger_host(trigger_host)
+            .with_trigger_host(trigger_host.clone())
+            .with_stored_fn_host(trigger_host)
             .with_foreign_key_checks(self.session.foreign_key_checks);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
@@ -3791,56 +3843,6 @@ impl QueryEngine {
         Ok(())
     }
 
-    /// Bring this session's copy of the stored functions up to date.
-    ///
-    /// Expression evaluation finds a stored function through the session's
-    /// variables (`__udf_<name>` holds the body, `__udf_<name>_params` the
-    /// parameter names). The functions themselves live in the catalog, which
-    /// follows the system tables; this copies them over whenever the catalog
-    /// has changed, so a function is callable from every session and after a
-    /// restart, not only where and when it was created.
-    fn sync_functions(&mut self) {
-        let (seen, functions) = {
-            let catalog = self.catalog.read();
-            let version = catalog.schema_version();
-            let seen = (version, self.session.database.clone());
-            if self.functions_seen.as_ref() == Some(&seen) {
-                return;
-            }
-            // Each function under `database.name`, and those of the
-            // session's database under their own names as well.
-            let current = self.session.database.as_deref();
-            let functions: Vec<(String, String, String)> = catalog
-                .functions()
-                .flat_map(|f| {
-                    let params = f
-                        .params
-                        .iter()
-                        .map(|p| p.name.as_str())
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    let qualified = (
-                        format!("{}.{}", f.database, f.name),
-                        f.body_sql.clone(),
-                        params.clone(),
-                    );
-                    let own = (current == Some(f.database.as_str()))
-                        .then(|| (f.name.clone(), f.body_sql.clone(), params));
-                    std::iter::once(qualified).chain(own)
-                })
-                .collect();
-            (seen, functions)
-        };
-        let vars = self.session.user_variables();
-        let mut vars = vars.write();
-        vars.retain(|name, _| !name.starts_with("__udf_"));
-        for (name, body, params) in functions {
-            vars.insert(format!("__udf_{name}_params"), Datum::String(params));
-            vars.insert(format!("__udf_{name}"), Datum::String(body));
-        }
-        self.functions_seen = Some(seen);
-    }
-
     /// Handle DDL statements targeting this session's temporary tables.
     /// Temporary tables live only in `self.temp`: altering, indexing,
     /// truncating, or dropping them touches neither the shared catalog, the
@@ -4244,11 +4246,7 @@ impl QueryEngine {
                                 code,
                                 state,
                                 message,
-                            } => crate::executor::ExecutorError::Mysql {
-                                code,
-                                state,
-                                message,
-                            },
+                            } => crate::executor::ExecutorError::mysql(code, state, message),
                             other => crate::executor::ExecutorError::Internal(other.to_string()),
                         };
                         return TempDrop::Error(err);
@@ -6001,6 +5999,8 @@ impl QueryEngine {
         // `self.temp` so `CREATE TEMPORARY TABLE t AS SELECT * FROM t` reads
         // from the existing permanent table `t` and a failing SELECT leaves no
         // temporary table behind.
+        let mut temp_stmt_start = None;
+        let mut temp_implicit_txn_id = None;
         let source_rows = if let Some(source_stmt) = source_opt {
             self.lock_used_now(&temp_auth, &plan_use, &[], TableUse::Read)
                 .await?;
@@ -6037,13 +6037,23 @@ impl QueryEngine {
                 self.session.collation_connection,
             );
             self.populate_plan_sysvars(&compiled);
-            // The source query reads in the session's transaction; the rows
-            // it gives go to the session's own storage, not through Raft.
-            let (txn_ctx, implicit_txn_id) = self.begin_statement(false, false)?;
-            debug_assert!(
-                implicit_txn_id.is_none(),
-                "a plain read opens no transaction"
-            );
+            let calls_stored_fn = self.compiled_calls_stored_function(&compiled);
+            // The source query reads in the session's transaction; if it invokes
+            // a stored function under autocommit on the primary, open an implicit
+            // transaction so any DML performed by the function commits atomically
+            // with this statement (or rolls back if evaluation/population fails).
+            let start = self.statement_start();
+            let (mut txn_ctx, implicit_txn_id) =
+                self.begin_statement(calls_stored_fn && !self.read_only(), false)?;
+            temp_stmt_start = Some(start);
+            temp_implicit_txn_id = implicit_txn_id;
+            if let Err(err) = self.consistent_read(&mut txn_ctx, &plan_use).await {
+                self.abandon_statement(start).await;
+                return Err(err);
+            }
+            let active_tables: std::collections::HashSet<TableName> =
+                plan_use.used.iter().map(|(n, _)| n.clone()).collect();
+            let host = self.make_trigger_host(active_tables);
             let engine = ExecutorEngine::with_raft(
                 self.mvcc.clone(),
                 self.catalog.clone(),
@@ -6054,7 +6064,9 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(&plan_use))
             .with_privileges(self.info_schema_privileges(&plan_use))
-            .with_collation(self.session.collation_connection);
+            .with_collation(self.session.collation_connection)
+            .with_trigger_host(host.clone())
+            .with_stored_fn_host(host);
 
             let run_res: crate::executor::ExecutorResult<Vec<crate::executor::row::Row>> = async {
                 let mut exec = engine
@@ -6080,7 +6092,11 @@ impl QueryEngine {
             match run_res {
                 Ok(rows) => rows,
                 Err(err) => {
+                    self.abandon_statement(start).await;
                     let (code, state, msg) = executor_error_code_and_state(&err);
+                    if code == 1213 {
+                        self.roll_back_open_transaction().await;
+                    }
                     return Ok(Some(Err(QueryError::new(code, state, &msg))));
                 }
             }
@@ -6090,9 +6106,12 @@ impl QueryEngine {
 
         let has_auto_inc = table_def.columns.iter().any(|c| c.auto_increment);
         // Store both definition and row range exclusively in this session.
-        self.temp
-            .add_table(table_def.clone())
-            .map_err(ProtocolError::Executor)?;
+        if let Err(err) = self.temp.add_table(table_def.clone()) {
+            if let Some(start) = temp_stmt_start {
+                self.abandon_statement(start).await;
+            }
+            return Err(ProtocolError::Executor(err));
+        }
 
         let mut affected = 0u64;
         let mut next_auto_inc = auto_increment.unwrap_or(1).max(1);
@@ -6111,9 +6130,19 @@ impl QueryEngine {
                 Err(err) => {
                     self.temp.remove_table(&name);
                     self.txn_manager.auto_increment().forget(table_id);
+                    if let Some(start) = temp_stmt_start {
+                        self.abandon_statement(start).await;
+                    }
                     let (code, state, msg) = executor_error_code_and_state(&err);
                     return Ok(Some(Err(QueryError::new(code, state, &msg))));
                 }
+            }
+        }
+        if let Some(txn_id) = temp_implicit_txn_id {
+            if let Err(err) = self.end_implicit_txn(txn_id, false).await {
+                self.temp.remove_table(&name);
+                self.txn_manager.auto_increment().forget(table_id);
+                return Err(err);
             }
         }
         if has_auto_inc && (auto_increment.is_some() || next_auto_inc > 1) {
@@ -6240,13 +6269,103 @@ impl QueryEngine {
                         return Ok(Some(()));
                     };
                     // Bind the USING variables' values to the ? placeholders.
-                    let values: Vec<_> = {
-                        let user_vars = self.session.user_variables();
-                        let user_vars = user_vars.read();
-                        vars.iter().map(|var| user_vars.get(var).cloned()).collect()
+                    // For prepared `CALL proc(?, ...)` with OUT/INOUT parameters,
+                    // preserve `@var` references so OUT values propagate back.
+                    let final_sql = if let Some(Ok((raw_proc, raw_args))) =
+                        routine::parse_call_statement(&sql_text)
+                    {
+                        let out_mask: Vec<bool> = self
+                            .routine_name(&raw_proc)
+                            .ok()
+                            .and_then(|(db, pname)| {
+                                self.catalog.read().get_procedure(&db, &pname).map(|p| {
+                                    p.params
+                                        .iter()
+                                        .map(|pm| {
+                                            matches!(
+                                                pm.mode,
+                                                crate::catalog::ParamMode::Out
+                                                    | crate::catalog::ParamMode::InOut
+                                            )
+                                        })
+                                        .collect()
+                                })
+                            })
+                            .unwrap_or_default();
+                        let placeholder_count = |expr_sql: &str| -> usize {
+                            crate::sql::routine::tokenize_with_byte_spans(expr_sql)
+                                .map(|ts| {
+                                    ts.into_iter()
+                                        .filter(|(t, _, _)| {
+                                            matches!(
+                                                t,
+                                                sqlparser::tokenizer::Token::Placeholder(s)
+                                                    if s == "?"
+                                            )
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or(0)
+                        };
+                        let total_placeholders: usize =
+                            raw_args.iter().map(|a| placeholder_count(a)).sum();
+                        if total_placeholders != vars.len() {
+                            self.send_error(
+                                1210,
+                                states::GENERAL_ERROR,
+                                "Incorrect arguments to EXECUTE",
+                            )
+                            .await?;
+                            return Ok(Some(()));
+                        }
+                        let user_vars_arc = self.session.user_variables();
+                        let user_vars = user_vars_arc.read();
+                        let mut param_idx = 0usize;
+                        let mut bound_args = Vec::with_capacity(raw_args.len());
+                        for (arg_i, arg_sql) in raw_args.iter().enumerate() {
+                            if arg_sql.trim() == "?" {
+                                let var_name = vars.get(param_idx);
+                                param_idx += 1;
+                                if out_mask.get(arg_i).copied().unwrap_or(false) {
+                                    if let Some(vname) = var_name {
+                                        bound_args.push(format!("@`{}`", vname.replace('`', "``")));
+                                        continue;
+                                    }
+                                }
+                                let val = var_name.and_then(|v| user_vars.get(v).cloned());
+                                bound_args.push(crate::executor::procedure::bind_placeholders(
+                                    "?",
+                                    &[val],
+                                ));
+                            } else {
+                                // Substitute only real `?` placeholder tokens (ignoring `?` inside strings/comments)
+                                let n_ph = placeholder_count(arg_sql);
+                                let mut sub_vals = Vec::with_capacity(n_ph);
+                                for _ in 0..n_ph {
+                                    let val =
+                                        vars.get(param_idx).and_then(|v| user_vars.get(v).cloned());
+                                    param_idx += 1;
+                                    sub_vals.push(val);
+                                }
+                                bound_args.push(crate::executor::procedure::bind_placeholders(
+                                    arg_sql, &sub_vals,
+                                ));
+                            }
+                        }
+                        let quoted_proc = raw_proc
+                            .split('.')
+                            .map(|part| format!("`{}`", part.trim_matches('`').replace('`', "``")))
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        format!("CALL {quoted_proc}({})", bound_args.join(", "))
+                    } else {
+                        let values: Vec<_> = {
+                            let user_vars = self.session.user_variables();
+                            let user_vars = user_vars.read();
+                            vars.iter().map(|var| user_vars.get(var).cloned()).collect()
+                        };
+                        crate::executor::procedure::bind_placeholders(&sql_text, &values)
                     };
-                    let final_sql =
-                        crate::executor::procedure::bind_placeholders(&sql_text, &values);
                     return self.handle_query(&final_sql).await.map(|_| Some(()));
                 }
                 Some(Ok(SqlPsCommand::Deallocate(name))) => {
@@ -7300,14 +7419,6 @@ impl QueryEngine {
         result
     }
 
-    /// `SET @a = expr, ...` in a procedure or trigger body.
-    async fn execute_set_user_variable_silent(&mut self, sql: &str) -> Result<(), String> {
-        if let Some(query) = Self::user_variable_assignments_as_query(sql) {
-            self.execute_select_buffered(&query).await?;
-        }
-        Ok(())
-    }
-
     /// The query that carries out `SET @a = expr, ...`: `SELECT @a :=
     /// expr, ...`. Assignments to other than user variables in the list are
     /// left out; `None` if none is left.
@@ -7703,6 +7814,12 @@ impl QueryEngine {
         let mut def = match TriggerDef::from_create_sql(sql) {
             Ok(def) => def,
             Err(message) => {
+                if message.contains("is not allowed in stored function or trigger") {
+                    return self.send_error(1314, "0A000", &message).await;
+                }
+                if message.contains("RETURN is only allowed in a FUNCTION") {
+                    return self.send_error(1313, "42000", &message).await;
+                }
                 return self
                     .send_error(codes::ER_PARSE_ERROR, states::SYNTAX_ERROR, &message)
                     .await;
@@ -7945,173 +8062,6 @@ impl QueryEngine {
 
     /// Find the matching closing paren for an opening paren at `start`,
     /// skipping parens inside single-quoted string literals.
-    fn find_matching_close_paren(sql: &str, start: usize) -> Option<usize> {
-        let bytes = sql.as_bytes();
-        let mut depth = 0;
-        let mut in_string = false;
-        let mut i = start;
-        while i < bytes.len() {
-            let ch = bytes[i];
-            if in_string {
-                if ch == b'\'' {
-                    // Check for escaped quote ('')
-                    if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
-                        i += 2;
-                        continue;
-                    }
-                    in_string = false;
-                }
-            } else {
-                match ch {
-                    b'\'' => in_string = true,
-                    b'(' => depth += 1,
-                    b')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            return Some(i);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            i += 1;
-        }
-        None
-    }
-
-    /// Extract procedure body (BEGIN...END) from raw CREATE PROCEDURE SQL.
-    fn extract_body_from_raw_sql(raw_sql: &str) -> Option<String> {
-        let upper = raw_sql.to_uppercase();
-        let cp = upper.find("CREATE PROCEDURE")?;
-        let paren_start = raw_sql[cp..].find('(')?;
-        let paren_start = cp + paren_start;
-        let paren_end = Self::find_matching_close_paren(raw_sql, paren_start)?;
-        let body = raw_sql[paren_end + 1..].trim();
-        if body.is_empty() {
-            None
-        } else {
-            Some(body.to_string())
-        }
-    }
-
-    // ============ Stored Procedure Handlers ============
-
-    /// Handle CREATE PROCEDURE statement
-    async fn handle_create_procedure(
-        &mut self,
-        name: &sqlparser::ast::ObjectName,
-        params: Option<&[sqlparser::ast::ProcedureParam]>,
-        ast_body: &sqlparser::ast::ConditionalStatements,
-        raw_sql: &str,
-        opt_definer: Option<crate::sql::acl_stmt::AccountRef>,
-        opt_security: Option<crate::sql::SqlSecurity>,
-    ) -> ProtocolResult<()> {
-        let (database, proc_name) = self.routine_name(&name.to_string())?;
-        let definer = match self.resolve_and_check_definer(opt_definer) {
-            Ok(d) => d,
-            Err(e) => return self.send_authz_error(&e).await,
-        };
-        let sql_security = opt_security.unwrap_or(crate::sql::SqlSecurity::Definer);
-        // Check CREATE ROUTINE privilege BEFORE committing or acquiring MDL.
-        let auth = match self
-            .authorize_requirements(&[RequiredPrivilege::create_routine(&database).into()])
-        {
-            Ok(a) => a,
-            Err(e) => return self.send_authz_error(&e).await,
-        };
-        // As in MySQL: a body may not lock or unlock tables (1314).
-        let mut refused = None;
-        let _ = sqlparser::ast::visit_statements(ast_body, |stmt| {
-            refused = match stmt {
-                sqlparser::ast::Statement::LockTables { .. } => Some("LOCK"),
-                sqlparser::ast::Statement::UnlockTables => Some("UNLOCK"),
-                _ => return std::ops::ControlFlow::Continue(()),
-            };
-            std::ops::ControlFlow::Break(())
-        });
-        if let Some(what) = refused {
-            let e = lock_tables::not_in_routine(what);
-            return self.send_error(e.code, &e.sqlstate, &e.message).await;
-        }
-        // Holding table locks, no routine may be created (1192).
-        if self.session.locked_tables.is_some() {
-            let e = lock_tables::locked_or_active();
-            return self.send_error(e.code, &e.sqlstate, &e.message).await;
-        }
-        // Creating a routine is a schema change: the open transaction is
-        // committed first.
-        if !self.begin_schema_change(&auth, Vec::new()).await? {
-            return Ok(());
-        }
-
-        // Convert sqlparser params to our ProcedureParam
-        let our_params: Vec<ProcedureParam> = params
-            .unwrap_or(&[])
-            .iter()
-            .map(|p| {
-                let mode = match &p.mode {
-                    Some(sqlparser::ast::ArgMode::Out) => ParamMode::Out,
-                    Some(sqlparser::ast::ArgMode::InOut) => ParamMode::InOut,
-                    _ => ParamMode::In,
-                };
-                ProcedureParam {
-                    name: p.name.value.to_lowercase(),
-                    data_type: p.data_type.to_string(),
-                    mode,
-                }
-            })
-            .collect();
-
-        // Extract the original body SQL from the raw SQL (before normalization)
-        // to preserve DECLARE HANDLER and DECLARE CURSOR statements.
-        // Find the param list closing paren, then take everything after it as body.
-        let body_sql =
-            Self::extract_body_from_raw_sql(raw_sql).unwrap_or_else(|| ast_body.to_string());
-
-        // Check if procedure already exists
-        let exists = {
-            let catalog = self.catalog.read();
-            catalog.procedure_exists(&database, &proc_name)
-        };
-        if exists {
-            return self
-                .send_error(
-                    1304,
-                    "42000",
-                    &format!("PROCEDURE {} already exists", proc_name),
-                )
-                .await;
-        }
-
-        let proc_def = ProcedureDef {
-            database,
-            name: proc_name.clone(),
-            params: our_params,
-            body_sql,
-            returns_type: None,
-            definer,
-            sql_security,
-        };
-
-        // Write to system.procedures via Raft
-        use crate::catalog::system_tables::procedure_def_to_row;
-        let change =
-            crate::catalog::store::insert_row(SYSTEM_PROCEDURES, &procedure_def_to_row(&proc_def));
-        let changeset = ChangeSet::new_with_changes(vec![change]);
-
-        match self.raft_node.propose_changes(changeset).await {
-            Ok(()) => self.send_ok().await,
-            Err(e) => {
-                self.send_error(
-                    codes::ER_UNKNOWN_ERROR,
-                    states::GENERAL_ERROR,
-                    &format!("Failed to create procedure: {}", e),
-                )
-                .await
-            }
-        }
-    }
-
     /// Handle `LOAD DATA INFILE` via the hand-written parser (`src/sql/load_data.rs`)
     /// and chunked streaming executor (`src/executor/load_data.rs`), enforcing
     /// `--secure-file-priv` (default `NULL` → error 1290).
@@ -8259,7 +8209,8 @@ impl QueryEngine {
 
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
-                .with_connection_collation(self.session.collation_connection);
+                .with_connection_collation(self.session.collation_connection)
+                .with_routine_locals(self.routine_locals.as_ref());
             let mut compiled_sets = Vec::with_capacity(stmt.set_clauses.len());
             for (col_name, raw_expr) in &stmt.set_clauses {
                 let col_idx = table_def.get_column_index(col_name).ok_or_else(|| {
@@ -8288,7 +8239,8 @@ impl QueryEngine {
         let user_vars = self.session.user_variables();
         let mut active = std::collections::HashSet::new();
         active.insert(table.clone());
-        let trigger_host = self.make_trigger_host(active);
+        let trigger_host: Arc<dyn crate::executor::trigger::TriggerHost> =
+            self.make_trigger_host(active);
         let load_constraints = {
             let fk_host = Arc::new(crate::executor::constraints::FkRuntimeHost::new(
                 Arc::clone(&self.catalog),
@@ -8373,160 +8325,6 @@ impl QueryEngine {
         Ok(())
     }
 
-    async fn handle_create_function_text(
-        &mut self,
-        sql: &str,
-        opt_definer: Option<crate::sql::acl_stmt::AccountRef>,
-        opt_security: Option<crate::sql::SqlSecurity>,
-    ) -> ProtocolResult<()> {
-        let definer = match self.resolve_and_check_definer(opt_definer) {
-            Ok(d) => d,
-            Err(e) => return self.send_authz_error(&e).await,
-        };
-        let sql_security = opt_security.unwrap_or(crate::sql::SqlSecurity::Definer);
-        // CREATE FUNCTION name(params) RETURNS type [characteristic ...]
-        // body: the type with its length, sign and character set, and a
-        // body that is BEGIN ... END or a single statement, as in MySQL.
-        static RE_CREATE_FUNCTION: std::sync::LazyLock<regex::Regex> =
-            std::sync::LazyLock::new(|| {
-                regex::Regex::new(concat!(
-                    r"(?is)CREATE\s+FUNCTION\s+((?:`[^`]+`|\w+)(?:\s*\.\s*(?:`[^`]+`|\w+))?)",
-                    r"\s*\(((?:[^()]|\([^()]*\))*)\)\s*RETURNS\s+",
-                    r"(\w+(?:\s*\([^()]*\))?(?:\s+(?:UNSIGNED|SIGNED|ZEROFILL)\b)*)",
-                    r"(?:\s+(?:CHARSET|CHARACTER\s+SET)\s+\w+)?(?:\s+COLLATE\s+\w+)?",
-                    r"(?:\s+(?:(?:NOT\s+DETERMINISTIC|DETERMINISTIC|CONTAINS\s+SQL|NO\s+SQL",
-                    r"|READS\s+SQL\s+DATA|MODIFIES\s+SQL\s+DATA|LANGUAGE\s+SQL",
-                    r"|SQL\s+SECURITY\s+(?:DEFINER|INVOKER))\b|COMMENT\s+'(?:[^'\\]|\\.|'')*'))*",
-                    r"\s+(\S.*?)\s*;?\s*$",
-                ))
-                .unwrap()
-            });
-        let re = &*RE_CREATE_FUNCTION;
-
-        let caps = match re.captures(sql) {
-            Some(c) => c,
-            None => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        "Failed to parse CREATE FUNCTION",
-                    )
-                    .await;
-            }
-        };
-
-        let (database, func_name) = self.routine_name(caps.get(1).unwrap().as_str())?;
-        // Check CREATE ROUTINE privilege BEFORE committing or acquiring MDL.
-        let auth = match self
-            .authorize_requirements(&[RequiredPrivilege::create_routine(&database).into()])
-        {
-            Ok(a) => a,
-            Err(e) => return self.send_authz_error(&e).await,
-        };
-        // As for procedures: holding table locks, no routine may be created
-        // (1192), and a body may not lock or unlock tables (1314).
-        if self.session.locked_tables.is_some() {
-            let e = lock_tables::locked_or_active();
-            return self.send_error(e.code, &e.sqlstate, &e.message).await;
-        }
-        if let Some(what) = routine_body_locks(caps.get(4).map_or("", |m| m.as_str())) {
-            let e = lock_tables::not_in_routine(what);
-            return self.send_error(e.code, &e.sqlstate, &e.message).await;
-        }
-        if !self.begin_schema_change(&auth, Vec::new()).await? {
-            return Ok(());
-        }
-        let params_str = caps.get(2).unwrap().as_str();
-        // The type as MySQL shows it: one space between words, none before
-        // a parenthesis (`varchar(3)`, `int unsigned`).
-        let returns_type = caps
-            .get(3)
-            .unwrap()
-            .as_str()
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ")
-            .replace(" (", "(");
-        // A body of one statement runs as a block of that statement.
-        let body = caps.get(4).unwrap().as_str();
-        let is_block = body
-            .get(..5)
-            .is_some_and(|w| w.eq_ignore_ascii_case("BEGIN"))
-            && !body[5..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
-        let body_sql = if is_block {
-            body.to_string()
-        } else {
-            format!("BEGIN {body}; END")
-        };
-
-        // Parse parameters: "inputvar CHAR, n DECIMAL(5,2), ..." (commas
-        // inside a type's parentheses do not separate parameters).
-        let mut param_texts = Vec::new();
-        let (mut depth, mut start) = (0usize, 0usize);
-        for (i, c) in params_str.char_indices() {
-            match c {
-                '(' => depth += 1,
-                ')' => depth = depth.saturating_sub(1),
-                ',' if depth == 0 => {
-                    param_texts.push(&params_str[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        param_texts.push(&params_str[start..]);
-        let our_params: Vec<ProcedureParam> = param_texts
-            .into_iter()
-            .filter(|s| !s.trim().is_empty())
-            .map(|s| {
-                let parts: Vec<&str> = s.trim().splitn(2, char::is_whitespace).collect();
-                ProcedureParam {
-                    name: parts.first().unwrap_or(&"").to_lowercase(),
-                    data_type: parts.get(1).unwrap_or(&"VARCHAR").to_string(),
-                    mode: ParamMode::In,
-                }
-            })
-            .collect();
-
-        // A function and a procedure of one database share its names.
-        if self.catalog.read().procedure_exists(&database, &func_name) {
-            return self
-                .send_error(
-                    1304,
-                    "42000",
-                    &format!("FUNCTION {} already exists", func_name),
-                )
-                .await;
-        }
-
-        let proc_def = ProcedureDef {
-            database,
-            name: func_name.clone(),
-            params: our_params,
-            body_sql: body_sql.clone(),
-            returns_type: Some(returns_type),
-            definer,
-            sql_security,
-        };
-
-        // Store via Raft (reuse procedure storage)
-        use crate::catalog::system_tables::procedure_def_to_row;
-        let change =
-            crate::catalog::store::insert_row(SYSTEM_PROCEDURES, &procedure_def_to_row(&proc_def));
-        let changeset = ChangeSet::new_with_changes(vec![change]);
-        self.raft_node
-            .propose_changes(changeset)
-            .await
-            .map_err(|e| ProtocolError::Unsupported(format!("Failed to create function: {}", e)))?;
-
-        // The catalog picked the function up when the change was applied;
-        // every session, this one included, gets it from there.
-        self.sync_functions();
-
-        self.send_ok().await
-    }
-
     async fn handle_drop_procedure(
         &mut self,
         proc_name: &str,
@@ -8547,20 +8345,24 @@ impl QueryEngine {
             return Ok(());
         }
 
-        // Check if procedure exists
+        // Check if routine of the requested kind exists
+        let is_function = matches!(kind, crate::sql::RoutineKind::Function);
         let exists = {
             let catalog = self.catalog.read();
-            catalog.procedure_exists(&database, &proc_name)
+            catalog
+                .get_procedure(&database, &proc_name)
+                .is_some_and(|p| p.returns_type.is_some() == is_function)
         };
         if !exists {
             if if_exists {
                 return self.send_ok().await;
             }
+            let label = if is_function { "FUNCTION" } else { "PROCEDURE" };
             return self
                 .send_error(
                     1305,
                     "42000",
-                    &format!("PROCEDURE {}.{} does not exist", database, proc_name),
+                    &format!("{label} {database}.{proc_name} does not exist"),
                 )
                 .await;
         }
@@ -8598,942 +8400,242 @@ impl QueryEngine {
         }
     }
 
-    /// Handle CALL procedure_name(args...) — AST tree-walker interpreter
-    async fn handle_call(
+    /// Execute a `SELECT ... INTO target1, target2, ...` statement with exact
+    /// MySQL row-count and column-count semantics:
+    /// - Error 1327 if a local target is used outside a routine (or undeclared)
+    /// - Error 1222 if selected column count != target count
+    /// - Error 1172 if the query produces > 1 row
+    /// - Warning 1329 (`SQLSTATE 02000`) and returns `Ok(false)` (without modifying
+    ///   targets) if 0 rows are returned so routine `NOT FOUND` handlers fire
+    /// - Assigns all targets and returns `Ok(true)` if 1 row is returned.
+    async fn execute_select_into(
         &mut self,
-        proc_name: &str,
-        call_args: &[sqlparser::ast::Expr],
-    ) -> ProtocolResult<()> {
-        // Check EXECUTE privilege BEFORE revealing whether the routine exists
-        // (prevents unprivileged routine name enumeration).
-        let (database, proc_name) = self.routine_name(proc_name)?;
-        if let Err(err) = self.authorize_requirements(&[RequiredPrivilege::execute_routine(
-            crate::sql::RoutineKind::Procedure,
-            &database,
-            &proc_name,
-        )
-        .into()])
-        {
-            return self.send_authz_error(&err).await;
-        }
+        select_sql: &str,
+        targets: &[crate::sql::routine::IntoTarget],
+        allow_locals: bool,
+        local_types: Option<&std::collections::HashMap<String, String>>,
+    ) -> Result<bool, QueryError> {
+        use crate::sql::routine::IntoTarget;
 
-        // Look up procedure in catalog
-        let proc_def = {
-            let catalog = self.catalog.read();
-            catalog.get_procedure(&database, &proc_name).cloned()
-        };
-        let Some(proc_def) = proc_def else {
-            return self
-                .send_error(
-                    1305,
-                    "42000",
-                    &format!("PROCEDURE {}.{} does not exist", database, proc_name),
-                )
-                .await;
-        };
-
-        // Switch security context for SQL SECURITY DEFINER procedures (MySQL 1449 if missing).
-        let pushed_definer = if proc_def.sql_security == crate::sql::SqlSecurity::Definer {
-            if let Err(err) = self
-                .session
-                .push_definer_context(&self.acl_store, &proc_def.definer)
-            {
-                return self.send_authz_error(&err).await;
-            }
-            true
-        } else {
-            false
-        };
-
-        // The body runs in the procedure's database, whatever the
-        // caller's: the names it uses mean what they meant to its author.
-        let callers = self.session.database.clone();
-        self.session.set_database(Some(database));
-        let result = self.run_procedure(&proc_def, call_args).await;
-        self.session.set_database(callers);
-        if pushed_definer {
-            self.session.pop_security_context();
-        }
-        result
-    }
-
-    /// Run a procedure's body with the arguments of a CALL.
-    async fn run_procedure(
-        &mut self,
-        proc_def: &ProcedureDef,
-        call_args: &[sqlparser::ast::Expr],
-    ) -> ProtocolResult<()> {
-        use crate::executor::procedure::{build_procedure_context, propagate_out_params};
-
-        // Build context: validate arg count, bind IN/INOUT params, OUT = Null
-        let user_vars = self.session.user_variables();
-        let mut ctx = match build_procedure_context(proc_def, call_args, &user_vars) {
-            Ok(c) => c,
-            Err(e) => {
-                let code = if e.contains("Out of range value") {
-                    codes::ER_WARN_DATA_OUT_OF_RANGE
-                } else {
-                    codes::ER_UNKNOWN_ERROR
-                };
-                return self.send_error(code, "22003", &e).await;
-            }
-        };
-
-        // Extract DECLARE HANDLER declarations before parsing
-        let handlers = Self::extract_handlers(&proc_def.body_sql);
-        ctx.handlers = handlers.clone();
-
-        // Parse procedure body into Vec<Statement>
-        let body_stmts = match Self::parse_body_to_stmts(&proc_def.body_sql) {
-            Ok(stmts) => stmts,
-            Err(e) => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        &format!("Failed to parse procedure body: {}", e),
-                    )
-                    .await;
-            }
-        };
-        let body_result = self
-            .execute_procedure_body_with_handlers(&body_stmts, &mut ctx, &handlers)
-            .await;
-
-        match body_result {
-            Ok(_) => {}
-            Err(e) => {
-                return self
-                    .send_error(
-                        codes::ER_UNKNOWN_ERROR,
-                        states::GENERAL_ERROR,
-                        &format!("Procedure execution error: {}", e),
-                    )
-                    .await;
-            }
-        }
-
-        // Propagate OUT/INOUT params back to user variables
-        propagate_out_params(proc_def, call_args, &ctx, &user_vars);
-
-        // Final OK; any result sets the body produced precede it
-        self.send_row_count(OkCommand::Call, ctx.rows_affected, 0)
-            .await
-    }
-
-    /// Parse procedure body SQL into Vec<Statement>.
-    /// Wraps body in CREATE PROCEDURE to leverage sqlparser's procedure-context
-    /// parsing for WHILE, IF, CASE, cursors, etc.
-    /// Normalizes MySQL DECLARE variable statements (which sqlparser doesn't
-    /// support in MySQL mode) into SET statements.
-    fn parse_body_to_stmts(body_sql: &str) -> Result<Vec<sqlparser::ast::Statement>, String> {
-        use sqlparser::ast::Statement as S;
-
-        let trimmed = body_sql.trim();
-        if trimmed.is_empty() {
-            return Ok(vec![]);
-        }
-
-        // Strip outer BEGIN/END
-        let inner = {
-            let upper = trimmed.to_uppercase();
-            if upper.starts_with("BEGIN") && upper.ends_with("END") {
-                trimmed[5..trimmed.len() - 3].trim()
-            } else {
-                trimmed
-            }
-        };
-
-        // Pre-process: convert MySQL DECLARE variable statements to SET.
-        // DECLARE var_name TYPE [DEFAULT expr]; → SET var_name = expr;
-        // DECLARE var_name CURSOR FOR query; → kept as-is (sqlparser handles this)
-        // `:=` is left as written: the parser reads it as `=` where it
-        // assigns in a SET list, and elsewhere it is the assignment
-        // operator (`SELECT @n := @n + 1`) or a string's text.
-        let processed = Self::normalize_declare_stmts(inner);
-
-        // Wrap in BEGIN...END and CREATE PROCEDURE for parsing
-        let wrapper = format!("CREATE PROCEDURE __body__() BEGIN {} END", processed);
-        let stmt = crate::sql::Parser::parse_one(&wrapper).map_err(|e| e.to_string())?;
-
-        // Extract the body statements from the parsed CREATE PROCEDURE
-        if let S::CreateProcedure { body, .. } = stmt {
-            Ok(body.statements().clone())
-        } else {
-            Err("Failed to parse procedure body".to_string())
-        }
-    }
-
-    /// Convert MySQL DECLARE variable statements to SET statements.
-    /// Leaves DECLARE ... CURSOR FOR ... unchanged (sqlparser handles those).
-    /// Strips DECLARE ... HANDLER ... statements (handled separately).
-    fn normalize_declare_stmts(body: &str) -> String {
-        use std::sync::LazyLock;
-        static RE_FETCH: LazyLock<regex::Regex> =
-            LazyLock::new(|| regex::Regex::new(r"(?i)^FETCH\s+(\w+)\s+INTO\s+(.+)$").unwrap());
-        // Pre-process: split multi-variable DECLARE into individual ones
-        let body = crate::sql::Parser::split_multi_var_declare(body);
-        let mut result = String::with_capacity(body.len());
-        // Split on semicolons, process each statement
-        for part in body.split(';') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let upper = trimmed.to_uppercase();
-            if upper.starts_with("DECLARE ") {
-                let words: Vec<&str> = trimmed.split_whitespace().collect();
-                // DECLARE CONTINUE HANDLER ... — strip (handled separately)
-                if words.len() >= 3
-                    && (words[1].eq_ignore_ascii_case("CONTINUE")
-                        || words[1].eq_ignore_ascii_case("EXIT"))
-                    && words[2].eq_ignore_ascii_case("HANDLER")
-                {
-                    // Skip — handlers are extracted by extract_handlers()
-                    continue;
-                }
-                // Check if this is a cursor declaration (DECLARE name CURSOR FOR ...)
-                if words.len() >= 3 && words[2].eq_ignore_ascii_case("CURSOR") {
-                    // Keep cursor declarations as-is
-                    if !result.is_empty() {
-                        result.push(' ');
-                    }
-                    result.push_str(trimmed);
-                    result.push(';');
-                } else if let Some(default_pos) = upper.find(" DEFAULT ") {
-                    // DECLARE var_name TYPE DEFAULT expr → SET var_name = expr
-                    let var_name = words.get(1).unwrap_or(&"_");
-                    let default_val = &trimmed[default_pos + 9..]; // skip " DEFAULT "
-                    if !result.is_empty() {
-                        result.push(' ');
-                    }
-                    result.push_str(&format!("SET {} = {};", var_name, default_val.trim()));
-                } else {
-                    // DECLARE var_name TYPE → SET var_name = NULL
-                    let var_name = words.get(1).unwrap_or(&"_");
-                    if !result.is_empty() {
-                        result.push(' ');
-                    }
-                    result.push_str(&format!("SET {} = NULL;", var_name));
-                }
-            } else if upper.starts_with("FETCH ") {
-                // Normalize FETCH cursor INTO var1, var2, ... to sentinel SET
-                // that execute_procedure_stmt detects at runtime.
-                // Uses @__roodb_fetch__ (reserved internal name) as the carrier.
-                if let Some(caps) = RE_FETCH.captures(trimmed) {
-                    let cursor = caps[1].replace('\'', "''");
-                    let vars = caps[2].replace('\'', "''");
-                    if !result.is_empty() {
-                        result.push(' ');
-                    }
-                    result.push_str(&format!(
-                        "SET @__roodb_fetch__ = '{} INTO {}';",
-                        cursor, vars
+        // Validate targets up front
+        for t in targets {
+            if let IntoTarget::Local(name) = t {
+                let declared = allow_locals
+                    && self
+                        .routine_locals
+                        .as_ref()
+                        .is_some_and(|m| m.contains_key(name));
+                if !declared {
+                    return Err(QueryError::new(
+                        1327,
+                        "42000",
+                        format!("Undeclared variable: {name}"),
                     ));
-                } else {
-                    if !result.is_empty() {
-                        result.push(' ');
-                    }
-                    result.push_str(trimmed);
-                    result.push(';');
-                }
-            } else {
-                if !result.is_empty() {
-                    result.push(' ');
-                }
-                result.push_str(&set_transaction_rewrite(&format!("{trimmed};")));
-            }
-        }
-        result
-    }
-
-    /// Extract DECLARE CONTINUE/EXIT HANDLER declarations from procedure body.
-    /// Returns vec of (handler_type, sqlstate, handler_sql).
-    fn extract_handlers(body_sql: &str) -> Vec<(String, String, String)> {
-        let trimmed = body_sql.trim();
-        let inner = {
-            let upper = trimmed.to_uppercase();
-            if upper.starts_with("BEGIN") && upper.ends_with("END") {
-                trimmed[5..trimmed.len() - 3].trim()
-            } else {
-                trimmed
-            }
-        };
-
-        let mut handlers = Vec::new();
-        for part in inner.split(';') {
-            let trimmed = part.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let upper = trimmed.to_uppercase();
-            if !upper.starts_with("DECLARE ") {
-                continue;
-            }
-            let words: Vec<&str> = trimmed.split_whitespace().collect();
-            // DECLARE CONTINUE HANDLER FOR SQLSTATE 'xxxxx' handler_sql
-            // DECLARE EXIT HANDLER FOR SQLSTATE 'xxxxx' handler_sql
-            if words.len() >= 6
-                && (words[1].eq_ignore_ascii_case("CONTINUE")
-                    || words[1].eq_ignore_ascii_case("EXIT"))
-                && words[2].eq_ignore_ascii_case("HANDLER")
-                && words[3].eq_ignore_ascii_case("FOR")
-                && words[4].eq_ignore_ascii_case("SQLSTATE")
-            {
-                let handler_type = words[1].to_uppercase();
-                let sqlstate = words[5].trim_matches('\'').trim_matches('"').to_string();
-                // The handler body is everything after SQLSTATE 'xxx'
-                if let Some(sqlstate_pos) = upper.find("SQLSTATE") {
-                    let after_sqlstate = trimmed[sqlstate_pos + 8..].trim();
-                    // Find opening quote, then closing quote, then handler body
-                    if let Some(open_q) = after_sqlstate.find(['\'', '"']) {
-                        let quote_char = after_sqlstate.as_bytes()[open_q];
-                        if let Some(close_q) =
-                            after_sqlstate[open_q + 1..].find(|c: char| c as u8 == quote_char)
-                        {
-                            let handler_sql = after_sqlstate[open_q + 1 + close_q + 1..]
-                                .trim()
-                                .to_string();
-                            handlers.push((handler_type, sqlstate, handler_sql));
-                        }
-                    }
                 }
             }
         }
-        handlers
-    }
 
-    /// Execute a list of procedure body statements. Returns control flow signal.
-    fn execute_procedure_body<'a>(
-        &'a mut self,
-        stmts: &'a [sqlparser::ast::Statement],
-        ctx: &'a mut crate::executor::procedure::ProcedureContext,
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<crate::executor::procedure::ProcControlFlow, String>,
-                > + Send
-                + 'a,
-        >,
-    > {
-        use crate::executor::procedure::ProcControlFlow;
-        Box::pin(async move {
-            for stmt in stmts {
-                match self.execute_procedure_stmt(stmt, ctx).await? {
-                    ProcControlFlow::Continue => {}
-                    ProcControlFlow::Return => return Ok(ProcControlFlow::Return),
-                }
-            }
-            Ok(ProcControlFlow::Continue)
-        })
-    }
-
-    /// Execute procedure body with DECLARE HANDLER support.
-    /// When a statement fails and a matching CONTINUE handler exists, the error
-    /// is recorded as a session warning and execution continues.
-    fn execute_procedure_body_with_handlers<'a>(
-        &'a mut self,
-        stmts: &'a [sqlparser::ast::Statement],
-        ctx: &'a mut crate::executor::procedure::ProcedureContext,
-        handlers: &'a [(String, String, String)], // (handler_type, sqlstate, handler_sql)
-    ) -> std::pin::Pin<
-        Box<
-            dyn std::future::Future<
-                    Output = Result<crate::executor::procedure::ProcControlFlow, String>,
-                > + Send
-                + 'a,
-        >,
-    > {
-        use crate::executor::procedure::ProcControlFlow;
-        Box::pin(async move {
-            if handlers.is_empty() {
-                // No handlers: fast path, same as execute_procedure_body
-                for stmt in stmts {
-                    match self.execute_procedure_stmt(stmt, ctx).await? {
-                        ProcControlFlow::Continue => {}
-                        ProcControlFlow::Return => return Ok(ProcControlFlow::Return),
-                    }
-                }
-                return Ok(ProcControlFlow::Continue);
-            }
-
-            for stmt in stmts {
-                match self.execute_procedure_stmt(stmt, ctx).await {
-                    Ok(ProcControlFlow::Continue) => {}
-                    Ok(ProcControlFlow::Return) => return Ok(ProcControlFlow::Return),
-                    Err(err_msg) => {
-                        // Map error to SQLSTATE
-                        let sqlstate = Self::error_to_sqlstate(&err_msg);
-
-                        // Check if any handler matches
-                        let matching_handler =
-                            handlers.iter().find(|(_, state, _)| *state == sqlstate);
-
-                        if let Some((handler_type, _, handler_sql)) = matching_handler {
-                            // A handled condition is cleared, as in MySQL: it
-                            // leaves no warning.
-
-                            // The handler's action runs in the routine's own
-                            // context: it sets the routine's variables.
-                            if !handler_sql.is_empty() {
-                                let action = Self::parse_body_to_stmts(handler_sql)?;
-                                if let ProcControlFlow::Return =
-                                    self.execute_procedure_body(&action, ctx).await?
-                                {
-                                    return Ok(ProcControlFlow::Return);
-                                }
-                            }
-
-                            if handler_type == "CONTINUE" {
-                                continue;
-                            } else {
-                                // EXIT handler: stop execution
-                                return Ok(ProcControlFlow::Continue);
-                            }
-                        } else {
-                            // No matching handler: propagate error
-                            return Err(err_msg);
-                        }
-                    }
-                }
-            }
-            Ok(ProcControlFlow::Continue)
-        })
-    }
-
-    /// Map error message to SQLSTATE code
-    fn error_to_sqlstate(err_msg: &str) -> String {
-        let lower = err_msg.to_lowercase();
-        if lower.contains("no data") || lower.contains("zero rows fetched") {
-            "02000".to_string()
-        } else if lower.contains("out of range") || lower.contains("overflow") {
-            "22003".to_string()
-        } else if (lower.contains("null") && lower.contains("constraint"))
-            || lower.contains("duplicate")
-            || lower.contains("already exists")
-        {
-            "23000".to_string()
-        } else if lower.contains("division by zero") || lower.contains("divide by zero") {
-            "22012".to_string()
-        } else if lower.contains("data truncat") {
-            "22001".to_string()
-        } else {
-            "HY000".to_string() // general error
+        let (columns, rows) = self.execute_select_buffered_typed(select_sql).await?;
+        if columns.len() != targets.len() {
+            return Err(QueryError::new(
+                1222,
+                "21000",
+                "The used SELECT statements have a different number of columns",
+            ));
         }
-    }
+        if rows.len() > 1 {
+            return Err(QueryError::new(
+                1172,
+                "42000",
+                "Result consisted of more than one row",
+            ));
+        }
+        if rows.is_empty() {
+            self.session.add_warning(
+                "Warning",
+                1329,
+                "No data - zero rows fetched, selected, or processed".to_string(),
+            );
+            return Ok(false);
+        }
 
-    /// Dispatch a single procedure body statement.
-    async fn execute_procedure_stmt(
-        &mut self,
-        stmt: &sqlparser::ast::Statement,
-        ctx: &mut crate::executor::procedure::ProcedureContext,
-    ) -> Result<crate::executor::procedure::ProcControlFlow, String> {
-        use crate::executor::procedure::{
-            datum_is_true, eval_declare_default, eval_sp_expr, CursorState, ProcControlFlow,
-        };
-        use sqlparser::ast::Statement as S;
-
-        let user_vars = self.session.user_variables();
-
-        match stmt {
-            // DECLARE variables and cursors
-            S::Declare { stmts } => {
-                for decl in stmts {
-                    // Cursor declaration: DECLARE cursor_name CURSOR FOR query
-                    if let Some(query) = &decl.for_query {
-                        let cursor_name = decl
-                            .names
-                            .first()
-                            .map(|i| i.value.to_lowercase())
-                            .unwrap_or_default();
-                        let query_sql = crate::executor::procedure::render_sql(query.as_ref());
-                        ctx.cursors
-                            .insert(cursor_name, CursorState::Declared { query_sql });
+        let row = &rows[0];
+        let sql_mode = self.session.sql_mode();
+        let mut coerced_vals = Vec::with_capacity(targets.len());
+        for (i, target) in targets.iter().enumerate() {
+            let val = row.get_opt(i).cloned().unwrap_or(Datum::Null);
+            let final_val = match target {
+                IntoTarget::Local(name) => {
+                    if let Some(ty) = local_types.and_then(|m| m.get(name)) {
+                        routine::coerce_routine_datum(
+                            val,
+                            name,
+                            ty,
+                            sql_mode,
+                            self.session.diagnostics_mut(),
+                        )?
                     } else {
-                        // Variable declaration: DECLARE var_name [DEFAULT expr]
-                        let default_val = if let Some(assignment) = &decl.assignment {
-                            eval_declare_default(assignment, ctx, &user_vars)
-                        } else {
-                            Datum::Null
-                        };
-                        for name in &decl.names {
-                            ctx.locals
-                                .insert(name.value.to_lowercase(), default_val.clone());
-                        }
+                        val
                     }
                 }
-                Ok(ProcControlFlow::Continue)
-            }
-
-            // SET variable = expr
-            S::Set(set_stmt) => {
-                use sqlparser::ast::Set;
-                match set_stmt {
-                    Set::SingleAssignment {
-                        variable, values, ..
-                    } => {
-                        let var_name_full = variable.to_string();
-                        // SET ... TRANSACTION, carried as its text (see
-                        // normalize_declare_stmts): run as a client's is.
-                        // A body can name the carrier itself, so only that
-                        // statement is run from it; any other value is a
-                        // plain assignment to a variable of that name.
-                        if var_name_full == "@__roodb_txn__" {
-                            if let Some(expr) = values.first() {
-                                let text = eval_sp_expr(expr, ctx, &user_vars)?.to_display_string();
-                                match crate::sql::txn_stmt::parse(&text) {
-                                    Some(Ok(
-                                        stmt @ crate::sql::txn_stmt::TxnStmt::SetTransaction {
-                                            ..
-                                        },
-                                    )) => {
-                                        self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
-                                        return Ok(ProcControlFlow::Continue);
-                                    }
-                                    Some(Err(e)) if RE_SET_TRANSACTION_TEXT.is_match(&text) => {
-                                        return Err(e.message());
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                        // Detect FETCH sentinel: SET @__roodb_fetch__ = 'cursor INTO var1,var2'
-                        if var_name_full == "@@__roodb_fetch__"
-                            || var_name_full == "@__roodb_fetch__"
-                        {
-                            let val = if let Some(expr) = values.first() {
-                                eval_sp_expr(expr, ctx, &user_vars)?
-                            } else {
-                                return Ok(ProcControlFlow::Continue);
-                            };
-                            let fetch_spec = val.to_display_string();
-                            return self.execute_fetch_sentinel(&fetch_spec, ctx).await;
-                        }
-                        let val = if let Some(expr) = values.first() {
-                            eval_sp_expr(expr, ctx, &user_vars)?
-                        } else {
-                            Datum::Null
-                        };
-                        self.set_procedure_variable(ctx, &var_name_full, val);
-                        Ok(ProcControlFlow::Continue)
-                    }
-                    Set::MultipleAssignments { assignments } => {
-                        for assignment in assignments {
-                            let var_name_full = assignment.name.to_string();
-                            let val = eval_sp_expr(&assignment.value, ctx, &user_vars)?;
-                            self.set_procedure_variable(ctx, &var_name_full, val);
-                        }
-                        Ok(ProcControlFlow::Continue)
-                    }
-                    _ => {
-                        // Other SET variants (SET NAMES, etc.) — no-op
-                        Ok(ProcControlFlow::Continue)
-                    }
-                }
-            }
-
-            // IF / ELSEIF / ELSE
-            S::If(if_stmt) => {
-                // Check main IF condition
-                if let Some(cond) = &if_stmt.if_block.condition {
-                    let cond_val = eval_sp_expr(cond, ctx, &user_vars)?;
-                    if datum_is_true(&cond_val) {
-                        return self
-                            .execute_procedure_body(if_stmt.if_block.statements(), ctx)
-                            .await;
-                    }
-                }
-
-                // Check ELSEIF blocks
-                for elseif_block in &if_stmt.elseif_blocks {
-                    if let Some(cond) = &elseif_block.condition {
-                        let cond_val = eval_sp_expr(cond, ctx, &user_vars)?;
-                        if datum_is_true(&cond_val) {
-                            return self
-                                .execute_procedure_body(elseif_block.statements(), ctx)
-                                .await;
-                        }
-                    }
-                }
-
-                // ELSE block
-                if let Some(else_block) = &if_stmt.else_block {
-                    return self
-                        .execute_procedure_body(else_block.statements(), ctx)
-                        .await;
-                }
-
-                Ok(ProcControlFlow::Continue)
-            }
-
-            // WHILE loop — extract nested handlers from WHILE body for error handling
-            S::While(while_stmt) => {
-                let max_iterations = 100_000;
-                let mut iterations = 0;
-
-                // Combine top-level handlers from context with any nested in the WHILE body
-                let while_body_sql = while_stmt.while_block.to_string();
-                let mut nested_handlers = Self::extract_handlers(&while_body_sql);
-                // Append parent handlers so they apply in the WHILE body
-                for h in &ctx.handlers {
-                    if !nested_handlers.iter().any(|(_, s, _)| s == &h.1) {
-                        nested_handlers.push(h.clone());
-                    }
-                }
-                loop {
-                    if iterations >= max_iterations {
-                        return Err(format!("WHILE loop exceeded {} iterations", max_iterations));
-                    }
-                    iterations += 1;
-
-                    // Evaluate condition
-                    let user_vars = self.session.user_variables();
-                    if let Some(cond) = &while_stmt.while_block.condition {
-                        let cond_val = eval_sp_expr(cond, ctx, &user_vars)?;
-                        if !datum_is_true(&cond_val) {
-                            break;
-                        }
-                    }
-
-                    // Execute body with handlers (for CONTINUE HANDLER support)
-                    match self
-                        .execute_procedure_body_with_handlers(
-                            while_stmt.while_block.statements(),
-                            ctx,
-                            &nested_handlers,
-                        )
-                        .await?
-                    {
-                        ProcControlFlow::Return => return Ok(ProcControlFlow::Return),
-                        ProcControlFlow::Continue => {}
-                    }
-                }
-                Ok(ProcControlFlow::Continue)
-            }
-
-            // CASE statement
-            S::Case(case_stmt) => {
-                let user_vars = self.session.user_variables();
-                if let Some(match_expr) = &case_stmt.match_expr {
-                    // Simple CASE: CASE expr WHEN val THEN ...
-                    let match_val = eval_sp_expr(match_expr, ctx, &user_vars)?;
-                    for when_block in &case_stmt.when_blocks {
-                        if let Some(cond) = &when_block.condition {
-                            let when_val = eval_sp_expr(cond, ctx, &user_vars)?;
-                            if match_val == when_val {
-                                return self
-                                    .execute_procedure_body(when_block.statements(), ctx)
-                                    .await;
-                            }
-                        }
-                    }
-                } else {
-                    // Searched CASE: CASE WHEN cond THEN ...
-                    for when_block in &case_stmt.when_blocks {
-                        if let Some(cond) = &when_block.condition {
-                            let cond_val = eval_sp_expr(cond, ctx, &user_vars)?;
-                            if datum_is_true(&cond_val) {
-                                return self
-                                    .execute_procedure_body(when_block.statements(), ctx)
-                                    .await;
-                            }
-                        }
-                    }
-                }
-
-                // ELSE block
-                if let Some(else_block) = &case_stmt.else_block {
-                    return self
-                        .execute_procedure_body(else_block.statements(), ctx)
-                        .await;
-                }
-
-                Ok(ProcControlFlow::Continue)
-            }
-
-            // OPEN cursor
-            S::Open(open_stmt) => {
-                let cursor_name = open_stmt.cursor_name.value.to_lowercase();
-                let query_sql = match ctx.cursors.get(&cursor_name) {
-                    Some(CursorState::Declared { query_sql }) => query_sql.clone(),
-                    Some(CursorState::Open { .. }) => {
-                        return Err(format!("Cursor '{}' is already open", cursor_name));
-                    }
-                    Some(CursorState::Closed) => {
-                        return Err(format!("Cursor '{}' is closed", cursor_name));
-                    }
-                    None => {
-                        return Err(format!("Cursor '{}' is not declared", cursor_name));
-                    }
-                };
-                // Substitute local variables into the query SQL
-                let substituted = self.substitute_locals(&query_sql, ctx);
-                let rows = self.execute_select_buffered(&substituted).await?;
-                ctx.cursors
-                    .insert(cursor_name, CursorState::Open { rows, position: 0 });
-                Ok(ProcControlFlow::Continue)
-            }
-
-            // FETCH cursor INTO vars
-            S::Fetch { name, into, .. } => {
-                let cursor_name = name.value.to_lowercase();
-                let into_vars: Vec<String> = into
-                    .as_ref()
-                    .map(|obj| {
-                        obj.0
-                            .iter()
-                            .map(|part| match part {
-                                sqlparser::ast::ObjectNamePart::Identifier(ident) => {
-                                    ident.value.to_lowercase()
-                                }
-                                other => other.to_string().to_lowercase(),
-                            })
-                            .collect()
-                    })
-                    .unwrap_or_default();
-
-                match ctx.cursors.get_mut(&cursor_name) {
-                    Some(CursorState::Open { rows, position }) => {
-                        if *position < rows.len() {
-                            let row = &rows[*position];
-                            for (i, var_name) in into_vars.iter().enumerate() {
-                                let val = row.get_opt(i).cloned().unwrap_or(Datum::Null);
-                                ctx.locals.insert(var_name.clone(), val);
-                            }
-                            *position += 1;
-                            ctx.found = true;
-                        } else {
-                            ctx.found = false;
-                            // Raise SQLSTATE 02000 (NOT FOUND) so DECLARE HANDLER can catch it
-                            return Err("No data - zero rows fetched".to_string());
-                        }
-                    }
-                    Some(CursorState::Declared { .. }) => {
-                        return Err(format!("Cursor '{}' is not open", cursor_name));
-                    }
-                    Some(CursorState::Closed) => {
-                        return Err(format!("Cursor '{}' is closed", cursor_name));
-                    }
-                    None => {
-                        return Err(format!("Cursor '{}' is not declared", cursor_name));
-                    }
-                }
-                Ok(ProcControlFlow::Continue)
-            }
-
-            // CLOSE cursor
-            S::Close { cursor } => {
-                use sqlparser::ast::CloseCursor;
-                match cursor {
-                    CloseCursor::Specific { name } => {
-                        let cursor_name = name.value.to_lowercase();
-                        use std::collections::hash_map::Entry;
-                        match ctx.cursors.entry(cursor_name.clone()) {
-                            Entry::Occupied(mut e) => {
-                                e.insert(CursorState::Closed);
-                            }
-                            Entry::Vacant(_) => {
-                                return Err(format!("Cursor '{}' is not declared", cursor_name));
-                            }
-                        }
-                    }
-                    CloseCursor::All => {
-                        let names: Vec<String> = ctx.cursors.keys().cloned().collect();
-                        for name in names {
-                            ctx.cursors.insert(name, CursorState::Closed);
-                        }
-                    }
-                }
-                Ok(ProcControlFlow::Continue)
-            }
-
-            // RETURN
-            S::Return(_) => Ok(ProcControlFlow::Return),
-
-            // CALL procedure(args) — nested procedure call
-            S::Call(_) => {
-                // Route through handle_query which has the Call intercept
-                let sql = crate::executor::procedure::render_sql(stmt);
-                let substituted = self.substitute_locals(&sql, ctx);
-                self.handle_query(&substituted)
-                    .await
-                    .map_err(|e| format!("{}", e))?;
-                Ok(ProcControlFlow::Continue)
-            }
-
-            // Everything else: fallback to string-based execution with local var substitution
-            _ => {
-                let sql = crate::executor::procedure::render_sql(stmt);
-
-                // Handle SELECT ... INTO var (MySQL stored procedure syntax)
-                // Must be checked BEFORE substitute_locals to preserve variable names
-                if let Some(result) = self.try_execute_select_into(&sql, ctx).await? {
-                    return Ok(result);
-                }
-
-                let substituted = self.substitute_locals(&sql, ctx);
-
-                // SELECT and SHOW statements in SP body send results to client
-                // (only if client supports CLIENT_MULTI_RESULTS protocol flag)
-                let upper = substituted.trim().to_uppercase();
-                let client_multi = self.out.accepts_multiple_results();
-                if client_multi && (upper.starts_with("SELECT ") || upper.starts_with("SHOW ")) {
-                    self.execute_sp_select(&substituted)
-                        .await
-                        .map_err(|e| format!("{}", e))?;
-                    return Ok(ProcControlFlow::Continue);
-                }
-
-                let affected = self.execute_sql_silent(&substituted).await?;
-                ctx.rows_affected += affected;
-                Ok(ProcControlFlow::Continue)
-            }
-        }
-    }
-
-    /// Set a variable in procedure context or session user variables.
-    /// If name starts with @, sets session user variable; otherwise sets local.
-    fn set_procedure_variable(
-        &self,
-        ctx: &mut crate::executor::procedure::ProcedureContext,
-        var_name: &str,
-        val: Datum,
-    ) {
-        let trimmed = var_name.trim();
-        if let Some(stripped) = trimmed.strip_prefix('@') {
-            // User variable: `@a`, `@`a b``, `@'a b'`, `@"a b"`.
-            let name = crate::sql::parser::user_variable_ref(trimmed)
-                .unwrap_or_else(|| stripped.trim_start_matches('@').trim().to_lowercase());
-            self.session.set_user_variable(&name, val);
-        } else {
-            // Local variable; a name in backticks is the name
-            // (`SET transaction = ...` arrives so, see
-            // Parser::quote_set_transaction_name).
-            let name = match trimmed.strip_prefix('`').and_then(|s| s.strip_suffix('`')) {
-                Some(quoted) => quoted.replace("``", "`"),
-                None => trimmed.to_string(),
+                IntoTarget::UserVar(_) => val,
             };
-            ctx.locals.insert(name.to_lowercase(), val);
+            coerced_vals.push(final_val);
         }
-    }
-
-    /// Substitute local variable references in a SQL string with their literal values.
-    fn substitute_locals(
-        &self,
-        sql: &str,
-        ctx: &crate::executor::procedure::ProcedureContext,
-    ) -> String {
-        crate::executor::procedure::substitute_locals(sql, &ctx.locals)
-    }
-
-    /// Execute a FETCH sentinel produced by normalization.
-    /// Parses 'cursor_name INTO var1, var2, ...' and performs the fetch.
-    async fn execute_fetch_sentinel(
-        &mut self,
-        spec: &str,
-        ctx: &mut crate::executor::procedure::ProcedureContext,
-    ) -> Result<crate::executor::procedure::ProcControlFlow, String> {
-        use crate::executor::procedure::{CursorState, ProcControlFlow};
-
-        // Parse: "cursor_name INTO var1, var2, ..."
-        let upper = spec.to_uppercase();
-        let into_pos = upper.find(" INTO ").ok_or("Invalid FETCH sentinel")?;
-        let cursor_name = spec[..into_pos].trim().to_lowercase();
-        let vars_str = &spec[into_pos + 6..]; // skip " INTO "
-        let into_vars: Vec<String> = vars_str
-            .split(',')
-            .map(|v| v.trim().to_lowercase())
-            .collect();
-
-        match ctx.cursors.get_mut(&cursor_name) {
-            Some(CursorState::Open { rows, position }) => {
-                if *position < rows.len() {
-                    let row = &rows[*position];
-                    for (i, var_name) in into_vars.iter().enumerate() {
-                        let val = row.get_opt(i).cloned().unwrap_or(Datum::Null);
-                        ctx.locals.insert(var_name.clone(), val);
+        for (target, val) in targets.iter().zip(coerced_vals) {
+            match target {
+                IntoTarget::UserVar(name) => {
+                    self.session.set_user_variable(name, val);
+                }
+                IntoTarget::Local(name) => {
+                    if let Some(ref mut locals) = self.routine_locals {
+                        locals.insert(name.clone(), val);
                     }
-                    *position += 1;
-                    ctx.found = true;
-                } else {
-                    ctx.found = false;
-                    // Raise SQLSTATE 02000 (NOT FOUND) so DECLARE HANDLER can catch it
-                    return Err("No data - zero rows fetched".to_string());
                 }
             }
-            Some(CursorState::Declared { .. }) => {
-                return Err(format!("Cursor '{}' is not open", cursor_name));
-            }
-            Some(CursorState::Closed) => {
-                return Err(format!("Cursor '{}' is closed", cursor_name));
-            }
-            None => {
-                return Err(format!("Cursor '{}' is not declared", cursor_name));
-            }
         }
-        Ok(ProcControlFlow::Continue)
+        Ok(true)
     }
 
-    /// Execute a SELECT inside a stored procedure and send the result set
-    /// to the client: the query's own columns, as for a client's SELECT.
-    async fn execute_sp_select(&mut self, sql: &str) -> ProtocolResult<()> {
-        let (columns, rows) = self
-            .execute_select_buffered_with_columns(sql)
-            .await
-            .map_err(|e| ProtocolError::Unsupported(format!("SP SELECT failed: {}", e)))?;
-        self.send_collected_result_set(&columns, rows).await
-    }
-
-    /// Handle `SELECT expr INTO var [FROM ...]` in a stored procedure context.
-    /// Strips the INTO clause, executes the SELECT, stores the result in local/user var.
-    /// Returns Some(Continue) if handled, None if not a SELECT INTO.
-    async fn try_execute_select_into(
+    /// Execute a SELECT/UNION query and buffer all result rows, preserving exact
+    /// MySQL error codes and SQLSTATEs in [`QueryError`].
+    async fn execute_select_buffered_typed(
         &mut self,
         sql: &str,
-        ctx: &mut crate::executor::procedure::ProcedureContext,
-    ) -> Result<Option<crate::executor::procedure::ProcControlFlow>, String> {
-        let upper = sql.trim().to_uppercase();
-        if !upper.starts_with("SELECT ") {
-            return Ok(None);
-        }
+    ) -> Result<
+        (
+            Vec<crate::planner::logical::OutputColumn>,
+            Vec<crate::executor::row::Row>,
+        ),
+        QueryError,
+    > {
+        let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| sql_query_error(&e))?;
+        self.check_locked_tables(&stmt)?;
 
-        // Find "INTO var" pattern — could be "SELECT expr INTO var" or
-        // "SELECT expr INTO var FROM ..."
-        // Use case-insensitive search for INTO followed by a variable name:
-        // a local, `@name`, or `@` and a quoted name.
-        const VAR: &str =
-            r#"(?:@`(?:[^`]|``)*`|@'(?:[^'\\]|\\.|'')*'|@"(?:[^"\\]|\\.|"")*"|@?\w+)"#;
-        let var_re = regex::Regex::new(VAR).map_err(|e| e.to_string())?;
-        let into_re = regex::Regex::new(&format!(r"(?i)\bINTO\s+({VAR}(?:\s*,\s*{VAR})*)"))
-            .map_err(|e| e.to_string())?;
-
-        let caps = match into_re.captures(sql) {
-            Some(c) => c,
-            None => return Ok(None),
+        let (plan, plan_use, reqs) = {
+            let temp_map = self.temp.table_defs_snapshot();
+            let catalog_guard = self.catalog.read();
+            let resolver = crate::sql::Resolver::new(&catalog_guard)
+                .for_session(temp_map.as_ref(), self.session.database.clone())
+                .with_connection_collation(self.session.collation_connection)
+                .with_routine_locals(self.routine_locals.as_ref());
+            let resolved = resolver.resolve(stmt).map_err(|e| sql_query_error(&e))?;
+            let plan_use = PlanUse::of(&resolver, &catalog_guard);
+            let reqs = self.extract_required_privileges(&resolved, &catalog_guard);
+            crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
+                .map_err(|e| sql_query_error(&e))?;
+            let logical = LogicalPlanBuilder::build(resolved).map_err(|e| {
+                QueryError::new(
+                    codes::ER_UNKNOWN_ERROR,
+                    states::GENERAL_ERROR,
+                    e.to_string(),
+                )
+            })?;
+            let optimized =
+                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
+            let plan =
+                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                    .map_err(|e| {
+                        QueryError::new(
+                            codes::ER_UNKNOWN_ERROR,
+                            states::GENERAL_ERROR,
+                            e.to_string(),
+                        )
+                    })?;
+            (plan, plan_use, reqs)
         };
+        if self.writes_in_read_only(&plan) {
+            return Err(read_only_transaction_error());
+        }
+        let locking_read = plan.has_locking_read();
+        if locking_read && self.read_only() {
+            return Err(QueryError::new(1290, states::GENERAL_ERROR, NOT_PRIMARY));
+        }
+        let auth = self
+            .authorize_requirements(&reqs)
+            .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
+        self.lock_used_now(&auth, &plan_use, &[], TableUse::of(&plan))
+            .await
+            .map_err(|e| protocol_error_to_query_error(&e))?;
 
-        // Extract variable names
-        let var_list = caps.get(1).unwrap().as_str();
-        let var_names: Vec<&str> = var_re.find_iter(var_list).map(|m| m.as_str()).collect();
+        let columns = plan.output_columns_with_collation(self.session.collation_connection);
+        let compiled = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+            plan,
+            self.session.collation_connection,
+        );
+        self.populate_plan_sysvars(&compiled);
+        let calls_stored_fn = self.compiled_calls_stored_function(&compiled);
 
-        // Remove the "INTO var1, var2, ..." from the SQL
-        let into_full = caps.get(0).unwrap();
-        let select_sql = format!("{}{}", &sql[..into_full.start()], &sql[into_full.end()..]);
-
-        // Substitute local variables in the SELECT part (not the INTO var names)
-        let substituted_select = self.substitute_locals(&select_sql, ctx);
-
-        // Execute the SELECT and get the first row
-        let rows = self.execute_select_buffered(&substituted_select).await?;
-        if let Some(row) = rows.first() {
-            for (i, var_name) in var_names.iter().enumerate() {
-                if let Some(val) = row.get_opt(i) {
-                    self.set_procedure_variable(ctx, var_name, val.clone());
+        let start = self.statement_start();
+        let (mut txn_context, implicit_txn_id) = self
+            .begin_statement(calls_stored_fn && !self.read_only(), locking_read)
+            .map_err(|e| protocol_error_to_query_error(&e))?;
+        if !locking_read || compiled.physical.has_unlocked_scan() {
+            self.consistent_read(&mut txn_context, &plan_use)
+                .await
+                .map_err(|e| protocol_error_to_query_error(&e))?;
+        }
+        let privs = self.info_schema_privileges(&plan_use);
+        let procs = self.process_list_for(&plan_use);
+        let active_tables: std::collections::HashSet<TableName> =
+            plan_use.used.iter().map(|(n, _)| n.clone()).collect();
+        let result = self
+            .run_select_buffered_typed(compiled, txn_context, privs, procs, active_tables)
+            .await;
+        match (&result, implicit_txn_id) {
+            (Ok(_), Some(txn_id)) => self
+                .end_implicit_txn(txn_id, false)
+                .await
+                .map_err(|e| protocol_error_to_query_error(&e))?,
+            (Err(e), _) => {
+                self.abandon_statement(start).await;
+                if e.code == 1213 {
+                    self.roll_back_open_transaction().await;
                 }
             }
+            (Ok(_), None) => {}
         }
+        Ok((columns, result?))
+    }
 
-        Ok(Some(crate::executor::procedure::ProcControlFlow::Continue))
+    async fn run_select_buffered_typed(
+        &mut self,
+        compiled: crate::executor::exec_expr::CompiledPlan,
+        txn_context: TransactionContext,
+        privs: Option<Arc<crate::sql::EffectivePrivileges>>,
+        procs: Option<crate::server::connections::ProcessList>,
+        active_tables: std::collections::HashSet<TableName>,
+    ) -> Result<Vec<crate::executor::row::Row>, QueryError> {
+        let mvcc = self.mvcc.clone();
+        let host = self.make_trigger_host(active_tables);
+        let engine = ExecutorEngine::with_raft(
+            mvcc,
+            self.catalog.clone(),
+            Some(txn_context),
+            self.raft_node.clone(),
+            self.session.user_variables(),
+        )
+        .with_temp_storage(self.temp.clone())
+        .with_processes(procs)
+        .with_privileges(privs)
+        .with_collation(self.session.collation_connection)
+        .with_trigger_host(host.clone())
+        .with_stored_fn_host(host);
+        let exec_err = |e: crate::executor::ExecutorError| {
+            let (code, state, msg) = executor_error_code_and_state(&e);
+            QueryError::new(code, state, msg)
+        };
+        let mut executor = engine
+            .build_compiled_async(&compiled, Arc::from([]))
+            .await
+            .map_err(exec_err)?;
+
+        executor.open().await.map_err(exec_err)?;
+        let rows = crate::executor::collect_rows(executor.as_mut())
+            .await
+            .map_err(exec_err)?;
+        executor.close().await.map_err(exec_err)?;
+        Ok(rows)
     }
 
     /// Execute a SELECT statement and buffer all result rows.
@@ -9542,183 +8644,82 @@ impl QueryEngine {
         &mut self,
         sql: &str,
     ) -> Result<Vec<crate::executor::row::Row>, String> {
-        Ok(self.execute_select_buffered_with_columns(sql).await?.1)
+        Ok(self
+            .execute_select_buffered_typed(sql)
+            .await
+            .map_err(|e| e.message)?
+            .1)
     }
 
-    /// `execute_select_buffered`, with the query's output columns.
-    async fn execute_select_buffered_with_columns(
-        &mut self,
-        sql: &str,
-    ) -> Result<
-        (
-            Vec<crate::planner::logical::OutputColumn>,
-            Vec<crate::executor::row::Row>,
-        ),
-        String,
-    > {
-        let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| e.to_string())?;
-        self.check_locked_tables(&stmt).map_err(|e| e.message)?;
-
-        let (plan, plan_use, reqs) = {
-            let temp_map = self.temp.table_defs_snapshot();
-            let catalog_guard = self.catalog.read();
-            let resolver = crate::sql::Resolver::new(&catalog_guard)
-                .for_session(temp_map.as_ref(), self.session.database.clone());
-            let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
-            let plan_use = PlanUse::of(&resolver, &catalog_guard);
-            let reqs = self.extract_required_privileges(&resolved, &catalog_guard);
-            crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
-                .map_err(|e| e.to_string())?;
-            let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
-            let optimized =
-                Optimizer::with_collation(self.session.collation_connection).optimize(logical);
-            let plan =
-                PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
-                    .map_err(|e| e.to_string())?;
-            (plan, plan_use, reqs)
-        };
-        let locking_read = plan.has_locking_read();
-        let auth = self.authorize_requirements(&reqs).map_err(|e| e.message)?;
-        self.lock_used_now(&auth, &plan_use, &[], TableUse::of(&plan))
-            .await
-            .map_err(|e| e.to_string())?;
-
+    /// Execute a SQL statement silently (no client response packets),
+    /// preserving exact MySQL error codes and SQLSTATEs in [`QueryError`].
+    /// Used for executing DML/DDL within procedure, function, and trigger bodies.
+    pub(super) async fn execute_sql_silent_typed(&mut self, sql: &str) -> Result<u64, QueryError> {
         let start = self.statement_start();
-        let (mut txn_context, implicit_txn_id) = self
-            .begin_statement(false, locking_read)
-            .map_err(|e| e.to_string())?;
-        if !locking_read || plan.has_unlocked_scan() {
-            self.consistent_read(&mut txn_context, &plan_use)
-                .await
-                .map_err(|e| e.to_string())?;
-        }
-        let columns = plan.output_columns_with_collation(self.session.collation_connection);
-        let privs = self.info_schema_privileges(&plan_use);
-        let procs = self.process_list_for(&plan_use);
-        let result = self
-            .run_select_buffered(plan, txn_context, privs, procs)
-            .await;
-        match (&result, implicit_txn_id) {
-            (Ok(_), Some(txn_id)) => self
-                .end_implicit_txn(txn_id, false)
-                .await
-                .map_err(|e| e.to_string())?,
-            (Err(_), _) => self.abandon_statement(start).await,
-            (Ok(_), None) => {}
-        }
-        Ok((columns, result?))
-    }
-
-    /// Run a planned query of `execute_select_buffered` in `txn_context`
-    /// and collect its rows.
-    async fn run_select_buffered(
-        &mut self,
-        plan: PhysicalPlan,
-        txn_context: TransactionContext,
-        privs: Option<Arc<crate::sql::EffectivePrivileges>>,
-        procs: Option<crate::server::connections::ProcessList>,
-    ) -> Result<Vec<crate::executor::row::Row>, String> {
-        let mvcc = self.mvcc.clone();
-        let txn_context = Some(txn_context);
-
-        let compiled = crate::executor::exec_expr::CompiledPlan::compile_with_collation(
-            plan,
-            self.session.collation_connection,
-        );
-        self.populate_plan_sysvars(&compiled);
-        let engine = ExecutorEngine::with_raft(
-            mvcc,
-            self.catalog.clone(),
-            txn_context,
-            self.raft_node.clone(),
-            self.session.user_variables(),
-        )
-        .with_temp_storage(self.temp.clone())
-        .with_processes(procs)
-        .with_privileges(privs)
-        .with_collation(self.session.collation_connection);
-        let mut executor = engine
-            .build_compiled_async(&compiled, Arc::from([]))
-            .await
-            .map_err(|e| e.to_string())?;
-
-        executor.open().await.map_err(|e| e.to_string())?;
-        let rows = crate::executor::collect_rows(executor.as_mut())
-            .await
-            .map_err(|e| e.to_string())?;
-        executor.close().await.map_err(|e| e.to_string())?;
-        Ok(rows)
-    }
-
-    /// Execute a SQL statement silently (no client response packets).
-    /// Used for executing DML/DDL within procedure bodies and trigger bodies.
-    /// Returns the number of rows affected.
-    async fn execute_sql_silent(&mut self, sql: &str) -> Result<u64, String> {
-        let start = self.statement_start();
-        let result = self.execute_sql_silent_inner(sql).await;
-        if let Err(message) = &result {
+        let result = self.execute_sql_silent_typed_inner(sql).await;
+        if let Err(err) = &result {
             self.abandon_statement(start).await;
             // A deadlock ends the whole transaction wherever it is found,
             // in a procedure or trigger body as in a plain statement.
-            if message.contains(DEADLOCK_TEXT) {
+            if err.code == 1213 || err.message.contains(DEADLOCK_TEXT) {
                 self.roll_back_open_transaction().await;
             }
         }
         result
     }
 
-    async fn execute_sql_silent_inner(&mut self, sql: &str) -> Result<u64, String> {
+    async fn execute_sql_silent_typed_inner(&mut self, sql: &str) -> Result<u64, QueryError> {
         // ACL statements must never fall through to the legacy sqlparser/Resolver path.
         if crate::sql::acl_stmt::parse(sql).is_some() {
             if self.trigger_depth > 0 {
-                return Err(COMMIT_IN_TRIGGER.to_string());
+                return Err(QueryError::new(1422, "HY000", COMMIT_IN_TRIGGER));
             }
-            return Err("ACL statements are not supported inside stored routines".to_string());
+            return Err(QueryError::new(
+                codes::ER_UNKNOWN_ERROR,
+                states::GENERAL_ERROR,
+                "ACL statements are not supported inside stored routines",
+            ));
         }
         // START TRANSACTION, COMMIT, ROLLBACK and the rest, in a body.
         if let Some(parsed) = crate::sql::txn_stmt::parse(sql) {
-            let stmt = parsed.map_err(|e| e.message())?;
+            let stmt = parsed.map_err(|e| {
+                QueryError::new(codes::ER_PARSE_ERROR, states::SYNTAX_ERROR, e.message())
+            })?;
             // Refused when the routine is created; a body has none.
             match stmt {
                 crate::sql::txn_stmt::TxnStmt::LockTables(_) => {
-                    return Err(lock_tables::not_in_routine("LOCK").message);
+                    return Err(lock_tables::not_in_routine("LOCK"));
                 }
                 crate::sql::txn_stmt::TxnStmt::UnlockTables => {
-                    return Err(lock_tables::not_in_routine("UNLOCK").message);
+                    return Err(lock_tables::not_in_routine("UNLOCK"));
                 }
                 _ => {}
             }
-            // Not inside a trigger, even through a procedure it calls.
+            // Not inside a trigger or stored function, even through a procedure it calls.
             if self.trigger_depth > 0 && ends_transaction(sql) {
-                return Err(COMMIT_IN_TRIGGER.to_string());
+                return Err(QueryError::new(1422, "HY000", COMMIT_IN_TRIGGER));
             }
-            self.run_txn_stmt(stmt).await.map_err(|e| e.message)?;
+            self.run_txn_stmt(stmt).await?;
             return Ok(0);
         }
         if let Some(set) = crate::sql::txn_stmt::parse_set_variables(sql) {
-            self.set_variables(set.assignments)
-                .await
-                .map_err(|e| e.message)?;
+            self.set_variables(set.assignments).await?;
             return match set.rest {
-                Some(rest) => Box::pin(self.execute_sql_silent_inner(&rest)).await,
+                Some(rest) => Box::pin(self.execute_sql_silent_typed_inner(&rest)).await,
                 None => Ok(0),
             };
         }
-        // Handle SET @var = expr (user variable assignment) — not handled by the planner
-        {
-            let upper = sql.trim().to_uppercase();
-            if upper.starts_with("SET @") && !upper.starts_with("SET @@") {
-                self.execute_set_user_variable_silent(sql).await?;
-                return Ok(0);
-            }
+        // Handle general SET assignments (system variables and/or user variables)
+        if self.try_handle_set_variables_silent(sql).await? {
+            return Ok(0);
         }
         // CREATE TEMPORARY TABLE: the session's own table, as from a client.
         if let Some(outcome) = self
             .create_temporary_table(sql)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| protocol_error_to_query_error(&e))?
         {
-            return outcome.map_err(|e| e.message);
+            return outcome;
         }
 
         // Parse, plan, and acquire MDL, re-planning if a concurrent schema
@@ -9726,31 +8727,44 @@ impl QueryEngine {
         // acquired MDL so the retry cannot race again).
         let mut replans = 0u8;
         let (plan, plan_use, sp_deferred_temps, is_ddl) = loop {
-            let stmt = match crate::sql::Parser::parse_one(sql) {
-                Ok(s) => s,
-                Err(e) => return Err(e.to_string()),
-            };
-            self.check_locked_tables(&stmt).map_err(|e| e.message)?;
+            let stmt = crate::sql::Parser::parse_one(sql).map_err(|e| sql_query_error(&e))?;
+            self.check_locked_tables(&stmt)?;
 
             let (plan, plan_use, reqs) = {
                 let temp_map = self.temp.table_defs_snapshot();
                 let catalog_guard = self.catalog.read();
                 let resolver = crate::sql::Resolver::new(&catalog_guard)
-                    .for_session(temp_map.as_ref(), self.session.database.clone());
-                let resolved = resolver.resolve(stmt).map_err(|e| e.to_string())?;
+                    .for_session(temp_map.as_ref(), self.session.database.clone())
+                    .with_connection_collation(self.session.collation_connection)
+                    .with_routine_locals(self.routine_locals.as_ref());
+                let resolved = resolver.resolve(stmt).map_err(|e| sql_query_error(&e))?;
                 let plan_use = PlanUse::of(&resolver, &catalog_guard);
                 let reqs = self.extract_required_privileges(&resolved, &catalog_guard);
                 crate::sql::TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
-                    .map_err(|e| e.to_string())?;
-                let logical = LogicalPlanBuilder::build(resolved).map_err(|e| e.to_string())?;
+                    .map_err(|e| sql_query_error(&e))?;
+                let logical = LogicalPlanBuilder::build(resolved).map_err(|e| {
+                    QueryError::new(
+                        codes::ER_UNKNOWN_ERROR,
+                        states::GENERAL_ERROR,
+                        e.to_string(),
+                    )
+                })?;
                 let optimized =
                     Optimizer::with_collation(self.session.collation_connection).optimize(logical);
                 let plan =
                     PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| {
+                        QueryError::new(
+                            codes::ER_UNKNOWN_ERROR,
+                            states::GENERAL_ERROR,
+                            e.to_string(),
+                        )
+                    })?;
                 (plan, plan_use, reqs)
             };
-            let auth = self.authorize_requirements(&reqs).map_err(|e| e.message)?;
+            let auth = self
+                .authorize_requirements(&reqs)
+                .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
 
             let mut sp_deferred_temps = Vec::new();
             let plan = match self.drop_temp_tables(plan).await {
@@ -9760,46 +8774,60 @@ impl QueryEngine {
                     *plan
                 }
                 TempDrop::Done => return Ok(0),
-                TempDrop::Error(err) => return Err(err.to_string()),
+                TempDrop::Error(err) => {
+                    let (code, state, msg) = executor_error_code_and_state(&err);
+                    return Err(QueryError::new(code, state, msg));
+                }
             };
             let is_ddl = plan.is_ddl();
             // A schema change commits the open transaction and takes the names
             // it changes; anything else takes what it uses shared.
             if is_ddl {
-                self.check_locked_schema_change(&plan)
-                    .map_err(|e| e.message)?;
+                self.check_locked_schema_change(&plan)?;
                 let mut names = self.schema_change_names(&plan);
                 for (_, mode) in &mut names {
                     if *mode == crate::txn::MdlMode::SharedNoWrite {
                         *mode = crate::txn::MdlMode::Exclusive;
                     }
                 }
-                // A schema change commits; a trigger may not (MySQL 1422).
+                // A schema change commits; a trigger or stored function may not (MySQL 1422).
                 if self.trigger_depth > 0 {
-                    return Err(COMMIT_IN_TRIGGER.to_string());
+                    return Err(QueryError::new(1422, "HY000", COMMIT_IN_TRIGGER));
                 }
-                self.commit_open_transaction().await?;
+                self.commit_open_transaction().await.map_err(|msg| {
+                    if msg.contains(DEADLOCK_TEXT) {
+                        QueryError::new(1213, "40001", msg)
+                    } else {
+                        QueryError::new(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
+                    }
+                })?;
                 // Checked once the transaction is over: against the
                 // session's setting.
                 if self.next_traits(None).read_only {
-                    return Err(read_only_transaction_error().message);
+                    return Err(read_only_transaction_error());
                 }
                 self.lock_schema_change(&auth, &names)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| protocol_error_to_query_error(&e))?;
                 break (plan, plan_use, sp_deferred_temps, is_ddl);
             } else {
                 if let Some(commits) = commits_around(&plan) {
                     if self.trigger_depth > 0 {
-                        return Err(COMMIT_IN_TRIGGER.to_string());
+                        return Err(QueryError::new(1422, "HY000", COMMIT_IN_TRIGGER));
                     }
-                    self.commit_open_transaction().await?;
+                    self.commit_open_transaction().await.map_err(|msg| {
+                        if msg.contains(DEADLOCK_TEXT) {
+                            QueryError::new(1213, "40001", msg)
+                        } else {
+                            QueryError::new(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
+                        }
+                    })?;
                     if commits == CommitsAround::Writes && self.next_traits(None).read_only {
-                        return Err(read_only_transaction_error().message);
+                        return Err(read_only_transaction_error());
                     }
                 }
                 if self.writes_in_read_only(&plan) {
-                    return Err(read_only_transaction_error().message);
+                    return Err(read_only_transaction_error());
                 }
                 let write_targets = plan.write_targets();
                 match self
@@ -9813,7 +8841,7 @@ impl QueryEngine {
                         replans += 1;
                         continue;
                     }
-                    Err(e) => return Err(e.to_string()),
+                    Err(e) => return Err(protocol_error_to_query_error(&e)),
                 }
             }
         };
@@ -9824,7 +8852,7 @@ impl QueryEngine {
         if self
             .run_online_schema_change(&plan)
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(|e| protocol_error_to_query_error(&e))?
         {
             if self.session.locked_tables.is_some() {
                 self.after_locked_schema_change(&plan).await;
@@ -9842,11 +8870,11 @@ impl QueryEngine {
             self.autocommit_statement = commits_around(&plan).is_some();
             let begun = self.begin_statement(!returns_rows(&plan), locking_read);
             self.autocommit_statement = false;
-            let (mut context, implicit) = begun.map_err(|e| e.to_string())?;
+            let (mut context, implicit) = begun.map_err(|e| protocol_error_to_query_error(&e))?;
             if plain_read {
                 self.consistent_read(&mut context, &plan_use)
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|e| protocol_error_to_query_error(&e))?;
             }
             (Some(context), implicit)
         };
@@ -9876,7 +8904,8 @@ impl QueryEngine {
         .with_processes(self.process_list_for(&plan_use))
         .with_privileges(self.info_schema_privileges(&plan_use))
         .with_collation(self.session.collation_connection)
-        .with_trigger_host(trigger_host)
+        .with_trigger_host(trigger_host.clone())
+        .with_stored_fn_host(trigger_host)
         .with_foreign_key_checks(self.session.foreign_key_checks);
         // A schema change made holding table locks moves them after.
         let locked_change = (is_ddl && self.session.locked_tables.is_some()).then(|| plan.clone());
@@ -9885,16 +8914,20 @@ impl QueryEngine {
             self.session.collation_connection,
         );
         self.populate_plan_sysvars(&compiled_silent);
+        let exec_err = |e: crate::executor::ExecutorError| {
+            let (code, state, msg) = executor_error_code_and_state(&e);
+            QueryError::new(code, state, msg)
+        };
         let mut executor = engine
             .build_compiled_async(&compiled_silent, Arc::from([] as [Datum; 0]))
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(exec_err)?;
 
-        executor.open().await.map_err(|e| e.to_string())?;
+        executor.open().await.map_err(exec_err)?;
         let mut affected = 0u64;
         for row in crate::executor::collect_rows(executor.as_mut())
             .await
-            .map_err(|e| e.to_string())?
+            .map_err(exec_err)?
         {
             if let Some(Datum::Int(n)) = row.get_opt(0) {
                 affected += *n as u64;
@@ -9902,7 +8935,7 @@ impl QueryEngine {
                 affected += 1;
             }
         }
-        executor.close().await.map_err(|e| e.to_string())?;
+        executor.close().await.map_err(exec_err)?;
         for temp_name in sp_deferred_temps {
             self.drop_own_temp_table(&temp_name);
         }
@@ -9914,11 +8947,9 @@ impl QueryEngine {
         // transaction (one not nested in another statement's) commits now.
         if let Some(txn_id) = implicit_txn_id {
             let ignore_dups = executor.is_ignore_duplicates() && !target_has_triggers;
-            match self.end_implicit_txn(txn_id, ignore_dups).await {
-                Ok(()) => {}
-                Err(ProtocolError::Raft(message)) => return Err(message),
-                Err(e) => return Err(e.to_string()),
-            }
+            self.end_implicit_txn(txn_id, ignore_dups)
+                .await
+                .map_err(|e| protocol_error_to_query_error(&e))?;
         }
 
         Ok(affected)
@@ -9956,8 +8987,6 @@ impl QueryEngine {
                 .unwrap_or_default();
             self.session.set_active_roles(default_roles);
         }
-        // The reset cleared the session's copy of the stored functions.
-        self.functions_seen = None;
         self.session.lock_wait_timeout = self.txn_manager.locks().default_wait();
         self.session.metadata_lock_wait = self.txn_manager.metadata_locks().default_wait();
         self.session.apply_defaults(self.txn_manager.defaults());
@@ -10088,41 +9117,37 @@ impl QueryEngine {
         &mut self,
         e: &ProtocolError,
     ) -> ProtocolResult<()> {
-        let (code, state, msg) = match e {
-            ProtocolError::Sql(sql_err) => {
-                return self.send_sql_error(sql_err).await;
-            }
-            ProtocolError::Planner(plan_err) => {
-                return self.send_planner_error(plan_err).await;
-            }
-            ProtocolError::Executor(exec_err) => executor_error_code_and_state(exec_err),
-            _ => {
-                let msg = e.to_string();
-                if msg.contains("Duplicate key") || msg.contains("Duplicate entry") {
-                    (codes::ER_DUP_ENTRY, "23000", msg)
-                } else if msg.contains("Write conflict") {
-                    // Another transaction changed a row this one read
-                    // without locking it: it has lost, and must be retried.
-                    (
-                        codes::ER_LOCK_DEADLOCK,
-                        "40001",
-                        COMMIT_CONFLICT.to_string(),
-                    )
-                } else if msg.contains(crate::raft::TABLE_CHANGED) {
-                    // The table was changed between the making of these
-                    // rows and their commit.
-                    (
-                        1412,
-                        states::GENERAL_ERROR,
-                        crate::raft::TABLE_CHANGED.to_string(),
-                    )
-                } else {
-                    (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
-                }
-            }
-        };
+        let qe = protocol_error_to_query_error(e);
+        self.send_error(qe.code, &qe.sqlstate, &qe.message).await
+    }
+}
 
-        self.send_error(code, state, &msg).await
+/// Losslessly convert a [`ProtocolError`] to a MySQL [`QueryError`] preserving
+/// exact error codes and SQLSTATEs.
+pub(super) fn protocol_error_to_query_error(e: &ProtocolError) -> QueryError {
+    match e {
+        ProtocolError::Sql(sql_err) => sql_query_error(sql_err),
+        ProtocolError::Planner(plan_err) => QueryError::new(
+            codes::ER_UNKNOWN_ERROR,
+            states::GENERAL_ERROR,
+            plan_err.to_string(),
+        ),
+        ProtocolError::Executor(exec_err) => {
+            let (code, state, msg) = executor_error_code_and_state(exec_err);
+            QueryError::new(code, state, msg)
+        }
+        _ => {
+            let msg = e.to_string();
+            if msg.contains("Duplicate key") || msg.contains("Duplicate entry") {
+                QueryError::new(codes::ER_DUP_ENTRY, "23000", msg)
+            } else if msg.contains("Write conflict") {
+                QueryError::new(codes::ER_LOCK_DEADLOCK, "40001", COMMIT_CONFLICT)
+            } else if msg.contains(crate::raft::TABLE_CHANGED) {
+                QueryError::new(1412, states::GENERAL_ERROR, crate::raft::TABLE_CHANGED)
+            } else {
+                QueryError::new(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
+            }
+        }
     }
 }
 
@@ -10131,7 +9156,9 @@ impl QueryEngine {
 /// and mid-stream failures (`stream_rows`).
 fn executor_error_code_and_state(
     exec_err: &crate::executor::ExecutorError,
-) -> (u16, &'static str, String) {
+) -> (u16, std::borrow::Cow<'static, str>, String) {
+    use std::borrow::Cow;
+
     use crate::executor::ExecutorError;
 
     match exec_err {
@@ -10139,57 +9166,81 @@ fn executor_error_code_and_state(
             code,
             state,
             message,
-        } => (*code, *state, message.clone()),
+        } => (*code, state.clone(), message.clone()),
         ExecutorError::TableNotFound(_) => (
             codes::ER_BAD_TABLE_ERROR,
-            states::NO_SUCH_TABLE,
+            Cow::Borrowed(states::NO_SUCH_TABLE),
             exec_err.to_string(),
         ),
-        ExecutorError::LockDeadlock => (codes::ER_LOCK_DEADLOCK, "40001", exec_err.to_string()),
+        ExecutorError::LockDeadlock => (
+            codes::ER_LOCK_DEADLOCK,
+            Cow::Borrowed("40001"),
+            exec_err.to_string(),
+        ),
         // The statement's snapshot is older than a DROP, TRUNCATE or
         // snapshot install that wiped what it reads: MySQL's answer to a
         // consistent read of a table changed under it.
         ExecutorError::Storage(crate::storage::StorageError::SnapshotInvalidated { .. }) => (
             1412,
-            states::GENERAL_ERROR,
+            Cow::Borrowed(states::GENERAL_ERROR),
             "Table definition has changed, please retry transaction".to_string(),
         ),
-        ExecutorError::DatabaseExists(_) => (1007, states::GENERAL_ERROR, exec_err.to_string()),
-        ExecutorError::DatabaseNotFound(_) => (1008, states::GENERAL_ERROR, exec_err.to_string()),
-        ExecutorError::DuplicateKeyName(_) => (1061, "42000", exec_err.to_string()),
-        ExecutorError::CantDropKey(_) => (1091, "42000", exec_err.to_string()),
-        ExecutorError::LockNoWait => (3572, states::GENERAL_ERROR, exec_err.to_string()),
-        ExecutorError::QueryInterrupted => (1317, "70100", exec_err.to_string()),
-        ExecutorError::LockWaitTimeout => (
-            codes::ER_LOCK_WAIT_TIMEOUT,
-            states::GENERAL_ERROR,
+        ExecutorError::DatabaseExists(_) => (
+            1007,
+            Cow::Borrowed(states::GENERAL_ERROR),
             exec_err.to_string(),
         ),
-        ExecutorError::NullValue(_) => (codes::ER_BAD_NULL_ERROR, "23000", exec_err.to_string()),
+        ExecutorError::DatabaseNotFound(_) => (
+            1008,
+            Cow::Borrowed(states::GENERAL_ERROR),
+            exec_err.to_string(),
+        ),
+        ExecutorError::DuplicateKeyName(_) => (1061, Cow::Borrowed("42000"), exec_err.to_string()),
+        ExecutorError::CantDropKey(_) => (1091, Cow::Borrowed("42000"), exec_err.to_string()),
+        ExecutorError::LockNoWait => (
+            3572,
+            Cow::Borrowed(states::GENERAL_ERROR),
+            exec_err.to_string(),
+        ),
+        ExecutorError::QueryInterrupted => (1317, Cow::Borrowed("70100"), exec_err.to_string()),
+        ExecutorError::LockWaitTimeout => (
+            codes::ER_LOCK_WAIT_TIMEOUT,
+            Cow::Borrowed(states::GENERAL_ERROR),
+            exec_err.to_string(),
+        ),
+        ExecutorError::NullValue(_) => (
+            codes::ER_BAD_NULL_ERROR,
+            Cow::Borrowed("23000"),
+            exec_err.to_string(),
+        ),
         ExecutorError::DataOutOfRange(msg) => {
             let code = if msg.starts_with("Out of range value for column") {
                 codes::ER_WARN_DATA_OUT_OF_RANGE
             } else {
                 codes::ER_DATA_OUT_OF_RANGE
             };
-            (code, "22003", exec_err.to_string())
+            (code, Cow::Borrowed("22003"), exec_err.to_string())
         }
         ExecutorError::InvalidArgumentForLogarithm(_) => (
             codes::ER_INVALID_ARGUMENT_FOR_LOGARITHM,
-            "2201E",
+            Cow::Borrowed("2201E"),
             exec_err.to_string(),
         ),
         ExecutorError::TruncatedWrongValue(_) => (
             codes::ER_TRUNCATED_WRONG_VALUE,
-            "22007",
+            Cow::Borrowed("22007"),
             exec_err.to_string(),
         ),
         ExecutorError::NoSystemTableAccess(_) => (
             codes::ER_NO_SYSTEM_TABLE_ACCESS,
-            states::GENERAL_ERROR,
+            Cow::Borrowed(states::GENERAL_ERROR),
             exec_err.to_string(),
         ),
-        ExecutorError::DuplicateKey(_) => (codes::ER_DUP_ENTRY, "23000", exec_err.to_string()),
+        ExecutorError::DuplicateKey(_) => (
+            codes::ER_DUP_ENTRY,
+            Cow::Borrowed("23000"),
+            exec_err.to_string(),
+        ),
         ExecutorError::InvalidOperation(msg) => {
             let code = if msg.contains("Incorrect arguments") || msg.contains("Wrong arguments") {
                 codes::ER_WRONG_ARGUMENTS
@@ -10198,19 +9249,27 @@ fn executor_error_code_and_state(
             } else {
                 codes::ER_UNKNOWN_ERROR
             };
-            (code, states::GENERAL_ERROR, exec_err.to_string())
+            (
+                code,
+                Cow::Borrowed(states::GENERAL_ERROR),
+                exec_err.to_string(),
+            )
         }
         _ => {
             let msg = exec_err.to_string();
             if msg.contains("already exists") {
-                (1050, "42S01", msg)
+                (1050, Cow::Borrowed("42S01"), msg)
             } else if msg.contains("Duplicate key")
                 || msg.contains("duplicate key")
                 || msg.contains("Duplicate entry")
             {
-                (codes::ER_DUP_ENTRY, "23000", msg)
+                (codes::ER_DUP_ENTRY, Cow::Borrowed("23000"), msg)
             } else {
-                (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
+                (
+                    codes::ER_UNKNOWN_ERROR,
+                    Cow::Borrowed(states::GENERAL_ERROR),
+                    msg,
+                )
             }
         }
     }
@@ -11505,85 +10564,6 @@ mod tests {
             );
         }
     }
-
-    /// Only a SET TRANSACTION statement travels in the carrier, as one
-    /// literal; its words in a string or a comment are text.
-    #[test]
-    fn set_transaction_rewrite_takes_only_the_statement() {
-        assert_eq!(
-            set_transaction_rewrite("BEGIN IF 1 THEN set session transaction read only;"),
-            "BEGIN IF 1 THEN SET @__roodb_txn__ = 'set session transaction read only';"
-        );
-        assert_eq!(
-            set_transaction_rewrite("SET TRANSACTION ISOLATION LEVEL 'x\\'';"),
-            "SET @__roodb_txn__ = 'SET TRANSACTION ISOLATION LEVEL ''x\\\\''''';"
-        );
-        for stmt in [
-            "INSERT INTO t1 VALUES (LENGTH('then set transaction read only'));",
-            "INSERT INTO t1 /* then set transaction read only */ VALUES (1);",
-            "SET transaction = 1;",
-            "SELECT 1, 'unterminated;",
-        ] {
-            assert_eq!(set_transaction_rewrite(stmt), stmt);
-        }
-    }
-}
-
-/// A routine body statement's text (ending in `;`), with a `SET [GLOBAL |
-/// SESSION | LOCAL] TRANSACTION {ISOLATION | READ} ...` statement in it (as
-/// the statement, or right after the keyword that opens a block: `BEGIN`,
-/// `THEN`, `ELSE`, `DO`, `LOOP`, `REPEAT`) rewritten: the parser loses its
-/// scope, so it travels as its text in a carrier `SET @__roodb_txn__ =
-/// '...'` that execute_procedure_stmt runs through txn_stmt. Read by
-/// MySQL's tokens, so strings and comments are only text; `SET transaction
-/// = ...` assigns a local (see `Parser::quote_set_transaction_name`).
-/// Anything else is returned as it is.
-fn set_transaction_rewrite(stmt: &str) -> String {
-    use sqlparser::tokenizer::{Token, Tokenizer};
-    let dialect = sqlparser::dialect::MySqlDialect {};
-    let Ok(tokens) = Tokenizer::new(&dialect, stmt).tokenize_with_location() else {
-        return stmt.to_string();
-    };
-    let significant: Vec<_> = tokens
-        .iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .collect();
-    let word = |i: usize| match significant.get(i).map(|t| &t.token) {
-        Some(Token::Word(w)) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
-        _ => None,
-    };
-    let offset = crate::executor::procedure::byte_offsets(stmt);
-    for (k, set) in significant.iter().enumerate() {
-        if word(k).as_deref() != Some("SET") {
-            continue;
-        }
-        let at_start = k == 0
-            || matches!(
-                word(k - 1).as_deref(),
-                Some("BEGIN" | "THEN" | "ELSE" | "DO" | "LOOP" | "REPEAT")
-            );
-        if !at_start {
-            continue;
-        }
-        let scoped = matches!(word(k + 1).as_deref(), Some("GLOBAL" | "SESSION" | "LOCAL"));
-        let name = if scoped { k + 2 } else { k + 1 };
-        if word(name).as_deref() != Some("TRANSACTION") {
-            continue;
-        }
-        if matches!(word(name + 1).as_deref(), Some("ISOLATION" | "READ")) {
-            let at = set.span.start;
-            let Some(start) = offset(at.line, at.column) else {
-                return stmt.to_string();
-            };
-            let text = stmt[start..].trim_end().trim_end_matches(';').trim_end();
-            return format!(
-                "{}SET @__roodb_txn__ = {};",
-                &stmt[..start],
-                crate::executor::procedure::mysql_string_literal(text)
-            );
-        }
-    }
-    stmt.to_string()
 }
 
 /// What `PREPARE name FROM ...` names as its statement.
@@ -11747,27 +10727,4 @@ fn prepare_name(text: &str) -> Option<String> {
         Token::Word(w) if matches!(w.quote_style, None | Some('`')) => Some(w.value.to_lowercase()),
         _ => None,
     }
-}
-
-/// Whether a routine body's text locks or unlocks tables, outside its
-/// strings and comments: `LOCK` or `UNLOCK`, for error 1314.
-fn routine_body_locks(body: &str) -> Option<&'static str> {
-    use sqlparser::tokenizer::{Token, Tokenizer};
-    let dialect = sqlparser::dialect::MySqlDialect {};
-    let tokens = Tokenizer::new(&dialect, body).tokenize().ok()?;
-    let words: Vec<String> = tokens
-        .iter()
-        .filter_map(|t| match t {
-            Token::Word(w) if w.quote_style.is_none() => Some(w.value.to_ascii_uppercase()),
-            Token::Whitespace(_) => None,
-            _ => Some(String::new()),
-        })
-        .collect();
-    words
-        .windows(2)
-        .find_map(|pair| match (pair[0].as_str(), pair[1].as_str()) {
-            ("LOCK", "TABLE" | "TABLES") => Some("LOCK"),
-            ("UNLOCK", "TABLE" | "TABLES") => Some("UNLOCK"),
-            _ => None,
-        })
 }

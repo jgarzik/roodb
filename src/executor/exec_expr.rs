@@ -572,10 +572,19 @@ pub enum ExecExpr {
         query: Box<crate::planner::logical::ResolvedQuery>,
         env: Arc<super::engine::StatementEnv>,
     },
+    /// A MySQL stored function call, bound to the statement's [`StatementEnv`]
+    /// and executed asynchronously via [`super::procedure::StoredFunctionHost`].
+    StoredFunction {
+        database: String,
+        name: String,
+        args: Vec<ExecExpr>,
+        env: Arc<super::engine::StatementEnv>,
+    },
     /// The root of an expression that waits while it is evaluated (it has
-    /// a correlated subquery, or calls `SLEEP`). Operators evaluate their
-    /// expressions with [`eval`], which awaits these and evaluates any
-    /// other synchronously. Placed when the executor tree is built.
+    /// a correlated subquery, calls `SLEEP`/`GET_LOCK`, or invokes a stored
+    /// function). Operators evaluate their expressions with [`eval`], which
+    /// awaits these and evaluates any other synchronously. Placed when the
+    /// executor tree is built.
     Awaits(Box<ExecExpr>),
 }
 
@@ -956,7 +965,8 @@ impl ExecExpr {
             ExecExpr::And(v)
             | ExecExpr::Or(v)
             | ExecExpr::Coalesce(v)
-            | ExecExpr::Function { args: v, .. } => v.iter().any(Self::contains_subquery),
+            | ExecExpr::Function { args: v, .. }
+            | ExecExpr::StoredFunction { args: v, .. } => v.iter().any(Self::contains_subquery),
             // Bound already: nothing left to materialize
             ExecExpr::Correlated { .. } => false,
             ExecExpr::Awaits(expr) => expr.contains_subquery(),
@@ -1009,12 +1019,109 @@ impl ExecExpr {
         }
     }
 
+    /// True if this expression (or any nested subquery) invokes a function
+    /// matched by `is_stored_fn`.
+    pub fn contains_stored_function(&self, is_stored_fn: &impl Fn(&str) -> bool) -> bool {
+        match self {
+            ExecExpr::StoredFunction { .. } => true,
+            ExecExpr::Function { name, args, .. } => {
+                is_stored_fn(name)
+                    || args
+                        .iter()
+                        .any(|a| a.contains_stored_function(is_stored_fn))
+            }
+            ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
+                resolved_query_has_stored_function(query, is_stored_fn)
+            }
+            ExecExpr::InSubquery { expr, query, .. } => {
+                expr.contains_stored_function(is_stored_fn)
+                    || resolved_query_has_stored_function(query, is_stored_fn)
+            }
+            ExecExpr::Correlated { test, query, .. } => {
+                let in_expr = match test {
+                    SubqueryTest::In { expr, .. } => expr.contains_stored_function(is_stored_fn),
+                    SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
+                };
+                in_expr || resolved_query_has_stored_function(query, is_stored_fn)
+            }
+            ExecExpr::Awaits(expr)
+            | ExecExpr::Assign { expr, .. }
+            | ExecExpr::UnaryOp { expr, .. }
+            | ExecExpr::IsNull { expr, .. }
+            | ExecExpr::BooleanTest { expr, .. }
+            | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::Regex { expr, .. }
+            | ExecExpr::Cast { expr, .. } => expr.contains_stored_function(is_stored_fn),
+            ExecExpr::And(v) | ExecExpr::Or(v) | ExecExpr::Coalesce(v) => {
+                v.iter().any(|e| e.contains_stored_function(is_stored_fn))
+            }
+            ExecExpr::BinaryOp { left, right, .. } => {
+                left.contains_stored_function(is_stored_fn)
+                    || right.contains_stored_function(is_stored_fn)
+            }
+            ExecExpr::Between {
+                expr, low, high, ..
+            } => {
+                expr.contains_stored_function(is_stored_fn)
+                    || low.contains_stored_function(is_stored_fn)
+                    || high.contains_stored_function(is_stored_fn)
+            }
+            ExecExpr::InParameterized {
+                expr, items: list, ..
+            }
+            | ExecExpr::InDynamic { expr, list, .. } => {
+                expr.contains_stored_function(is_stored_fn)
+                    || list
+                        .iter()
+                        .any(|e| e.contains_stored_function(is_stored_fn))
+            }
+            ExecExpr::If {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                cond.contains_stored_function(is_stored_fn)
+                    || then_expr.contains_stored_function(is_stored_fn)
+                    || else_expr.contains_stored_function(is_stored_fn)
+            }
+            ExecExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                operand
+                    .as_ref()
+                    .is_some_and(|e| e.contains_stored_function(is_stored_fn))
+                    || conditions
+                        .iter()
+                        .any(|e| e.contains_stored_function(is_stored_fn))
+                    || results
+                        .iter()
+                        .any(|e| e.contains_stored_function(is_stored_fn))
+                    || else_result
+                        .as_ref()
+                        .is_some_and(|e| e.contains_stored_function(is_stored_fn))
+            }
+            ExecExpr::Literal(_)
+            | ExecExpr::Param(_)
+            | ExecExpr::Column(_)
+            | ExecExpr::UserVariable(_)
+            | ExecExpr::SystemVariable { .. }
+            | ExecExpr::WindowFunction => false,
+        }
+    }
+
     /// True if evaluating this expression may wait: it has a subquery that
-    /// depends on the row (a correlated one, bound or not yet bound), or
-    /// calls `SLEEP`. Such an expression is evaluated by awaiting it.
+    /// depends on the row (a correlated one, bound or not yet bound), calls
+    /// `SLEEP`/`GET_LOCK`, or invokes a stored function. Such an expression
+    /// is evaluated by awaiting it.
     pub fn contains_awaiting(&self) -> bool {
         match self {
-            ExecExpr::Correlated { .. } | ExecExpr::Awaits(_) => true,
+            ExecExpr::Correlated { .. } | ExecExpr::StoredFunction { .. } | ExecExpr::Awaits(_) => {
+                true
+            }
             ExecExpr::ScalarSubquery { query } | ExecExpr::ExistsSubquery { query, .. } => {
                 query_has_outer_refs(query)
             }
@@ -1096,7 +1203,8 @@ impl ExecExpr {
             ExecExpr::And(v)
             | ExecExpr::Or(v)
             | ExecExpr::Coalesce(v)
-            | ExecExpr::Function { args: v, .. } => v.iter().any(Self::contains_param_in),
+            | ExecExpr::Function { args: v, .. }
+            | ExecExpr::StoredFunction { args: v, .. } => v.iter().any(Self::contains_param_in),
             ExecExpr::Correlated { test, .. } => match test {
                 SubqueryTest::In { expr, .. } => expr.contains_param_in(),
                 SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
@@ -1161,7 +1269,8 @@ impl ExecExpr {
             ExecExpr::And(v)
             | ExecExpr::Or(v)
             | ExecExpr::Coalesce(v)
-            | ExecExpr::Function { args: v, .. } => {
+            | ExecExpr::Function { args: v, .. }
+            | ExecExpr::StoredFunction { args: v, .. } => {
                 for e in v {
                     e.collect_columns(out);
                 }
@@ -1261,7 +1370,8 @@ impl ExecExpr {
             ExecExpr::And(v)
             | ExecExpr::Or(v)
             | ExecExpr::Coalesce(v)
-            | ExecExpr::Function { args: v, .. } => {
+            | ExecExpr::Function { args: v, .. }
+            | ExecExpr::StoredFunction { args: v, .. } => {
                 for e in v {
                     e.collect_sysvars(out);
                 }
@@ -1504,6 +1614,20 @@ impl ExecExpr {
                     .map(|a| a.bind_param_in_ctx(ctx))
                     .collect::<ExecutorResult<Vec<_>>>()?,
                 collation: *collation,
+            }),
+            ExecExpr::StoredFunction {
+                database,
+                name,
+                args,
+                env,
+            } => Ok(ExecExpr::StoredFunction {
+                database: database.clone(),
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|a| a.bind_param_in_ctx(ctx))
+                    .collect::<ExecutorResult<Vec<_>>>()?,
+                env: Arc::clone(env),
             }),
             ExecExpr::Coalesce(args) => Ok(ExecExpr::Coalesce(
                 args.iter()
@@ -2245,6 +2369,7 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
         | ExecExpr::InSubquery { .. }
         | ExecExpr::ExistsSubquery { .. }
         | ExecExpr::Correlated { .. }
+        | ExecExpr::StoredFunction { .. }
         | ExecExpr::Awaits(_) => Err(ExecutorError::Internal(
             "an expression that waits was evaluated without awaiting it".to_string(),
         )),
@@ -2318,6 +2443,19 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                     Ok(in_values(&left, &values, *negated, *collation))
                 }
             },
+
+            ExecExpr::StoredFunction {
+                database,
+                name,
+                args,
+                env,
+            } => {
+                let mut arg_vals = Vec::with_capacity(args.len());
+                for a in args {
+                    arg_vals.push(eval_part(a, ctx).await?);
+                }
+                env.call_stored_function(database, name, arg_vals).await
+            }
 
             ExecExpr::Function {
                 name,
@@ -2597,6 +2735,14 @@ pub struct CompiledPlan {
 }
 
 impl CompiledPlan {
+    /// Whether any expression in this compiled plan (including nested
+    /// subqueries) calls a stored function matched by `is_stored_fn`.
+    pub fn has_stored_function_call(&self, is_stored_fn: &impl Fn(&str) -> bool) -> bool {
+        self.exprs
+            .iter()
+            .any(|e| e.contains_stored_function(is_stored_fn))
+    }
+
     /// Compile every expression in `physical` in deterministic pre-order under
     /// the default connection collation.
     pub fn compile(physical: PhysicalPlan) -> Self {
@@ -2926,6 +3072,146 @@ fn compile_plan_exprs(
     }
 }
 
+fn resolved_expr_has_stored_function(
+    expr: &ResolvedExpr,
+    is_stored_fn: &impl Fn(&str) -> bool,
+) -> bool {
+    match expr {
+        ResolvedExpr::Function {
+            name,
+            args,
+            order_by,
+            ..
+        } => {
+            is_stored_fn(name)
+                || args
+                    .iter()
+                    .any(|a| resolved_expr_has_stored_function(a, is_stored_fn))
+                || order_by
+                    .iter()
+                    .any(|(o, _)| resolved_expr_has_stored_function(o, is_stored_fn))
+        }
+        ResolvedExpr::ScalarSubquery { query, .. } | ResolvedExpr::ExistsSubquery { query, .. } => {
+            resolved_query_has_stored_function(query, is_stored_fn)
+        }
+        ResolvedExpr::InSubquery { expr, query, .. } => {
+            resolved_expr_has_stored_function(expr, is_stored_fn)
+                || resolved_query_has_stored_function(query, is_stored_fn)
+        }
+        ResolvedExpr::BinaryOp { left, right, .. } => {
+            resolved_expr_has_stored_function(left, is_stored_fn)
+                || resolved_expr_has_stored_function(right, is_stored_fn)
+        }
+        ResolvedExpr::UnaryOp { expr, .. }
+        | ResolvedExpr::IsNull { expr, .. }
+        | ResolvedExpr::BooleanTest { expr, .. }
+        | ResolvedExpr::Cast { expr, .. }
+        | ResolvedExpr::Collate { expr, .. } => {
+            resolved_expr_has_stored_function(expr, is_stored_fn)
+        }
+        ResolvedExpr::Between {
+            expr, low, high, ..
+        } => {
+            resolved_expr_has_stored_function(expr, is_stored_fn)
+                || resolved_expr_has_stored_function(low, is_stored_fn)
+                || resolved_expr_has_stored_function(high, is_stored_fn)
+        }
+        ResolvedExpr::InList { expr, list, .. } => {
+            resolved_expr_has_stored_function(expr, is_stored_fn)
+                || list
+                    .iter()
+                    .any(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+        }
+        ResolvedExpr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+            ..
+        } => {
+            operand
+                .as_ref()
+                .is_some_and(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+                || conditions
+                    .iter()
+                    .any(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+                || results
+                    .iter()
+                    .any(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+                || else_result
+                    .as_ref()
+                    .is_some_and(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+        }
+        ResolvedExpr::WindowFunction {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            args.iter()
+                .chain(partition_by)
+                .any(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+                || order_by
+                    .iter()
+                    .any(|(o, _)| resolved_expr_has_stored_function(o, is_stored_fn))
+        }
+        ResolvedExpr::Column(_)
+        | ResolvedExpr::Literal(_)
+        | ResolvedExpr::UserVariable { .. }
+        | ResolvedExpr::SystemVariable { .. } => false,
+    }
+}
+
+fn resolved_query_has_stored_function(
+    query: &crate::planner::logical::ResolvedQuery,
+    is_stored_fn: &impl Fn(&str) -> bool,
+) -> bool {
+    match query {
+        crate::planner::logical::ResolvedQuery::Select(sel) => {
+            sel.columns.iter().any(|c| match c {
+                crate::planner::logical::ResolvedSelectItem::Expr { expr, .. } => {
+                    resolved_expr_has_stored_function(expr, is_stored_fn)
+                }
+                crate::planner::logical::ResolvedSelectItem::Columns(_) => false,
+            }) || sel.from.iter().any(|t| {
+                t.inner_query
+                    .as_ref()
+                    .is_some_and(|q| resolved_query_has_stored_function(q, is_stored_fn))
+            }) || sel.joins.iter().any(|j| {
+                j.table
+                    .inner_query
+                    .as_ref()
+                    .is_some_and(|q| resolved_query_has_stored_function(q, is_stored_fn))
+                    || j.condition
+                        .as_ref()
+                        .is_some_and(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+            }) || sel
+                .filter
+                .as_ref()
+                .is_some_and(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+                || sel
+                    .having
+                    .as_ref()
+                    .is_some_and(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+                || sel
+                    .group_by
+                    .iter()
+                    .any(|e| resolved_expr_has_stored_function(e, is_stored_fn))
+                || sel
+                    .order_by
+                    .iter()
+                    .any(|o| resolved_expr_has_stored_function(&o.expr, is_stored_fn))
+        }
+        crate::planner::logical::ResolvedQuery::Union(u) => {
+            resolved_query_has_stored_function(&u.left, is_stored_fn)
+                || resolved_query_has_stored_function(&u.right, is_stored_fn)
+                || u.order_by
+                    .iter()
+                    .any(|o| resolved_expr_has_stored_function(&o.expr, is_stored_fn))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3251,33 +3537,5 @@ mod tests {
             evaluate(&bound, &EvalCtx::new(&row_miss, &params, &vars)).unwrap(),
             Datum::Bool(false)
         );
-    }
-
-    #[test]
-    fn test_db_qualified_udf_preserves_database_case() {
-        let vars = empty_vars();
-        {
-            let mut w = vars.write();
-            w.insert(
-                "__udf_dbs_r1.which".to_string(),
-                Datum::String("BEGIN RETURN 1; END".to_string()),
-            );
-            w.insert(
-                "__udf_dbs_r1.which_params".to_string(),
-                Datum::String(String::new()),
-            );
-        }
-        let expr = ResolvedExpr::Function {
-            name: "dbs_r1.WHICH".to_string(),
-            args: vec![],
-            result_type: DataType::Int,
-            distinct: false,
-            separator: None,
-            order_by: Vec::new(),
-        };
-        let compiled = ExecExpr::compile(&expr);
-        let row = Row::empty();
-        let val = evaluate(&compiled, &EvalCtx::new(&row, &[], &vars)).unwrap();
-        assert_eq!(val, Datum::Int(1));
     }
 }

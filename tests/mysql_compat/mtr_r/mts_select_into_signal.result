@@ -1,0 +1,81 @@
+# MTS Pillar 3: Multi-var SELECT ... INTO, SIGNAL / RESIGNAL, and compound triggers
+DROP TABLE IF EXISTS si_t, tr_t;
+DROP PROCEDURE IF EXISTS p_sig, p_resig, p_bad_resig;
+CREATE TABLE si_t (id INT PRIMARY KEY, grp INT, val INT);
+INSERT INTO si_t VALUES (1, 10, 100), (2, 10, 200), (3, 20, 300);
+# --- Multi-variable SELECT ... INTO, GROUP BY, quoted user vars ---
+SELECT id, val INTO @a, @b FROM si_t WHERE id = 2;
+SELECT @a AS a, @b AS b;
+a	b
+2	200
+SELECT grp, COUNT(*) INTO @g, @c FROM si_t WHERE grp = 10 GROUP BY grp;
+SELECT @g AS g, @c AS c;
+g	c
+10	2
+SELECT 6, 7 INTO @'j 1', @`j 2`;
+SELECT @'j 1' AS j1, @`j 2` AS j2;
+j1	j2
+6	7
+SELECT id INTO @x FROM si_t;
+ERROR 42000: Result consisted of more than one row
+SELECT id, val INTO @x FROM si_t WHERE id = 1;
+ERROR 21000: The used SELECT statements have a different number of columns
+SELECT 1 INTO undeclared_target;
+ERROR 42000: Undeclared variable: undeclared_target
+SET @keep = 777;
+SELECT val INTO @keep FROM si_t WHERE id = 999;
+Warnings:
+Warning	1329	No data - zero rows fetched, selected, or processed
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1329	No data - zero rows fetched, selected, or processed
+SELECT @keep AS kept;
+kept
+777
+# --- SIGNAL and RESIGNAL ---
+CREATE PROCEDURE p_sig()
+BEGIN
+SIGNAL SQLSTATE '45001' SET MYSQL_ERRNO = 5001, MESSAGE_TEXT = 'custom signal';
+END//
+CREATE PROCEDURE p_resig()
+BEGIN
+DECLARE EXIT HANDLER FOR SQLSTATE '45001'
+  BEGIN
+RESIGNAL SET MESSAGE_TEXT = 'resignaled error';
+END;
+SIGNAL SQLSTATE '45001' SET MYSQL_ERRNO = 5002, MESSAGE_TEXT = 'original';
+END//
+CREATE PROCEDURE p_bad_resig()
+BEGIN
+RESIGNAL;
+END//
+# --- Compound trigger with IF / DECLARE / SIGNAL / SET NEW.col ---
+CREATE TABLE tr_t (id INT PRIMARY KEY, amt INT, tag VARCHAR(16))//
+CREATE TRIGGER bi_tr_t BEFORE INSERT ON tr_t FOR EACH ROW
+BEGIN
+DECLARE lbl VARCHAR(16) DEFAULT 'normal';
+IF NEW.amt < 0 THEN
+SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'negative amt rejected';
+END IF;
+IF NEW.amt >= 100 THEN
+SET lbl = 'big';
+END IF;
+SET NEW.tag = lbl;
+END//
+CALL p_sig();
+ERROR 45001: custom signal
+CALL p_resig();
+ERROR 45001: resignaled error
+CALL p_bad_resig();
+ERROR 0K000: RESIGNAL when handler not active
+INSERT INTO tr_t VALUES (1, -5, '');
+ERROR 45000: negative amt rejected
+INSERT INTO tr_t VALUES (1, 25, ''), (2, 250, '');
+SELECT id, amt, tag FROM tr_t ORDER BY id;
+id	amt	tag
+1	25	normal
+2	250	big
+DROP PROCEDURE p_sig;
+DROP PROCEDURE p_resig;
+DROP PROCEDURE p_bad_resig;
+DROP TABLE si_t, tr_t;

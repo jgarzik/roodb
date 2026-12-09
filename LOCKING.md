@@ -58,7 +58,7 @@ No locks held during connection spawn. In `LsmStateMachine::apply`, `AclStore::r
 | `SessionStorage::temp` | parking_lot::RwLock | One session's temporary table definitions, layouts, and rows |
 | `SessionStorage::has_temp` | AtomicBool | Lets sessions without temporary tables skip the lock |
 | `SessionStorage::schema_version` | AtomicU64 | Invalidates prepared-statement cached plans on session temp DDL |
-| session user variables | parking_lot::RwLock | `@variables`, and the session's copy of the stored functions |
+| session user variables | parking_lot::RwLock | `@variables` and live session sysvar slots |
 | session write set | parking_lot::Mutex (`SharedWriteSet`) | A session's uncommitted changes. Its statements' executors lock it briefly; a READ UNCOMMITTED reader of another session locks it to look a key or range up |
 | `Connections::open` | parking_lot::Mutex | Open connections, with their interrupts, activity and write sets |
 
@@ -470,8 +470,9 @@ table layout it started with.
   with the connection ID): `SharedReadOnly` for `READ`, `SharedNoReadWrite`
   for `WRITE`, taken in one `lock_all` (with `LOCK TABLES ... WRITE`
   transitively prelocking `ON DELETE/UPDATE CASCADE | SET NULL` child tables
-  in `SNRW` and `RESTRICT`/`NO ACTION` parents/children in `SR`, matching
-  MySQL 8.0). Similarly, DML MDL acquisition (`QueryEngine::lock_used`)
+  in `SNRW` and `RESTRICT`/`NO ACTION` parents/children in `SR`, and
+  views/triggers transitively prelocking tables accessed by stored functions
+  they invoke, matching MySQL 8.0). Similarly, DML MDL acquisition (`QueryEngine::lock_used`)
   acquires `Shared` on referenced FK parents and `SharedWrite` (or `Shared`)
   on referencing FK children in sorted `BTreeMap` order alongside the
   statement's own tables, and DDL (`schema_change_names`) acquires `Exclusive`

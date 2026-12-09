@@ -48,6 +48,8 @@ pub struct RooDbSink<W> {
     deprecate_eof: bool,
     /// Client set CLIENT_MULTI_RESULTS
     multi_results: bool,
+    /// Client set CLIENT_PS_MULTI_RESULTS
+    ps_multi_results: bool,
     /// Columns of the result set being sent (binary rows need the types)
     columns: Vec<OutputColumn>,
     pending: Option<Terminator>,
@@ -63,15 +65,22 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> RooDbSink<W> {
             format: RowFormat::Text,
             deprecate_eof: false,
             multi_results: false,
+            ps_multi_results: false,
             columns: Vec::new(),
             pending: None,
         }
     }
 
     /// Record the capabilities the client negotiated.
-    pub fn set_client_capabilities(&mut self, deprecate_eof: bool, multi_results: bool) {
+    pub fn set_client_capabilities(
+        &mut self,
+        deprecate_eof: bool,
+        multi_results: bool,
+        ps_multi_results: bool,
+    ) {
         self.deprecate_eof = deprecate_eof;
         self.multi_results = multi_results;
+        self.ps_multi_results = ps_multi_results;
     }
 
     /// Whether the client negotiated CLIENT_DEPRECATE_EOF.
@@ -137,7 +146,11 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> RooDbSink<W> {
     /// Emit the held-back terminator, if any. `more` says another result
     /// follows; it is only signalled to clients that accept multi-results.
     fn emit_pending(&mut self, more: bool) {
-        let more = more && self.multi_results;
+        let allows_more = match self.format {
+            RowFormat::Text => self.multi_results,
+            RowFormat::Binary => self.ps_multi_results,
+        };
+        let more = more && allows_more;
         match self.pending.take() {
             Some(Terminator::EndOfRows(status, warnings)) => {
                 let bits = Self::status_bits(status, more);
@@ -168,6 +181,10 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> RooDbSink<W> {
 impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W> {
     fn accepts_multiple_results(&self) -> bool {
         self.multi_results
+    }
+
+    fn accepts_ps_multiple_results(&self) -> bool {
+        self.ps_multi_results
     }
 
     fn begin_result_set(&mut self, columns: &[OutputColumn], schema: &str) {

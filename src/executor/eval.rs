@@ -5433,19 +5433,286 @@ pub(crate) fn eval_function_upper(
         }
 
         // Note: Aggregate functions (COUNT, SUM, AVG, MIN, MAX) are handled
-        // by the Aggregate executor, not here
-
-        // Check for user-defined functions via __udf_NAME in user variables
-        _ => {
-            if let Some(udf_result) = try_eval_udf(name, args, vars) {
-                return udf_result;
-            }
-            Err(ExecutorError::InvalidOperation(format!(
-                "unknown function: {}",
-                name
-            )))
-        }
+        // by the Aggregate executor, not here; stored functions are bound to
+        // `ExecExpr::StoredFunction` via `StoredFunctionHost`.
+        _ => Err(ExecutorError::InvalidOperation(format!(
+            "unknown function: {}",
+            name
+        ))),
     }
+}
+
+/// Sorted list of all uppercase built-in SQL scalar and aggregate function
+/// names. Used so unqualified stored functions never shadow native MySQL
+/// built-ins (calling a shadowing stored function requires `db.func()`).
+const BUILTIN_FUNCTIONS: &[&str] = &[
+    "ABS",
+    "ACOS",
+    "ADDDATE",
+    "ADDTIME",
+    "AES_DECRYPT",
+    "AES_ENCRYPT",
+    "ANY_VALUE",
+    "ASCII",
+    "ASIN",
+    "ATAN",
+    "ATAN2",
+    "AVG",
+    "BENCHMARK",
+    "BIN",
+    "BIT_AND",
+    "BIT_COUNT",
+    "BIT_LENGTH",
+    "BIT_OR",
+    "BIT_XOR",
+    "CEIL",
+    "CEILING",
+    "CHAR",
+    "CHARACTER_LENGTH",
+    "CHARSET",
+    "CHAR_LENGTH",
+    "COALESCE",
+    "COERCIBILITY",
+    "COLLATION",
+    "COMPRESS",
+    "CONCAT",
+    "CONCAT_WS",
+    "CONNECTION_ID",
+    "CONV",
+    "CONVERT_TZ",
+    "COS",
+    "COT",
+    "COUNT",
+    "CRC32",
+    "CUME_DIST",
+    "CURDATE",
+    "CURRENT_DATE",
+    "CURRENT_ROLE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
+    "CURRENT_USER",
+    "CURTIME",
+    "DATABASE",
+    "DATE",
+    "DATEDIFF",
+    "DATE_ADD",
+    "DATE_FORMAT",
+    "DATE_SUB",
+    "DAY",
+    "DAYNAME",
+    "DAYOFMONTH",
+    "DAYOFWEEK",
+    "DAYOFYEAR",
+    "DEGREES",
+    "DENSE_RANK",
+    "ELT",
+    "EXP",
+    "EXPORT_SET",
+    "FIELD",
+    "FIND_IN_SET",
+    "FIRST_VALUE",
+    "FLOOR",
+    "FORMAT",
+    "FOUND_ROWS",
+    "FROM_BASE64",
+    "FROM_DAYS",
+    "FROM_UNIXTIME",
+    "GET_FORMAT",
+    "GET_LOCK",
+    "GREATEST",
+    "GROUP_CONCAT",
+    "HEX",
+    "HOUR",
+    "IF",
+    "IFNULL",
+    "INET6_ATON",
+    "INET6_NTOA",
+    "INET_ATON",
+    "INET_NTOA",
+    "INSERT",
+    "INSTR",
+    "ISNULL",
+    "IS_FREE_LOCK",
+    "IS_IPV4",
+    "IS_IPV6",
+    "IS_USED_LOCK",
+    "JSON_ARRAY",
+    "JSON_ARRAYAGG",
+    "JSON_ARRAY_APPEND",
+    "JSON_ARRAY_INSERT",
+    "JSON_CONTAINS",
+    "JSON_CONTAINS_PATH",
+    "JSON_DEPTH",
+    "JSON_EXTRACT",
+    "JSON_INSERT",
+    "JSON_KEYS",
+    "JSON_LENGTH",
+    "JSON_MERGE_PATCH",
+    "JSON_MERGE_PRESERVE",
+    "JSON_OBJECT",
+    "JSON_OBJECTAGG",
+    "JSON_OVERLAPS",
+    "JSON_PRETTY",
+    "JSON_QUOTE",
+    "JSON_REMOVE",
+    "JSON_REPLACE",
+    "JSON_SCHEMA_VALID",
+    "JSON_SCHEMA_VALIDATION_REPORT",
+    "JSON_SEARCH",
+    "JSON_SET",
+    "JSON_STORAGE_FREE",
+    "JSON_STORAGE_SIZE",
+    "JSON_TYPE",
+    "JSON_UNQUOTE",
+    "JSON_VALID",
+    "JSON_VALUE",
+    "LAG",
+    "LAST_DAY",
+    "LAST_INSERT_ID",
+    "LAST_VALUE",
+    "LCASE",
+    "LEAD",
+    "LEAST",
+    "LEFT",
+    "LEN",
+    "LENGTH",
+    "LN",
+    "LOCALTIME",
+    "LOCALTIMESTAMP",
+    "LOCATE",
+    "LOG",
+    "LOG10",
+    "LOG2",
+    "LOWER",
+    "LPAD",
+    "LTRIM",
+    "MAKEDATE",
+    "MAKETIME",
+    "MAKE_SET",
+    "MAX",
+    "MD5",
+    "MICROSECOND",
+    "MID",
+    "MIN",
+    "MINUTE",
+    "MOD",
+    "MONTH",
+    "MONTHNAME",
+    "NOW",
+    "NTH_VALUE",
+    "NTILE",
+    "NULLIF",
+    "OCT",
+    "OCTET_LENGTH",
+    "ORD",
+    "PERCENT_RANK",
+    "PERIOD_ADD",
+    "PERIOD_DIFF",
+    "PI",
+    "POSITION",
+    "POW",
+    "POWER",
+    "QUARTER",
+    "QUOTE",
+    "RADIANS",
+    "RAND",
+    "RANDOM_BYTES",
+    "RANK",
+    "REGEXP",
+    "RELEASE_ALL_LOCKS",
+    "RELEASE_LOCK",
+    "REPEAT",
+    "REPLACE",
+    "REVERSE",
+    "RIGHT",
+    "ROUND",
+    "ROW_COUNT",
+    "ROW_NUMBER",
+    "RPAD",
+    "RTRIM",
+    "SCHEMA",
+    "SECOND",
+    "SEC_TO_TIME",
+    "SESSION_USER",
+    "SHA",
+    "SHA1",
+    "SHA2",
+    "SIGN",
+    "SIN",
+    "SLEEP",
+    "SPACE",
+    "SQRT",
+    "STD",
+    "STDDEV",
+    "STDDEV_POP",
+    "STDDEV_SAMP",
+    "STRCMP",
+    "STR_TO_DATE",
+    "ST_AREA",
+    "ST_GEOMETRYFROMTEXT",
+    "ST_GEOMETRYFROMWKB",
+    "ST_GEOMFROMTEXT",
+    "ST_GEOMFROMWKB",
+    "ST_LENGTH",
+    "ST_LINESTRINGFROMWKB",
+    "ST_NUMPOINTS",
+    "ST_POINTFROMWKB",
+    "ST_POLYFROMWKB",
+    "ST_POLYGONFROMWKB",
+    "ST_X",
+    "ST_Y",
+    "SUBDATE",
+    "SUBSTR",
+    "SUBSTRING",
+    "SUBSTRING_INDEX",
+    "SUBTIME",
+    "SUM",
+    "SYSDATE",
+    "SYSTEM_USER",
+    "TAN",
+    "TIME",
+    "TIMEDIFF",
+    "TIMESTAMPADD",
+    "TIMESTAMPDIFF",
+    "TIME_FORMAT",
+    "TIME_TO_SEC",
+    "TO_BASE64",
+    "TO_DAYS",
+    "TO_SECONDS",
+    "TRIM",
+    "TRUNCATE",
+    "UCASE",
+    "UNCOMPRESS",
+    "UNCOMPRESSED_LENGTH",
+    "UNHEX",
+    "UNIX_TIMESTAMP",
+    "UPPER",
+    "USER",
+    "UTC_DATE",
+    "UTC_TIME",
+    "UTC_TIMESTAMP",
+    "UUID",
+    "UUID_SHORT",
+    "VARIANCE",
+    "VAR_POP",
+    "VAR_SAMP",
+    "VERSION",
+    "WEEK",
+    "WEEKDAY",
+    "WEEKOFYEAR",
+    "WEIGHT_STRING",
+    "YEAR",
+    "YEARWEEK",
+    "_ROODB_INSERT",
+    "_ROODB_MOD",
+    "__EXTRACT",
+    "__INTERVAL",
+];
+
+/// Return `true` if `name_upper` (an uppercase unqualified function name) is a
+/// native SQL built-in scalar, aggregate, or window function.
+pub fn is_builtin_function(name_upper: &str) -> bool {
+    BUILTIN_FUNCTIONS.binary_search(&name_upper).is_ok()
 }
 
 // ── Date/Time infrastructure ──────────────────────────────────────────
@@ -5913,25 +6180,25 @@ fn parse_fsp_arg(args: &[Datum], fn_name: &str) -> ExecutorResult<u8> {
         return Ok(0);
     }
     let Some(n) = args[0].as_int() else {
-        return Err(ExecutorError::Mysql {
-            code: 1426,
-            state: "42000",
-            message: format!(
+        return Err(ExecutorError::mysql(
+            1426,
+            "42000",
+            format!(
                 "Too-big precision specified for '{}'. Maximum is 6.",
                 fn_name.to_ascii_lowercase()
             ),
-        });
+        ));
     };
     if !(0..=6).contains(&n) {
-        return Err(ExecutorError::Mysql {
-            code: 1426,
-            state: "42000",
-            message: format!(
+        return Err(ExecutorError::mysql(
+            1426,
+            "42000",
+            format!(
                 "Too-big precision {} specified for '{}'. Maximum is 6.",
                 n,
                 fn_name.to_ascii_lowercase()
             ),
-        });
+        ));
     }
     Ok(n as u8)
 }
@@ -6371,167 +6638,6 @@ fn months_to_period(months: i64) -> i64 {
 }
 
 // ── End date/time infrastructure ──────────────────────────────────────
-
-/// Try to evaluate a user-defined function (UDF) stored in user variables.
-/// UDFs are registered as `__udf_NAME` = body_sql and `__udf_NAME_params` = param_names
-fn try_eval_udf(
-    name: &str,
-    args: &[Datum],
-    vars: Option<&UserVariables>,
-) -> Option<ExecutorResult<Datum>> {
-    let vars = vars?;
-    // `name` or `database.name`: a function's name does not distinguish
-    // case, a database's does.
-    let udf_key = match name.rsplit_once('.') {
-        Some((database, function)) => format!(
-            "__udf_{}.{}",
-            database.trim_matches('`'),
-            function.trim_matches('`').to_lowercase()
-        ),
-        None => format!("__udf_{}", name.to_lowercase()),
-    };
-
-    // Look up UDF body and params from user variables
-    let (body_sql, param_names) = {
-        let r = vars.read();
-        let body = match r.get(&udf_key) {
-            Some(Datum::String(s)) => s.clone(),
-            _ => return None,
-        };
-        let params_key = format!("{}_params", udf_key);
-        let params = match r.get(&params_key) {
-            Some(Datum::String(s)) => s.clone(),
-            _ => String::new(),
-        };
-        (body, params)
-    };
-
-    // Build a mini procedure context with args bound to param names
-    let param_list: Vec<&str> = if param_names.is_empty() {
-        vec![]
-    } else {
-        param_names.split(',').collect()
-    };
-
-    let mut ctx = crate::executor::procedure::ProcedureContext {
-        locals: std::collections::HashMap::new(),
-        cursors: std::collections::HashMap::new(),
-        found: false,
-        rows_affected: 0,
-        handlers: Vec::new(),
-    };
-
-    for (i, pname) in param_list.iter().enumerate() {
-        let val = args.get(i).cloned().unwrap_or(Datum::Null);
-        ctx.locals.insert(pname.trim().to_string(), val);
-    }
-
-    // Parse and execute the body statements
-    // Execute the body statements by splitting on ';' and processing each
-    let trimmed = body_sql.trim();
-    let upper = trimmed.to_uppercase();
-    let inner_body = if upper.starts_with("BEGIN") && upper.ends_with("END") {
-        trimmed[5..trimmed.len() - 3].trim()
-    } else {
-        trimmed
-    };
-
-    // Split body into statements and process each
-    let into_re = regex::Regex::new(r"(?i)\bINTO\s+(\w+)").ok()?;
-    for raw_stmt in inner_body.split(';') {
-        let stmt_text = raw_stmt.trim();
-        if stmt_text.is_empty() {
-            continue;
-        }
-        let stmt_upper = stmt_text.to_uppercase();
-
-        // DECLARE var TYPE → SET var = NULL
-        if stmt_upper.starts_with("DECLARE ") {
-            let parts: Vec<&str> = stmt_text.splitn(3, char::is_whitespace).collect();
-            if let Some(var_name) = parts.get(1) {
-                ctx.locals.insert(var_name.to_lowercase(), Datum::Null);
-            }
-            continue;
-        }
-
-        // SET var = expr
-        if stmt_upper.starts_with("SET ") {
-            let rest = stmt_text[4..].trim();
-            if let Some(eq_pos) = rest.find('=') {
-                let var_name = rest[..eq_pos].trim().to_lowercase();
-                let expr_text = rest[eq_pos + 1..].trim();
-                // Substitute locals in expression
-                let subst = crate::executor::procedure::substitute_locals(expr_text, &ctx.locals);
-                if let Some(val) = eval_sql_expr_in_sp_context(&subst, &ctx, vars) {
-                    ctx.locals.insert(var_name, val);
-                }
-            }
-            continue;
-        }
-
-        // RETURN expr
-        if stmt_upper.starts_with("RETURN ") {
-            let expr_text = stmt_text[7..].trim();
-            let subst = crate::executor::procedure::substitute_locals(expr_text, &ctx.locals);
-            if let Some(val) = eval_sql_expr_in_sp_context(&subst, &ctx, vars) {
-                return Some(Ok(val));
-            }
-            continue;
-        }
-
-        // SELECT ... INTO var
-        if stmt_upper.starts_with("SELECT ") {
-            if let Some(caps) = into_re.captures(stmt_text) {
-                let var_name = caps.get(1)?.as_str().to_lowercase();
-                let into_match = caps.get(0)?;
-                let select_sql = format!(
-                    "{}{}",
-                    &stmt_text[..into_match.start()],
-                    &stmt_text[into_match.end()..]
-                );
-                let subst = crate::executor::procedure::substitute_locals(&select_sql, &ctx.locals);
-                // The select_sql is already a full SELECT, no need to wrap
-                if let Ok(sqlparser::ast::Statement::Query(q)) =
-                    crate::sql::Parser::parse_one(&subst).as_ref()
-                {
-                    if let sqlparser::ast::SetExpr::Select(sel) = q.body.as_ref() {
-                        if let Some(sqlparser::ast::SelectItem::UnnamedExpr(expr)) =
-                            sel.projection.first()
-                        {
-                            if let Ok(val) =
-                                crate::executor::procedure::eval_sp_expr(expr, &ctx, vars)
-                            {
-                                ctx.locals.insert(var_name, val);
-                            }
-                        }
-                    }
-                }
-            }
-            continue;
-        }
-    }
-
-    // If no explicit RETURN, return NULL
-    Some(Ok(Datum::Null))
-}
-
-/// Parse a SQL expression from "SELECT expr" and evaluate it in procedure context
-fn eval_sql_expr_in_sp_context(
-    expr_sql: &str,
-    ctx: &crate::executor::procedure::ProcedureContext,
-    vars: &UserVariables,
-) -> Option<Datum> {
-    if let Ok(sqlparser::ast::Statement::Query(q)) =
-        crate::sql::Parser::parse_one(&format!("SELECT {}", expr_sql)).as_ref()
-    {
-        if let sqlparser::ast::SetExpr::Select(sel) = q.body.as_ref() {
-            if let Some(sqlparser::ast::SelectItem::UnnamedExpr(expr)) = sel.projection.first() {
-                return crate::executor::procedure::eval_sp_expr(expr, ctx, vars).ok();
-            }
-        }
-    }
-    None
-}
 
 /// Convert an i128 decimal integer result to the best-fitting Datum type.
 /// Values in i64 range → Int, values in u64 range → UnsignedInt,
@@ -6982,7 +7088,7 @@ fn substitute_outer_refs(expr: &mut ResolvedExpr, row: &super::row::Row) {
 }
 
 /// Convert a Datum to a Literal for substitution
-fn datum_to_literal(datum: &Datum) -> Literal {
+pub fn datum_to_literal(datum: &Datum) -> Literal {
     match datum {
         Datum::Null => Literal::Null,
         Datum::Bool(b) => Literal::Boolean(*b),

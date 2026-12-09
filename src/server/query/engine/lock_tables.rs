@@ -82,6 +82,38 @@ fn last_part(name: &sp::ObjectName) -> String {
         .unwrap_or_default()
 }
 
+/// Collect all function call names (`name` or `db.name`) referenced in expressions
+/// anywhere inside `stmt` (including subqueries and derived tables).
+fn function_calls_in_stmt(stmt: &sp::Statement) -> Vec<String> {
+    struct CollectFns(Vec<String>);
+    impl Visitor for CollectFns {
+        type Break = ();
+        fn pre_visit_expr(&mut self, expr: &sp::Expr) -> ControlFlow<()> {
+            if let sp::Expr::Function(f) = expr {
+                let name = match f.name.0.as_slice() {
+                    [db, func] => {
+                        let d = match db.as_ident() {
+                            Some(id) => id.value.clone(),
+                            None => db.to_string(),
+                        };
+                        let fn_name = match func.as_ident() {
+                            Some(id) => id.value.clone(),
+                            None => func.to_string(),
+                        };
+                        format!("{d}.{fn_name}")
+                    }
+                    _ => last_part(&f.name),
+                };
+                self.0.push(name);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+    let mut c = CollectFns(Vec::new());
+    let _ = stmt.visit(&mut c);
+    c.0
+}
+
 /// The tables `stmt` names, in the order they appear (a statement's
 /// target first), with those it writes marked: the target of `INSERT` and
 /// `REPLACE`, the tables `UPDATE` assigns to and `DELETE` deletes from,
@@ -391,7 +423,7 @@ impl QueryEngine {
                 ProtocolError::Executor(e) => executor_error_code_and_state(&e),
                 other => (
                     codes::ER_UNKNOWN_ERROR,
-                    states::GENERAL_ERROR,
+                    std::borrow::Cow::Borrowed(states::GENERAL_ERROR),
                     other.to_string(),
                 ),
             };
@@ -478,40 +510,63 @@ impl QueryEngine {
             // A view locked WRITE writes only what its query joins; the
             // tables it reads elsewhere are locked READ, as in MySQL.
             let mut main: Vec<TableName> = Vec::new();
+            let mut view_fn_tables: Vec<(TableName, bool)> = Vec::new();
             if !temporary {
-                let catalog = self.catalog.read();
-                if let Some(view) = catalog.get_view(&table) {
-                    // What the view reads, with the views it reads.
-                    let stmt = crate::sql::Parser::parse_one(&view.query_sql).map_err(|e| {
-                        QueryError::new(
-                            codes::ER_UNKNOWN_ERROR,
-                            states::GENERAL_ERROR,
-                            e.to_string(),
-                        )
-                    })?;
-                    let resolver = crate::sql::Resolver::new(&catalog)
-                        .for_session(None, Some(table.database.clone()));
-                    resolver.resolve(stmt).map_err(|e| {
-                        QueryError::new(
-                            codes::ER_UNKNOWN_ERROR,
-                            states::GENERAL_ERROR,
-                            e.to_string(),
-                        )
-                    })?;
-                    covers = resolver
-                        .used_tables()
-                        .into_iter()
-                        .filter(|name| *name != table)
-                        .collect();
-                    if spec.write {
-                        view_main_tables(&catalog, &view.query_sql, &table.database, 0, &mut main);
+                let mut view_stmts: Vec<(sp::Statement, String)> = Vec::new();
+                {
+                    let catalog = self.catalog.read();
+                    if let Some(view) = catalog.get_view(&table) {
+                        // What the view reads, with the views it reads.
+                        let stmt = crate::sql::Parser::parse_one(&view.query_sql).map_err(|e| {
+                            QueryError::new(
+                                codes::ER_UNKNOWN_ERROR,
+                                states::GENERAL_ERROR,
+                                e.to_string(),
+                            )
+                        })?;
+                        let resolver = crate::sql::Resolver::new(&catalog)
+                            .for_session(None, Some(table.database.clone()));
+                        resolver.resolve(stmt.clone()).map_err(|e| {
+                            QueryError::new(
+                                codes::ER_UNKNOWN_ERROR,
+                                states::GENERAL_ERROR,
+                                e.to_string(),
+                            )
+                        })?;
+                        view_stmts.push((stmt, table.database.clone()));
+                        covers = resolver
+                            .used_tables()
+                            .into_iter()
+                            .filter(|name| *name != table)
+                            .collect();
+                        for covered in &covers {
+                            if let Some(nested_view) = catalog.get_view(covered) {
+                                if let Ok(nested_stmt) =
+                                    crate::sql::Parser::parse_one(&nested_view.query_sql)
+                                {
+                                    view_stmts.push((nested_stmt, covered.database.clone()));
+                                }
+                            }
+                        }
+                        if spec.write {
+                            view_main_tables(
+                                &catalog,
+                                &view.query_sql,
+                                &table.database,
+                                0,
+                                &mut main,
+                            );
+                        }
+                    } else if !catalog.table_exists(&table) {
+                        return Err(QueryError::new(
+                            codes::ER_NO_SUCH_TABLE,
+                            states::NO_SUCH_TABLE,
+                            format!("Table '{}.{}' doesn't exist", table.database, table.table),
+                        ));
                     }
-                } else if !catalog.table_exists(&table) {
-                    return Err(QueryError::new(
-                        codes::ER_NO_SUCH_TABLE,
-                        states::NO_SUCH_TABLE,
-                        format!("Table '{}.{}' doesn't exist", table.database, table.table),
-                    ));
+                }
+                if !view_stmts.is_empty() {
+                    view_fn_tables = self.stored_function_tables(&view_stmts);
                 }
             }
             for covered in &covers {
@@ -523,6 +578,23 @@ impl QueryEngine {
                     covers: Vec::new(),
                     temporary: false,
                 });
+            }
+            for (fn_table, fn_write) in view_fn_tables {
+                if fn_table == table || self.temp.is_temp_table(&fn_table) {
+                    continue;
+                }
+                if let Some(existing) = implicit.iter_mut().find(|l| l.table == fn_table) {
+                    existing.write |= fn_write;
+                } else {
+                    implicit.push(TableLock {
+                        alias: fn_table.table.clone(),
+                        table: fn_table,
+                        write: fn_write,
+                        implicit: true,
+                        covers: Vec::new(),
+                        temporary: false,
+                    });
+                }
             }
             if spec.write && !temporary {
                 let trigger_roots: Vec<TableName> = if covers.is_empty() {
@@ -639,44 +711,337 @@ impl QueryEngine {
 
     /// The tables the triggers of `table` use (those for `events` only,
     /// if given), each once, with whether one of them writes it. Traverses
-    /// trigger chains transitively (e.g. `t1 -> t2 -> t3`).
+    /// trigger chains, views, stored functions, and nested `CALL`s transitively
+    /// using a cycle-safe unified BFS worklist.
     fn trigger_tables(
         &self,
         table: &TableName,
         events: Option<&[TriggerEvent]>,
     ) -> Vec<(TableName, bool)> {
-        let mut tables: Vec<(TableName, bool)> = Vec::new();
-        let mut visited: std::collections::HashSet<TableName> = std::collections::HashSet::new();
-        visited.insert(table.clone());
-        let mut queue: std::collections::VecDeque<(TableName, Option<&[TriggerEvent]>)> =
-            std::collections::VecDeque::new();
-        queue.push_back((table.clone(), events));
+        self.collect_prelock_graph(Some((table, events)), &[])
+    }
 
-        while let Some((cur_table, cur_events)) = queue.pop_front() {
-            let triggers = self.catalog.read().triggers_on_table(&cur_table);
-            for trigger in triggers {
-                if cur_events.is_some_and(|evs| !evs.contains(&trigger.event)) {
-                    continue;
+    /// Transitively collect all permanent tables read or written by any stored
+    /// functions (and nested procedures, views, and triggers they invoke) called
+    /// from `root_stmts`, each paired with its default database.
+    fn stored_function_tables(
+        &self,
+        root_stmts: &[(sp::Statement, String)],
+    ) -> Vec<(TableName, bool)> {
+        if !self.catalog.read().has_stored_functions() {
+            return Vec::new();
+        }
+        self.collect_prelock_graph(None, root_stmts)
+    }
+
+    /// Unified, cycle-safe BFS worklist that transitively collects all permanent
+    /// tables accessed via triggers, stored functions, nested `CALL`s, and views.
+    fn collect_prelock_graph(
+        &self,
+        root_trigger_table: Option<(&TableName, Option<&[TriggerEvent]>)>,
+        root_stmts: &[(sp::Statement, String)],
+    ) -> Vec<(TableName, bool)> {
+        let mut tables: Vec<(TableName, bool)> = Vec::new();
+        let mut visited_tables: std::collections::HashSet<TableName> =
+            std::collections::HashSet::new();
+        let mut table_queue: std::collections::VecDeque<(TableName, Option<&[TriggerEvent]>)> =
+            std::collections::VecDeque::new();
+        let mut visited_routines: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        let mut routine_queue: std::collections::VecDeque<(String, String, bool)> =
+            std::collections::VecDeque::new();
+        let mut visited_views: std::collections::HashSet<TableName> =
+            std::collections::HashSet::new();
+
+        let excluded_root = root_trigger_table.map(|(t, _)| t);
+        if let Some((root_tbl, events)) = root_trigger_table {
+            visited_tables.insert(root_tbl.clone());
+            table_queue.push_back((root_tbl.clone(), events));
+        }
+
+        let enqueue_fn_calls =
+            |stmt: &sp::Statement,
+             default_db: &str,
+             catalog: &crate::catalog::Catalog,
+             visited_r: &mut std::collections::HashSet<(String, String)>,
+             r_queue: &mut std::collections::VecDeque<(String, String, bool)>| {
+                if !catalog.has_stored_functions() {
+                    return;
                 }
-                for stmt in trigger.statements() {
-                    for u in uses_of(stmt) {
-                        let Some(name) = self.canonical_in(&u.name, Some(&cur_table.database))
-                        else {
-                            continue;
-                        };
-                        if name == *table || self.temp.is_temp_table(&name) {
-                            continue;
+                for raw_name in function_calls_in_stmt(stmt) {
+                    let def = if let Some((db, func)) = raw_name.rsplit_once('.') {
+                        catalog.get_stored_function(
+                            db.trim().trim_matches('`'),
+                            func.trim().trim_matches('`'),
+                        )
+                    } else if !default_db.is_empty() {
+                        let clean = raw_name.trim().trim_matches('`');
+                        if crate::executor::eval::is_builtin_function(&clean.to_ascii_uppercase()) {
+                            None
+                        } else {
+                            catalog.get_stored_function(default_db, clean)
                         }
-                        match tables.iter_mut().find(|(t, _)| *t == name) {
-                            Some((_, write)) => *write |= u.write,
-                            None => tables.push((name.clone(), u.write)),
-                        }
-                        if u.write && visited.insert(name.clone()) {
-                            queue.push_back((name, None));
+                    } else {
+                        None
+                    };
+                    if let Some(d) = def {
+                        let key = (d.database.clone(), d.name.clone());
+                        if visited_r.insert(key.clone()) {
+                            r_queue.push_back((key.0, key.1, true));
                         }
                     }
                 }
+            };
+
+        let enqueue_call_stmt =
+            |trimmed: &str,
+             default_db: &str,
+             catalog: &crate::catalog::Catalog,
+             visited_r: &mut std::collections::HashSet<(String, String)>,
+             r_queue: &mut std::collections::VecDeque<(String, String, bool)>|
+             -> bool {
+                if trimmed.len() > 4
+                    && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"CALL")
+                    && trimmed.as_bytes()[4].is_ascii_whitespace()
+                {
+                    if let Some(Ok((raw_proc, raw_args))) =
+                        super::routine::parse_call_statement(trimmed)
+                    {
+                        let (pdb, pname) = match raw_proc.rsplit_once('.') {
+                            Some((d, n)) => (
+                                d.trim().trim_matches('`').to_string(),
+                                n.trim().trim_matches('`').to_ascii_lowercase(),
+                            ),
+                            None => (
+                                default_db.to_string(),
+                                raw_proc.trim().trim_matches('`').to_ascii_lowercase(),
+                            ),
+                        };
+                        if let Some(d) = catalog.get_procedure(&pdb, &pname) {
+                            let key = (d.database.clone(), d.name.clone());
+                            if visited_r.insert(key.clone()) {
+                                r_queue.push_back((key.0, key.1, false));
+                            }
+                        }
+                        // Also inspect CALL argument expressions for stored functions.
+                        for arg in raw_args {
+                            if let Ok(arg_stmt) =
+                                crate::sql::Parser::parse_one(&format!("SELECT ({arg})"))
+                            {
+                                enqueue_fn_calls(
+                                    &arg_stmt, default_db, catalog, visited_r, r_queue,
+                                );
+                            }
+                        }
+                    }
+                    return true;
+                }
+                false
+            };
+
+        // Seed from root statements (views / direct queries).
+        {
+            let catalog = self.catalog.read();
+            for (stmt, db) in root_stmts {
+                enqueue_fn_calls(
+                    stmt,
+                    db,
+                    &catalog,
+                    &mut visited_routines,
+                    &mut routine_queue,
+                );
             }
+        }
+
+        // Helper to record one discovered table use (expanding views and enqueuing
+        // written tables for trigger traversal).
+        let record_use =
+            |name: TableName,
+             req_write: bool,
+             tables: &mut Vec<(TableName, bool)>,
+             visited_tables: &mut std::collections::HashSet<TableName>,
+             table_queue: &mut std::collections::VecDeque<(TableName, Option<&[TriggerEvent]>)>,
+             visited_views: &mut std::collections::HashSet<TableName>,
+             visited_routines: &mut std::collections::HashSet<(String, String)>,
+             routine_queue: &mut std::collections::VecDeque<(String, String, bool)>| {
+                if excluded_root.is_some_and(|r| *r == name)
+                    || needs_no_lock(&name)
+                    || self.temp.is_temp_table(&name)
+                {
+                    return;
+                }
+                match tables.iter_mut().find(|(t, _)| *t == name) {
+                    Some((_, w)) => *w |= req_write,
+                    None => tables.push((name.clone(), req_write)),
+                }
+                if req_write && visited_tables.insert(name.clone()) {
+                    table_queue.push_back((name.clone(), None));
+                }
+                // If `name` is a view, expand its underlying tables and stored functions.
+                let view_query = {
+                    let catalog = self.catalog.read();
+                    catalog.get_view(&name).map(|v| v.query_sql.clone())
+                };
+                if let Some(qsql) = view_query {
+                    if visited_views.insert(name.clone()) {
+                        if let Ok(vstmt) = crate::sql::Parser::parse_one(&qsql) {
+                            let catalog = self.catalog.read();
+                            enqueue_fn_calls(
+                                &vstmt,
+                                &name.database,
+                                &catalog,
+                                visited_routines,
+                                routine_queue,
+                            );
+                            drop(catalog);
+                            for vu in uses_of(&vstmt) {
+                                if let Some(vname) =
+                                    self.canonical_in(&vu.name, Some(&name.database))
+                                {
+                                    if excluded_root.is_none_or(|r| *r != vname)
+                                        && !needs_no_lock(&vname)
+                                        && !self.temp.is_temp_table(&vname)
+                                    {
+                                        match tables.iter_mut().find(|(t, _)| *t == vname) {
+                                            Some((_, w)) => *w |= req_write && vu.write,
+                                            None => {
+                                                tables.push((vname.clone(), req_write && vu.write))
+                                            }
+                                        }
+                                        if req_write && visited_tables.insert(vname.clone()) {
+                                            table_queue.push_back((vname, None));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+
+        // Drain both queues until fixed point (cycle-safe via visited sets).
+        loop {
+            if let Some((cur_table, cur_events)) = table_queue.pop_front() {
+                let triggers = self.catalog.read().triggers_on_table(&cur_table);
+                for trigger in triggers {
+                    if cur_events.is_some_and(|evs| !evs.contains(&trigger.event)) {
+                        continue;
+                    }
+                    // Inspect pre-parsed statements & expression fragments.
+                    for stmt in trigger.statements() {
+                        for u in uses_of(stmt) {
+                            if let Some(name) =
+                                self.canonical_in(&u.name, Some(&cur_table.database))
+                            {
+                                record_use(
+                                    name,
+                                    u.write,
+                                    &mut tables,
+                                    &mut visited_tables,
+                                    &mut table_queue,
+                                    &mut visited_views,
+                                    &mut visited_routines,
+                                    &mut routine_queue,
+                                );
+                            }
+                        }
+                        let catalog = self.catalog.read();
+                        enqueue_fn_calls(
+                            stmt,
+                            &cur_table.database,
+                            &catalog,
+                            &mut visited_routines,
+                            &mut routine_queue,
+                        );
+                    }
+                    // Also inspect raw fragments for nested `CALL proc(...)` inside triggers.
+                    let mut frags = Vec::new();
+                    crate::sql::routine::collect_routine_sql_fragments(
+                        &trigger.body_ast,
+                        &mut frags,
+                    );
+                    let catalog = self.catalog.read();
+                    for frag in frags {
+                        let trimmed = frag.trim().trim_end_matches(';').trim();
+                        enqueue_call_stmt(
+                            trimmed,
+                            &cur_table.database,
+                            &catalog,
+                            &mut visited_routines,
+                            &mut routine_queue,
+                        );
+                    }
+                }
+                continue;
+            }
+
+            if let Some((routine_db, routine_name, is_fn)) = routine_queue.pop_front() {
+                let body_sql = {
+                    let catalog = self.catalog.read();
+                    let def = if is_fn {
+                        catalog.get_stored_function(&routine_db, &routine_name)
+                    } else {
+                        catalog.get_procedure(&routine_db, &routine_name)
+                    };
+                    def.map(|d| d.body_sql.clone())
+                };
+                let Some(body_sql) = body_sql else {
+                    continue;
+                };
+                let Ok(ast) = crate::sql::routine::parse_routine_body(&body_sql) else {
+                    continue;
+                };
+                let mut frags = Vec::new();
+                crate::sql::routine::collect_routine_sql_fragments(&ast, &mut frags);
+                for frag in frags {
+                    let trimmed = frag.trim().trim_end_matches(';').trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    {
+                        let catalog = self.catalog.read();
+                        if enqueue_call_stmt(
+                            trimmed,
+                            &routine_db,
+                            &catalog,
+                            &mut visited_routines,
+                            &mut routine_queue,
+                        ) {
+                            continue;
+                        }
+                    }
+                    let parsed = crate::sql::Parser::parse_one(trimmed)
+                        .or_else(|_| crate::sql::Parser::parse_one(&format!("SELECT ({trimmed})")));
+                    let Ok(parsed_stmt) = parsed else {
+                        continue;
+                    };
+                    for u in uses_of(&parsed_stmt) {
+                        if let Some(name) = self.canonical_in(&u.name, Some(&routine_db)) {
+                            record_use(
+                                name,
+                                u.write,
+                                &mut tables,
+                                &mut visited_tables,
+                                &mut table_queue,
+                                &mut visited_views,
+                                &mut visited_routines,
+                                &mut routine_queue,
+                            );
+                        }
+                    }
+                    let catalog = self.catalog.read();
+                    enqueue_fn_calls(
+                        &parsed_stmt,
+                        &routine_db,
+                        &catalog,
+                        &mut visited_routines,
+                        &mut routine_queue,
+                    );
+                }
+                continue;
+            }
+
+            break;
         }
         tables
     }
@@ -949,6 +1314,20 @@ impl QueryEngine {
                         trigger_writes.push(name);
                     }
                 }
+            }
+        }
+        // Check tables accessed by any stored functions called directly in `stmt`.
+        let stmt_db = self.session.database.clone().unwrap_or_default();
+        for (name, req_write) in self.stored_function_tables(&[(stmt.clone(), stmt_db)]) {
+            if !locked
+                .locks
+                .iter()
+                .any(|lock| !lock.temporary && lock.table == name)
+            {
+                return Err(not_locked(&name.table));
+            }
+            if req_write {
+                trigger_writes.push(name);
             }
         }
         for (i, known_as) in &written {

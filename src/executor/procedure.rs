@@ -7,12 +7,37 @@
 
 use std::collections::HashMap;
 
+use async_trait::async_trait;
+
 use crate::catalog::{ParamMode, ProcedureDef};
+use crate::executor::context::TransactionContext;
 use crate::executor::datum::Datum;
+use crate::executor::error::ExecutorResult;
 use crate::executor::eval::{eval_binary_op, eval_function, eval_unary_op};
 use crate::executor::row::Row;
 use crate::planner::logical::{BinaryOp, UnaryOp};
 use crate::server::session::UserVariables;
+
+/// Runtime host invoked by the executor to resolve and execute MySQL stored
+/// functions inside the invoking statement's transaction context (mirroring
+/// [`crate::executor::trigger::TriggerHost`]).
+#[async_trait]
+pub trait StoredFunctionHost: Send + Sync {
+    /// Resolve whether `raw_name` (either `func` or `db.func`) refers to a
+    /// stored function in the catalog. Returns `Some((database, func_name))`
+    /// when it should dispatch to a stored function rather than a built-in.
+    fn resolve_stored_function(&self, raw_name: &str) -> Option<(String, String)>;
+
+    /// Execute the stored function `database.name(args...)` inside the
+    /// invoking statement's transaction context and return its coerced result.
+    async fn call_stored_function(
+        &self,
+        database: &str,
+        name: &str,
+        args: Vec<Datum>,
+        ctx: Option<&TransactionContext>,
+    ) -> ExecutorResult<Datum>;
+}
 
 /// Control flow signal from procedure body execution
 pub enum ProcControlFlow {
@@ -24,8 +49,12 @@ pub enum ProcControlFlow {
 pub enum CursorState {
     /// Cursor declared but not yet opened
     Declared { query_sql: String },
-    /// Cursor opened with buffered rows
-    Open { rows: Vec<Row>, position: usize },
+    /// Cursor opened with buffered rows (retains `query_sql` so CLOSE + re-OPEN works)
+    Open {
+        query_sql: String,
+        rows: Vec<Row>,
+        position: usize,
+    },
     /// Cursor has been closed
     Closed,
 }

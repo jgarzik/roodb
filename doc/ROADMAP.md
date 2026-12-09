@@ -97,45 +97,6 @@ finds. Known already, from an audit of SQL.md against a running server:
   Those that change something commit implicitly in MySQL, before and
   after (`commits_around` in the engine).
 
-**Stored routines**
-- Every error a procedure body raises is reported as 1105
-  (`Procedure execution error: ...`), not with its own code.
-- A `CONTINUE HANDLER` whose action is a `BEGIN ... END` block does not
-  parse (`Multiple statements not supported`).
-- Handlers take only `SQLSTATE 'xxxxx'`: not `SQLEXCEPTION`, `SQLWARNING`,
-  `NOT FOUND`, an error code or a named condition; a condition's SQLSTATE is
-  guessed from its message text; `LOOP`, `REPEAT`, `LEAVE`, `ITERATE`,
-  labels, `SIGNAL` and `RESIGNAL` are missing (sp_trans BUG#14840).
-- `DROP FUNCTION` of a missing function says `PROCEDURE ... does not
-  exist`; a function's value is not converted to its return type.
-- A procedure whose body is one schema statement without `BEGIN ... END`
-  (`CREATE PROCEDURE p() CREATE INDEX ...`) fails to parse.
-- `CALL` cannot be prepared (`Unsupported: Statement type: Call`); with it,
-  offer `CLIENT_PS_MULTI_RESULTS`. A client without `CLIENT_MULTI_RESULTS`
-  gets a procedure's `SELECT` silently dropped; MySQL refuses it (1312).
-- In a procedure, `ORDER BY a` / `GROUP BY a` where `a` is a local becomes
-  `ORDER BY 5`, read as a column position ("Unknown column '5'"); MySQL
-  uses the local's value as a constant.
-- Procedure bodies are still split and rewritten as text in places:
-  `normalize_declare_stmts` splits on every `;` (inside string literals
-  too) and rejoins with `"; "`; both FETCH regexes (engine.rs, parser.rs)
-  ignore quotes, and the engine one escapes its carrier by doubling quotes
-  only. Read the body with the tokenizer instead.
-- `SELECT ... INTO @a, @b` with more than one variable fails to parse
-  (1064 at the comma), both as a statement and in a `CREATE PROCEDURE`
-  body (`SELECT a, COUNT(*) INTO @g, @c FROM t GROUP BY a`, `SELECT 6, 7
-  INTO @'j 1', @`j 2``); MySQL accepts both.
-- A procedure argument that is a subquery expression
-  (`CALL p((1) IN (SELECT ...))`) is refused.
-- `IF` in a function body returns NULL.
-- A function body runs only `DECLARE`, `SET` of a variable, `RETURN` and
-  `SELECT expr INTO var` of one expression, which reads no table (`SELECT
-  f2 INTO v FROM t WHERE ...` gives NULL); anything else (`SET SESSION
-  TRANSACTION`, DML) is skipped. Functions should run in the engine, as
-  procedure bodies do.
-- `LOCK TABLES` of a view or a table with triggers does not lock the
-  tables of the stored functions they call (MySQL's prelocking).
-
 **Session and metadata**
 - `COUNT(*)` is labelled `COUNT(NULL)` in result headers.
 - A stored function call is labelled in capitals (`F1()` for `f1()`).

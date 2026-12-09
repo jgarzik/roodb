@@ -1,10 +1,10 @@
 {
   "suite": "curated",
   "summary": {
-    "total": 203,
-    "pass": 193,
+    "total": 206,
+    "pass": 196,
     "xfail": 10,
-    "pass_pct": 95.07
+    "pass_pct": 95.15
   },
   "tests": {
     "aggregate_expressions": "pass",
@@ -125,6 +125,9 @@
     "mts_autoinc_group_by": "pass",
     "mts_diagnostics_sysvars": "pass",
     "mts_locking_reads": "pass",
+    "mts_select_into_signal": "pass",
+    "mts_stored_functions": "pass",
+    "mts_stored_routines": "pass",
     "mts_strict_mode": "pass",
     "mts_union_subquery": "pass",
     "mts_window_agg": "pass",

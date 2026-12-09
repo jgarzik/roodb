@@ -373,6 +373,11 @@ TIERS = {
         "mts_union_subquery",                 # unified ResolvedQuery: mixed UNION/ALL, derived/CTE/view/IN/EXISTS/scalar UNION, correlated IN 3VL
         "mts_window_agg",                     # GROUP_CONCAT(DISTINCT/ORDER BY), JSON_OBJECTAGG(k,v)+3158, ROWS/RANGE window frames, PERCENT_RANK/CUME_DIST/NTH_VALUE, statement NOW()/LIMIT
     ],
+    48: [
+        "mts_stored_routines",                # typed RoutineStmt procedures: lossless errors, handlers/precedence, loops/labels, locals in ORDER/GROUP BY, subquery CALL, prepared CALL
+        "mts_stored_functions",               # async StoredFunctionHost: compound functions, return coercion, autocommit DML, 1422/1442/1321, DROP FUNCTION 1305, LOCK TABLES prelocking
+        "mts_select_into_signal",             # multi-var SELECT...INTO (1172/1222/1327/1329), SIGNAL/RESIGNAL (1644/1645), compound triggers with IF/DECLARE/SIGNAL/SET NEW
+    ],
 }
 
 

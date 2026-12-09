@@ -131,6 +131,7 @@ where
         self.out().set_client_capabilities(
             deprecate_eof,
             response.has_capability(capabilities::CLIENT_MULTI_RESULTS),
+            response.has_capability(capabilities::CLIENT_PS_MULTI_RESULTS),
         );
 
         debug!(
