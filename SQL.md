@@ -50,7 +50,7 @@ Every declared type is stored as one of the following.
 | `JSON` | `JSON` | |
 | `GEOMETRY` | `GEOMETRY`, `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION` | Stored as WKB |
 
-`DESCRIBE` and `SHOW CREATE TABLE` show the stored type (except `ENUM(...)` and `SET(...)`, which format their declared member lists). `ColumnTypeMeta` (catalog schema v10) and `EnumSetDef` (catalog schema v11) record signed/unsigned,
+`DESCRIBE`, `SHOW [FULL] COLUMNS`, and `SHOW CREATE TABLE` emit MySQL 8.0 canonical lowercase type names (including `tinyint(1)` for `BOOL`/`BOOLEAN`, and declared member lists for `enum(...)`/`set(...)`). `ColumnTypeMeta` (catalog schema v10) and `EnumSetDef` (catalog schema v11) record signed/unsigned,
 `MEDIUMINT` 24-bit bounds, `YEAR` bounds, `BINARY(n)`/`VARBINARY(n)` byte
 lengths, integer display widths, and `ZEROFILL` (which left-pads displayed
 integers with `'0'`); declaring integer display widths or `ZEROFILL` emits
@@ -214,7 +214,7 @@ range/length/NULL checks when strict `sql_mode` is enabled), all indexes and
 via Raft while forgetting the old range. On any error, duplicate key (1062), or
 `KILL`, the staged table is forgotten and the original table stays untouched.
 
-Other forms (`ENGINE=`, `COMMENT=`, `ORDER BY`, partitioning) are refused.
+Other forms (`ENGINE=`, partitioning) are refused.
 
 ### RENAME TABLE
 
@@ -461,12 +461,13 @@ another):
 ### SELECT
 
 ```
-[WITH name AS (select) [, ...]]
+[WITH [RECURSIVE] name [(column, ...)] AS (select) [, ...]]
 SELECT [DISTINCT] select_list
 [FROM table_reference [, table_reference ...]]
 [WHERE condition]
 [GROUP BY {expr | position}, ...]
 [HAVING condition]
+[WINDOW window_name AS (window_spec) [, ...]]
 [ORDER BY {expr | alias | position} [ASC | DESC], ...]
 [LIMIT count [OFFSET skip] | LIMIT skip, count]
 [FOR UPDATE | FOR SHARE]
@@ -483,7 +484,7 @@ SELECT [DISTINCT] select_list
 - `LEFT [OUTER] JOIN table ON condition`
 - `RIGHT [OUTER] JOIN table ON condition`
 - `FULL [OUTER] JOIN table ON condition`
-- `CROSS JOIN table`, and comma-separated tables
+- `CROSS JOIN table`, comma-separated tables, parenthesized comma-joins (`FROM (t1, t2) JOIN t3 ...`), and right-associative nested joins (`FROM t1 JOIN (t2 JOIN t3 ON ...) ON ...`)
 
 Equality joins are executed as hash joins, others as nested loops. `NULL`
 join keys never match. `JOIN ... USING (col, ...)` and `NATURAL [LEFT | RIGHT]
@@ -492,16 +493,19 @@ in `SELECT *` and unqualified column references (preferring the right table
 on `RIGHT JOIN`, the left table otherwise). Duplicate unaliased table names
 in a `FROM` / `JOIN` clause return error 1066.
 
-**Subqueries:** scalar subqueries, `[NOT] IN (select)` and
-`[NOT] EXISTS (select)` in the select list and in `WHERE`; derived tables
-in `FROM`. Scalar, `IN` / `NOT IN` (with exact SQL three-valued `NULL`
-semantics, including `NULL IN () -> FALSE` and `NULL NOT IN () -> TRUE`),
-and `EXISTS` subqueries may all be correlated (refer to the outer query) and
-may wrap `UNION` queries. A correlated subquery runs for each outer row, in
-the statement's transaction: it sees the transaction's own changes and the
-session's temporary tables. A scalar subquery returning more than one row is
-error 1242. `ANY` / `ALL` / `SOME` comparisons and row constructors
-(`(a, b) = (1, 2)`) are not supported.
+**Subqueries and row constructors:** scalar subqueries, `[NOT] IN (select)`,
+`[NOT] EXISTS (select)`, and quantified `expr op {ANY | SOME | ALL} (select)`
+comparisons (with exact SQL three-valued `NULL` semantics across all comparison
+operators) in the select list and in `WHERE`; derived tables in `FROM`.
+Scalar, `IN` / `NOT IN` (including `NULL IN () -> FALSE` and `NULL NOT IN () ->
+TRUE`), `ANY`/`SOME`/`ALL`, and `EXISTS` subqueries may all be correlated
+(refer to the outer query) and may wrap `UNION` queries. A correlated subquery
+runs for each outer row, in the statement's transaction: it sees the
+transaction's own changes and the session's temporary tables. A scalar subquery
+returning more than one row is error 1242. Row constructors and tuple
+comparisons (`(a, b) = (1, 2)`, `<>`, `<=>`, `<`, `<=`, `>`, `>=`) are
+supported with MySQL lexicographic and `NULL` semantics (arity mismatch returns
+error 1241).
 
 **Set operations:** `UNION`, `UNION DISTINCT`, and `UNION ALL` are unified
 into the typed `ResolvedQuery` pipeline and work anywhere a query is allowed:
@@ -513,9 +517,12 @@ trailing `ORDER BY` (by column name, alias, expression, or ordinal) and
 `LIMIT` / `OFFSET` apply to the combined result. Mismatched branch column counts
 return error 1222. `INTERSECT` and `EXCEPT` are not supported.
 
-**Common table expressions:** non-recursive `WITH name AS (...)`, one or
-several, a later one may refer to an earlier one. `WITH RECURSIVE` and CTE
-column lists (`WITH c (a, b) AS`) are not supported.
+**Common table expressions:** non-recursive `WITH name [(c1, ...)] AS (...)`
+and recursive `WITH RECURSIVE name [(c1, ...)] AS (anchor UNION [ALL] recursive)`
+CTEs, one or several, where later CTEs may reference earlier ones. Column-list
+arity mismatches return error 1353; recursive iteration depth is bounded by
+`@@SESSION.cte_max_recursion_depth` (default `1000`, raising error 3636 when
+exceeded).
 
 **Grouping:** `GROUP BY` expressions or select-list positions; `GROUP BY ... WITH ROLLUP` (with exact multi-level `DISTINCT` aggregates and `GROUPING(expr, ...)` bitmasks, error 3580 for non-grouped arguments); `HAVING` may use aggregates or select-list aliases (including non-aggregate `HAVING` filters). Aggregates directly inside `WHERE` or `GROUP BY` are refused with MySQL error 1111.
 `ONLY_FULL_GROUP_BY` is enforced by default (MySQL errors 1140 for ungrouped
@@ -814,9 +821,7 @@ error (1690).
 | `json -> 'path'`, `json ->> 'path'` | `JSON_EXTRACT`, and `JSON_UNQUOTE(JSON_EXTRACT(...))` |
 | `@name` | User variable; `NULL` if never set |
 
-Not supported: row constructors and tuple comparison, `ANY` / `ALL`,
-`POSITION(x IN y)` (use `LOCATE` or `POSITION(x, y)`), compound interval
-units (`DAY_HOUR`, `HOUR_MINUTE`, ...).
+Not supported: compound interval units (`DAY_HOUR`, `HOUR_MINUTE`, ...).
 
 ### Comparison rules
 
@@ -828,7 +833,9 @@ units (`DAY_HOUR`, `HOUR_MINUTE`, ...).
   `FIND_IN_SET`, `LOCATE`, `INSTR`, `NULLIF`). Supported charsets are
   `utf8mb4` (`utf8mb4_0900_ai_ci`, `utf8mb4_0900_as_ci`, `utf8mb4_0900_as_cs`,
   `utf8mb4_bin`, `utf8mb4_general_ci`, `utf8mb4_unicode_ci`), `utf8mb3`/`utf8`,
-  `latin1`, `ascii`, and `binary` (with exact `NO PAD` vs `PAD SPACE`
+  `latin1` (including `latin1_swedish_ci`, `latin1_general_ci`, `latin1_general_cs`,
+  `latin1_bin`, `latin1_danish_ci`, `latin1_german1_ci`, `latin1_german2_ci`),
+  `ascii`, `binary`, `utf16`, `utf32`, and `ucs2` (with exact `NO PAD` vs `PAD SPACE`
   trailing-space semantics). `BLOB` / `BINARY` / `VARBINARY` columns always
   compare byte-wise (`binary`). Incompatible collation mixes raise MySQL
   error 1267 or 1271.
@@ -988,7 +995,8 @@ function(...) OVER (
 
 `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `PERCENT_RANK`, `CUME_DIST`, `NTILE(n)`,
 `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`, `NTH_VALUE(expr, n)`, and the
-aggregates `SUM`, `COUNT`, `AVG`, `MIN`, `MAX`. Window functions may appear at
+aggregates `SUM`, `COUNT`, `AVG`, `MIN`, `MAX`, `STD`, `STDDEV`, `STDDEV_POP`,
+`STDDEV_SAMP`, `VARIANCE`, `VAR_POP`, `VAR_SAMP`. Window functions may appear at
 the top level of the `SELECT` list, nested inside scalar expressions (such as
 `ROUND(PERCENT_RANK() OVER (...), 4)` or `v - AVG(v) OVER (...)`), and over
 post-aggregate expressions.
@@ -998,8 +1006,9 @@ Frame bounds support `UNBOUNDED PRECEDING`, `n PRECEDING`, `CURRENT ROW`,
 frames (evaluated in O(N) time with prefix sums and monotonic deques). When no
 explicit frame is specified, MySQL 8.0 defaults apply: `RANGE BETWEEN UNBOUNDED
 PRECEDING AND CURRENT ROW` when `ORDER BY` is present (running totals with peer
-inclusion), and the whole partition otherwise. Named windows (`WINDOW w AS`)
-are not supported.
+inclusion), and the whole partition otherwise. Named windows
+(`WINDOW w AS (...)`, `OVER w`, `OVER (w ORDER BY ...)`, and window inheritance
+with cycle detection) are supported.
 
 ## Transaction Control
 
@@ -1029,7 +1038,6 @@ views, `CREATE TABLE ... SELECT` and the account statements (`CREATE`,
 transaction first and are then refused if the session is read-only. The
 OK and EOF packets of a read-only transaction carry the
 `SERVER_STATUS_IN_TRANS_READONLY` flag (0x2000).
-`XA` is not supported.
 
 | Savepoint statement | Effect |
 |---------------------|--------|
@@ -1278,7 +1286,7 @@ functions, triggers, `LOAD DATA INFILE`, `SET GLOBAL`, `LOCK TABLES`,
 | `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
 | `SHOW WARNINGS [LIMIT [off,] n]`, `SHOW ERRORS [LIMIT [off,] n]`, `SHOW COUNT(*) WARNINGS`, `SHOW COUNT(*) ERRORS` | Unified session `DiagnosticsArea` recording warnings, notes, and errors from the previous non-diagnostic statement (including failed queries and failed `COM_STMT_PREPARE` 1295), capped by `max_error_count` while `@@warning_count` / `@@error_count` and typed `BIGINT` `SHOW COUNT(*)` report exact totals. Diagnostic statements leave the diagnostics area untouched and cannot be prepared (1295) |
 | `SHOW ENGINES` | Supported storage engine (`RooDB`) |
-| `SHOW CHARACTER SET [LIKE 'pattern']`, `SHOW CHARSET [LIKE 'pattern']` | Supported character sets (`utf8mb4`, `utf8mb3`, `latin1`, `ascii`, `binary`) with default collation and maxlen |
+| `SHOW CHARACTER SET [LIKE 'pattern']`, `SHOW CHARSET [LIKE 'pattern']` | Supported character sets (`utf8mb4`, `utf8mb3`, `latin1`, `ascii`, `binary`, `utf16`, `utf32`, `ucs2`) with default collation and maxlen |
 | `SHOW COLLATION [LIKE 'pattern']` | All supported collations with charset, MySQL ID, default flag, sortlen, and `PAD SPACE` / `NO PAD` attribute |
 | `SHOW [GLOBAL \| SESSION] VARIABLES [LIKE 'pattern']`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` lists all registered typed system variables at the requested scope; `STATUS` reports live lock and storage counters |
 | `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement, without the `;` it was sent with, passwords shown as `<secret>`; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. Shows connections owned by the caller's `user@host` account, or all connections with `PROCESS` or `SUPER`. Also `information_schema.PROCESSLIST` |
@@ -1304,7 +1312,8 @@ information_schema`, `SHOW [FULL] TABLES FROM information_schema`, and
 - `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`
 - `CHARACTER_SETS`, `COLLATIONS`
 - `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`, `CHECK_CONSTRAINTS`
-- `ENGINES`, `VIEWS`, `ROUTINES`, `TRIGGERS`, `PLUGINS`
+- `ENGINES`, `VIEWS`, `VIEW_TABLE_USAGE`, `ROUTINES`, `TRIGGERS`, `EVENTS`, `PLUGINS`
+- `USER_PRIVILEGES`, `INNODB_TRX`
 - `PROCESSLIST` (the open connections, as `SHOW FULL PROCESSLIST` lists them)
 
 Creating tables in `information_schema` is refused (error 1044). Queries
@@ -1438,7 +1447,11 @@ with `SELECT`:
 | `mysql.roles` | `role_name`, `role_host`, `created_at` |
 | `mysql.role_grants` | `grantee_user`, `grantee_host`, `role_user`, `role_host`, `with_admin_option`, `granted_at` |
 
-Temporary tables are not listed in `mysql.tables`. Built-in `mysql.*` system
+In addition, RooDB exposes read-only MySQL 8.0 virtual compatibility tables in
+`mysql` backed live by `AclStore` and `Catalog`: `mysql.user`, `mysql.db`,
+`mysql.server_cost`, `mysql.engine_cost`, `mysql.general_log`,
+`mysql.slow_log`, and `mysql.help_category`. Temporary tables are not listed in
+`mysql.tables`. Built-in `mysql.*` system
 tables require `SELECT` to read, and direct writes (`INSERT`, `UPDATE`,
 `DELETE`, `TRUNCATE`, `LOAD DATA`) are refused with error 3554 even for `SUPER`
 accounts; modify them through SQL DDL and account-management statements only.
@@ -1570,8 +1583,7 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Queries**
 
-- No `INTERSECT`, `EXCEPT`, recursive CTEs, `ANY` / `ALL`,
-  row constructors, or named windows (`WINDOW w AS`).
+- No `INTERSECT` or `EXCEPT`.
 - `NULLS FIRST/LAST` is parsed and ignored. `ONLY_FULL_GROUP_BY` is enforced
   by default (1055/1140). Optimizer comment hints (`/*+ ... */`) are not yet
   supported; table index hints (`USE`/`FORCE`/`IGNORE INDEX`) are enforced.

@@ -114,8 +114,6 @@ runs alternated on the same machine, which is shared)
   `O(g * log N)` release). With row locking, single-thread write throughput
   measured about the same to 10% lower than before it (runs alternated on a
   shared machine; reads unchanged): find what the lock path costs per statement.
-- Compaction writes one output table however large; split the output
-  into tables of bounded size.
 - The posix backend on Windows uses buffered I/O.
 
 - Seen once, in a full run of the tests and not in 25 repeats of the crash
