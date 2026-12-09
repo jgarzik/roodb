@@ -4063,18 +4063,18 @@ impl<'a> Resolver<'a> {
                             }
                         }
                     }
-                    if let Some(tbl) = first_compound_table_qualifier(&item.expr) {
-                        return Err(SqlError::mysql(
-                            1250,
-                            "42000",
-                            format!(
-                                "Table '{tbl}' from one of the SELECTs cannot be used in global ORDER clause"
-                            ),
-                        ));
-                    }
                     let resolved = match self.resolve_expr(&item.expr, &scope) {
                         Ok(expr) => expr,
                         Err(SqlError::ColumnNotFound(name)) => {
+                            if let Some(tbl) = first_compound_table_qualifier(&item.expr) {
+                                return Err(SqlError::mysql(
+                                    1250,
+                                    "42000",
+                                    format!(
+                                        "Table '{tbl}' from one of the SELECTs cannot be used in global ORDER clause"
+                                    ),
+                                ));
+                            }
                             return Err(SqlError::mysql(
                                 1054,
                                 "42S22",
