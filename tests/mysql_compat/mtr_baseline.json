@@ -1,8 +1,8 @@
 {
   "suite": "curated",
   "summary": {
-    "total": 208,
-    "pass": 208,
+    "total": 209,
+    "pass": 209,
     "xfail": 0,
     "pass_pct": 100.0
   },
@@ -125,6 +125,7 @@
     "mts_autoinc_group_by": "pass",
     "mts_diagnostics_sysvars": "pass",
     "mts_locking_reads": "pass",
+    "mts_official_suite_wave1": "pass",
     "mts_select_into_signal": "pass",
     "mts_statements_metadata": "pass",
     "mts_stored_functions": "pass",

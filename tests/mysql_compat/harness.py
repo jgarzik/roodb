@@ -310,9 +310,36 @@ class RooDbWorker:
             "--ssl-mode=REQUIRED",
             f"--ssl-ca={self.certs.ca_cert}",
         ]
+        reset_sql = "DROP DATABASE IF EXISTS test;\nCREATE DATABASE test;\n"
+        if self.init_mtr_db:
+            # Official MTR tests frequently mutate GLOBAL sysvars and abort
+            # before their cleanup lines; reset defaults so the next test on
+            # this worker starts in a clean, deterministic state.
+            reset_sql = (
+                "SET GLOBAL autocommit = DEFAULT;\n"
+                "SET GLOBAL sql_mode = DEFAULT;\n"
+                "SET GLOBAL transaction_isolation = DEFAULT;\n"
+                "SET GLOBAL transaction_read_only = DEFAULT;\n"
+                "SET GLOBAL completion_type = DEFAULT;\n"
+                "SET GLOBAL foreign_key_checks = DEFAULT;\n"
+                "SET GLOBAL auto_increment_increment = DEFAULT;\n"
+                "SET GLOBAL auto_increment_offset = DEFAULT;\n"
+                "SET GLOBAL max_error_count = DEFAULT;\n"
+                "SET GLOBAL innodb_deadlock_detect = DEFAULT;\n"
+                "SET GLOBAL innodb_lock_wait_timeout = DEFAULT;\n"
+                "SET GLOBAL lock_wait_timeout = DEFAULT;\n"
+                "SET GLOBAL local_infile = DEFAULT;\n"
+                "SET GLOBAL character_set_client = DEFAULT;\n"
+                "SET GLOBAL character_set_connection = DEFAULT;\n"
+                "SET GLOBAL character_set_results = DEFAULT;\n"
+                "SET GLOBAL collation_connection = DEFAULT;\n"
+                "SET GLOBAL time_zone = DEFAULT;\n"
+                "DROP DATABASE IF EXISTS test;\n"
+                "CREATE DATABASE test;\n"
+            )
         res = subprocess.run(
             cmd,
-            input="DROP DATABASE IF EXISTS test;\nCREATE DATABASE test;\n",
+            input=reset_sql,
             capture_output=True, text=True, timeout=15,
         )
         if res.returncode != 0:

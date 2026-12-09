@@ -29,7 +29,7 @@ diffs under `target/mtr-rejects/` so the git tree stays clean.
 python3 tests/mysql_compat/run_mysql_tests.py
 python3 tests/mysql_compat/run_mysql_tests.py --profile fast --jobs 8
 
-# Curated official MySQL tests (203 unique tests across 47 tiers)
+# Curated official MySQL tests (209 unique tests across 50 tiers)
 python3 tests/mysql_compat/run_mtr_tests.py                       # parallel, checked against mtr_baseline.json
 python3 tests/mysql_compat/run_mtr_tests.py --tier=1,2            # specific tiers
 python3 tests/mysql_compat/run_mtr_tests.py --filter=func_op      # filter by name
@@ -40,7 +40,7 @@ python3 tests/mysql_compat/run_mtr_tests.py --list                # list curated
 
 # Official Ubuntu mysql-testsuite-8.0 suites directly (compared against /usr/lib/mysql-test/r/*.result)
 python3 tests/mysql_compat/run_mtr_tests.py --list-suites
-python3 tests/mysql_compat/run_mtr_tests.py --suite main --profile fast
+python3 tests/mysql_compat/run_mtr_tests.py --suite main --profile fast --baseline tests/mysql_compat/mtr_official_main_baseline.json
 python3 tests/mysql_compat/run_mtr_tests.py --suite main,innodb,funcs_1 --json-report target/mtr-report.json
 ```
 
@@ -104,12 +104,18 @@ Curated runs check results against `tests/mysql_compat/mtr_baseline.json`:
 | 47 | mts_locking_reads, mts_union_subquery, mts_window_agg | MTS Pillar 2: per-scan 2-byte `ScanLock` (subqueries, derived tables, views, mixed `FOR UPDATE OF`/`FOR SHARE OF`, error 3568), unified `ResolvedQuery` `UNION`/`UNION DISTINCT`/`UNION ALL` (derived tables, CTEs, views, `IN`/`EXISTS`/scalar subqueries, left-associative chains, per-branch/global `ORDER BY`/`LIMIT`, error 1222), correlated `IN`/`NOT IN` with 3VL `NULL` semantics, `GROUP_CONCAT(DISTINCT ... ORDER BY ...)`, `JSON_OBJECTAGG` + error 3158, O(N) `ROWS`/`RANGE` window frames + `PERCENT_RANK`/`CUME_DIST`/`NTH_VALUE` + nested window expressions, statement-fixed `NOW()` vs `SYSDATE()`, `LIMIT` skipping projection evaluation |
 | 48 | mts_stored_routines, mts_stored_functions, mts_select_into_signal | MTS Pillar 3: tokenizer-driven `RoutineStmt` compound parser + `RoutineRunner` (lossless error codes, `CONTINUE`/`EXIT` handlers with compound `BEGIN ... END` bodies and exact MySQL precedence, `LOOP`/`REPEAT`/`WHILE`/`LEAVE`/`ITERATE`/labels, `SIGNAL`/`RESIGNAL`, single-statement DDL bodies, subquery `CALL` args, prepared `CALL` + `CLIENT_PS_MULTI_RESULTS`/1312), native `Resolver` `routine_locals` constant binding, multi-var `SELECT ... INTO` (1172/1222/1327/1329), async `StoredFunctionHost` + `ExecExpr::StoredFunction` (compound functions, return coercion, autocommit DML commit, 1321/1415/1422/1442, `DROP FUNCTION` 1305), compound triggers, and `LOCK TABLES` stored-function prelocking |
 | 49 | mts_statements_metadata, mts_xa_ftwrl | MTS Pillars 4 & 5: exact MySQL projection headers & `COUNT(*)`, `1062` `table.key` & `1054` `in 'order clause'`, CTAS user-lock column types, streaming `INSERT ... SELECT` short-circuit, `CREATE TABLE` vs view `1050`, `KILL <expr>`, temp-table reopen `1137`, full 261-fn `1582` arity table, `READ ONLY` `PREPARE` `1792`, `mysql.time_zone*` + `LOCK TABLES` `1428`, `REPAIR`/`OPTIMIZE`, `ALTER VIEW/PROCEDURE/FUNCTION`, `CACHE`/`LOAD INDEX`, `HELP`, `SHOW TRIGGERS/CREATE TRIGGER/OPEN TABLES/ENGINE/PROFILE/EVENTS/MASTER/SLAVE/BINLOG`, Raft-persisted Events & Tablespaces, `COM_STMT_PREPARE` `SELECT *` metadata, `COM_STMT_SEND_LONG_DATA`, unknown-command `1047`, `LOAD DATA LOCAL INFILE` (`0xFB`), `FLUSH TABLES WITH READ LOCK` (FTWRL), and crash-durable Raft-persisted `XA` transactions |
+| 50 | mts_official_suite_wave1 | Official `mysql-testsuite-8.0` wave 1: honest capability probes & typed compat `SysVar`s, `0b` binary literals, unary `BINARY <expr>`, `POSITION(a IN b)`, ODBC `{ oj ... }` & `NestedJoin`, multi-table `ANALYZE TABLE`, `ALTER TABLE ADD COLUMN (...)`/`COMMENT`/`ORDER BY`, non-aggregate `HAVING` & alias `LIKE`/`BETWEEN`/`IN`, bounded `LPAD`/`RPAD`/`REPEAT`/`SPACE`, full `GROUP BY ... WITH ROLLUP` + `GROUPING()` (3580), typed `ENUM`/`SET` member metadata (`CURRENT_SCHEMA_VERSION = 11`, index/bitmask/canonical/strict-1265), updatable-view `INSERT` (1348/1471), `EXPLAIN FORMAT=JSON`, 3-part `db.table.col`, `POINT(x, y)`, and typed MySQL error codes (`1111`/`1235`/`1241`/`1381`/`1690`/`3141`/`3146`/`3152`) |
 
 ## Current Status
 
-**208 curated MySQL test extracts across 49 tiers: 208 match their
+**209 curated MySQL test extracts across 50 tiers: 209 match their
 recorded result (100.0%, 0 xfail)** (`run_mtr_tests.py` gates regressions
 against `tests/mysql_compat/mtr_baseline.json`). **23/23 custom tests pass.**
+
+**Official Ubuntu `mysql-testsuite-8.0` `main` suite (1,444 tests):**
+regression-gated against `tests/mysql_compat/mtr_official_main_baseline.json`
+(**22/815 executed pass, 629 clean self-skips, 92+ additional tests executing
+all SQL to completion with formatting/warning diffs only**).
 
 Extracts from tier 44 on are checked against MySQL 8.0.46 itself: their
 recorded result is MySQL's output, line for line. Where an extract skips a
@@ -120,7 +126,7 @@ Tier 44–45's remaining differences:
 |------|-------------------|
 | consistent_snapshot, lock_tables_lost_commit | No session counting (`count_sessions.inc`) |
 | trans_read_only | No `wait_until_disconnected.inc` |
-| commit | No `ALTER TABLE ... COMMENT`, `HANDLER` |
+| commit | `HANDLER` only (`ALTER TABLE ... COMMENT` is supported) |
 | user_lock | Skips `FT-12.3` trigger-deadlock timing and `FT-14.5` legacy cp1251/koi8r byte transcoding (`FT-12.4`, `FT-12.5`, `FT-13` all active and passing) |
 | innodb_consistent | `innodb_lock_wait_timeout` set by the session |
 | temp_table_savepoint | `INTO OUTFILE`, external `LOAD DATA` fixture |
@@ -363,11 +369,7 @@ Tier 44–45's remaining differences:
 | MTS Pillar 2 (query / planner / executor core correctness) | Per-scan 2-byte `Copy` `ScanLock` replacing global `ReadLock` (locking reads in subqueries, derived tables, views, `UNION` branches, and mixed `FOR UPDATE OF`/`FOR SHARE OF`), unified `ResolvedQuery` `UNION`/`UNION DISTINCT`/`UNION ALL` (deleting `try_handle_union`; supporting derived tables, CTEs, views, `IN`/`EXISTS`/scalar subqueries, left-associative chains, per-branch + global `ORDER BY`/`LIMIT`, error 1222), correlated `IN`/`NOT IN` with exact 3VL `NULL` semantics, `GROUP_CONCAT(DISTINCT ... ORDER BY ...)` multi-arg + collation sorting, `JSON_OBJECTAGG(k, v)` + error 3158, O(N) `ROWS`/`RANGE` window frames (default running `RANGE` with `ORDER BY`, prefix sums, monotonic deque `MIN`/`MAX`) + `PERCENT_RANK`/`CUME_DIST`/`NTH_VALUE` + nested window expressions, statement-fixed `NOW()` vs live `SYSDATE()`, and `LIMIT` pushed beneath `Project` so skipped/past-LIMIT projections are not evaluated |
 | MTS Pillar 3 (typed stored routines, stored functions, compound triggers, `SELECT ... INTO`) | Tokenizer-driven `RoutineStmt` compound parser (`src/sql/routine.rs`) shared by stored procedures, stored functions, and compound triggers (deleting legacy `normalize_declare_in_body`, `WHILE`/`FETCH` regexes, `set_transaction_rewrite`, `__udf_*` session vars, and `try_eval_udf`); lexical `RoutineRunner` with lossless MySQL error codes, compound `BEGIN ... END` handler bodies, exact handler precedence (errno > SQLSTATE/named > NOT FOUND/SQLWARNING/SQLEXCEPTION), `LOOP`/`REPEAT`/`WHILE`/`LEAVE`/`ITERATE`/labels, `SIGNAL`/`RESIGNAL`, single-DDL procedure bodies, subquery `CALL` args, binary & SQL prepared `CALL`, `CLIENT_PS_MULTI_RESULTS` + error 1312; native `Resolver` `routine_locals` constant binding (never column ordinals in `ORDER BY`/`GROUP BY`, preserving identifier headers); top-level and routine multi-var `SELECT ... INTO` (1172/1222/1327/1329); async `StoredFunctionHost` + `ExecExpr::StoredFunction` with parameter/return-type coercion, autocommit DML Raft commit, 1321/1415/1422/1442, `DROP FUNCTION` 1305 message; compound triggers; and `LOCK TABLES` stored-function prelocking for views, triggers, and direct queries |
 | MTS Pillars 4 & 5 (statements, metadata, protocol, FTWRL, crash-durable XA, 100% curated MTR) | Raw SQL projection headers + `COUNT(*)` distinction, 1062 `table.key` & 1054 `in 'order clause'`, user-lock CTAS types, streaming `INSERT ... SELECT` short-circuit; `CREATE TABLE` vs view 1050, `KILL <expr>`, temp-table reopen 1137, 261-fn native arity 1582, `READ ONLY` `PREPARE` 1792, `mysql.time_zone*` + `LOCK TABLES` 1428; `REPAIR`/`OPTIMIZE`, `ALTER VIEW/PROCEDURE/FUNCTION`, `CACHE`/`LOAD INDEX`, `HELP`, `SHOW TRIGGERS/CREATE TRIGGER/OPEN TABLES/ENGINE/PROFILE/EVENTS/MASTER/SLAVE/BINLOG`, Raft-persisted Events & Tablespaces; `COM_STMT_PREPARE` `SELECT *` column metadata, `COM_STMT_SEND_LONG_DATA` (no reply), unknown-command 1047, `LOAD DATA LOCAL INFILE` (`0xFB` + `local_infile` 3948 / `CLIENT_LOCAL_FILES` 1148); fast-path MDL `FLUSH TABLES WITH READ LOCK` (1192/1223/`Waiting for global read lock`); crash-durable Raft-persisted `XA` transactions (`xa:*` keys, detached MDL/row locks, 1397/1398/1399/1400/1440); and all 10 remaining curated MTR XFAILs resolved (208/208 = 100.0%) |
-
-## Remaining Parser/Type Gaps (discovered by testing)
-- `0b` prefix binary literals (sqlparser limitation)
-- GROUP BY WITH ROLLUP (sqlparser limitation)
-- Integer-to-SET member mapping (SET stored as Text, integer insertion stores raw number)
+| Official `mysql-testsuite-8.0` Wave 1 (harness parity, SysVars, ROLLUP, ENUM/SET v11, updatable-view INSERT, EXPLAIN JSON, error-code fidelity) | Official MTR harness (`--protocol=tcp` + `connect localhost` TCP normalization, per-worker `$MYSQLTEST_VARDIR`/`$MYSQL_TMP_DIR`/`$MYSQL`, seeded `mtr` schema, global sysvar reset between tests, `mtr_official_main_baseline.json`); honest capability probes (`version_compile_os`/`machine`, `datadir`, `basedir`, live `port`, `server_id`/`server_uuid`, `have_dynamic_loading=NO`, `have_profiling=NO`, `log_bin=OFF`) + typed compat `SysVar`s; `0b` binary literals, unary `BINARY <expr>`, `POSITION(a IN b)`, ODBC `{ oj ... }` & recursive `NestedJoin`, multi-table `ANALYZE TABLE`, `ALTER TABLE ADD COLUMN (...)`/`COMMENT`/`ORDER BY`, non-aggregate `HAVING` & alias `LIKE`/`BETWEEN`/`IN`, bounded `LPAD`/`RPAD`/`REPEAT`/`SPACE` (64 MiB cap + UTF-8 char count); full `GROUP BY ... WITH ROLLUP` + `GROUPING()` (error 3580); typed `ENUM`/`SET` member metadata (`CURRENT_SCHEMA_VERSION = 11`, index/bitmask/canonical/strict-1265/`I_S.COLUMNS`/`SHOW CREATE TABLE`); updatable-view `INSERT` (`VALUES`/aliases/`SET`/`SELECT`/1348/1471); `EXPLAIN FORMAT=JSON`; 3-part `db.table.col`, `POINT(x, y)`, and typed MySQL error codes (`1111`/`1235`/`1241`/`1381`/`1690`/`3141`/`3146`/`3152`) |
 
 ## Architecture
 

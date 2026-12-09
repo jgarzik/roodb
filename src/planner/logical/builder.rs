@@ -478,6 +478,13 @@ impl LogicalPlanBuilder {
                     return Ok(plan);
                 }
             }
+        } else if let Some(ref having) = select.having {
+            // Non-aggregate SELECT with HAVING: aliases were already expanded by
+            // `Resolver::resolve_expr_with_aliases`, so apply directly as a Filter.
+            plan = LogicalPlan::Filter {
+                input: Box::new(plan),
+                predicate: having.clone(),
+            };
         }
 
         // 4. Detect and apply window functions AFTER aggregation

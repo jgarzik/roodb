@@ -382,6 +382,9 @@ TIERS = {
         "mts_statements_metadata",            # MTS Pillar 4: projection headers, COUNT(*), view collision 1050, temp reopen 1137, arity 1582, READ ONLY PREPARE 1792, admin DDL, Events/Tablespaces, time_zone 1428
         "mts_xa_ftwrl",                       # MTS Pillar 5: FLUSH TABLES WITH READ LOCK (1192/1223/concurrent write & commit wait) + XA full lifecycle & cross-session recovery
     ],
+    50: [
+        "mts_official_suite_wave1",           # Official MTR wave 1: honest capability/compat SysVars, 0b/BINARY/POSITION/{oj}/multi-ANALYZE/ALTER/HAVING/bounded RPAD, WITH ROLLUP+GROUPING(), typed ENUM/SET v11, updatable-view INSERT, EXPLAIN FORMAT=JSON, 3-part col, POINT(), typed error codes
+    ],
 }
 
 

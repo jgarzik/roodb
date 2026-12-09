@@ -5691,7 +5691,7 @@ impl<'a> Resolver<'a> {
                         name.as_str(),
                         "GROUP_CONCAT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "GROUPING"
                     ) {
-                        return Err(SqlError::NotSupportedYet(format!("'{name}() OVER (...)'")));
+                        return Err(SqlError::NotSupportedYet(format!("{name}() OVER (...)")));
                     }
                     // Infer result type for window functions
                     let wf_result_type = match name.as_str() {
