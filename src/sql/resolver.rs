@@ -387,6 +387,23 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedStatement::CheckTable { tables })
             }
             sp::Statement::Drop {
+                object_type: sp::ObjectType::Table,
+                names,
+                ..
+            } if names.len() >= 2
+                && names[0]
+                    .0
+                    .first()
+                    .and_then(|p| p.as_ident())
+                    .is_some_and(|id| id.value == crate::sql::parser::ANALYZE_TABLE_SENTINEL) =>
+            {
+                let mut tables = Vec::with_capacity(names.len() - 1);
+                for name in &names[1..] {
+                    tables.push(self.canonical(name)?);
+                }
+                Ok(ResolvedStatement::AnalyzeTable { tables })
+            }
+            sp::Statement::Drop {
                 object_type,
                 names,
                 if_exists,
@@ -531,10 +548,9 @@ impl<'a> Resolver<'a> {
                     Some(name) => self.canonical(name)?,
                     None => return Err(SqlError::Parse("a table name is required".to_string())),
                 };
-                // Verify table exists
-                self.table(&table)
-                    .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
-                Ok(ResolvedStatement::AnalyzeTable { table })
+                Ok(ResolvedStatement::AnalyzeTable {
+                    tables: vec![table],
+                })
             }
 
             // TRUNCATE TABLE — resolved as a schema change (replaces table ID,
@@ -892,6 +908,7 @@ impl<'a> Resolver<'a> {
         use crate::sql::parser::{
             ALTER_CHECK_ENF_PREFIX, ALTER_DROP_CHECK_PREFIX, ALTER_INDEX_VIS_PREFIX,
             ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL, ALTER_TBL_CONVERT_SENTINEL,
+            ALTER_TBL_NOOP_SENTINEL,
         };
 
         let table = self.canonical(&alter.name)?;
@@ -1092,6 +1109,9 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 sp::AlterTableOperation::AlterColumn { column_name, op } => {
+                    if column_name.value == ALTER_TBL_NOOP_SENTINEL {
+                        continue;
+                    }
                     if column_name.value == ALTER_TBL_CHARSET_SENTINEL
                         || column_name.value == ALTER_TBL_CONVERT_SENTINEL
                     {
@@ -4055,9 +4075,35 @@ impl<'a> Resolver<'a> {
                     Scope::new()
                 };
 
-                let mut resolved_from = Vec::with_capacity(select.from.len());
-                for table in &select.from {
-                    let table_ref = self.resolve_table_factor(&table.relation)?;
+                // Unwrap any parenthesized `TableFactor::NestedJoin` (e.g. `FROM (t1 LEFT JOIN t2 ...)`
+                // or ODBC `{ oj ... }`) into flat `(base_relation, joins)` items.
+                fn unwrap_nested_join<'a>(
+                    twj: &'a sp::TableWithJoins,
+                    out_joins: &mut Vec<&'a sp::Join>,
+                ) -> &'a sp::TableFactor {
+                    let base = match &twj.relation {
+                        sp::TableFactor::NestedJoin {
+                            table_with_joins, ..
+                        } => unwrap_nested_join(table_with_joins, out_joins),
+                        other => other,
+                    };
+                    for j in &twj.joins {
+                        out_joins.push(j);
+                    }
+                    base
+                }
+
+                let mut flat_from: Vec<(&sp::TableFactor, Vec<&sp::Join>)> =
+                    Vec::with_capacity(select.from.len());
+                for twj in &select.from {
+                    let mut joins = Vec::new();
+                    let base = unwrap_nested_join(twj, &mut joins);
+                    flat_from.push((base, joins));
+                }
+
+                let mut resolved_from = Vec::with_capacity(flat_from.len());
+                for (relation, _) in &flat_from {
+                    let table_ref = self.resolve_table_factor(relation)?;
                     let alias = table_ref
                         .alias
                         .clone()
@@ -4088,11 +4134,23 @@ impl<'a> Resolver<'a> {
 
                 // Add joined tables to scope (supporting ON, USING, and NATURAL JOIN)
                 let mut resolved_joins = Vec::new();
-                for table_with_joins in &select.from {
-                    for join in &table_with_joins.joins {
+                for (_, joins) in &flat_from {
+                    let mut queue: std::collections::VecDeque<&sp::Join> =
+                        joins.iter().copied().collect();
+                    while let Some(join) = queue.pop_front() {
+                        let mut nested_tail: Vec<&sp::Join> = Vec::new();
+                        let join_relation = match &join.relation {
+                            sp::TableFactor::NestedJoin {
+                                table_with_joins, ..
+                            } => unwrap_nested_join(table_with_joins, &mut nested_tail),
+                            other => other,
+                        };
+                        for nj in nested_tail.into_iter().rev() {
+                            queue.push_front(nj);
+                        }
                         let left_aliases: Vec<String> =
                             scope.table_order.iter().map(|(a, _)| a.clone()).collect();
-                        let table_ref = self.resolve_table_factor(&join.relation)?;
+                        let table_ref = self.resolve_table_factor(join_relation)?;
 
                         let alias = table_ref
                             .alias
@@ -4870,6 +4928,87 @@ impl<'a> Resolver<'a> {
                     negated: true,
                 })
             }
+            sp::Expr::Nested(inner) => self.resolve_expr_with_aliases(inner, scope, select_columns),
+            sp::Expr::Like {
+                expr,
+                pattern,
+                negated,
+                ..
+            } => {
+                let resolved_left = self.resolve_expr_with_aliases(expr, scope, select_columns)?;
+                let resolved_right =
+                    self.resolve_expr_with_aliases(pattern, scope, select_columns)?;
+                let _ = ResolvedExpr::comparison_collation(
+                    &resolved_left,
+                    &resolved_right,
+                    "like",
+                    self.connection_collation,
+                )?;
+                let op = if *negated {
+                    BinaryOp::NotLike
+                } else {
+                    BinaryOp::Like
+                };
+                Ok(ResolvedExpr::BinaryOp {
+                    left: Box::new(resolved_left),
+                    op,
+                    right: Box::new(resolved_right),
+                    result_type: DataType::Boolean,
+                })
+            }
+            sp::Expr::Between {
+                expr,
+                negated,
+                low,
+                high,
+            } => {
+                let e = self.resolve_expr_with_aliases(expr, scope, select_columns)?;
+                let lo = self.resolve_expr_with_aliases(low, scope, select_columns)?;
+                let hi = self.resolve_expr_with_aliases(high, scope, select_columns)?;
+                let ge = ResolvedExpr::BinaryOp {
+                    left: Box::new(e.clone()),
+                    op: BinaryOp::GtEq,
+                    right: Box::new(lo),
+                    result_type: DataType::Boolean,
+                };
+                let le = ResolvedExpr::BinaryOp {
+                    left: Box::new(e),
+                    op: BinaryOp::LtEq,
+                    right: Box::new(hi),
+                    result_type: DataType::Boolean,
+                };
+                let between = ResolvedExpr::BinaryOp {
+                    left: Box::new(ge),
+                    op: BinaryOp::And,
+                    right: Box::new(le),
+                    result_type: DataType::Boolean,
+                };
+                if *negated {
+                    Ok(ResolvedExpr::UnaryOp {
+                        op: UnaryOp::Not,
+                        expr: Box::new(between),
+                        result_type: DataType::Boolean,
+                    })
+                } else {
+                    Ok(between)
+                }
+            }
+            sp::Expr::InList {
+                expr,
+                list,
+                negated,
+            } => {
+                let target = self.resolve_expr_with_aliases(expr, scope, select_columns)?;
+                let items: SqlResult<Vec<ResolvedExpr>> = list
+                    .iter()
+                    .map(|item| self.resolve_expr_with_aliases(item, scope, select_columns))
+                    .collect();
+                Ok(ResolvedExpr::InList {
+                    expr: Box::new(target),
+                    list: items?,
+                    negated: *negated,
+                })
+            }
             // All other expression types: normal resolution
             _ => self.resolve_expr(expr, scope),
         }
@@ -5589,6 +5728,19 @@ impl<'a> Resolver<'a> {
                     other => other.to_string(),
                 };
                 Ok(ResolvedExpr::Literal(Literal::String(s)))
+            }
+
+            sp::Expr::Position { expr, r#in } => {
+                let substr = self.resolve_expr(expr, scope)?;
+                let haystack = self.resolve_expr(r#in, scope)?;
+                Ok(ResolvedExpr::Function {
+                    name: "POSITION".to_string(),
+                    args: vec![substr, haystack],
+                    distinct: false,
+                    result_type: DataType::BigInt,
+                    separator: None,
+                    order_by: Vec::new(),
+                })
             }
 
             // Prefixed: _charset 'string' (charset introducer)

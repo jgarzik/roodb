@@ -543,8 +543,8 @@ pub enum PhysicalPlan {
     /// SHOW CREATE TABLE
     ShowCreateTable { table: TableName, is_view: bool },
 
-    /// ANALYZE TABLE
-    AnalyzeTable { table: TableName },
+    /// ANALYZE TABLE t1 [, t2, ...]
+    AnalyzeTable { tables: Vec<TableName> },
     /// CHECK TABLE t1 [, t2 ...]
     CheckTable { tables: Vec<TableName> },
 
@@ -4058,7 +4058,7 @@ impl PhysicalPlanner {
                 Ok(PhysicalPlan::ShowCreateTable { table, is_view })
             }
 
-            LogicalPlan::AnalyzeTable { table } => Ok(PhysicalPlan::AnalyzeTable { table }),
+            LogicalPlan::AnalyzeTable { tables } => Ok(PhysicalPlan::AnalyzeTable { tables }),
             LogicalPlan::CheckTable { tables } => Ok(PhysicalPlan::CheckTable { tables }),
 
             LogicalPlan::Explain { inner, format } => {

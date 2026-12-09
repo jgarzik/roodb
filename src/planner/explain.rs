@@ -481,8 +481,13 @@ impl ExplainOutput {
                 .unwrap();
             }
 
-            PhysicalPlan::AnalyzeTable { table } => {
-                writeln!(out, "{}AnalyzeTable: {}", prefix, table).unwrap();
+            PhysicalPlan::AnalyzeTable { tables } => {
+                let list = tables
+                    .iter()
+                    .map(|t| t.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                writeln!(out, "{}AnalyzeTable: {}", prefix, list).unwrap();
             }
             PhysicalPlan::CheckTable { tables } => {
                 let list = tables

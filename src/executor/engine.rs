@@ -2270,12 +2270,12 @@ impl ExecutorEngine {
                 )))
             }
 
-            PhysicalPlan::AnalyzeTable { table } => {
+            PhysicalPlan::AnalyzeTable { tables } => {
                 let raft_node = self.raft_node.clone().ok_or_else(|| {
                     ExecutorError::Internal("ANALYZE TABLE requires Raft".to_string())
                 })?;
                 Ok(Box::new(AnalyzeTable::new(
-                    table.clone(),
+                    tables.clone(),
                     self.mvcc.clone(),
                     self.catalog.clone(),
                     self.temp.clone(),

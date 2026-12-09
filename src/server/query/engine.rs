@@ -10627,16 +10627,16 @@ pub(super) fn required_privileges_for_stmt(
                     .into(),
             ]
         }
-        ResolvedStatement::AnalyzeTable { table } => {
-            if temp.is_temp_table(table) {
-                vec![]
-            } else {
-                vec![
+        ResolvedStatement::AnalyzeTable { tables } => tables
+            .iter()
+            .filter(|table| !temp.is_temp_table(table))
+            .flat_map(|table| {
+                [
                     RequiredPrivilege::select(&table.database, &table.table).into(),
                     RequiredPrivilege::insert(&table.database, &table.table).into(),
                 ]
-            }
-        }
+            })
+            .collect(),
         ResolvedStatement::CheckTable { tables } => tables
             .iter()
             .filter(|table| !temp.is_temp_table(table))

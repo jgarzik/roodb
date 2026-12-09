@@ -9,6 +9,49 @@ use crate::server::session::UserVariables;
 use super::datum::Datum;
 use super::error::{ExecutorError, ExecutorResult};
 
+/// Default MySQL `max_allowed_packet` (64 MiB) cap for string-producing
+/// functions (`LPAD`, `RPAD`, `REPEAT`, `SPACE`) so huge lengths return `NULL`
+/// instead of hanging or exhausting memory.
+const MAX_STRING_ALLOC_BYTES: usize = 67_108_864;
+
+/// Parse a non-negative string length/repeat count bounded by [`MAX_STRING_ALLOC_BYTES`].
+/// Returns `None` when the value is negative, non-finite, or exceeds the bound.
+fn parse_bounded_string_len(d: &Datum) -> Option<usize> {
+    let max = MAX_STRING_ALLOC_BYTES as i128;
+    let val: i128 = match d {
+        Datum::Int(v) => i128::from(*v),
+        Datum::UnsignedInt(v) => i128::from(*v),
+        Datum::Bool(b) => i128::from(*b),
+        Datum::Float(f) => {
+            if !f.is_finite() || *f < 0.0 || *f > max as f64 {
+                return None;
+            }
+            f.round() as i128
+        }
+        Datum::Decimal { value, scale } => {
+            let divisor = 10_i128.checked_pow(u32::from(*scale)).unwrap_or(1);
+            let q = *value / divisor;
+            let r = *value % divisor;
+            if r.abs().saturating_mul(2) >= divisor {
+                if *value >= 0 {
+                    q + 1
+                } else {
+                    q - 1
+                }
+            } else {
+                q
+            }
+        }
+        Datum::String(s) => s.trim().parse::<i128>().unwrap_or(0),
+        other => i128::from(other.as_int().unwrap_or(0)),
+    };
+    if val < 0 || val > max {
+        None
+    } else {
+        Some(val as usize)
+    }
+}
+
 /// Convert a Datum::Bytes (hex literal) to Datum::UnsignedInt for numeric comparison
 fn bytes_to_int(datum: &Datum) -> Datum {
     match datum {
@@ -2418,31 +2461,42 @@ pub(crate) fn eval_function_upper(
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Datum::Null);
             }
-            let s = args[0].to_display_string();
-            let len_val = args[1].as_int().unwrap_or(0);
-            if len_val < 0 {
+            let Some(len) = parse_bounded_string_len(&args[1]) else {
                 return Ok(Datum::Null);
-            }
-            let len = len_val as usize;
+            };
+            let s = args[0].to_display_string();
             let pad = if args.len() >= 3 {
                 args[2].to_display_string()
             } else {
                 " ".to_string()
             };
             if len == 0 {
-                Ok(Datum::String(String::new()))
-            } else if pad.is_empty() || len <= s.len() {
-                Ok(Datum::String(s.chars().take(len).collect()))
-            } else {
-                let need = len - s.len();
-                let mut result = String::with_capacity(len);
-                let pad_chars: Vec<char> = pad.chars().collect();
-                for i in 0..need {
-                    result.push(pad_chars[i % pad_chars.len()]);
-                }
-                result.push_str(&s);
-                Ok(Datum::String(result))
+                return Ok(Datum::String(String::new()));
             }
+            let s_chars = s.chars().count();
+            if len <= s_chars {
+                return Ok(Datum::String(s.chars().take(len).collect()));
+            }
+            if pad.is_empty() {
+                return Ok(Datum::String(String::new()));
+            }
+            let need = len - s_chars;
+            let pad_chars: Vec<char> = pad.chars().collect();
+            let max_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
+            if need.saturating_mul(max_char_bytes).saturating_add(s.len()) > MAX_STRING_ALLOC_BYTES
+            {
+                return Ok(Datum::Null);
+            }
+            let mut result = String::with_capacity(
+                s.len()
+                    .saturating_add(need.saturating_mul(max_char_bytes))
+                    .min(MAX_STRING_ALLOC_BYTES),
+            );
+            for i in 0..need {
+                result.push(pad_chars[i % pad_chars.len()]);
+            }
+            result.push_str(&s);
+            Ok(Datum::String(result))
         }
 
         "RPAD" => {
@@ -2454,30 +2508,41 @@ pub(crate) fn eval_function_upper(
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Datum::Null);
             }
-            let s = args[0].to_display_string();
-            let len_val = args[1].as_int().unwrap_or(0);
-            if len_val < 0 {
+            let Some(len) = parse_bounded_string_len(&args[1]) else {
                 return Ok(Datum::Null);
-            }
-            let len = len_val as usize;
+            };
+            let s = args[0].to_display_string();
             let pad = if args.len() >= 3 {
                 args[2].to_display_string()
             } else {
                 " ".to_string()
             };
             if len == 0 {
-                Ok(Datum::String(String::new()))
-            } else if pad.is_empty() || len <= s.len() {
-                Ok(Datum::String(s.chars().take(len).collect()))
-            } else {
-                let need = len - s.len();
-                let mut result = s;
-                let pad_chars: Vec<char> = pad.chars().collect();
-                for i in 0..need {
-                    result.push(pad_chars[i % pad_chars.len()]);
-                }
-                Ok(Datum::String(result))
+                return Ok(Datum::String(String::new()));
             }
+            let s_chars = s.chars().count();
+            if len <= s_chars {
+                return Ok(Datum::String(s.chars().take(len).collect()));
+            }
+            if pad.is_empty() {
+                return Ok(Datum::String(String::new()));
+            }
+            let need = len - s_chars;
+            let pad_chars: Vec<char> = pad.chars().collect();
+            let max_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
+            if need.saturating_mul(max_char_bytes).saturating_add(s.len()) > MAX_STRING_ALLOC_BYTES
+            {
+                return Ok(Datum::Null);
+            }
+            let mut result = s;
+            result.reserve(
+                need.saturating_mul(max_char_bytes)
+                    .min(MAX_STRING_ALLOC_BYTES),
+            );
+            for i in 0..need {
+                result.push(pad_chars[i % pad_chars.len()]);
+            }
+            Ok(Datum::String(result))
         }
 
         "LEFT" => {
@@ -2550,7 +2615,26 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             let s = args[0].to_display_string();
-            let n = args[1].as_int().unwrap_or(0).max(0) as usize;
+            let n = match &args[1] {
+                Datum::Int(v) if *v <= 0 => return Ok(Datum::String(String::new())),
+                Datum::Decimal { value, .. } if *value <= 0 => {
+                    return Ok(Datum::String(String::new()))
+                }
+                Datum::Float(f) if *f <= 0.0 => return Ok(Datum::String(String::new())),
+                other => match parse_bounded_string_len(other) {
+                    Some(v) => v,
+                    None => {
+                        return Ok(if s.is_empty() {
+                            Datum::String(String::new())
+                        } else {
+                            Datum::Null
+                        })
+                    }
+                },
+            };
+            if s.len().saturating_mul(n) > MAX_STRING_ALLOC_BYTES {
+                return Ok(Datum::Null);
+            }
             Ok(Datum::String(s.repeat(n)))
         }
 
@@ -2563,7 +2647,17 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            let n = args[0].as_int().unwrap_or(0).max(0) as usize;
+            let n = match &args[0] {
+                Datum::Int(v) if *v <= 0 => return Ok(Datum::String(String::new())),
+                Datum::Decimal { value, .. } if *value <= 0 => {
+                    return Ok(Datum::String(String::new()))
+                }
+                Datum::Float(f) if *f <= 0.0 => return Ok(Datum::String(String::new())),
+                other => match parse_bounded_string_len(other) {
+                    Some(v) => v,
+                    None => return Ok(Datum::Null),
+                },
+            };
             Ok(Datum::String(" ".repeat(n)))
         }
 

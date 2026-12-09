@@ -1350,8 +1350,8 @@ pub enum ResolvedStatement {
     ShowIndex { table: TableName },
     /// SHOW CREATE TABLE [db.]table
     ShowCreateTable { table: TableName, is_view: bool },
-    /// ANALYZE TABLE
-    AnalyzeTable { table: TableName },
+    /// ANALYZE TABLE t1 [, t2, ...]
+    AnalyzeTable { tables: Vec<TableName> },
     /// CHECK TABLE t1 [, t2 ...]
     CheckTable { tables: Vec<TableName> },
     /// EXPLAIN statement
@@ -1671,8 +1671,8 @@ pub enum LogicalPlan {
     /// SHOW CREATE TABLE
     ShowCreateTable { table: TableName, is_view: bool },
 
-    /// ANALYZE TABLE
-    AnalyzeTable { table: TableName },
+    /// ANALYZE TABLE t1 [, t2, ...]
+    AnalyzeTable { tables: Vec<TableName> },
     /// CHECK TABLE t1 [, t2 ...]
     CheckTable { tables: Vec<TableName> },
 
