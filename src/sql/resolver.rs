@@ -4806,12 +4806,29 @@ impl<'a> Resolver<'a> {
                     base
                 }
 
+                // SQL/MySQL precedence: `JOIN` binds tighter than `,`.
+                // When `FROM` has multiple comma-separated items and an item after
+                // the first has explicit `JOIN`s (e.g. `FROM t1, (t3, t4) RIGHT JOIN t2 ON ...`),
+                // resolve that item as an atomic join subtree joined with `CROSS JOIN`
+                // so outer joins inside it cannot NULL-pad preceding comma-separated tables.
                 let mut flat_from: Vec<(&sp::TableFactor, Vec<&sp::Join>)> =
                     Vec::with_capacity(select.from.len());
-                for twj in &select.from {
-                    let mut joins = Vec::new();
-                    let base = unwrap_nested_join(twj, &mut joins);
-                    flat_from.push((base, joins));
+                let mut deferred_comma_subtrees: Vec<&sp::TableWithJoins> = Vec::new();
+                for (i, twj) in select.from.iter().enumerate() {
+                    let has_joins = !twj.joins.is_empty()
+                        || matches!(
+                            &twj.relation,
+                            sp::TableFactor::NestedJoin {
+                                table_with_joins, ..
+                            } if !table_with_joins.joins.is_empty()
+                        );
+                    if i > 0 && has_joins {
+                        deferred_comma_subtrees.push(twj);
+                    } else {
+                        let mut joins = Vec::new();
+                        let base = unwrap_nested_join(twj, &mut joins);
+                        flat_from.push((base, joins));
+                    }
                 }
 
                 let mut resolved_from = Vec::with_capacity(flat_from.len());
@@ -4959,6 +4976,17 @@ impl<'a> Resolver<'a> {
                             condition,
                         });
                     }
+                }
+
+                for twj in deferred_comma_subtrees {
+                    let (table_ref, inner_scope) =
+                        self.resolve_nested_join_group(twj, outer_scope)?;
+                    scope.merge_nested_scope(&inner_scope)?;
+                    resolved_joins.push(ResolvedJoin {
+                        table: table_ref,
+                        join_type: JoinType::Cross,
+                        condition: None,
+                    });
                 }
 
                 // Register named windows from `WINDOW w AS (...)` before resolving projection / ORDER BY

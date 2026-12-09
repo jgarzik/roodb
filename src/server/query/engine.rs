@@ -7007,6 +7007,7 @@ impl QueryEngine {
         if !first_word.eq_ignore_ascii_case("SHOW")
             && !first_word.eq_ignore_ascii_case("DESCRIBE")
             && !first_word.eq_ignore_ascii_case("DESC")
+            && !first_word.eq_ignore_ascii_case("EXPLAIN")
         {
             return Ok(None);
         }

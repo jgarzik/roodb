@@ -1,0 +1,306 @@
+CREATE TABLE w4_a (a INT PRIMARY KEY, f FLOAT(10,2), d DOUBLE(12,3));
+Warnings:
+Warning	1681	Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+Warning	1681	Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+SHOW WARNINGS;
+Level	Code	Message
+Warning	1681	Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+Warning	1681	Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+CREATE TABLE IF NOT EXISTS w4_a (a INT);
+Warnings:
+Note	1050	Table 'w4_a' already exists
+SHOW WARNINGS;
+Level	Code	Message
+Note	1050	Table 'w4_a' already exists
+CREATE TEMPORARY TABLE w4_tmp (x INT);
+CREATE TEMPORARY TABLE IF NOT EXISTS w4_tmp (x INT);
+Warnings:
+Note	1050	Table 'w4_tmp' already exists
+SHOW WARNINGS;
+Level	Code	Message
+Note	1050	Table 'w4_tmp' already exists
+DROP TEMPORARY TABLE w4_tmp;
+DROP TABLE w4_no_such_table;
+ERROR 42S02: Unknown table 'test.w4_no_such_table'
+SELECT @@GLOBAL.div_precision_increment, @@GLOBAL.DIV_PRECISION_INCREMENT;
+@@GLOBAL.div_precision_increment	@@GLOBAL.DIV_PRECISION_INCREMENT
+4	4
+SET @saved_les = @@GLOBAL.log_error_services;
+SET GLOBAL log_error_services = '';
+Warnings:
+Warning	3702	Setting an empty log_error_services pipeline disables error logging!
+SHOW WARNINGS;
+Level	Code	Message
+Warning	3702	Setting an empty log_error_services pipeline disables error logging!
+SET GLOBAL log_error_services = @saved_les;
+SELECT LPAD('abc', -1, 'x');
+LPAD('abc', -1, 'x')
+NULL
+SELECT RPAD('abc', 100000000, 'x');
+RPAD('abc', 100000000, 'x')
+NULL
+Warnings:
+Warning	1301	Result of rpad() was larger than max_allowed_packet (67108864) - truncated
+SELECT LPAD('abc', 5, '');
+LPAD('abc', 5, '')
+
+CREATE TABLE w4_meta_one (id INT PRIMARY KEY, alpha VARCHAR(20), beta INT);
+CREATE TABLE w4_meta_two (id INT PRIMARY KEY, gamma INT);
+SHOW TABLES LIKE 'w4_meta_%';
+Tables_in_test (w4_meta_%)
+w4_meta_one
+w4_meta_two
+SHOW FULL TABLES LIKE 'w4_meta_%';
+Tables_in_test (w4_meta_%)	Table_type
+w4_meta_one	BASE TABLE
+w4_meta_two	BASE TABLE
+SHOW COLUMNS FROM w4_meta_one LIKE 'al%';
+Field	Type	Null	Key	Default	Extra
+alpha	varchar(20)	YES		NULL	
+DESCRIBE w4_meta_one 'al%';
+Field	Type	Null	Key	Default	Extra
+alpha	varchar(20)	YES		NULL	
+EXPLAIN w4_meta_one;
+Field	Type	Null	Key	Default	Extra
+id	int	NO	PRI	NULL	
+alpha	varchar(20)	YES		NULL	
+beta	int	YES		NULL	
+EXPLAIN w4_meta_one alpha;
+Field	Type	Null	Key	Default	Extra
+alpha	varchar(20)	YES		NULL	
+CREATE FUNCTION w4_rc_fn() RETURNS INT
+BEGIN
+INSERT INTO w4_meta_two VALUES (1, 10), (2, 20);
+RETURN ROW_COUNT();
+END//
+SELECT w4_rc_fn();
+w4_rc_fn()
+2
+SELECT * FROM w4_meta_two ORDER BY id;
+id	gamma
+1	10
+2	20
+DROP FUNCTION w4_rc_fn;
+DROP TABLE w4_meta_one, w4_meta_two, w4_a;
+CREATE TABLE w4_def (
+id INT PRIMARY KEY,
+tag VARCHAR(32) DEFAULT (UPPER('abc')),
+computed INT DEFAULT (10 + 5 * 2),
+ts TIMESTAMP NULL DEFAULT '2020-01-01 00:00:00' ON UPDATE CURRENT_TIMESTAMP
+);
+INSERT INTO w4_def (id) VALUES (1);
+SELECT id, tag, computed, ts FROM w4_def;
+id	tag	computed	ts
+1	ABC	20	2020-01-01 00:00:00
+CREATE TABLE w4_def_bad1 (a INT, b INT DEFAULT (a + 1));
+ERROR HY000: Default value expression of column 'b' cannot refer to a column
+CREATE TABLE w4_def_bad2 (a INT DEFAULT ((SELECT 1)));
+ERROR HY000: Expression of default value of column 'a' contains a disallowed function or subquery.
+UPDATE w4_def SET computed = 99 WHERE id = 1;
+SELECT id, computed, ts > '2020-01-01 00:00:00' AS ts_updated FROM w4_def;
+id	computed	ts_updated
+1	99	1
+INSERT INTO w4_def (id, tag, computed, ts) VALUES (2, 'x', 1, '2020-01-01 00:00:00');
+INSERT INTO w4_def (id, tag, computed) VALUES (2, 'y', 2)
+ON DUPLICATE KEY UPDATE computed = VALUES(computed);
+SELECT id, computed, ts > '2020-01-01 00:00:00' AS ts_updated FROM w4_def WHERE id = 2;
+id	computed	ts_updated
+2	2	1
+CREATE TABLE w4_def_other (id INT PRIMARY KEY, delta INT);
+INSERT INTO w4_def_other VALUES (3, 7);
+INSERT INTO w4_def (id, tag, computed, ts) VALUES (3, 'z', 1, '2020-01-01 00:00:00');
+UPDATE w4_def d JOIN w4_def_other o ON d.id = o.id SET d.computed = d.computed + o.delta;
+SELECT id, computed, ts > '2020-01-01 00:00:00' AS ts_updated FROM w4_def WHERE id = 3;
+id	computed	ts_updated
+3	8	1
+CREATE VIEW w4_v (vid, vtag, vcomp) AS SELECT id, tag, computed FROM w4_def;
+DESCRIBE w4_v;
+Field	Type	Null	Key	Default	Extra
+vid	int	NO		NULL	
+vtag	varchar(32)	YES		NULL	
+vcomp	int	YES		NULL	
+SHOW COLUMNS FROM w4_v LIKE 'v%';
+Field	Type	Null	Key	Default	Extra
+vid	int	NO		NULL	
+vtag	varchar(32)	YES		NULL	
+vcomp	int	YES		NULL	
+SHOW CREATE VIEW w4_v;
+View	Create View	character_set_client	collation_connection
+w4_v	CREATE ALGORITHM=UNDEFINED VIEW `w4_v` (`vid`, `vtag`, `vcomp`) AS SELECT id, tag, computed FROM w4_def	utf8mb4	utf8mb4_0900_ai_ci
+SELECT vid, vtag, vcomp FROM w4_v ORDER BY vid;
+vid	vtag	vcomp
+1	ABC	99
+2	x	2
+3	z	8
+ALTER VIEW w4_v (k, label) AS SELECT id, tag FROM w4_def;
+DESCRIBE w4_v;
+Field	Type	Null	Key	Default	Extra
+k	int	NO		NULL	
+label	varchar(32)	YES		NULL	
+SELECT k, label FROM w4_v ORDER BY k;
+k	label
+1	ABC
+2	x
+3	z
+CREATE VIEW w4_v_dup (x, x) AS SELECT 1, 2;
+ERROR 42S21: Duplicate column name 'x'
+CREATE VIEW w4_v_arity (x, y) AS SELECT 1;
+ERROR HY000: In definition of view, derived table or common table expression, SELECT list and column names list have different column counts
+DROP VIEW w4_v;
+DROP TABLE w4_def, w4_def_other;
+CREATE TABLE w4_gcol (
+id INT PRIMARY KEY,
+a INT NOT NULL,
+b INT NOT NULL,
+v_sum INT GENERATED ALWAYS AS (a + b) VIRTUAL,
+s_prod INT GENERATED ALWAYS AS (a * b) STORED,
+v_chain INT GENERATED ALWAYS AS (v_sum * 10) VIRTUAL
+);
+SHOW COLUMNS FROM w4_gcol;
+Field	Type	Null	Key	Default	Extra
+id	int	NO	PRI	NULL	
+a	int	NO		NULL	
+b	int	NO		NULL	
+v_sum	int	YES		NULL	VIRTUAL GENERATED
+s_prod	int	YES		NULL	STORED GENERATED
+v_chain	int	YES		NULL	VIRTUAL GENERATED
+SELECT COLUMN_NAME, EXTRA, GENERATION_EXPRESSION
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'w4_gcol'
+ORDER BY ORDINAL_POSITION;
+COLUMN_NAME	EXTRA	GENERATION_EXPRESSION
+id		
+a		
+b		
+v_sum	VIRTUAL GENERATED	a + b
+s_prod	STORED GENERATED	a * b
+v_chain	VIRTUAL GENERATED	v_sum * 10
+INSERT INTO w4_gcol (id, a, b) VALUES (1, 2, 3), (2, 4, 5);
+INSERT INTO w4_gcol VALUES (3, 6, 7, DEFAULT, DEFAULT, DEFAULT);
+SELECT * FROM w4_gcol ORDER BY id;
+id	a	b	v_sum	s_prod	v_chain
+1	2	3	5	6	50
+2	4	5	9	20	90
+3	6	7	13	42	130
+INSERT INTO w4_gcol (id, a, b, v_sum) VALUES (4, 1, 1, 99);
+ERROR HY000: The value specified for generated column 'v_sum' in table 'w4_gcol' is not allowed.
+INSERT INTO w4_gcol VALUES (4, 1, 1, 99, DEFAULT, DEFAULT);
+ERROR HY000: The value specified for generated column 'v_sum' in table 'w4_gcol' is not allowed.
+UPDATE w4_gcol SET s_prod = 100 WHERE id = 1;
+ERROR HY000: The value specified for generated column 's_prod' in table 'w4_gcol' is not allowed.
+CREATE TABLE w4_gcol_src (id INT, a INT, b INT, x INT, y INT, z INT);
+INSERT INTO w4_gcol_src VALUES (10, 1, 2, 3, 4, 5);
+INSERT INTO w4_gcol SELECT * FROM w4_gcol_src;
+ERROR HY000: The value specified for generated column 'v_sum' in table 'w4_gcol' is not allowed.
+DROP TABLE w4_gcol_src;
+UPDATE w4_gcol SET a = 10 WHERE id = 1;
+INSERT INTO w4_gcol (id, a, b) VALUES (2, 8, 9)
+ON DUPLICATE KEY UPDATE b = VALUES(b);
+SELECT * FROM w4_gcol ORDER BY id;
+id	a	b	v_sum	s_prod	v_chain
+1	10	3	13	30	130
+2	4	9	13	36	130
+3	6	7	13	42	130
+ALTER TABLE w4_gcol ADD COLUMN s_diff INT GENERATED ALWAYS AS (b - a) STORED;
+SELECT id, a, b, v_sum, s_prod, s_diff FROM w4_gcol ORDER BY id;
+id	a	b	v_sum	s_prod	s_diff
+1	10	3	13	30	-7
+2	4	9	13	36	5
+3	6	7	13	42	1
+ALTER TABLE w4_gcol MODIFY COLUMN v_sum INT GENERATED ALWAYS AS (a + b) STORED;
+ERROR HY000: 'Changing the storage type of generated column' is not supported for generated columns.
+CREATE TABLE w4_gcol_bad1 (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL DEFAULT 0);
+ERROR HY000: Incorrect usage of DEFAULT and generated column
+CREATE TABLE w4_gcol_bad2 (a INT, b DOUBLE GENERATED ALWAYS AS (RAND()) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: RAND.
+CREATE TABLE w4_gcol_bad3 (a INT GENERATED ALWAYS AS (b + 1) VIRTUAL, b INT GENERATED ALWAYS AS (c + 1) VIRTUAL, c INT);
+ERROR HY000: Generated column 'a' cannot refer to itself or a later generated column.
+CREATE TABLE w4_gcol_bad4 (id INT AUTO_INCREMENT PRIMARY KEY, g INT GENERATED ALWAYS AS (id + 1) STORED);
+ERROR HY000: Generated column 'g' cannot refer to auto-increment column.
+DROP TABLE w4_gcol;
+CREATE TABLE w4_bool (a INT);
+INSERT INTO w4_bool VALUES (0), (1), (NULL);
+SELECT a, (1 AND a) = 0 AS eq0, (1 AND a) = 1 AS eq1 FROM w4_bool ORDER BY a;
+a	eq0	eq1
+NULL	NULL	NULL
+0	1	0
+1	0	1
+DROP TABLE w4_bool;
+SELECT 1 / 3, 10 / 4, 1.00 / 3, 5.0 / 2.0;
+1 / 3	10 / 4	1.00 / 3	5.0 / 2.0
+0.3333	2.5000	0.333333	2.50000
+SET @saved_dpi = @@SESSION.div_precision_increment;
+SET SESSION div_precision_increment = 6;
+SELECT 1 / 3, 10.0 / 3;
+1 / 3	10.0 / 3
+0.333333	3.3333333
+SET SESSION div_precision_increment = @saved_dpi;
+CREATE TABLE w4_j1 (a INT);
+CREATE TABLE w4_j2 (b INT);
+CREATE TABLE w4_j3 (c INT);
+CREATE TABLE w4_j4 (d INT);
+INSERT INTO w4_j1 VALUES (1);
+INSERT INTO w4_j2 VALUES (1), (2);
+INSERT INTO w4_j3 VALUES (1);
+INSERT INTO w4_j4 VALUES (1);
+SELECT a, b, c, d FROM w4_j1, (w4_j3, w4_j4) RIGHT JOIN w4_j2 ON w4_j3.c = w4_j2.b ORDER BY a, b;
+a	b	c	d
+1	1	1	1
+1	2	NULL	NULL
+DROP TABLE w4_j1, w4_j2, w4_j3, w4_j4;
+CREATE TABLE w4_win (x DECIMAL(5,2));
+INSERT INTO w4_win VALUES (1.00), (1.50), (2.00), (3.00);
+SELECT x, COUNT(*) OVER (ORDER BY x RANGE BETWEEN 0.5 PRECEDING AND 0.5 FOLLOWING) AS cnt
+FROM w4_win ORDER BY x;
+x	cnt
+1.00	2
+1.50	3
+2.00	2
+3.00	1
+DROP TABLE w4_win;
+CREATE TABLE w4_ts (t TIMESTAMP);
+INSERT INTO w4_ts VALUES ('2024-06-15 12:00:00');
+SELECT * FROM w4_ts WHERE t = 'not-a-timestamp';
+ERROR HY000: Incorrect DATETIME value: 'not-a-timestamp'
+SELECT * FROM w4_ts WHERE t = '2024-06-15 12:00:00';
+t
+2024-06-15 12:00:00
+DROP TABLE w4_ts;
+CREATE TABLE w4_pk (id INT PRIMARY KEY, v INT);
+INSERT INTO w4_pk VALUES (1, 10);
+DROP INDEX `PRIMARY` ON w4_pk;
+INSERT INTO w4_pk VALUES (1, 20);
+SELECT * FROM w4_pk ORDER BY v;
+id	v
+1	10
+1	20
+DROP TABLE w4_pk;
+SELECT CHARSET(_utf16le 'abc'), COLLATION(_utf16le 'abc');
+CHARSET(_utf16le 'abc')	COLLATION(_utf16le 'abc')
+utf16le	utf16le_general_ci
+SELECT COLLATION('a' COLLATE utf8mb4_unicode_520_ci),
+COLLATION('a' COLLATE utf8mb4_0900_bin),
+COLLATION('a' COLLATE utf8mb4_ja_0900_as_cs),
+COLLATION('a' COLLATE latin1_spanish_ci),
+COLLATION('a' COLLATE latin2_czech_cs);
+COLLATION('a' COLLATE utf8mb4_unicode_520_ci)	COLLATION('a' COLLATE utf8mb4_0900_bin)	COLLATION('a' COLLATE utf8mb4_ja_0900_as_cs)	COLLATION('a' COLLATE latin1_spanish_ci)	COLLATION('a' COLLATE latin2_czech_cs)
+utf8mb4_unicode_520_ci	utf8mb4_0900_bin	utf8mb4_ja_0900_as_cs	latin1_spanish_ci	latin2_czech_cs
+SELECT 'a' COLLATE utf8mb4_0900_bin = 'a ' COLLATE utf8mb4_0900_bin AS no_pad_eq,
+'a' COLLATE utf8mb4_unicode_520_ci = 'A ' COLLATE utf8mb4_unicode_520_ci AS pad_ci_eq;
+no_pad_eq	pad_ci_eq
+0	1
+SHOW VARIABLES LIKE 'ft_stopword_file';
+Variable_name	Value
+ft_stopword_file	(built-in)
+SELECT @@GLOBAL.hostname, @@SESSION.read_buffer_size, @@SESSION.read_rnd_buffer_size,
+@@SESSION.sql_require_primary_key, @@SESSION.session_track_schema;
+@@GLOBAL.hostname	@@SESSION.read_buffer_size	@@SESSION.read_rnd_buffer_size	@@SESSION.sql_require_primary_key	@@SESSION.session_track_schema
+localhost	131072	262144	0	1
+CREATE TABLE w4_grp (id INT PRIMARY KEY, k INT);
+INSERT INTO w4_grp VALUES (1, 10), (2, 10), (3, 20), (4, 20), (5, 30);
+SELECT k, MAX(id) FROM w4_grp GROUP BY k;
+k	MAX(id)
+10	2
+20	4
+30	5
+DROP TABLE w4_grp;
