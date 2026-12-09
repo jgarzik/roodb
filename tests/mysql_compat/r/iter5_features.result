@@ -99,6 +99,10 @@ utf8mb4_0900_as_cs	utf8mb4	278		Yes	0	NO PAD
 utf8mb4_bin	utf8mb4	46		Yes	1	PAD SPACE
 utf8mb4_general_ci	utf8mb4	45		Yes	1	PAD SPACE
 utf8mb4_unicode_ci	utf8mb4	224		Yes	8	PAD SPACE
+utf8mb4_unicode_520_ci	utf8mb4	246		Yes	8	PAD SPACE
+utf8mb4_ja_0900_as_cs	utf8mb4	303		Yes	0	NO PAD
+utf8mb4_ja_0900_as_cs_ks	utf8mb4	304		Yes	24	NO PAD
+utf8mb4_0900_bin	utf8mb4	309		Yes	1	NO PAD
 # SHOW CHARACTER SET
 SHOW CHARACTER SET LIKE 'utf8mb4%';
 Charset	Description	Default collation	Maxlen

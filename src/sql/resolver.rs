@@ -1580,8 +1580,33 @@ impl<'a> Resolver<'a> {
                 // When inserting into a view without explicit columns, map via the view's ordered columns.
                 let column_map = if insert.columns.is_empty() {
                     if view_col_order.is_some() {
-                        Some(implicit_target_indices()?)
+                        let map = implicit_target_indices()?;
+                        for &idx in &map {
+                            if table_def.columns[idx].generated.is_some() {
+                                return Err(SqlError::mysql(
+                                    3105,
+                                    "HY000",
+                                    format!(
+                                        "The value specified for generated column '{}' in table '{}' is not allowed.",
+                                        table_def.columns[idx].name, table.table
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(map)
                     } else {
+                        for col_def in &table_def.columns {
+                            if col_def.generated.is_some() {
+                                return Err(SqlError::mysql(
+                                    3105,
+                                    "HY000",
+                                    format!(
+                                        "The value specified for generated column '{}' in table '{}' is not allowed.",
+                                        col_def.name, table.table
+                                    ),
+                                ));
+                            }
+                        }
                         None
                     }
                 } else {

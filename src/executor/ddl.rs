@@ -4972,7 +4972,16 @@ impl Executor for CreateTableAs {
                 break;
             }
             batches += 1;
-            for row in src_batch.drain(..) {
+            for mut row in src_batch.drain(..) {
+                if !ctas_constraints.generated_cols.is_empty() {
+                    let warns = ctas_constraints.evaluate_generated_columns(
+                        &mut row,
+                        crate::sql::SqlMode::default(),
+                        false,
+                        self.rows_inserted + 1,
+                    )?;
+                    self.diagnostics.extend(warns);
+                }
                 // Encode storage key (PK-based or row-ID-based)
                 let key = if !needs_row_ids {
                     let pk_values: Vec<_> = pk_indices

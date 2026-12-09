@@ -619,6 +619,7 @@ def _parse_master_opt_sql(test_file: str) -> str:
         return ""
 
     stmts: List[str] = []
+    deferred_stmts: List[str] = []
     for line in raw.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
@@ -648,9 +649,13 @@ def _parse_master_opt_sql(test_file: str) -> str:
                 if key_norm == "character_set_server" and "," in val:
                     val = val.split(",", 1)[0]
                 esc = val.replace("\\", "\\\\").replace("'", "''")
-                stmts.append(f"SET GLOBAL {var_name} = '{esc}';")
+                # Apply `collation_server` after `character_set_server` so setting
+                # the charset doesn't overwrite an explicit `--collation-server`.
+                target = deferred_stmts if var_name == "collation_server" else stmts
+                target.append(f"SET GLOBAL {var_name} = '{esc}';")
                 if set_session:
-                    stmts.append(f"SET SESSION {var_name} = '{esc}';")
+                    target.append(f"SET SESSION {var_name} = '{esc}';")
+    stmts.extend(deferred_stmts)
     if not stmts:
         return ""
     return (

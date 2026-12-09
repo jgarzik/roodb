@@ -2185,14 +2185,14 @@ pub fn validate_and_compile_generated_columns(
         };
         if col.default.is_some() {
             return Err(ExecutorError::mysql(
-                3108,
+                1221,
                 "HY000",
                 "Incorrect usage of DEFAULT and generated column",
             ));
         }
         if col.auto_increment {
             return Err(ExecutorError::mysql(
-                3108,
+                1221,
                 "HY000",
                 "Incorrect usage of AUTO_INCREMENT and generated column",
             ));
