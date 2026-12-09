@@ -555,14 +555,22 @@ async fn test_explain_format_tree() {
         .unwrap();
     assert_eq!(trad[0].columns_ref().len(), 12);
 
-    // 5. Unsupported FORMAT=JSON cleanly refused with 1235
-    let err = conn
-        .query_drop("EXPLAIN FORMAT=JSON SELECT * FROM ex_tree")
+    // 5. FORMAT=JSON returns valid MySQL 8.0 query_block JSON
+    let json_rows: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN FORMAT=JSON SELECT * FROM ex_tree WHERE id = 1")
         .await
-        .expect_err("FORMAT=JSON should return 1235");
-    assert!(
-        matches!(err, mysql_async::Error::Server(ref e) if e.code == 1235),
-        "got {err}"
+        .unwrap();
+    assert_eq!(json_rows.len(), 1);
+    let json_str: String = json_rows[0].get("EXPLAIN").unwrap();
+    let parsed: serde_json::Value =
+        serde_json::from_str(&json_str).expect("EXPLAIN FORMAT=JSON must emit valid JSON");
+    assert_eq!(
+        parsed["query_block"]["table"]["table_name"],
+        serde_json::json!("ex_tree")
+    );
+    assert_eq!(
+        parsed["query_block"]["table"]["access_type"],
+        serde_json::json!("const")
     );
 
     conn.query_drop("DROP TABLE ex_tree").await.unwrap();
