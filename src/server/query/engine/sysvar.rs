@@ -487,9 +487,9 @@ impl QueryEngine {
             match item {
                 ParsedSetItem::UserVar { raw_name, expr_sql } => {
                     let select_sql = format!("SELECT {raw_name} := {expr_sql}");
-                    if let Err(msg) = self.execute_select_buffered(&select_sql).await {
+                    if let Err(e) = self.execute_select_buffered_typed(&select_sql).await {
                         return self
-                            .send_error(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, &msg)
+                            .send_error(e.code, &e.sqlstate, &e.message)
                             .await
                             .map(Some);
                     }
@@ -510,6 +510,75 @@ impl QueryEngine {
         }
 
         self.send_ok().await.map(Some)
+    }
+
+    /// Silent version of [`Self::try_handle_set_variables`] for use inside
+    /// stored routines and triggers. Preserves exact MySQL error codes and
+    /// SQLSTATEs via [`super::QueryError`].
+    pub(crate) async fn try_handle_set_variables_silent(
+        &mut self,
+        sql: &str,
+    ) -> Result<bool, super::QueryError> {
+        let items = match parse_set_assignments(sql) {
+            Ok(Some(items)) => items,
+            Ok(None) => return Ok(false),
+            Err(msg) => {
+                return Err(super::QueryError::new(
+                    codes::ER_PARSE_ERROR,
+                    states::SYNTAX_ERROR,
+                    msg,
+                ));
+            }
+        };
+
+        // Atomic pre-validation before mutating any state.
+        for item in &items {
+            if let ParsedSetItem::SysVar {
+                explicit_scope,
+                name,
+                ..
+            } = item
+            {
+                let lower = name.trim().to_ascii_lowercase();
+                let Some(var) = SysVar::lookup(&lower) else {
+                    return Err(super::QueryError::new(
+                        1193,
+                        "HY000",
+                        format!("Unknown system variable '{lower}'"),
+                    ));
+                };
+                let scope = var
+                    .resolve_write_scope(*explicit_scope)
+                    .map_err(|(code, state, msg)| super::QueryError::new(code, state, msg))?;
+                if scope == SysVarScope::Global {
+                    self.authorize_requirements(&[PrivilegeRequirement::AnyOf(vec![
+                        RequiredPrivilege::global(Privilege::Super),
+                        RequiredPrivilege::global(Privilege::SystemVariablesAdmin),
+                    ])])
+                    .map_err(|e| super::QueryError::new(e.code, "42000", e.message))?;
+                }
+            }
+        }
+
+        for item in items {
+            match item {
+                ParsedSetItem::UserVar { raw_name, expr_sql } => {
+                    let select_sql = format!("SELECT {raw_name} := {expr_sql}");
+                    self.execute_select_buffered_typed(&select_sql).await?;
+                }
+                ParsedSetItem::SysVar {
+                    explicit_scope,
+                    name,
+                    expr_sql,
+                } => {
+                    self.apply_sysvar_assignment(explicit_scope, &name, &expr_sql)
+                        .await
+                        .map_err(|(code, state, msg)| super::QueryError::new(code, state, msg))?;
+                }
+            }
+        }
+
+        Ok(true)
     }
 
     /// Validate and apply one system variable assignment.

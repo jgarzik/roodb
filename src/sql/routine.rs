@@ -1476,10 +1476,25 @@ pub fn parse_create_routine(sql: &str) -> RoutineParseResult<Option<ParsedCreate
     let returns_type = if kind == RoutineKind::Function {
         cur.expect_kw("RETURNS")?;
         let r_start = cur.pos;
+        let mut r_end = cur.pos;
         let mut paren_depth = 0usize;
         while !cur.is_eof() {
-            if paren_depth == 0 && is_routine_characteristic_or_body_start(&cur) {
-                break;
+            if paren_depth == 0 {
+                if is_routine_characteristic_or_body_start(&cur) {
+                    break;
+                }
+                // Consume trailing CHARSET / CHARACTER SET / COLLATE modifiers on the
+                // return type without including them in `returns_type` (MySQL
+                // `information_schema.ROUTINES.DTD_IDENTIFIER` excludes them).
+                if cur.eat_kw("CHARSET") || cur.eat_kw("COLLATE") {
+                    let _ = cur.parse_ident()?;
+                    continue;
+                }
+                if cur.is_kw("CHARACTER") && cur.is_kw_at(1, "SET") {
+                    cur.pos += 2;
+                    let _ = cur.parse_ident()?;
+                    continue;
+                }
             }
             match &cur.toks[cur.pos].token {
                 Token::LParen => paren_depth += 1,
@@ -1487,8 +1502,9 @@ pub fn parse_create_routine(sql: &str) -> RoutineParseResult<Option<ParsedCreate
                 _ => {}
             }
             cur.pos += 1;
+            r_end = cur.pos;
         }
-        let rt = normalize_type_spacing(&cur.slice_range(r_start, cur.pos));
+        let rt = normalize_type_spacing(&cur.slice_range(r_start, r_end));
         if rt.is_empty() {
             return Err(RoutineParseError::syntax(
                 "Missing return data type after RETURNS",

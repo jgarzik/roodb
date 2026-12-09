@@ -24,8 +24,12 @@ pub enum ProcControlFlow {
 pub enum CursorState {
     /// Cursor declared but not yet opened
     Declared { query_sql: String },
-    /// Cursor opened with buffered rows
-    Open { rows: Vec<Row>, position: usize },
+    /// Cursor opened with buffered rows (retains `query_sql` so CLOSE + re-OPEN works)
+    Open {
+        query_sql: String,
+        rows: Vec<Row>,
+        position: usize,
+    },
     /// Cursor has been closed
     Closed,
 }

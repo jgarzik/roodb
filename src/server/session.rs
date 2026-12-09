@@ -689,6 +689,11 @@ impl Session {
         self.diagnostics.conditions()
     }
 
+    /// Mutable access to the session's diagnostics area.
+    pub fn diagnostics_mut(&mut self) -> &mut DiagnosticsArea {
+        &mut self.diagnostics
+    }
+
     // ============ User variables (@var) ============
 
     /// Get a clone of the user variables handle (Arc-cloned, cheap)
