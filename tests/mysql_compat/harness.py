@@ -191,6 +191,106 @@ class TlsCerts:
         )
 
 
+class _UnixToTcpBridge:
+    """Raw byte-forwarding AF_UNIX -> TCP loopback bridge for one worker.
+
+    Upstream mysqltest 8.0 ignores `--protocol=tcp` on the 2nd+ `connect
+    (name, localhost, ...)` statement and falls back to AF_UNIX. Bridging a
+    per-worker Unix socket to the worker's TCP port lets every `localhost`
+    connection succeed with end-to-end TLS intact and without rewriting
+    `localhost` to `127.0.0.1` in test files (which would alter connect-log
+    output).
+    """
+
+    def __init__(self, sock_path: str, target_host: str, target_port: int):
+        self.sock_path = sock_path
+        self.target_host = target_host
+        self.target_port = target_port
+        self._srv: Optional[socket.socket] = None
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+
+    def start(self) -> None:
+        if os.path.exists(self.sock_path):
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock_path)
+        srv.listen(64)
+        srv.settimeout(0.25)
+        self._srv = srv
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._thread.start()
+
+    def _accept_loop(self) -> None:
+        srv = self._srv
+        if srv is None:
+            return
+        while not self._stop.is_set():
+            try:
+                cli, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_client, args=(cli,), daemon=True).start()
+
+    def _handle_client(self, cli: socket.socket) -> None:
+        try:
+            upstream = socket.create_connection((self.target_host, self.target_port), timeout=5.0)
+        except OSError:
+            cli.close()
+            return
+        try:
+            upstream.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+
+        def pump(src: socket.socket, dst: socket.socket) -> None:
+            try:
+                while True:
+                    data = src.recv(65536)
+                    if not data:
+                        break
+                    dst.sendall(data)
+            except OSError:
+                pass
+            finally:
+                try:
+                    dst.shutdown(socket.SHUT_WR)
+                except OSError:
+                    pass
+
+        t1 = threading.Thread(target=pump, args=(cli, upstream), daemon=True)
+        t2 = threading.Thread(target=pump, args=(upstream, cli), daemon=True)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        cli.close()
+        upstream.close()
+
+    def stop(self) -> None:
+        self._stop.set()
+        if self._srv is not None:
+            try:
+                self._srv.close()
+            except OSError:
+                pass
+            self._srv = None
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if os.path.exists(self.sock_path):
+            try:
+                os.unlink(self.sock_path)
+            except OSError:
+                pass
+
+
 class RooDbWorker:
     """One isolated RooDB server instance owned by a single test worker thread."""
 
@@ -211,6 +311,9 @@ class RooDbWorker:
         self.log_dir = os.path.join(self.worker_dir, "logs")
         self.vardir = os.path.join(self.worker_dir, "var")
         self.tmp_dir = os.path.join(self.vardir, "tmp")
+        # Keep Unix socket path short (<108-byte sun_path limit on Linux/macOS).
+        self.sock_path = os.path.join(root_tmpdir, f"w{worker_id}.sock")
+        self._sock_bridge: Optional[_UnixToTcpBridge] = None
         os.makedirs(self.log_dir, exist_ok=True)
         os.makedirs(self.tmp_dir, exist_ok=True)
         std_data_src = os.path.join(MYSQL_TEST_DIR, "std_data")
@@ -267,6 +370,9 @@ class RooDbWorker:
             cmd, stdout=self._log_fh, stderr=self._log_fh, env=srv_env,
         )
         self._wait_ready(log_path)
+        if self._sock_bridge is None:
+            self._sock_bridge = _UnixToTcpBridge(self.sock_path, HOST, self.port)
+            self._sock_bridge.start()
         self.ensure_test_db()
         if self.init_mtr_db:
             self.ensure_mtr_db()
@@ -350,6 +456,10 @@ class RooDbWorker:
                 "SET GLOBAL new = DEFAULT;\n"
                 "SET GLOBAL log_error_services = DEFAULT;\n"
                 "SET GLOBAL connection_memory_limit = DEFAULT;\n"
+                "SET GLOBAL max_heap_table_size = DEFAULT;\n"
+                "SET GLOBAL cte_max_recursion_depth = DEFAULT;\n"
+                "SET GLOBAL character_set_server = DEFAULT;\n"
+                "SET GLOBAL collation_server = DEFAULT;\n"
                 "DROP DATABASE IF EXISTS test;\n"
                 "CREATE DATABASE test;\n"
             )
@@ -448,6 +558,9 @@ class RooDbWorker:
         self._needs_external_reset = True
 
     def stop(self) -> None:
+        if self._sock_bridge is not None:
+            self._sock_bridge.stop()
+            self._sock_bridge = None
         if self.process is not None:
             if self.process.poll() is None:
                 try:
@@ -467,19 +580,89 @@ class RooDbWorker:
             self._log_fh = None
 
 
-# Work around upstream mysqltest 8.0 quirk where `--protocol=tcp` is dropped
-# on the 2nd+ `connect (name, localhost, ...)` call (causing mysqltest to try
-# AF_UNIX with an empty socket path). Rewriting the connect host `localhost` ->
-# `127.0.0.1` keeps every connection on TCP loopback without altering SQL or
-# expected output (RooDB sees the identical 127.0.0.1 peer address either way).
-_CONNECT_LOCALHOST_RE = re.compile(
-    r"^(\s*(?:--\s*)?connect\s*\(?\s*[^,\s()]+\s*,\s*)localhost(\s*,)",
-    re.IGNORECASE | re.MULTILINE,
-)
+# Dynamic RooDB sysvars that can be safely honored from official `*-master.opt`
+# files via `SET GLOBAL`/`SET SESSION` before running the test (and reset via
+# `worker.mark_dirty()` afterwards). Unsupported mysqld-only startup flags are
+# left untouched rather than stubbed.
+_MASTER_OPT_DYNAMIC_INT_VARS = {
+    "innodb_lock_wait_timeout": ("innodb_lock_wait_timeout", True),
+    "lock_wait_timeout": ("lock_wait_timeout", True),
+    "max_heap_table_size": ("max_heap_table_size", True),
+    "cte_max_recursion_depth": ("cte_max_recursion_depth", True),
+    "div_precision_increment": ("div_precision_increment", True),
+    "group_concat_max_len": ("group_concat_max_len", True),
+    "max_error_count": ("max_error_count", True),
+    "auto_increment_increment": ("auto_increment_increment", True),
+    "auto_increment_offset": ("auto_increment_offset", True),
+}
+_MASTER_OPT_DYNAMIC_STR_VARS = {
+    "sql_mode": ("sql_mode", True),
+    "default_time_zone": ("time_zone", True),
+    "time_zone": ("time_zone", True),
+    "character_set_server": ("character_set_server", True),
+    "collation_server": ("collation_server", True),
+}
 
 
-def _rewrite_connect_localhost(body: str) -> str:
-    return _CONNECT_LOCALHOST_RE.sub(r"\g<1>127.0.0.1\2", body)
+def _parse_master_opt_sql(test_file: str) -> str:
+    """Return silent `SET GLOBAL`/`SET SESSION` preamble lines for any
+    supported dynamic sysvars declared in `<stem>-master.opt`."""
+    if not test_file.endswith(".test"):
+        return ""
+    opt_file = test_file[:-5] + "-master.opt"
+    if not os.path.exists(opt_file):
+        return ""
+    try:
+        with open(opt_file, "r", encoding="latin-1") as f:
+            raw = f.read()
+    except OSError:
+        return ""
+
+    stmts: List[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for tok in line.split():
+            if not tok.startswith("--"):
+                continue
+            body = tok[2:]
+            if body.startswith("loose-"):
+                body = body[6:]
+            if "=" not in body:
+                continue
+            key, val = body.split("=", 1)
+            key_norm = key.lower().replace("-", "_")
+            val = val.strip().strip('"').strip("'")
+            if not val or "$" in val:
+                continue
+            if key_norm in _MASTER_OPT_DYNAMIC_INT_VARS:
+                var_name, set_session = _MASTER_OPT_DYNAMIC_INT_VARS[key_norm]
+                if val.isdigit():
+                    stmts.append(f"SET GLOBAL {var_name} = {val};")
+                    if set_session:
+                        stmts.append(f"SET SESSION {var_name} = {val};")
+            elif key_norm in _MASTER_OPT_DYNAMIC_STR_VARS:
+                var_name, set_session = _MASTER_OPT_DYNAMIC_STR_VARS[key_norm]
+                # `--character-set-server=utf16,latin1` passes a fallback list
+                if key_norm == "character_set_server" and "," in val:
+                    val = val.split(",", 1)[0]
+                esc = val.replace("\\", "\\\\").replace("'", "''")
+                stmts.append(f"SET GLOBAL {var_name} = '{esc}';")
+                if set_session:
+                    stmts.append(f"SET SESSION {var_name} = '{esc}';")
+    if not stmts:
+        return ""
+    return (
+        "--disable_query_log\n"
+        "--disable_result_log\n"
+        "--disable_warnings\n"
+        + "\n".join(stmts)
+        + "\n"
+        "--enable_warnings\n"
+        "--enable_result_log\n"
+        "--enable_query_log\n"
+    )
 
 
 @dataclass
@@ -528,13 +711,19 @@ def run_test_on_worker(
     tmp_test_file = os.path.join(worker.log_dir, f"{safe_stem}.test")
 
     with open(case.test_file, "r", encoding="latin-1") as f:
-        body = _rewrite_connect_localhost(f.read())
+        body = f.read()
+
+    opt_preamble = _parse_master_opt_sql(case.test_file) if worker.init_mtr_db else ""
 
     prefix = ""
     if case.inline_reset:
         prefix += INLINE_RESET_PREAMBLE
     else:
         worker.ensure_test_db()
+    if opt_preamble:
+        prefix += opt_preamble
+        # Ensure global sysvars modified by -master.opt are reset before the next test.
+        worker.mark_dirty()
     if case.preamble:
         prefix += case.preamble
 
@@ -552,6 +741,7 @@ def run_test_on_worker(
         "--protocol=tcp",
         f"--host={HOST}",
         f"--port={worker.port}",
+        f"--socket={worker.sock_path}",
         f"--user={USER}",
         f"--password={PASSWORD}",
         "--ssl-mode=VERIFY_CA",
@@ -571,6 +761,8 @@ def run_test_on_worker(
     test_env["MYSQL_TMP_DIR"] = worker.tmp_dir
     test_env["MYSQL_TEST_DIR"] = MYSQL_TEST_DIR
     test_env["MASTER_MYPORT"] = str(worker.port)
+    test_env["MASTER_MYSOCK"] = worker.sock_path
+    test_env["MYSQL_UNIX_PORT"] = worker.sock_path
     test_env["MYSQL_TCP_PORT"] = str(worker.port)
     test_env["MYSQL_HOST"] = HOST
     mysql_bin = shutil.which("mysql")

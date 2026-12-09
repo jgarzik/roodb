@@ -1346,12 +1346,23 @@ impl QueryEngine {
             let (code, state, msg) = executor_error_code_and_state(&e);
             self.emit_error(&QueryError::new(code, state, msg));
         } else {
+            self.drain_eval_warnings();
             let status = self.status();
             self.end_rows(status);
         }
 
         executor.close().await?;
         Ok(())
+    }
+
+    /// Move any runtime warnings raised by scalar expression evaluation
+    /// (`LPAD`/`RPAD`/`REPEAT`/`SPACE`, etc.) into `self.session.diagnostics`.
+    pub(crate) fn drain_eval_warnings(&mut self) {
+        let vars = self.session.user_variables();
+        for diag in crate::executor::eval::take_eval_warnings(&vars) {
+            self.session
+                .push_diagnostic(diag.level, diag.code, diag.sqlstate, diag.message);
+        }
     }
 
     /// Handle a SQL query
@@ -2450,6 +2461,7 @@ impl QueryEngine {
                 self.session
                     .push_diagnostic(diag.level, diag.code, diag.sqlstate, diag.message);
             }
+            self.drain_eval_warnings();
             for temp_name in deferred_temp_drops {
                 self.drop_own_temp_table(&temp_name);
             }
@@ -2514,6 +2526,14 @@ impl QueryEngine {
                     "Warning",
                     1681,
                     "Integer display width is deprecated and will be removed in a future release."
+                        .to_string(),
+                );
+            }
+            if meta.has_deprecated_float_digits(data_type) {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "Specifying number of digits for floating point data types is deprecated and will be removed in a future release."
                         .to_string(),
                 );
             }
@@ -6322,12 +6342,18 @@ impl QueryEngine {
         // session's temporary table name.
         if self.temp.is_temp_table(&name) {
             if if_not_exists {
+                self.session.push_diagnostic(
+                    crate::sql::DiagnosticLevel::Note,
+                    1050,
+                    "42S01",
+                    format!("Table '{}' already exists", name.table),
+                );
                 return Ok(Some(Ok(0)));
             }
             return Ok(Some(Err(QueryError::new(
                 1050,
                 "42S01",
-                format!("Table '{}' already exists", name),
+                format!("Table '{}' already exists", name.table),
             ))));
         }
 
@@ -6535,6 +6561,14 @@ impl QueryEngine {
                     "Warning",
                     1681,
                     "Integer display width is deprecated and will be removed in a future release."
+                        .to_string(),
+                );
+            }
+            if col.type_meta.has_deprecated_float_digits(&col.data_type) {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "Specifying number of digits for floating point data types is deprecated and will be removed in a future release."
                         .to_string(),
                 );
             }
@@ -7061,7 +7095,7 @@ impl QueryEngine {
                 .await
                 .map(Some)
         }
-        // SHOW [FULL] TABLES [{FROM | IN} db]
+        // SHOW [FULL] TABLES [{FROM | IN} db] [LIKE 'pattern']
         else if sql_upper == "SHOW TABLES"
             || sql_upper.starts_with("SHOW TABLES;")
             || sql_upper.starts_with("SHOW TABLES ")
@@ -7080,12 +7114,12 @@ impl QueryEngine {
                 .trim_end_matches(';')
                 .trim();
             let rest_upper = rest.to_uppercase();
-            let db = if let Some(after_kw) = rest_upper
+            let (db, tail_after_db) = if let Some(after_kw) = rest_upper
                 .strip_prefix("FROM ")
                 .or_else(|| rest_upper.strip_prefix("IN "))
             {
                 let kw_len = rest.len() - after_kw.len();
-                let (tok, _) = extract_object_token(&rest[kw_len..]);
+                let (tok, after_tok) = extract_object_token(&rest[kw_len..]);
                 let db_name = tok
                     .trim_matches('`')
                     .trim_matches('\'')
@@ -7106,12 +7140,13 @@ impl QueryEngine {
                             .map(|_| Some(()));
                     }
                 }
-                db_name
+                (db_name, after_tok.trim())
             } else if let Some(db) = self.session.database.clone() {
-                db
+                (db, rest)
             } else {
                 return Err(ProtocolError::Sql(crate::sql::SqlError::NoDatabaseSelected));
             };
+            let like_pattern = extract_leading_like_pattern(tail_after_db);
 
             let mut entries: Vec<(String, &'static str)> =
                 if crate::catalog::info_schema::is_info_schema_db(&db) {
@@ -7137,9 +7172,18 @@ impl QueryEngine {
                     );
                     list
                 };
+            if let Some(ref pat) = like_pattern {
+                entries.retain(|(name, _)| {
+                    crate::collation::CollationId::Utf8mb40900AiCi.like_match(name, pat, '\\')
+                });
+            }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-            let col_name = format!("Tables_in_{}", db);
+            let col_name = if let Some(ref pat) = like_pattern {
+                format!("Tables_in_{db} ({pat})")
+            } else {
+                format!("Tables_in_{db}")
+            };
             if full {
                 let rows: Vec<Vec<String>> = entries
                     .into_iter()
@@ -7155,27 +7199,43 @@ impl QueryEngine {
                     .map(Some)
             }
         }
-        // DESCRIBE / DESC / SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]
+        // DESCRIBE / DESC / EXPLAIN table / SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db] [LIKE 'pat']
         else if let Some((raw_table, trailing, full)) =
             parse_describe_target(sql_trimmed, &sql_upper)
         {
             // Optional trailing `{FROM | IN} db` (for SHOW COLUMNS FROM t FROM db)
-            let trailing_upper = trailing.to_uppercase();
-            let db_override = if let Some(after_kw) = trailing_upper
+            let trailing_trimmed = trailing.trim().trim_end_matches(';').trim();
+            let trailing_upper = trailing_trimmed.to_uppercase();
+            let (db_override, tail_after_db) = if let Some(after_kw) = trailing_upper
                 .strip_prefix("FROM ")
                 .or_else(|| trailing_upper.strip_prefix("IN "))
             {
-                let kw_len = trailing.len() - after_kw.len();
-                let (tok, _) = extract_object_token(&trailing[kw_len..]);
+                let kw_len = trailing_trimmed.len() - after_kw.len();
+                let (tok, after_tok) = extract_object_token(&trailing_trimmed[kw_len..]);
                 let unquoted = tok.trim_matches('`').trim_matches('\'').trim_matches('"');
-                if unquoted.is_empty() {
+                let db_opt = if unquoted.is_empty() {
                     None
                 } else {
                     Some(unquoted.to_string())
-                }
+                };
+                (db_opt, after_tok.trim())
             } else {
-                None
+                (None, trailing_trimmed)
             };
+            // Optional column filter: `LIKE 'pat'` (SHOW COLUMNS) or bare col / `'pat'` (DESCRIBE / EXPLAIN)
+            let col_filter = extract_leading_like_pattern(tail_after_db).or_else(|| {
+                let t = tail_after_db.trim();
+                if t.is_empty() || t.to_ascii_uppercase().starts_with("WHERE ") {
+                    None
+                } else {
+                    Some(
+                        t.trim_matches('\'')
+                            .trim_matches('"')
+                            .trim_matches('`')
+                            .to_string(),
+                    )
+                }
+            });
 
             let parts = name_parts(raw_table);
             let table_name = match (parts.as_slice(), db_override) {
@@ -7211,7 +7271,18 @@ impl QueryEngine {
 
             match table_def_opt {
                 Some(td) if full => {
-                    let rows = describe_table_full(&td);
+                    let mut rows = describe_table_full(&td);
+                    if let Some(ref pat) = col_filter {
+                        rows.retain(|r| {
+                            r.get_opt(0).is_some_and(|d| {
+                                crate::collation::CollationId::Utf8mb40900AiCi.like_match(
+                                    &d.to_display_string(),
+                                    pat,
+                                    '\\',
+                                )
+                            })
+                        });
+                    }
                     use crate::catalog::DataType;
                     self.send_typed_result_set(
                         &[
@@ -7231,7 +7302,15 @@ impl QueryEngine {
                     .map(Some)
                 }
                 Some(td) => {
-                    let rows = describe_table(&td);
+                    let mut rows = describe_table(&td);
+                    if let Some(ref pat) = col_filter {
+                        rows.retain(|r| {
+                            r.first().is_some_and(|name| {
+                                crate::collation::CollationId::Utf8mb40900AiCi
+                                    .like_match(name, pat, '\\')
+                            })
+                        });
+                    }
                     self.send_custom_result_set(
                         &["Field", "Type", "Null", "Key", "Default", "Extra"],
                         &rows,
@@ -9674,6 +9753,7 @@ impl QueryEngine {
 
         executor.open().await.map_err(exec_err)?;
         let mut affected = 0u64;
+        let mut last_insert_id = 0u64;
         for row in crate::executor::collect_rows(executor.as_mut())
             .await
             .map_err(exec_err)?
@@ -9683,8 +9763,18 @@ impl QueryEngine {
             } else {
                 affected += 1;
             }
+            match row.get_opt(1) {
+                Some(Datum::Int(id)) => last_insert_id = *id as u64,
+                Some(Datum::UnsignedInt(id)) => last_insert_id = *id,
+                _ => {}
+            }
         }
         executor.close().await.map_err(exec_err)?;
+        for diag in executor.take_diagnostics() {
+            self.session
+                .push_diagnostic(diag.level, diag.code, diag.sqlstate, diag.message);
+        }
+        self.drain_eval_warnings();
         for temp_name in sp_deferred_temps {
             self.drop_own_temp_table(&temp_name);
         }
@@ -9700,6 +9790,18 @@ impl QueryEngine {
                 .await
                 .map_err(|e| protocol_error_to_query_error(&e))?;
         }
+
+        if last_insert_id != 0 {
+            let id_datum = if last_insert_id > i64::MAX as u64 {
+                Datum::UnsignedInt(last_insert_id)
+            } else {
+                Datum::Int(last_insert_id as i64)
+            };
+            self.session
+                .set_user_variable("__sys_last_insert_id", id_datum);
+        }
+        self.session
+            .set_user_variable("__sys_row_count", Datum::Int(affected as i64));
 
         Ok(affected)
     }
@@ -11053,18 +11155,61 @@ fn extract_object_token(input: &str) -> (&str, &str) {
     (&s[..end], s[end..].trim_start())
 }
 
-/// Match `DESCRIBE`/`DESC` table forms (passing `DESC SELECT ...` and
+/// Extract a leading `LIKE 'pattern'` string literal from the tail of a `SHOW` command.
+fn extract_leading_like_pattern(tail: &str) -> Option<String> {
+    let trimmed = tail.trim();
+    if trimmed.len() < 5 || !trimmed[..4].eq_ignore_ascii_case("LIKE") {
+        return None;
+    }
+    let after = trimmed[4..].trim_start();
+    if after.len() == trimmed.len() - 4 {
+        return None;
+    }
+    let bytes = after.as_bytes();
+    let quote = *bytes.first()?;
+    if quote != b'\'' && quote != b'"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut chars = after[1..].chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                if next == quote as char {
+                    out.push(next);
+                } else {
+                    out.push('\\');
+                    out.push(next);
+                }
+            }
+        } else if c == quote as char {
+            if chars.peek() == Some(&(quote as char)) {
+                chars.next();
+                out.push(c);
+            } else {
+                return Some(out);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Some(out)
+}
+
+/// Match `DESCRIBE`/`DESC`/`EXPLAIN` table forms (passing `EXPLAIN SELECT ...` and
 /// `DESCRIBE FORMAT=...` through to `EXPLAIN`) and
 /// `SHOW [FULL] {COLUMNS | FIELDS} {FROM | IN} [db.]t [{FROM | IN} db]`.
 fn parse_describe_target<'a>(
     sql_trimmed: &'a str,
     sql_upper: &str,
 ) -> Option<(&'a str, &'a str, bool)> {
-    // Strip leading `DESCRIBE ` / `DESC `
+    // Strip leading `DESCRIBE ` / `DESC ` / `EXPLAIN `
     if let Some(prefix_len) = if sql_upper.starts_with("DESCRIBE ") {
         Some("DESCRIBE ".len())
     } else if sql_upper.starts_with("DESC ") {
         Some("DESC ".len())
+    } else if sql_upper.starts_with("EXPLAIN ") {
+        Some("EXPLAIN ".len())
     } else {
         None
     } {
@@ -11087,6 +11232,9 @@ fn parse_describe_target<'a>(
                 | "TABLE"
                 | "VALUES"
                 | "ANALYZE"
+                | "FOR"
+                | "EXTENDED"
+                | "PARTITIONS"
         ) {
             return None;
         }

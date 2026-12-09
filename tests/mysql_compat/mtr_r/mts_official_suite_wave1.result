@@ -62,6 +62,9 @@ DROP TABLE w1_bin_cs;
 SELECT RPAD('a', 9223372036854775807, 'x'), LPAD('a', 9223372036854775807, 'x'), RPAD('a', 5, ''), REPEAT('x', 999999999999);
 RPAD('a', 9223372036854775807, 'x')	LPAD('a', 9223372036854775807, 'x')	RPAD('a', 5, '')	REPEAT('x', 999999999999)
 NULL	NULL		NULL
+Warnings:
+Warning	1301	Result of rpad() was larger than max_allowed_packet (67108864) - truncated
+Warning	1301	Result of lpad() was larger than max_allowed_packet (67108864) - truncated
 CREATE TABLE w1_sales (yr INT, region VARCHAR(16), prod VARCHAR(16), amt INT);
 INSERT INTO w1_sales VALUES
 (2024, 'East', 'Pen', 10),

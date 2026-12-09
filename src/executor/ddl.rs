@@ -2011,6 +2011,8 @@ pub struct CreateTable {
     catalog: Arc<RwLock<Catalog>>,
     /// Optional Raft node for replication
     raft_node: Option<Arc<RaftNode>>,
+    /// Diagnostics emitted during execution (e.g. Note 1050 on IF NOT EXISTS)
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
     /// Whether execution is complete
     done: bool,
 }
@@ -2037,6 +2039,7 @@ impl CreateTable {
             if_not_exists,
             catalog,
             raft_node: None,
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -2063,6 +2066,7 @@ impl CreateTable {
             if_not_exists,
             catalog,
             raft_node: Some(raft_node),
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -2152,6 +2156,12 @@ impl CreateTable {
             let catalog = self.catalog.read();
             if catalog.get_table(&self.name).is_some() || catalog.view_exists(&self.name) {
                 if self.if_not_exists {
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Note,
+                        code: 1050,
+                        sqlstate: "42S01".to_string(),
+                        message: format!("Table '{}' already exists", self.name.table),
+                    });
                     self.done = true;
                     return Ok(Some(Row::new(vec![Datum::Int(0)])));
                 }
@@ -2274,7 +2284,29 @@ impl CreateTable {
     }
 }
 
-impl_one_shot_ddl!(CreateTable);
+#[async_trait]
+impl Executor for CreateTable {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.done = false;
+        self.diagnostics.clear();
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if let Some(row) = self.execute_one().await? {
+            out.push(row);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        Ok(())
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
+    }
+}
 
 /// The changes that drop a table: its record (and with it its definition
 /// and its indexes), its triggers, and forgetting its entire key range
@@ -4560,6 +4592,7 @@ pub struct CreateTableAs {
     raft_node: Option<Arc<RaftNode>>,
     source: Box<dyn Executor>,
     txn_context: Option<TransactionContext>,
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
     done: bool,
     rows_inserted: u64,
 }
@@ -4603,6 +4636,7 @@ impl CreateTableAs {
             raft_node: params.raft_node,
             source: params.source,
             txn_context: params.txn_context,
+            diagnostics: Vec::new(),
             done: false,
             rows_inserted: 0,
         }
@@ -4625,6 +4659,12 @@ impl CreateTableAs {
             let catalog = self.catalog.read();
             if catalog.get_table(&self.name).is_some() || catalog.view_exists(&self.name) {
                 if self.if_not_exists {
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Note,
+                        code: 1050,
+                        sqlstate: "42S01".to_string(),
+                        message: format!("Table '{}' already exists", self.name.table),
+                    });
                     return Ok(None);
                 }
                 return Err(ExecutorError::mysql(
@@ -4857,6 +4897,10 @@ impl Executor for CreateTableAs {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.source.close().await
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
     }
 }
 

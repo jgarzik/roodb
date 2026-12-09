@@ -14,11 +14,87 @@ use super::error::{ExecutorError, ExecutorResult};
 /// instead of hanging or exhausting memory.
 const MAX_STRING_ALLOC_BYTES: usize = 67_108_864;
 
+/// Session-internal key in [`UserVariables`] used to carry rare runtime
+/// warnings raised during expression evaluation (e.g., `1301` / `1292` from
+/// `LPAD`/`RPAD`/`REPEAT`/`SPACE`) back to `Session::diagnostics` without
+/// touching the hot path when no warning fires.
+const EVAL_WARNINGS_VAR: &str = "__sys_eval_warnings";
+
+/// Record a runtime warning produced during scalar expression evaluation.
+pub(crate) fn push_eval_warning(
+    vars: Option<&UserVariables>,
+    code: u16,
+    sqlstate: &str,
+    message: &str,
+) {
+    let Some(v) = vars else {
+        return;
+    };
+    let mut w = v.write();
+    let entry = format!("{code}\x1f{sqlstate}\x1f{message}");
+    match w.get_mut(EVAL_WARNINGS_VAR) {
+        Some(Datum::String(existing)) => {
+            existing.push('\x1e');
+            existing.push_str(&entry);
+        }
+        _ => {
+            w.insert(EVAL_WARNINGS_VAR.to_string(), Datum::String(entry));
+        }
+    }
+}
+
+/// Drain any runtime warnings accumulated during scalar expression evaluation.
+pub fn take_eval_warnings(vars: &UserVariables) -> Vec<crate::sql::DiagnosticCondition> {
+    if !vars.read().contains_key(EVAL_WARNINGS_VAR) {
+        return Vec::new();
+    }
+    let Some(Datum::String(raw)) = vars.write().remove(EVAL_WARNINGS_VAR) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for rec in raw.split('\x1e') {
+        let mut parts = rec.splitn(3, '\x1f');
+        if let (Some(code_s), Some(state), Some(msg)) = (parts.next(), parts.next(), parts.next()) {
+            if let Ok(code) = code_s.parse::<u16>() {
+                out.push(crate::sql::DiagnosticCondition {
+                    level: crate::sql::DiagnosticLevel::Warning,
+                    code,
+                    sqlstate: state.to_string(),
+                    message: msg.to_string(),
+                });
+            }
+        }
+    }
+    out
+}
+
 /// Classification of a string length / repeat count against [`MAX_STRING_ALLOC_BYTES`].
 enum BoundedStringLen {
     Negative,
     Bounded(usize),
     Overflow,
+}
+
+/// Check whether a `Decimal` length argument lies outside signed/unsigned 64-bit
+/// integer range and record MySQL warning 1292 (`Truncated incorrect DECIMAL value`).
+fn warn_if_decimal_len_out_of_range(d: &Datum, vars: Option<&UserVariables>) {
+    if let Datum::Decimal { value, scale } = d {
+        let Some(divisor) = 10_i128.checked_pow(u32::from(*scale)) else {
+            return;
+        };
+        let q = *value / divisor;
+        if q < i128::from(i64::MIN) || q > i128::from(u64::MAX) {
+            push_eval_warning(
+                vars,
+                1292,
+                "22007",
+                &format!(
+                    "Truncated incorrect DECIMAL value: '{}'",
+                    d.to_display_string()
+                ),
+            );
+        }
+    }
 }
 
 /// Parse a string length/repeat count bounded by [`MAX_STRING_ALLOC_BYTES`],
@@ -2490,8 +2566,21 @@ pub(crate) fn eval_function_upper(
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Datum::Null);
             }
-            let BoundedStringLen::Bounded(len) = parse_bounded_string_len(&args[1]) else {
-                return Ok(Datum::Null);
+            warn_if_decimal_len_out_of_range(&args[1], vars);
+            let len = match parse_bounded_string_len(&args[1]) {
+                BoundedStringLen::Bounded(n) => n,
+                BoundedStringLen::Negative => return Ok(Datum::Null),
+                BoundedStringLen::Overflow => {
+                    push_eval_warning(
+                        vars,
+                        1301,
+                        "HY000",
+                        &format!(
+                            "Result of lpad() was larger than max_allowed_packet ({MAX_STRING_ALLOC_BYTES}) - truncated"
+                        ),
+                    );
+                    return Ok(Datum::Null);
+                }
             };
             let s = args[0].to_display_string();
             let pad = if args.len() >= 3 {
@@ -2514,6 +2603,14 @@ pub(crate) fn eval_function_upper(
             let max_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
             if need.saturating_mul(max_char_bytes).saturating_add(s.len()) > MAX_STRING_ALLOC_BYTES
             {
+                push_eval_warning(
+                    vars,
+                    1301,
+                    "HY000",
+                    &format!(
+                        "Result of lpad() was larger than max_allowed_packet ({MAX_STRING_ALLOC_BYTES}) - truncated"
+                    ),
+                );
                 return Ok(Datum::Null);
             }
             let mut result = String::with_capacity(
@@ -2537,8 +2634,21 @@ pub(crate) fn eval_function_upper(
             if args.iter().any(|a| a.is_null()) {
                 return Ok(Datum::Null);
             }
-            let BoundedStringLen::Bounded(len) = parse_bounded_string_len(&args[1]) else {
-                return Ok(Datum::Null);
+            warn_if_decimal_len_out_of_range(&args[1], vars);
+            let len = match parse_bounded_string_len(&args[1]) {
+                BoundedStringLen::Bounded(n) => n,
+                BoundedStringLen::Negative => return Ok(Datum::Null),
+                BoundedStringLen::Overflow => {
+                    push_eval_warning(
+                        vars,
+                        1301,
+                        "HY000",
+                        &format!(
+                            "Result of rpad() was larger than max_allowed_packet ({MAX_STRING_ALLOC_BYTES}) - truncated"
+                        ),
+                    );
+                    return Ok(Datum::Null);
+                }
             };
             let s = args[0].to_display_string();
             let pad = if args.len() >= 3 {
@@ -2561,6 +2671,14 @@ pub(crate) fn eval_function_upper(
             let max_char_bytes = pad_chars.iter().map(|c| c.len_utf8()).max().unwrap_or(1);
             if need.saturating_mul(max_char_bytes).saturating_add(s.len()) > MAX_STRING_ALLOC_BYTES
             {
+                push_eval_warning(
+                    vars,
+                    1301,
+                    "HY000",
+                    &format!(
+                        "Result of rpad() was larger than max_allowed_packet ({MAX_STRING_ALLOC_BYTES}) - truncated"
+                    ),
+                );
                 return Ok(Datum::Null);
             }
             let mut result = s;

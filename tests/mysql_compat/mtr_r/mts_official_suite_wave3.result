@@ -88,7 +88,7 @@ NULL	hello
 SET @w3_saved_mode = @@SESSION.sql_mode;
 SET SESSION sql_mode = 'ANSI';
 SELECT @@SESSION.sql_mode;
-@@session.sql_mode
+@@SESSION.sql_mode
 REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI
 SELECT 'foo' || '-' || 'bar' AS piped;
 piped
@@ -295,11 +295,11 @@ SELECT @@sql_log_bin, @@optimizer_trace, @@tmpdir, @@tls_version,
 1	enabled=off,one_line=off	/tmp	TLSv1.2,TLSv1.3	AUTOMATIC	16	1	0	TABLE	TABLE
 SET GLOBAL super_read_only = ON;
 SELECT @@GLOBAL.read_only, @@GLOBAL.super_read_only;
-@@global.read_only	@@global.super_read_only
+@@GLOBAL.read_only	@@GLOBAL.super_read_only
 1	1
 SET GLOBAL read_only = OFF;
 SELECT @@GLOBAL.read_only, @@GLOBAL.super_read_only;
-@@global.read_only	@@global.super_read_only
+@@GLOBAL.read_only	@@GLOBAL.super_read_only
 0	0
 CREATE USER 'w3_u'@'localhost' IDENTIFIED BY 'pw';
 GRANT SYSTEM_USER, BACKUP_ADMIN, SHOW_ROUTINE, XA_RECOVER_ADMIN ON *.* TO 'w3_u'@'localhost';

@@ -2,6 +2,8 @@
 CREATE TABLE if_t1 (id INT NOT NULL, PRIMARY KEY (id));
 # CREATE IF NOT EXISTS (should succeed silently)
 CREATE TABLE IF NOT EXISTS if_t1 (id INT NOT NULL, PRIMARY KEY (id));
+Warnings:
+Note	1050	Table 'if_t1' already exists
 # DROP IF EXISTS (table exists)
 DROP TABLE IF EXISTS if_t1;
 # DROP IF EXISTS (table does not exist, should succeed silently)

@@ -8743,9 +8743,23 @@ fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
             unsigned: true,
             ..Default::default()
         },
-        sp::DataType::FloatUnsigned(_)
-        | sp::DataType::RealUnsigned
-        | sp::DataType::DoubleUnsigned(_)
+        sp::DataType::Float(sp::ExactNumberInfo::PrecisionAndScale(p, _))
+        | sp::DataType::Double(sp::ExactNumberInfo::PrecisionAndScale(p, _)) => ColumnTypeMeta {
+            display_width: opt_u64_to_width(&Some(*p)),
+            ..Default::default()
+        },
+        sp::DataType::FloatUnsigned(info) | sp::DataType::DoubleUnsigned(info) => {
+            let display_width = match info {
+                sp::ExactNumberInfo::PrecisionAndScale(p, _) => opt_u64_to_width(&Some(*p)),
+                _ => None,
+            };
+            ColumnTypeMeta {
+                unsigned: true,
+                display_width,
+                ..Default::default()
+            }
+        }
+        sp::DataType::RealUnsigned
         | sp::DataType::DoublePrecisionUnsigned
         | sp::DataType::DecimalUnsigned(_)
         | sp::DataType::DecUnsigned(_) => ColumnTypeMeta {

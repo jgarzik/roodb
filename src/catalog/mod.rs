@@ -408,6 +408,12 @@ impl ColumnTypeMeta {
                     | DataType::BigIntUnsigned
             )
     }
+
+    /// Whether explicit `(M, D)` digits were declared on `FLOAT` or `DOUBLE`
+    /// (MySQL 8.0 warning 1681).
+    pub const fn has_deprecated_float_digits(&self, data_type: &DataType) -> bool {
+        self.display_width.is_some() && matches!(data_type, DataType::Float | DataType::Double)
+    }
 }
 
 /// Persisted member list for MySQL `ENUM(...)` and `SET(...)` columns.
