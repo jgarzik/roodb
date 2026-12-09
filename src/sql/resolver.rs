@@ -5343,6 +5343,25 @@ impl<'a> Resolver<'a> {
                     Self::resolve_system_variable(Some(explicit_scope), &idents[1].value, &display)
                 } else if idents.len() == 2 {
                     self.resolve_column(Some(&idents[0].value), &idents[1].value, scope)
+                } else if idents.len() == 3 {
+                    // MySQL 3-part `db.table.column` qualified column reference.
+                    let db_name = &idents[0].value;
+                    let tbl_name = &idents[1].value;
+                    let col_name = &idents[2].value;
+                    let db_matches = self
+                        .database
+                        .as_deref()
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(db_name))
+                        || self
+                            .catalog
+                            .get_table(&TableName::new(db_name.as_str(), tbl_name.as_str()))
+                            .is_some();
+                    if !db_matches {
+                        return Err(SqlError::ColumnNotFound(format!(
+                            "{db_name}.{tbl_name}.{col_name}"
+                        )));
+                    }
+                    self.resolve_column(Some(tbl_name), col_name, scope)
                 } else {
                     Err(SqlError::Unsupported("Compound identifier".to_string()))
                 }
@@ -5666,6 +5685,13 @@ impl<'a> Resolver<'a> {
                                 ));
                             }
                         }
+                    }
+                    // Reject non-windowable aggregate functions used with OVER (...) (MySQL 1235)
+                    if matches!(
+                        name.as_str(),
+                        "GROUP_CONCAT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" | "GROUPING"
+                    ) {
+                        return Err(SqlError::NotSupportedYet(format!("'{name}() OVER (...)'")));
                     }
                     // Infer result type for window functions
                     let wf_result_type = match name.as_str() {
@@ -6708,10 +6734,11 @@ impl<'a> Resolver<'a> {
     fn scalar_subquery_result_type(&self, query: &ResolvedQuery) -> SqlResult<DataType> {
         let col_count = query.output_column_count();
         if col_count != 1 {
-            return Err(SqlError::InvalidOperation(format!(
-                "Scalar subquery must return exactly one column, got {}",
-                col_count
-            )));
+            return Err(SqlError::mysql(
+                1241,
+                "21000",
+                "Operand should contain 1 column(s)",
+            ));
         }
         let meta = query.output_columns_meta(self.connection_collation);
         Ok(meta
@@ -8080,9 +8107,19 @@ fn validate_index_spec_with_binary_bounds(
                     }
                 }
             }
-            DataType::Json | DataType::Geometry => {
+            DataType::Json => {
+                return Err(SqlError::mysql(
+                    3152,
+                    "42000",
+                    format!(
+                        "JSON column '{}' cannot be used in key specification.",
+                        col_def.name
+                    ),
+                ));
+            }
+            DataType::Geometry => {
                 return Err(SqlError::NotSupportedYet(
-                    "indexing JSON or GEOMETRY columns".to_string(),
+                    "indexing GEOMETRY columns".to_string(),
                 ));
             }
             _ => {
@@ -9521,6 +9558,7 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
         | "PERIOD_ADD"
         | "PERIOD_DIFF"
         | "POSITION"
+        | "POINT"
         | "REGEXP"
         | "JSON_OBJECTAGG"
         | "JSON_OVERLAPS"
@@ -9708,7 +9746,8 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
             Ok(DataType::Double)
         }
         // Spatial functions — not supported, but need type info for error path
-        "ST_GEOMFROMTEXT"
+        "POINT"
+        | "ST_GEOMFROMTEXT"
         | "ST_GEOMETRYFROMTEXT"
         | "ST_GEOMFROMWKB"
         | "ST_GEOMETRYFROMWKB"

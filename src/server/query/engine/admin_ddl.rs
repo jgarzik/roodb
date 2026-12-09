@@ -317,6 +317,15 @@ impl QueryEngine {
             return self.handle_show_events(sql, &toks).await.map(Some);
         }
 
+        // SHOW BINARY LOGS / SHOW MASTER LOGS -> 1381 when log_bin=OFF
+        if (is_kw(t1, "BINARY") || is_kw(t1, "MASTER"))
+            && toks.get(2).is_some_and(|(t, _, _)| is_kw(t, "LOGS"))
+        {
+            self.send_error(1381, "HY000", "You are not using binary logging")
+                .await?;
+            return Ok(Some(()));
+        }
+
         // SHOW MASTER STATUS / SHOW BINARY LOG STATUS
         if (is_kw(t1, "MASTER") && toks.get(2).is_some_and(|(t, _, _)| is_kw(t, "STATUS")))
             || (is_kw(t1, "BINARY")

@@ -1864,10 +1864,11 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
                 Datum::Json(_) => Ok(val.clone()),
                 Datum::String(s) => match serde_json::from_str(s) {
                     Ok(v) => Ok(Datum::Json(v)),
-                    Err(_) => Err(ExecutorError::InvalidOperation(format!(
-                        "Invalid JSON text: {}",
-                        s
-                    ))),
+                    Err(_) => Err(ExecutorError::mysql(
+                        3141,
+                        "22032",
+                        "Invalid JSON text in argument 1 to function cast_as_json: \"Invalid value.\" at position 0.",
+                    )),
                 },
                 _ => {
                     let s = val.to_display_string();
@@ -4919,6 +4920,24 @@ pub(crate) fn eval_function_upper(
             }
         }
 
+        "POINT" => {
+            if args.len() != 2 {
+                return Err(ExecutorError::mysql(
+                    1582,
+                    "42000",
+                    "Incorrect parameter count in the call to native function 'point'",
+                ));
+            }
+            if args[0].is_null() || args[1].is_null() {
+                return Ok(Datum::Null);
+            }
+            let x = args[0].as_float().unwrap_or(0.0);
+            let y = args[1].as_float().unwrap_or(0.0);
+            Ok(Datum::Geometry(crate::executor::geometry::encode_point(
+                x, y,
+            )))
+        }
+
         // ── Crypto functions ──
         "RANDOM_BYTES" => {
             if args.len() != 1 {
@@ -4931,8 +4950,10 @@ pub(crate) fn eval_function_upper(
             }
             let len = args[0].as_int().unwrap_or(0);
             if !(1..=1024).contains(&len) {
-                return Err(ExecutorError::InvalidOperation(
-                    "RANDOM_BYTES length must be 1..1024".to_string(),
+                return Err(ExecutorError::mysql(
+                    1690,
+                    "22003",
+                    "length value is out of range in 'random_bytes'",
                 ));
             }
             let mut buf = vec![0u8; len as usize];
@@ -5729,13 +5750,54 @@ pub(crate) fn eval_function_upper(
                     name_upper
                 )));
             }
+            if args[0].is_null() || args[1].is_null() {
+                return Ok(Datum::Null);
+            }
+            if matches!(args[0], Datum::Geometry(_)) {
+                return Err(ExecutorError::mysql(
+                    3146,
+                    "22032",
+                    format!(
+                        "Invalid data type for JSON data in argument 1 to function {}; a JSON string or JSON type is required.",
+                        name_upper.to_ascii_lowercase()
+                    ),
+                ));
+            }
+            if matches!(args[1], Datum::Geometry(_)) {
+                return Err(ExecutorError::mysql(
+                    3146,
+                    "22032",
+                    format!(
+                        "Invalid data type for JSON data in argument 2 to function {}; a JSON string or JSON type is required.",
+                        name_upper.to_ascii_lowercase()
+                    ),
+                ));
+            }
             let schema = match crate::executor::json::parse_json_arg(&args[0]) {
                 Some(v) => v,
-                None => return Ok(Datum::Null),
+                None => {
+                    return Err(ExecutorError::mysql(
+                        3141,
+                        "22032",
+                        format!(
+                            "Invalid JSON text in argument 1 to function {}: \"Invalid value.\" at position 0.",
+                            name_upper.to_ascii_lowercase()
+                        ),
+                    ));
+                }
             };
             let doc = match crate::executor::json::parse_json_arg(&args[1]) {
                 Some(v) => v,
-                None => return Ok(Datum::Null),
+                None => {
+                    return Err(ExecutorError::mysql(
+                        3141,
+                        "22032",
+                        format!(
+                            "Invalid JSON text in argument 2 to function {}: \"Invalid value.\" at position 0.",
+                            name_upper.to_ascii_lowercase()
+                        ),
+                    ));
+                }
             };
             // Basic schema validation: check "type" constraint
             let valid = validate_json_schema(&schema, &doc);
@@ -5929,6 +5991,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "PERIOD_ADD",
     "PERIOD_DIFF",
     "PI",
+    "POINT",
     "POSITION",
     "POW",
     "POWER",
