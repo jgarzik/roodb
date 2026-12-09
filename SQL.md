@@ -351,7 +351,11 @@ All six timing/event combinations (`BEFORE`/`AFTER` `INSERT`, `UPDATE`,
 UPDATE`, `LOAD DATA`, single- and multi-table `UPDATE`, and single- and
 multi-table `DELETE`):
 
-- Single-statement and compound `BEGIN ... END` trigger bodies are supported.
+- Single-statement and compound `BEGIN ... END` trigger bodies are parsed via
+  the shared `RoutineStmt` compound-program parser, supporting `DECLARE` locals,
+  named conditions, cursors, `CONTINUE`/`EXIT` handlers, `IF`/`ELSEIF`/`ELSE`,
+  `CASE`, `WHILE`, `LOOP`, `REPEAT`, `LEAVE`, `ITERATE`, labels, `SIGNAL` /
+  `RESIGNAL`, `SELECT ... INTO`, nested `CALL`, and DML.
 - `BEFORE INSERT` and `BEFORE UPDATE` triggers may modify `NEW.col` (`SET
   NEW.col = expr`), before `NOT NULL` validation, index maintenance, and
   storage writes. `OLD.col` is available in `UPDATE` and `DELETE` triggers.
@@ -372,10 +376,10 @@ multi-table `DELETE`):
 ### Stored procedures
 
 ```
-CREATE PROCEDURE name ([{IN | OUT | INOUT}] param type, ...) BEGIN statements END
-CREATE PROCEDURE name (...) single_statement      -- SELECT, INSERT, UPDATE, DELETE or SET
+CREATE [DEFINER = user] PROCEDURE name ([{IN | OUT | INOUT}] param type, ...)
+  [characteristic ...] {BEGIN statements END | single_statement}
 DROP PROCEDURE [IF EXISTS] name
-CALL name(arguments)
+CALL name[(arguments)]
 SHOW PROCEDURE STATUS [LIKE 'pattern']
 SHOW CREATE PROCEDURE name
 ```
@@ -383,70 +387,70 @@ SHOW CREATE PROCEDURE name
 Procedures are stored in `mysql.procedures`, are visible to every session
 and survive restarts. A procedure belongs to a database (`CALL db.p()`, or
 `CALL p()` for one in the current database), and its body runs in that
-database. A database's procedures and functions share their names: creating
-one that exists is error 1304, calling or dropping one that does not is
-1305. `OUT`
-and `INOUT` arguments must be user variables (`@v`) to receive a value.
+database. Creating a routine that exists is error 1304, calling or dropping
+one that does not is 1305 (`PROCEDURE db.name does not exist`). `OUT` and
+`INOUT` arguments accept user variables (`@v`) or caller routine locals;
+`IN` arguments are evaluated through the full SQL pipeline (supporting
+subqueries such as `CALL p((1) IN (SELECT ...))`). Single-statement bodies
+include DML, `SELECT`, `SET`, and DDL (`CREATE PROCEDURE p() CREATE INDEX ...`).
+`CALL` can be prepared via both binary `COM_STMT_PREPARE`/`COM_STMT_EXECUTE`
+and SQL `PREPARE`/`EXECUTE USING` (preserving `@var` references for `OUT`/
+`INOUT` parameters). Errors raised inside a procedure body propagate with
+their exact MySQL error code and SQLSTATE (never wrapped into 1105).
 
 Statements supported inside a body:
 
 | Statement | Notes |
 |-----------|-------|
-| `DECLARE var type [DEFAULT expr]` (several names allowed) | |
-| `SET var = expr`, `SET @uservar = expr` | |
+| `DECLARE var [, ...] type [DEFAULT expr]` | Lexical block scoping; values coerced to declared MySQL type |
+| `DECLARE cond CONDITION FOR {errno \| SQLSTATE 'xxxxx'}` | Named conditions for handlers and `SIGNAL`/`RESIGNAL` |
+| `SET var = expr`, `SET @uservar = expr`, `SET @@sysvar = expr` | Accepts `=` and `:=`; multi-assignment supported |
 | `IF ... THEN ... [ELSEIF ...] [ELSE ...] END IF` | |
-| `CASE ... WHEN ... THEN ... [ELSE ...] END CASE` | Both forms |
-| `WHILE cond DO ... END WHILE` | Stops with an error after 100,000 iterations |
-| `SELECT ... INTO var [, var ...]` | First row only |
-| `SELECT ...` / `SHOW ...` | The result set is sent to the client, with the query's own columns (`*` expanded), before the `CALL`'s OK (the server offers `CLIENT_MULTI_RESULTS`; a client that does not take it gets none) |
-| `INSERT`, `UPDATE`, `DELETE` and other SQL | |
-| `CALL other_procedure(...)` | |
-| `DECLARE name CURSOR FOR select`, `OPEN`, `FETCH name INTO vars`, `CLOSE` | The cursor reads the whole result when opened |
-| `DECLARE {CONTINUE \| EXIT} HANDLER FOR SQLSTATE 'xxxxx' statement` | Only the `SQLSTATE` form |
+| `CASE ... WHEN ... THEN ... [ELSE ...] END CASE` | Simple and searched forms (error 1339 if unmatched without `ELSE`) |
+| `[label:] WHILE cond DO ... END WHILE [label]` | Stops with 1456 after 100,000 iterations |
+| `[label:] LOOP ... END LOOP [label]`, `[label:] REPEAT ... UNTIL cond END REPEAT [label]` | Supports `LEAVE label` and `ITERATE label` (compile-time label validation: 1308/1309/1310) |
+| `SIGNAL {SQLSTATE 'xxxxx' \| cond} [SET item = expr, ...]`, `RESIGNAL [...]` | Custom SQLSTATE, `MYSQL_ERRNO`, `MESSAGE_TEXT`; 1645 outside active handler |
+| `SELECT ... INTO var [, var ...]` | Exact MySQL row/column checks: 1222 (count), 1172 (>1 row), 1327 (undeclared), 1329 / `NOT FOUND` on 0 rows without clobbering targets |
+| `SELECT ...` / `SHOW ...` | Result sets are sent with full column headers (`*` expanded) before `CALL`'s trailing OK; the server advertises `CLIENT_MULTI_RESULTS` and `CLIENT_PS_MULTI_RESULTS`, returning error 1312 if the client lacks the required capability |
+| `INSERT`, `UPDATE`, `DELETE`, DDL, transaction statements | |
+| `CALL other_procedure(...)` | Nested calls up to recursion limit (1456); `OUT`/`INOUT` back-propagation |
+| `DECLARE name CURSOR FOR select`, `OPEN`, `FETCH name INTO vars`, `CLOSE` | Materializes on `OPEN`; supports `CLOSE` + re-`OPEN` and enforces 1324/1325/1326/1328/1329 |
+| `DECLARE {CONTINUE \| EXIT} HANDLER FOR cond [, ...] {statement \| BEGIN ... END}` | Supports numeric errno, `SQLSTATE`, named `CONDITION`, `NOT FOUND`, `SQLWARNING`, `SQLEXCEPTION` with exact MySQL precedence (errno > SQLSTATE/named > class); `EXIT` unwinds its declaring block; handled conditions leave no warning |
 | `RETURN` | Ends the procedure |
 
-Not supported: `LOOP`, `REPEAT`, `LEAVE`, `ITERATE`, labels, `SIGNAL`,
-`RESIGNAL`, `HANDLER FOR NOT FOUND` / `SQLEXCEPTION` / named conditions.
-
-Limitations to be aware of:
-
-- A local variable or parameter named in a statement as a value (an
-  unqualified name in an expression) is replaced by its value, as MySQL
-  resolves it: it hides a column of the same name. String literals, longer
-  names, qualified names, column lists, a key's column names (`PRIMARY KEY
-  (a)`, `CREATE INDEX i ON t (a)`; an expression key part is an
-  expression), `SET` targets and aliases keep the name.
-- A handler's statement runs in the routine: it can set a local variable
-  (the usual `done` flag of a cursor loop's `SQLSTATE '02000'` handler). A
-  condition a handler handled leaves no warning.
+Routine locals and parameters are bound natively inside `Resolver` (never via
+string substitution), shadowing unqualified table columns while evaluating as
+typed constants in `ORDER BY local` / `GROUP BY local` (never column ordinals)
+and preserving the local's identifier name as the default `SELECT` header.
 
 ### Stored functions
 
 ```
-CREATE FUNCTION name (param type, ...) RETURNS type [characteristic ...] {BEGIN statements END | statement}
+CREATE [DEFINER = user] FUNCTION name (param type, ...) RETURNS type
+  [characteristic ...] {BEGIN statements END | statement}
 DROP FUNCTION [IF EXISTS] name
 SHOW FUNCTION STATUS [LIKE 'pattern']
 SHOW CREATE FUNCTION name
 ```
 
-Functions are stored in `mysql.procedures`, callable from any session, in
-any expression, and survive restarts. A function belongs to a database:
-`f()` is one of the current database, `db.f()` one of another. The accepted
-form is narrow:
+Functions are stored in `mysql.procedures`, resolved directly from the live
+catalog via the async `StoredFunctionHost` (`ExecExpr::StoredFunction`), and
+callable in any SQL expression (`f()` in the current database or `db.f()` in
+another):
 
-- parameter and return types are MySQL's (`VARCHAR(20)`, `DECIMAL(5,2)`,
-  `INT UNSIGNED`, `CHAR(4) CHARSET latin1`), but a value is not converted
-  to the return type;
-- characteristics (`DETERMINISTIC`, `NO SQL`, `READS SQL DATA`,
-  `COMMENT '...'`, ...) are accepted and ignored;
-- the body is `BEGIN ... END` or a single statement (`RETURN expr`);
-- the body may contain `DECLARE var type`, `SET var = expr`,
-  `SELECT expr INTO var` and `RETURN expr`. Control flow (`IF`, `WHILE`,
-  `CASE`) is not executed. A function that reaches its end without a
-  `RETURN` returns `NULL`.
-
-Creating a function whose name already exists is not refused; the newer
-definition is the one used.
+- Supports full compound `RoutineStmt` bodies (`BEGIN ... END`, `DECLARE`
+  locals/conditions/cursors/handlers, `IF`/`CASE`/`WHILE`/`LOOP`/`REPEAT`/
+  `LEAVE`/`ITERATE`/labels, `SIGNAL`/`RESIGNAL`, `SELECT ... INTO`, nested
+  `CALL`, table reads, and DML).
+- Parameter values and `RETURN` values are coerced to their declared MySQL
+  types (`VARCHAR(n)`, `CHAR(n) [CHARSET ...]`, `DECIMAL(p,s)`, signed/unsigned
+  integers, etc.); reaching the end of a function without `RETURN` raises 1321.
+- Under autocommit on the primary, `SELECT f()` opens an implicit transaction
+  so DML inside `f()` commits atomically via Raft (or rolls back on error).
+- Enforces `EXECUTE` privilege, `SQL SECURITY {DEFINER | INVOKER}`, error 1415
+  (result sets forbidden), error 1422 (explicit/implicit commit forbidden),
+  error 1442 (cannot modify a table already used by the invoking statement),
+  and error 1305 (`FUNCTION db.name does not exist`) on `DROP FUNCTION`.
 
 ## DML
 
@@ -544,8 +548,11 @@ the first row's value deterministically.
   `INVISIBLE` index names fail with error 1176; empty `FORCE INDEX ()` or
   `IGNORE INDEX ()` fails with error 1064). Optimizer comment hints
   (`/*+ ... */`) are not yet supported.
-- `SELECT ... INTO @var` is supported only inside stored procedures;
-  `INTO OUTFILE` is not supported.
+- `SELECT ... INTO @var1, @var2, ...` (including quoted `@'...'` / `` @`...` ``
+  and `GROUP BY` queries) works both at top level and inside stored routines,
+  enforcing MySQL errors 1222 (column/target count mismatch), 1172 (>1 row),
+  1327 (undeclared target), and warning 1329 / `NOT FOUND` on 0 rows without
+  modifying targets. `INTO OUTFILE` / `INTO DUMPFILE` are not supported.
 - Queries can use the primary key and any `VISIBLE` secondary index for
   point lookups, `IN` lists, ranges (`=`, `<=>`, `<`, `<=`, `>`, `>=`,
   `BETWEEN`), `LIKE 'prefix%'`, `IS NULL` / `IS NOT NULL`, covering
@@ -723,15 +730,15 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
   locked with LOCK TABLES". A table locked `READ` cannot be written or read
   `FOR UPDATE`: 1099. All 1100 errors come before any 1099. `WITH` queries,
   derived tables, temporary tables and `information_schema` need no lock.
-- **Views and triggers.** A view's lock brings a lock on each table it
-  reads (`WRITE` if the view is locked `WRITE`, for the tables its query
-  joins, through the views it joins; a table it reads only in a subquery,
-  and every table of a grouped or `DISTINCT` view, is locked `READ`), used
-  up by each use of the
-  view, and usable directly. A table locked `WRITE` brings locks on the
-  tables its triggers use: `WRITE` where a trigger writes them, `READ`
-  where it only reads them. Writing a table needs locks on the tables its
-  triggers for that statement use.
+- **Views, triggers, and stored functions.** A view's lock brings a lock on
+  each table it reads (`WRITE` if the view is locked `WRITE`, for the tables
+  its query joins, through the views it joins; a table it reads only in a
+  subquery, and every table of a grouped or `DISTINCT` view, is locked `READ`),
+  plus any tables read or written by stored functions invoked by the view (or
+  nested views). A table locked `WRITE` brings locks on the tables its triggers
+  and any stored functions they call use: `WRITE` where written, `READ` where
+  only read. Statements under `LOCK TABLES` that directly call stored functions
+  verify that every table those functions access is locked (1100 / 1099).
 - **Schema changes.** Under `WRITE` a table can be altered, truncated,
   indexed, renamed (the lock moves to the new name) and dropped (its lock
   goes; the name stays locked to others until `UNLOCK TABLES`). Dropping
@@ -1562,10 +1569,6 @@ unknown function, duplicate view or procedure) are reported as 1105.
 
 **Schema objects and names**
 
-- Procedures lack `LOOP`, `REPEAT`, `LEAVE`, `SIGNAL` and condition
-  handlers other than `SQLSTATE`.
-- Functions accept only single-word types and a `BEGIN ... END` body
-  without control flow.
 - Simple single-table views are updatable in `UPDATE` / `DELETE` (`INSERT` into
   a view is not yet supported); view definitions are not validated against the
   catalog when created.
