@@ -106,20 +106,18 @@ impl DiagnosticsArea {
         self.prev_error_count = 0;
     }
 
-    /// Truncate buffered conditions back to `len` (used when a stored-routine
-    /// handler catches a `NOT FOUND` / warning condition so handled conditions
-    /// leave no warning in the session diagnostics area).
-    pub fn truncate_to(&mut self, len: usize) {
-        if len < self.conditions.len() {
-            let removed = self.conditions.len() - len;
-            let removed_errors = self.conditions[len..]
-                .iter()
-                .filter(|c| c.level == DiagnosticLevel::Error)
-                .count() as u64;
-            self.conditions.truncate(len);
-            self.total_count = self.total_count.saturating_sub(removed as u64);
-            self.error_count = self.error_count.saturating_sub(removed_errors);
-        }
+    /// Capture a snapshot of the current diagnostics counts so a routine
+    /// handler can roll back handled warnings cleanly even when
+    /// `max_error_count == 0` or the buffer is full.
+    pub fn snapshot(&self) -> (usize, u64, u64) {
+        (self.conditions.len(), self.total_count, self.error_count)
+    }
+
+    /// Restore buffered conditions and counters to a prior [`Self::snapshot`].
+    pub fn restore_snapshot(&mut self, snap: (usize, u64, u64)) {
+        self.conditions.truncate(snap.0);
+        self.total_count = snap.1;
+        self.error_count = snap.2;
     }
 
     /// Previous statement's total condition count (for `@@session.warning_count`).

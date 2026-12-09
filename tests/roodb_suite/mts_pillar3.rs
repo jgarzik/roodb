@@ -614,3 +614,388 @@ async fn test_mts_p3_stored_functions_compound_triggers_and_lock_tables_prelocki
     drop(conn2);
     server.shutdown().await;
 }
+
+/// Raw MySQL wire client over STARTTLS with configurable client capability flags,
+/// used to exercise error 1312 when `CLIENT_MULTI_RESULTS` or
+/// `CLIENT_PS_MULTI_RESULTS` is absent from the handshake.
+async fn raw_mysql_login(
+    port: u16,
+    capabilities: u32,
+) -> tokio_rustls::client::TlsStream<tokio::net::TcpStream> {
+    use std::sync::Arc;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpStream;
+    use tokio_rustls::rustls::pki_types::ServerName;
+    use tokio_rustls::TlsConnector;
+
+    async fn read_pkt<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Vec<u8> {
+        let mut hdr = [0u8; 4];
+        s.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        s.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+    async fn write_pkt<S: tokio::io::AsyncWrite + Unpin>(s: &mut S, seq: u8, payload: &[u8]) {
+        let len = payload.len() as u32;
+        let mut pkt = len.to_le_bytes()[..3].to_vec();
+        pkt.push(seq);
+        pkt.extend_from_slice(payload);
+        s.write_all(&pkt).await.unwrap();
+        s.flush().await.unwrap();
+    }
+
+    let mut fixed = capabilities.to_le_bytes().to_vec();
+    fixed.extend_from_slice(&(16u32 << 20).to_le_bytes());
+    fixed.push(45); // utf8mb4
+    fixed.extend_from_slice(&[0; 23]);
+
+    let mut tcp = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let _greeting = read_pkt(&mut tcp).await;
+    write_pkt(&mut tcp, 1, &fixed).await;
+    let mut tls = TlsConnector::from(Arc::new(
+        crate::roodb_suite::tds::raw::accept_any_cert_config(),
+    ))
+    .connect(ServerName::try_from("localhost").unwrap(), tcp)
+    .await
+    .unwrap();
+
+    let mut resp = fixed;
+    resp.extend_from_slice(b"root\0");
+    resp.push(0); // empty password
+    resp.extend_from_slice(b"mysql_native_password\0");
+    write_pkt(&mut tls, 2, &resp).await;
+    let ok = read_pkt(&mut tls).await;
+    assert_eq!(ok[0], 0x00, "raw login failed: {ok:?}");
+    tls
+}
+
+#[tokio::test]
+async fn test_mts_p3_review_edge_cases_and_security() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn read_pkt<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Vec<u8> {
+        let mut hdr = [0u8; 4];
+        s.read_exact(&mut hdr).await.unwrap();
+        let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], 0]) as usize;
+        let mut payload = vec![0u8; len];
+        s.read_exact(&mut payload).await.unwrap();
+        payload
+    }
+    async fn write_pkt<S: tokio::io::AsyncWrite + Unpin>(s: &mut S, seq: u8, payload: &[u8]) {
+        let len = payload.len() as u32;
+        let mut pkt = len.to_le_bytes()[..3].to_vec();
+        pkt.push(seq);
+        pkt.extend_from_slice(payload);
+        s.write_all(&pkt).await.unwrap();
+        s.flush().await.unwrap();
+    }
+
+    let server = TestServer::start("mts_p3_edge_sec").await;
+    let mut conn = server.connect().await;
+    let mut conn2 = server.connect().await;
+    use_fresh_db(&mut conn, "p3_edge_db").await;
+    conn2.query_drop("USE p3_edge_db").await.unwrap();
+
+    // 1. Wire-level error 1312 for text CALL without CLIENT_MULTI_RESULTS
+    //    and prepared CALL without CLIENT_PS_MULTI_RESULTS.
+    conn.query_drop("CREATE PROCEDURE p_rs() SELECT 42 AS answer")
+        .await
+        .unwrap();
+    let base_caps: u32 = 0x1 | 0x200 | 0x800 | 0x2000 | 0x8000 | 0x8_0000;
+    {
+        // Neither CLIENT_MULTI_RESULTS nor CLIENT_PS_MULTI_RESULTS
+        let mut raw = raw_mysql_login(server.port(), base_caps).await;
+        let mut cmd = vec![0x03]; // COM_QUERY
+        cmd.extend_from_slice(b"CALL p3_edge_db.p_rs()");
+        write_pkt(&mut raw, 0, &cmd).await;
+        let reply = read_pkt(&mut raw).await;
+        assert_eq!(reply[0], 0xFF, "expected ERR packet without MULTI_RESULTS");
+        let code = u16::from_le_bytes([reply[1], reply[2]]);
+        assert_eq!(code, 1312, "expected MySQL error 1312 for text CALL");
+    }
+    {
+        // CLIENT_MULTI_RESULTS set (0x2_0000), but CLIENT_PS_MULTI_RESULTS (0x4_0000) unset
+        let mut raw = raw_mysql_login(server.port(), base_caps | 0x2_0000).await;
+        let mut prep = vec![0x16]; // COM_STMT_PREPARE
+        prep.extend_from_slice(b"CALL p3_edge_db.p_rs()");
+        write_pkt(&mut raw, 0, &prep).await;
+        let prep_ok = read_pkt(&mut raw).await;
+        assert_eq!(prep_ok[0], 0x00, "COM_STMT_PREPARE failed: {prep_ok:?}");
+        let stmt_id = u32::from_le_bytes([prep_ok[1], prep_ok[2], prep_ok[3], prep_ok[4]]);
+        let mut exec = vec![0x17]; // COM_STMT_EXECUTE
+        exec.extend_from_slice(&stmt_id.to_le_bytes());
+        exec.push(0); // flags
+        exec.extend_from_slice(&1u32.to_le_bytes()); // iteration_count
+        write_pkt(&mut raw, 0, &exec).await;
+        let reply = read_pkt(&mut raw).await;
+        assert_eq!(
+            reply[0], 0xFF,
+            "expected ERR packet for prepared CALL without CLIENT_PS_MULTI_RESULTS"
+        );
+        let code = u16::from_le_bytes([reply[1], reply[2]]);
+        assert_eq!(code, 1312, "expected MySQL error 1312 for prepared CALL");
+    }
+
+    // 2. Stored function DEFINER vs INVOKER and EXECUTE privilege enforcement,
+    //    including nested f_definer -> f_invoker privilege propagation.
+    conn.query_drop("CREATE TABLE secret_t (id INT PRIMARY KEY, s VARCHAR(20))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO secret_t VALUES (1, 'topsecret')")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE FUNCTION f_inv() RETURNS VARCHAR(20) SQL SECURITY INVOKER
+         BEGIN
+           DECLARE v VARCHAR(20);
+           SELECT s INTO v FROM p3_edge_db.secret_t WHERE id = 1;
+           RETURN v;
+         END",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "CREATE FUNCTION f_def_calls_inv() RETURNS VARCHAR(20) SQL SECURITY DEFINER
+         BEGIN
+           RETURN p3_edge_db.f_inv();
+         END",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("DROP USER IF EXISTS 'p3_u'@'%'")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE USER 'p3_u'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    // Without EXECUTE privilege: calling f_def_calls_inv() fails with 1370
+    let mut uconn = server.connect_as_no_db("p3_u", "pw").await.unwrap();
+    let (code, _, _) = err_info(&mut uconn, "SELECT p3_edge_db.f_def_calls_inv()").await;
+    assert_eq!(code, 1370);
+
+    // Grant EXECUTE on both functions (but NO SELECT on secret_t!)
+    conn.query_drop("GRANT EXECUTE ON FUNCTION p3_edge_db.f_inv TO 'p3_u'@'%'")
+        .await
+        .unwrap();
+    conn.query_drop("GRANT EXECUTE ON FUNCTION p3_edge_db.f_def_calls_inv TO 'p3_u'@'%'")
+        .await
+        .unwrap();
+    // Direct call to SQL SECURITY INVOKER f_inv() is denied SELECT (1142)
+    let (code, _, _) = err_info(&mut uconn, "SELECT p3_edge_db.f_inv()").await;
+    assert_eq!(code, 1142);
+    // Calling SQL SECURITY DEFINER f_def_calls_inv() runs as root and propagates
+    // root's privileges into nested f_inv()!
+    let secret: String = uconn
+        .query_first("SELECT p3_edge_db.f_def_calls_inv()")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(secret, "topsecret");
+    drop(uconn);
+    conn.query_drop("DROP USER 'p3_u'@'%'").await.unwrap();
+
+    // 3. Trigger SET NEW.col preserves backslashes and single quotes cleanly.
+    conn.query_drop("CREATE TABLE bs_t (id INT PRIMARY KEY, txt VARCHAR(64))")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE TRIGGER bi_bs BEFORE INSERT ON bs_t FOR EACH ROW
+         SET NEW.txt = CONCAT(NEW.txt, '\\\\end')",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO bs_t VALUES (1, 'a\\\\b''c')")
+        .await
+        .unwrap();
+    let txt: String = conn
+        .query_first("SELECT txt FROM bs_t WHERE id = 1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(txt, "a\\b'c\\end");
+
+    // 4. Built-in CONCAT is not shadowed by unqualified stored function `concat`,
+    //    while `p3_edge_db.concat(...)` invokes the stored function.
+    conn.query_drop(
+        "CREATE FUNCTION `concat`(a VARCHAR(10), b VARCHAR(10)) RETURNS VARCHAR(30)
+         RETURN CONCAT('SF:', a, ':', b)",
+    )
+    .await
+    .unwrap();
+    let pair: (String, String) = conn
+        .query_first("SELECT CONCAT('x', 'y'), p3_edge_db.concat('x', 'y')")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pair, ("xy".to_string(), "SF:x:y".to_string()));
+
+    // 5. Subquery in FROM and CREATE TEMPORARY TABLE ... AS SELECT open implicit
+    //    transactions for stored-function writes (visible on conn2!).
+    conn.query_drop("CREATE TABLE sf_log (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE FUNCTION fn_w(k INT) RETURNS INT
+         BEGIN
+           INSERT INTO sf_log VALUES (k);
+           RETURN k;
+         END",
+    )
+    .await
+    .unwrap();
+    let d: i64 = conn
+        .query_first("SELECT x FROM (SELECT fn_w(1) AS x) AS sub")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d, 1);
+    conn.query_drop("CREATE TEMPORARY TABLE tmp_sf AS SELECT fn_w(2) AS k")
+        .await
+        .unwrap();
+    let committed: Vec<i32> = conn2
+        .query("SELECT id FROM sf_log ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(committed, vec![1, 2]);
+    conn.query_drop("DROP TEMPORARY TABLE tmp_sf")
+        .await
+        .unwrap();
+
+    // 6. START TRANSACTION READ ONLY refuses stored-function permanent write (1792)
+    //    and multi-row SELECT rolls back earlier rows atomically on mid-statement error.
+    conn.query_drop("START TRANSACTION READ ONLY")
+        .await
+        .unwrap();
+    let (code, state, _) = err_info(&mut conn, "SELECT fn_w(99)").await;
+    assert_eq!(code, 1792);
+    assert_eq!(state, "25006");
+    conn.query_drop("ROLLBACK").await.unwrap();
+
+    conn.query_drop("CREATE TABLE nums (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO nums VALUES (10), (20)")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE FUNCTION fn_fail20(k INT) RETURNS INT
+         BEGIN
+           IF k = 20 THEN
+             SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'fail on 20';
+           END IF;
+           INSERT INTO sf_log VALUES (k);
+           RETURN k;
+         END",
+    )
+    .await
+    .unwrap();
+    let (code, _, _) = err_info(&mut conn, "SELECT fn_fail20(id) FROM nums ORDER BY id").await;
+    assert_eq!(code, 1644);
+    let after_abort: Vec<i32> = conn2
+        .query("SELECT id FROM sf_log ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(
+        after_abort,
+        vec![1, 2],
+        "row 10 write must roll back atomically when row 20 signals"
+    );
+
+    // 7. 1415 (result set from function) and 1313 (RETURN in procedure / trigger)
+    conn.query_drop("CREATE FUNCTION fn_rs() RETURNS INT BEGIN SELECT 1; RETURN 1; END")
+        .await
+        .unwrap();
+    let (code, _, _) = err_info(&mut conn, "SELECT fn_rs()").await;
+    assert_eq!(code, 1415);
+
+    let (code, _, _) = err_info(&mut conn, "CREATE PROCEDURE p_bad_ret() RETURN 1").await;
+    assert_eq!(code, 1313);
+    let (code, _, _) = err_info(
+        &mut conn,
+        "CREATE TRIGGER bi_bad_ret BEFORE INSERT ON nums FOR EACH ROW BEGIN RETURN 1; END",
+    )
+    .await;
+    assert_eq!(code, 1313);
+
+    // 8. LIMIT local_var, multi-line SELECT / DO, undeclared OUT arg (1414/1327),
+    //    and SELECT ... INTO local coercion.
+    conn.query_drop(
+        "CREATE PROCEDURE p_misc(OUT out_v INT)
+         BEGIN
+           DECLARE n INT DEFAULT 1;
+           DECLARE tiny TINYINT DEFAULT 0;
+           DECLARE caught INT DEFAULT 0;
+           DECLARE CONTINUE HANDLER FOR 1264 SET caught = 1;
+           DO 1, 2;
+           SELECT
+             id FROM nums ORDER BY id LIMIT n;
+           SELECT 999 INTO tiny;
+           SET out_v = caught;
+         END",
+    )
+    .await
+    .unwrap();
+    let first_id: i32 = conn
+        .query_first("CALL p_misc(@caught)")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first_id, 10);
+    let caught: i64 = conn.query_first("SELECT @caught").await.unwrap().unwrap();
+    assert_eq!(
+        caught, 1,
+        "TINYINT overflow in SELECT ... INTO must trigger 1264"
+    );
+
+    // Top-level bare identifier for OUT param -> 1414; nested undeclared local -> 1327
+    let (code, _, _) = err_info(&mut conn, "CALL p_misc(not_a_user_var)").await;
+    assert_eq!(code, 1414);
+    conn.query_drop("CREATE PROCEDURE p_call_bad() CALL p_misc(no_such_local)")
+        .await
+        .unwrap();
+    let (code, _, _) = err_info(&mut conn, "CALL p_call_bad()").await;
+    assert_eq!(code, 1327);
+
+    // 9. Cyclic LOCK TABLES prelocking between trigger and stored function
+    //    must terminate without stack overflow and still prelock auxiliary tables.
+    conn.query_drop("CREATE TABLE cyc_a (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE cyc_aux (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE FUNCTION fn_cyc() RETURNS INT
+         BEGIN
+           DECLARE c1 INT DEFAULT 0;
+           DECLARE c2 INT DEFAULT 0;
+           SELECT COUNT(*) INTO c1 FROM cyc_a;
+           SELECT COUNT(*) INTO c2 FROM cyc_aux;
+           RETURN c1 + c2;
+         END",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "CREATE TRIGGER ai_cyc AFTER INSERT ON cyc_a FOR EACH ROW
+         SET @cyc_res = fn_cyc()",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("LOCK TABLES cyc_a WRITE").await.unwrap();
+    conn2
+        .query_drop("SET SESSION lock_wait_timeout = 1")
+        .await
+        .unwrap();
+    let (code, _, _) = err_info(&mut conn2, "INSERT INTO cyc_aux VALUES (1)").await;
+    assert_eq!(
+        code, 1205,
+        "cyc_aux must be prelocked by cyclic trigger -> function graph"
+    );
+    conn.query_drop("UNLOCK TABLES").await.unwrap();
+
+    drop(conn);
+    drop(conn2);
+    server.shutdown().await;
+}

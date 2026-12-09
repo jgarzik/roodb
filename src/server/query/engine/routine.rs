@@ -19,8 +19,7 @@
 
 use std::collections::HashMap;
 
-use sqlparser::dialect::MySqlDialect;
-use sqlparser::tokenizer::{Token, Tokenizer};
+use sqlparser::tokenizer::Token;
 
 use crate::catalog::system_tables::SYSTEM_PROCEDURES;
 use crate::catalog::{ColumnDef, ParamMode, ProcedureDef};
@@ -32,9 +31,9 @@ use crate::raft::ChangeSet;
 use crate::server::query::error::{ProtocolResult, QueryError};
 use crate::server::query::sink::OkCommand;
 use crate::sql::routine::{
-    contains_lock_tables, parse_routine_body, ConditionValue, HandlerAction, HandlerCondition,
-    HandlerDecl, IntoTarget, ParsedCreateRoutine, RoutineBlock, RoutineStmt, SignalItem,
-    SignalTarget,
+    contains_lock_tables, contains_return, parse_routine_body, tokenize_with_byte_spans,
+    ConditionValue, HandlerAction, HandlerCondition, HandlerDecl, IntoTarget, ParsedCreateRoutine,
+    RoutineBlock, RoutineStmt, SignalItem, SignalTarget,
 };
 use crate::sql::{RequiredPrivilege, RoutineKind};
 
@@ -159,6 +158,19 @@ impl RoutineRuntime {
         None
     }
 
+    fn resolve_named_condition_at(
+        &self,
+        name: &str,
+        max_frame_idx: usize,
+    ) -> Option<&ConditionValue> {
+        for frame in self.scopes[..=max_frame_idx].iter().rev() {
+            if let Some(cv) = frame.conditions.get(name) {
+                return Some(cv);
+            }
+        }
+        None
+    }
+
     /// Find the highest-precedence matching handler across active scope frames
     /// (innermost scope first; within a scope: MySQL error code > SQLSTATE > class).
     pub(super) fn find_handler(&self, cond: &ConditionInfo) -> Option<(usize, usize, HandlerDecl)> {
@@ -173,7 +185,7 @@ impl RoutineRuntime {
                     let matched = match hc {
                         HandlerCondition::MysqlError(c) => *c == cond.code,
                         HandlerCondition::Named(n) => matches!(
-                            self.resolve_named_condition(n),
+                            self.resolve_named_condition_at(n, frame_idx),
                             Some(ConditionValue::MysqlError(c)) if *c == cond.code
                         ),
                         _ => false,
@@ -189,7 +201,7 @@ impl RoutineRuntime {
                     let matched = match hc {
                         HandlerCondition::SqlState(s) => s.eq_ignore_ascii_case(&cond.sqlstate),
                         HandlerCondition::Named(n) => matches!(
-                            self.resolve_named_condition(n),
+                            self.resolve_named_condition_at(n, frame_idx),
                             Some(ConditionValue::SqlState(s)) if s.eq_ignore_ascii_case(&cond.sqlstate)
                         ),
                         _ => false,
@@ -221,7 +233,8 @@ impl RoutineRuntime {
 /// Parse a MySQL column/parameter/return type string into a catalog `ColumnDef`
 /// for strict/non-strict coercion.
 pub(super) fn parse_routine_column_def(name: &str, type_sql: &str) -> Option<ColumnDef> {
-    let synthetic = format!("CREATE TABLE __rt (`{name}` {type_sql})");
+    let escaped = name.replace('`', "``");
+    let synthetic = format!("CREATE TABLE __rt (`{escaped}` {type_sql})");
     let stmt = crate::sql::Parser::parse_one(&synthetic).ok()?;
     let sqlparser::ast::Statement::CreateTable(ct) = stmt else {
         return None;
@@ -273,36 +286,7 @@ pub(super) fn coerce_routine_datum(
 /// so arbitrary expressions (including subqueries like `CALL p((1) IN (SELECT ...))`)
 /// and zero-arg `CALL p` (without parens) are extracted losslessly.
 pub(super) fn parse_call_statement(sql: &str) -> Option<Result<(String, Vec<String>), QueryError>> {
-    let dialect = MySqlDialect {};
-    let raw = Tokenizer::new(&dialect, sql)
-        .tokenize_with_location()
-        .ok()?;
-
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-    let loc_to_byte = |line: u64, col: u64| -> usize {
-        let Some(start) = (line as usize)
-            .checked_sub(1)
-            .and_then(|i| line_starts.get(i))
-            .copied()
-        else {
-            return sql.len();
-        };
-        let rest = &sql[start..];
-        let skip = (col as usize).saturating_sub(1);
-        start + rest.char_indices().nth(skip).map_or(rest.len(), |(i, _)| i)
-    };
-
-    let toks: Vec<(Token, usize, usize)> = raw
-        .into_iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .map(|t| {
-            let s = loc_to_byte(t.span.start.line, t.span.start.column);
-            let e = loc_to_byte(t.span.end.line, t.span.end.column).max(s);
-            (t.token, s, e)
-        })
-        .collect();
+    let toks = tokenize_with_byte_spans(sql).ok()?;
 
     if toks.is_empty() {
         return None;
@@ -427,14 +411,8 @@ pub(super) fn extract_out_target(arg_sql: &str) -> Option<IntoTarget> {
     if let Some(uvar) = crate::sql::parser::user_variable_ref(trimmed) {
         return Some(IntoTarget::UserVar(uvar));
     }
-    let dialect = MySqlDialect {};
-    let toks: Vec<Token> = Tokenizer::new(&dialect, trimmed)
-        .tokenize()
-        .ok()?
-        .into_iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
-    if let [Token::Word(w)] = toks.as_slice() {
+    let toks = tokenize_with_byte_spans(trimmed).ok()?;
+    if let [(Token::Word(w), _, _)] = toks.as_slice() {
         if !matches!(w.quote_style, Some('\'') | Some('"')) && !w.value.starts_with('@') {
             return Some(IntoTarget::Local(w.value.to_ascii_lowercase()));
         }
@@ -447,34 +425,7 @@ pub(super) fn extract_out_target(arg_sql: &str) -> Option<IntoTarget> {
 /// (returning `None` for `SET TRANSACTION`, `SET NAMES`, `SET CHARACTER SET`,
 /// `SET GLOBAL/SESSION/LOCAL ...`, `SET @@...`, or `SET ROLE/PASSWORD`).
 pub(super) fn parse_routine_var_set(sql: &str) -> Option<Vec<(String, String)>> {
-    let dialect = MySqlDialect {};
-    let raw = Tokenizer::new(&dialect, sql)
-        .tokenize_with_location()
-        .ok()?;
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-    let loc_to_byte = |line: u64, col: u64| -> usize {
-        let Some(start) = (line as usize)
-            .checked_sub(1)
-            .and_then(|i| line_starts.get(i))
-            .copied()
-        else {
-            return sql.len();
-        };
-        let rest = &sql[start..];
-        let skip = (col as usize).saturating_sub(1);
-        start + rest.char_indices().nth(skip).map_or(rest.len(), |(i, _)| i)
-    };
-    let toks: Vec<(Token, usize, usize)> = raw
-        .into_iter()
-        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
-        .map(|t| {
-            let s = loc_to_byte(t.span.start.line, t.span.start.column);
-            let e = loc_to_byte(t.span.end.line, t.span.end.column).max(s);
-            (t.token, s, e)
-        })
-        .collect();
+    let toks = tokenize_with_byte_spans(sql).ok()?;
 
     if toks.len() < 4 {
         return None;
@@ -628,6 +579,13 @@ impl QueryEngine {
             return self.send_error(e.code, &e.sqlstate, &e.message).await;
         }
 
+        // As in MySQL: RETURN is only allowed in a FUNCTION (1313).
+        if parsed.kind == RoutineKind::Procedure && contains_return(&parsed.body) {
+            return self
+                .send_error(1313, "42000", "RETURN is only allowed in a FUNCTION")
+                .await;
+        }
+
         // Holding table locks, no routine may be created (1192).
         if self.session.locked_tables.is_some() {
             let e = lock_tables::locked_or_active();
@@ -713,6 +671,13 @@ impl QueryEngine {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, QueryError>> + Send + 'a>>
     {
         Box::pin(async move {
+            crate::executor::cancel::yield_checkpoint()
+                .await
+                .map_err(|e| {
+                    let (code, state, msg) = super::executor_error_code_and_state(&e);
+                    QueryError::new(code, state, msg)
+                })?;
+
             if self.routine_depth >= MAX_ROUTINE_DEPTH {
                 return Err(QueryError::new(
                     1456,
@@ -770,14 +735,36 @@ impl QueryEngine {
                 let pname = param.name.to_ascii_lowercase();
                 let target = if param.mode != ParamMode::In {
                     let t = extract_out_target(arg_sql);
-                    if t.is_none() {
-                        return Err(QueryError::new(
-                            1414,
-                            "42000",
-                            format!(
-                                "OUT or INOUT argument for routine {database}.{proc_name} is not a variable"
-                            ),
-                        ));
+                    match &t {
+                        None => {
+                            return Err(QueryError::new(
+                                1414,
+                                "42000",
+                                format!(
+                                    "OUT or INOUT argument for routine {database}.{proc_name} is not a variable"
+                                ),
+                            ));
+                        }
+                        Some(IntoTarget::Local(lvar)) => match caller_rt.as_deref() {
+                            None => {
+                                return Err(QueryError::new(
+                                    1414,
+                                    "42000",
+                                    format!(
+                                        "OUT or INOUT argument for routine {database}.{proc_name} is not a variable"
+                                    ),
+                                ));
+                            }
+                            Some(crt) if !crt.locals.contains_key(lvar) => {
+                                return Err(QueryError::new(
+                                    1327,
+                                    "42000",
+                                    format!("Undeclared variable: {lvar}"),
+                                ));
+                            }
+                            Some(_) => {}
+                        },
+                        Some(IntoTarget::UserVar(_)) => {}
                     }
                     t
                 } else {
@@ -856,7 +843,18 @@ impl QueryEngine {
                     }
                     Some(IntoTarget::Local(lvar)) => {
                         if let Some(ref mut crt) = caller_rt {
-                            crt.locals.insert(lvar, val);
+                            let coerced = if let Some(ty) = crt.local_types.get(&lvar) {
+                                coerce_routine_datum(
+                                    val,
+                                    &lvar,
+                                    ty,
+                                    self.session.sql_mode(),
+                                    self.session.diagnostics_mut(),
+                                )?
+                            } else {
+                                val
+                            };
+                            crt.locals.insert(lvar, coerced);
                         }
                     }
                     None => {}
@@ -989,7 +987,9 @@ impl QueryEngine {
                                         .await;
                                 }
                             };
-                            !lhs.is_null() && !rhs.is_null() && lhs == &rhs
+                            !lhs.is_null()
+                                && !rhs.is_null()
+                                && lhs.sql_eq(&rhs, self.session.collation_connection)
                         } else {
                             let v = match self.eval_expr_in_scope(when_sql, Some(rt)).await {
                                 Ok(v) => v,
@@ -1024,9 +1024,15 @@ impl QueryEngine {
                 } => {
                     loop {
                         rt.iteration_count += 1;
+                        crate::executor::cancel::yield_checkpoint()
+                            .await
+                            .map_err(|e| {
+                                let (code, state, msg) = super::executor_error_code_and_state(&e);
+                                QueryError::new(code, state, msg)
+                            })?;
                         if rt.iteration_count > MAX_LOOP_ITERATIONS {
                             return Err(QueryError::new(
-                                codes::ER_UNKNOWN_ERROR,
+                                1456,
                                 states::GENERAL_ERROR,
                                 "Routine WHILE loop exceeded maximum iterations (100000)",
                             ));
@@ -1059,9 +1065,15 @@ impl QueryEngine {
                 RoutineStmt::Loop { label, stmts } => {
                     loop {
                         rt.iteration_count += 1;
+                        crate::executor::cancel::yield_checkpoint()
+                            .await
+                            .map_err(|e| {
+                                let (code, state, msg) = super::executor_error_code_and_state(&e);
+                                QueryError::new(code, state, msg)
+                            })?;
                         if rt.iteration_count > MAX_LOOP_ITERATIONS {
                             return Err(QueryError::new(
-                                codes::ER_UNKNOWN_ERROR,
+                                1456,
                                 states::GENERAL_ERROR,
                                 "Routine LOOP exceeded maximum iterations (100000)",
                             ));
@@ -1087,9 +1099,15 @@ impl QueryEngine {
                 } => {
                     loop {
                         rt.iteration_count += 1;
+                        crate::executor::cancel::yield_checkpoint()
+                            .await
+                            .map_err(|e| {
+                                let (code, state, msg) = super::executor_error_code_and_state(&e);
+                                QueryError::new(code, state, msg)
+                            })?;
                         if rt.iteration_count > MAX_LOOP_ITERATIONS {
                             return Err(QueryError::new(
-                                codes::ER_UNKNOWN_ERROR,
+                                1456,
                                 states::GENERAL_ERROR,
                                 "Routine REPEAT loop exceeded maximum iterations (100000)",
                             ));
@@ -1123,6 +1141,13 @@ impl QueryEngine {
                 RoutineStmt::Iterate { label } => Ok(RoutineFlow::Iterate(label.clone())),
 
                 RoutineStmt::Return { expr_sql } => {
+                    if rt.kind != RoutineKind::Function {
+                        return Err(QueryError::new(
+                            1313,
+                            "42000",
+                            "RETURN is only allowed in a FUNCTION",
+                        ));
+                    }
                     let val = if let Some(sql) = expr_sql {
                         match self.eval_expr_in_scope(sql, Some(rt)).await {
                             Ok(v) => Some(v),
@@ -1152,11 +1177,16 @@ impl QueryEngine {
 
                 RoutineStmt::Resignal { target, items } => {
                     let Some(active) = rt.active_conditions.last().cloned() else {
-                        return Err(QueryError::new(
-                            1645,
-                            "0K000",
-                            "RESIGNAL when handler not active",
-                        ));
+                        return self
+                            .dispatch_condition(
+                                ConditionInfo {
+                                    code: 1645,
+                                    sqlstate: "0K000".to_string(),
+                                    message: "RESIGNAL when handler not active".to_string(),
+                                },
+                                rt,
+                            )
+                            .await;
                     };
                     let cond = match self
                         .apply_resignal_overrides(active, target.as_ref(), items, rt)
@@ -1281,7 +1311,11 @@ impl QueryEngine {
                             }
                             for (i, target) in targets.iter().enumerate() {
                                 let val = row.get_opt(i).cloned().unwrap_or(Datum::Null);
-                                self.assign_into_target(target, val, rt)?;
+                                if let Err(e) = self.assign_into_target(target, val, rt) {
+                                    return self
+                                        .dispatch_condition(ConditionInfo::from_query_error(e), rt)
+                                        .await;
+                                }
                             }
                             Ok(RoutineFlow::Continue)
                         }
@@ -1325,8 +1359,10 @@ impl QueryEngine {
                     targets,
                 } => {
                     let prev_locals = self.routine_locals.replace(rt.locals.clone());
-                    let warn_before = self.session.warnings().len();
-                    let res = self.execute_select_into(select_sql, targets, true).await;
+                    let diag_snap = self.session.diagnostics.snapshot();
+                    let res = self
+                        .execute_select_into(select_sql, targets, true, Some(&rt.local_types))
+                        .await;
                     if let Some(updated) = self.routine_locals.take() {
                         rt.locals = updated;
                     }
@@ -1336,10 +1372,10 @@ impl QueryEngine {
                         Ok(true) => Ok(RoutineFlow::Continue),
                         Ok(false) => {
                             // 0 rows -> NOT FOUND (SQLSTATE 02000). If a handler catches it,
-                            // clear the 1329 warning added by execute_select_into.
+                            // roll back the 1329 warning added by execute_select_into.
                             let handled = rt.find_handler(&ConditionInfo::not_found()).is_some();
                             if handled {
-                                self.session.diagnostics_mut().truncate_to(warn_before);
+                                self.session.diagnostics_mut().restore_snapshot(diag_snap);
                             }
                             self.dispatch_condition(ConditionInfo::not_found(), rt)
                                 .await
@@ -1640,6 +1676,10 @@ impl QueryEngine {
         cond: ConditionInfo,
         rt: &mut RoutineRuntime,
     ) -> Result<RoutineFlow, QueryError> {
+        // Never allow SQLEXCEPTION handlers to swallow KILL QUERY (1317) or deadlock (1213).
+        if cond.code == 1317 || cond.code == 1213 {
+            return Err(cond.into_query_error());
+        }
         let Some((frame_idx, _h_idx, handler)) = rt.find_handler(&cond) else {
             return Err(cond.into_query_error());
         };
@@ -1741,25 +1781,32 @@ impl QueryEngine {
             }
         }
 
-        // 3. `SELECT` / `SHOW` returning a result set
-        let starts_ci = |prefix: &str| {
-            trimmed.len() >= prefix.len()
-                && trimmed.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
-        };
-        if starts_ci("SELECT ") || starts_ci("WITH ") || starts_ci("SHOW ") {
-            if rt.kind == RoutineKind::Function {
-                return self
-                    .dispatch_condition(
-                        ConditionInfo {
-                            code: 1415,
-                            sqlstate: "0A000".to_string(),
-                            message: "Not allowed to return a result set from a function"
-                                .to_string(),
-                        },
-                        rt,
-                    )
-                    .await;
-            }
+        // 3. `SELECT` / `WITH` / `(SELECT ...)` / `SHOW` / `DO` classification
+        // using tokenizer spans so leading comments, newlines, tabs, and
+        // parenthesized set queries are handled accurately.
+        let lead_toks = tokenize_with_byte_spans(trimmed).ok();
+        let lead_kind = lead_toks
+            .as_deref()
+            .and_then(|ts| ts.first())
+            .map(|(t, _, end)| match t {
+                Token::LParen => ("(", *end),
+                Token::Word(w) if w.quote_style.is_none() => {
+                    if w.value.eq_ignore_ascii_case("SELECT") {
+                        ("SELECT", *end)
+                    } else if w.value.eq_ignore_ascii_case("WITH") {
+                        ("WITH", *end)
+                    } else if w.value.eq_ignore_ascii_case("SHOW") {
+                        ("SHOW", *end)
+                    } else if w.value.eq_ignore_ascii_case("DO") {
+                        ("DO", *end)
+                    } else {
+                        ("", *end)
+                    }
+                }
+                _ => ("", *end),
+            });
+
+        if matches!(lead_kind, Some(("SELECT" | "WITH" | "SHOW" | "(", _))) {
             let accepts_multi = if self.in_prepared_call {
                 self.out.accepts_ps_multiple_results()
             } else {
@@ -1780,7 +1827,7 @@ impl QueryEngine {
                     )
                     .await;
             }
-            if starts_ci("SHOW ") {
+            if matches!(lead_kind, Some(("SHOW", _))) {
                 let prev_locals = self.routine_locals.replace(rt.locals.clone());
                 let show_res = self.try_handle_show_command(trimmed).await;
                 self.routine_locals = prev_locals;
@@ -1813,10 +1860,26 @@ impl QueryEngine {
             };
         }
 
-        // 4. All other SQL (DML, DDL, transaction/savepoint, SET sysvar, DO, etc.)
-        if starts_ci("DO ") {
-            let expr_sql = trimmed[3..].trim().trim_end_matches(';').trim();
-            return match self.eval_expr_in_scope(expr_sql, Some(rt)).await {
+        // 4. All other SQL (DO, DML, DDL, transaction/savepoint, SET sysvar, etc.)
+        if let Some(("DO", do_end)) = lead_kind {
+            let expr_list = trimmed[do_end..].trim().trim_end_matches(';').trim();
+            if expr_list.is_empty() {
+                return self
+                    .dispatch_condition(
+                        ConditionInfo {
+                            code: 1064,
+                            sqlstate: "42000".to_string(),
+                            message: "You have an error in your SQL syntax near ''".to_string(),
+                        },
+                        rt,
+                    )
+                    .await;
+            }
+            let select_sql = format!("SELECT {expr_list}");
+            let prev_locals = self.routine_locals.replace(rt.locals.clone());
+            let do_res = self.execute_select_buffered_typed(&select_sql).await;
+            self.routine_locals = prev_locals;
+            return match do_res {
                 Ok(_) => Ok(RoutineFlow::Continue),
                 Err(e) => {
                     self.dispatch_condition(ConditionInfo::from_query_error(e), rt)

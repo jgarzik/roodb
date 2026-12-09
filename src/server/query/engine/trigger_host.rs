@@ -73,56 +73,6 @@ use super::{
 /// Maximum nested trigger / stored-function / subprogram depth.
 const MAX_SUBPROGRAM_DEPTH: u32 = 32;
 
-/// Native SQL aggregate and core built-in functions that must never be shadowed
-/// by an unqualified stored function of the same name.
-fn is_unqualified_native_function(name_upper: &str) -> bool {
-    matches!(
-        name_upper,
-        "COUNT"
-            | "SUM"
-            | "AVG"
-            | "MIN"
-            | "MAX"
-            | "GROUP_CONCAT"
-            | "BIT_AND"
-            | "BIT_OR"
-            | "BIT_XOR"
-            | "JSON_ARRAYAGG"
-            | "JSON_OBJECTAGG"
-            | "STD"
-            | "STDDEV"
-            | "STDDEV_POP"
-            | "STDDEV_SAMP"
-            | "VAR_POP"
-            | "VAR_SAMP"
-            | "VARIANCE"
-            | "IF"
-            | "IFNULL"
-            | "COALESCE"
-            | "NULLIF"
-            | "SLEEP"
-            | "GET_LOCK"
-            | "RELEASE_LOCK"
-            | "RELEASE_ALL_LOCKS"
-            | "IS_FREE_LOCK"
-            | "IS_USED_LOCK"
-            | "LAST_INSERT_ID"
-            | "ROW_COUNT"
-            | "FOUND_ROWS"
-            | "DATABASE"
-            | "SCHEMA"
-            | "USER"
-            | "CURRENT_USER"
-            | "SYSTEM_USER"
-            | "SESSION_USER"
-            | "VERSION"
-            | "CONNECTION_ID"
-            | "CHARSET"
-            | "COLLATION"
-            | "COERCIBILITY"
-    )
-}
-
 /// Active trigger row bindings passed through compound-statement execution.
 struct TriggerRowCtx<'a> {
     columns: &'a [ResolvedColumn],
@@ -190,7 +140,13 @@ impl EngineTriggerHost {
         }
     }
 
-    fn make_child_host(&self, child_active: Arc<HashSet<TableName>>, child_db: &str) -> Arc<Self> {
+    fn make_child_host(
+        &self,
+        child_active: Arc<HashSet<TableName>>,
+        child_db: &str,
+        exec_privs: &EffectivePrivileges,
+        depth_delta: u32,
+    ) -> Arc<Self> {
         Arc::new(EngineTriggerHost {
             catalog: Arc::clone(&self.catalog),
             mvcc: Arc::clone(&self.mvcc),
@@ -204,12 +160,12 @@ impl EngineTriggerHost {
             connection_collation: self.connection_collation,
             client_host: self.client_host.clone(),
             foreign_key_checks: self.foreign_key_checks,
-            trigger_depth: self.trigger_depth + 1,
+            trigger_depth: self.trigger_depth.saturating_add(depth_delta),
             active_tables: child_active,
             read_only_txn: self.read_only_txn,
             read_only_server: self.read_only_server,
             session_db: Some(child_db.to_string()),
-            caller_privs: Arc::clone(&self.caller_privs),
+            caller_privs: Arc::new(exec_privs.clone()),
             activity: self.activity.clone(),
         })
     }
@@ -286,7 +242,20 @@ impl EngineTriggerHost {
                 TriggerRowValues::from_rows(tr.columns, tr.old_row, tr.new_row.as_deref());
             stmt = substitute_trigger_stmt(&stmt, &row_vals, tr.event)?;
         }
+        self.execute_select_stmt_in_subprogram(stmt, locals, database, exec_privs, ctx)
+            .await
+    }
 
+    /// Execute an already-parsed `SELECT` / `UNION` AST inside a stored function
+    /// or trigger without round-tripping through SQL formatting.
+    async fn execute_select_stmt_in_subprogram(
+        &self,
+        stmt: sp::Statement,
+        locals: &HashMap<String, Datum>,
+        database: &str,
+        exec_privs: &EffectivePrivileges,
+        ctx: &TransactionContext,
+    ) -> ExecutorResult<(Vec<crate::planner::logical::OutputColumn>, Vec<Row>)> {
         let (compiled, reqs, used_tables, child_active) = {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
@@ -325,7 +294,7 @@ impl EngineTriggerHost {
 
         self.acquire_subprogram_mdl(&used_tables, &[], ctx).await?;
 
-        let child_host = self.make_child_host(child_active, database);
+        let child_host = self.make_child_host(child_active, database, exec_privs, 0);
         let stmt_ctx = ctx.with_reads_at(ctx.write_set_mark());
         let engine = ExecutorEngine::with_raft(
             Arc::clone(&self.mvcc),
@@ -401,6 +370,8 @@ impl EngineTriggerHost {
     }
 
     /// Evaluate a pre-parsed `sp::Expr` inside a trigger (used for `SET NEW.col = expr`).
+    /// Builds the `SELECT <expr>` AST directly without stringifying so backslashes
+    /// and quotes inside substituted `NEW`/`OLD` strings are never corrupted or re-parsed.
     async fn eval_trigger_ast_expr(
         &self,
         expr: sp::Expr,
@@ -409,9 +380,15 @@ impl EngineTriggerHost {
         exec_privs: &EffectivePrivileges,
         ctx: &TransactionContext,
     ) -> ExecutorResult<Datum> {
-        let select_sql = format!("SELECT {expr}");
+        let mut stmt = crate::sql::Parser::parse_one("SELECT 1")
+            .map_err(|e| ExecutorError::Internal(e.to_string()))?;
+        if let sp::Statement::Query(ref mut q) = stmt {
+            if let sp::SetExpr::Select(ref mut sel) = *q.body {
+                sel.projection = vec![sp::SelectItem::UnnamedExpr(expr)];
+            }
+        }
         let (_, rows) = self
-            .execute_select_in_subprogram(&select_sql, locals, None, database, exec_privs, ctx)
+            .execute_select_stmt_in_subprogram(stmt, locals, database, exec_privs, ctx)
             .await?;
         Ok(rows
             .first()
@@ -445,6 +422,13 @@ impl EngineTriggerHost {
                     for item in items {
                         match item {
                             TriggerSetItem::OldColumn => {
+                                if tr.event == TriggerEvent::Insert {
+                                    return Err(ExecutorError::mysql(
+                                        1363,
+                                        "HY000",
+                                        "There is no OLD row in on INSERT trigger",
+                                    ));
+                                }
                                 return Err(ExecutorError::mysql(
                                     1362,
                                     "HY000",
@@ -598,6 +582,28 @@ impl EngineTriggerHost {
             }
         }
 
+        // 3b. `DO expr [, expr ...]` evaluates each expression and discards the result.
+        if trimmed.len() > 2
+            && trimmed.as_bytes()[..2].eq_ignore_ascii_case(b"DO")
+            && trimmed.as_bytes()[2].is_ascii_whitespace()
+        {
+            let expr_list = trimmed[2..].trim();
+            if !expr_list.is_empty() {
+                let select_sql = format!("SELECT {expr_list}");
+                let _ = self
+                    .execute_select_in_subprogram(
+                        &select_sql,
+                        &rt.locals,
+                        trig.as_deref(),
+                        database,
+                        exec_privs,
+                        ctx,
+                    )
+                    .await?;
+                return Ok(0);
+            }
+        }
+
         // 4. Reject ACL and transaction-ending statements (MySQL 1422).
         if crate::sql::acl_stmt::parse(trimmed).is_some() {
             return Err(ExecutorError::mysql(1422, "HY000", COMMIT_IN_TRIGGER));
@@ -723,7 +729,18 @@ impl EngineTriggerHost {
         }
 
         // 1415: returning a result set is disallowed inside stored functions & triggers.
-        if matches!(stmt, sp::Statement::Query(_)) {
+        if matches!(
+            stmt,
+            sp::Statement::Query(_)
+                | sp::Statement::Explain { .. }
+                | sp::Statement::ShowTables { .. }
+                | sp::Statement::ShowColumns { .. }
+                | sp::Statement::ShowCreate { .. }
+                | sp::Statement::ShowVariables { .. }
+                | sp::Statement::ShowStatus { .. }
+                | sp::Statement::ShowCollation { .. }
+                | sp::Statement::ShowFunctions { .. }
+        ) {
             let what = if is_trigger { "trigger" } else { "function" };
             return Err(ExecutorError::mysql(
                 1415,
@@ -813,7 +830,7 @@ impl EngineTriggerHost {
         self.acquire_subprogram_mdl(&used_tables, &write_targets, ctx)
             .await?;
 
-        let child_host = self.make_child_host(child_active, database);
+        let child_host = self.make_child_host(child_active, database, exec_privs, 0);
         let stmt_ctx = ctx.with_reads_at(ctx.write_set_mark());
         let engine = ExecutorEngine::with_raft(
             Arc::clone(&self.mvcc),
@@ -955,6 +972,15 @@ impl EngineTriggerHost {
                             ),
                         )
                     })?;
+                    if let IntoTarget::Local(ref lvar) = target {
+                        if !caller_rt.locals.contains_key(lvar) {
+                            return Err(ExecutorError::mysql(
+                                1327,
+                                "42000",
+                                format!("Undeclared variable: {lvar}"),
+                            ));
+                        }
+                    }
                     out_targets.push((pkey, target));
                     arg_vals.push(Datum::Null);
                 }
@@ -969,6 +995,15 @@ impl EngineTriggerHost {
                             ),
                         )
                     })?;
+                    if let IntoTarget::Local(ref lvar) = target {
+                        if !caller_rt.locals.contains_key(lvar) {
+                            return Err(ExecutorError::mysql(
+                                1327,
+                                "42000",
+                                format!("Undeclared variable: {lvar}"),
+                            ));
+                        }
+                    }
                     let v = self
                         .eval_subprogram_expr_str(
                             arg_sql,
@@ -1009,7 +1044,12 @@ impl EngineTriggerHost {
             nested_rt.local_types.insert(key, param.data_type.clone());
         }
 
-        let child_host = self.make_child_host(Arc::clone(&self.active_tables), &proc_def.database);
+        let child_host = self.make_child_host(
+            Arc::clone(&self.active_tables),
+            &proc_def.database,
+            &nested_privs,
+            1,
+        );
         child_host
             .exec_subprogram_stmt(
                 &body,
@@ -1030,7 +1070,13 @@ impl EngineTriggerHost {
                     self.user_variables.write().insert(uvar, val);
                 }
                 IntoTarget::Local(lvar) => {
-                    caller_rt.locals.insert(lvar, val);
+                    let coerced = if let Some(t) = caller_rt.local_types.get(&lvar) {
+                        coerce_routine_datum(val, &lvar, t, sql_mode, &mut scratch_diag)
+                            .map_err(query_err_to_exec)?
+                    } else {
+                        val
+                    };
+                    caller_rt.locals.insert(lvar, coerced);
                 }
             }
         }
@@ -1083,14 +1129,8 @@ impl EngineTriggerHost {
                             Ok(v) => v,
                             Err(e) => {
                                 return self
-                                    .dispatch_subprogram_condition(
-                                        exec_err_to_cond(e),
-                                        rt,
-                                        trig,
-                                        database,
-                                        exec_privs,
-                                        savepoints,
-                                        ctx,
+                                    .dispatch_subprogram_error(
+                                        e, rt, trig, database, exec_privs, savepoints, ctx,
                                         is_trigger,
                                     )
                                     .await;
@@ -1131,14 +1171,8 @@ impl EngineTriggerHost {
                             Ok(v) => Some(v),
                             Err(e) => {
                                 return self
-                                    .dispatch_subprogram_condition(
-                                        exec_err_to_cond(e),
-                                        rt,
-                                        trig,
-                                        database,
-                                        exec_privs,
-                                        savepoints,
-                                        ctx,
+                                    .dispatch_subprogram_error(
+                                        e, rt, trig, database, exec_privs, savepoints, ctx,
                                         is_trigger,
                                     )
                                     .await;
@@ -1162,14 +1196,8 @@ impl EngineTriggerHost {
                             Ok(v) => v,
                             Err(e) => {
                                 return self
-                                    .dispatch_subprogram_condition(
-                                        exec_err_to_cond(e),
-                                        rt,
-                                        trig,
-                                        database,
-                                        exec_privs,
-                                        savepoints,
-                                        ctx,
+                                    .dispatch_subprogram_error(
+                                        e, rt, trig, database, exec_privs, savepoints, ctx,
                                         is_trigger,
                                     )
                                     .await;
@@ -1223,6 +1251,7 @@ impl EngineTriggerHost {
                 } => {
                     loop {
                         rt.iteration_count += 1;
+                        crate::executor::cancel::yield_checkpoint().await?;
                         if rt.iteration_count > MAX_LOOP_ITERATIONS {
                             return Err(ExecutorError::mysql(
                                 1456,
@@ -1244,14 +1273,8 @@ impl EngineTriggerHost {
                             Ok(v) => v,
                             Err(e) => {
                                 return self
-                                    .dispatch_subprogram_condition(
-                                        exec_err_to_cond(e),
-                                        rt,
-                                        trig,
-                                        database,
-                                        exec_privs,
-                                        savepoints,
-                                        ctx,
+                                    .dispatch_subprogram_error(
+                                        e, rt, trig, database, exec_privs, savepoints, ctx,
                                         is_trigger,
                                     )
                                     .await;
@@ -1289,6 +1312,7 @@ impl EngineTriggerHost {
                 RoutineStmt::Loop { label, stmts } => {
                     loop {
                         rt.iteration_count += 1;
+                        crate::executor::cancel::yield_checkpoint().await?;
                         if rt.iteration_count > MAX_LOOP_ITERATIONS {
                             return Err(ExecutorError::mysql(
                                 1456,
@@ -1329,6 +1353,7 @@ impl EngineTriggerHost {
                 } => {
                     loop {
                         rt.iteration_count += 1;
+                        crate::executor::cancel::yield_checkpoint().await?;
                         if rt.iteration_count > MAX_LOOP_ITERATIONS {
                             return Err(ExecutorError::mysql(
                                 1456,
@@ -1372,14 +1397,8 @@ impl EngineTriggerHost {
                             Ok(v) => v,
                             Err(e) => {
                                 return self
-                                    .dispatch_subprogram_condition(
-                                        exec_err_to_cond(e),
-                                        rt,
-                                        trig,
-                                        database,
-                                        exec_privs,
-                                        savepoints,
-                                        ctx,
+                                    .dispatch_subprogram_error(
+                                        e, rt, trig, database, exec_privs, savepoints, ctx,
                                         is_trigger,
                                     )
                                     .await;
@@ -1396,6 +1415,13 @@ impl EngineTriggerHost {
                 RoutineStmt::Iterate { label: lbl } => Ok(RoutineFlow::Iterate(lbl.clone())),
 
                 RoutineStmt::Return { expr_sql } => {
+                    if is_trigger || rt.kind != RoutineKind::Function {
+                        return Err(ExecutorError::mysql(
+                            1313,
+                            "42000",
+                            "RETURN is only allowed in a FUNCTION",
+                        ));
+                    }
                     let Some(expr_sql) = expr_sql.as_deref() else {
                         return Ok(RoutineFlow::Return(None));
                     };
@@ -1413,15 +1439,8 @@ impl EngineTriggerHost {
                         Ok(v) => v,
                         Err(e) => {
                             return self
-                                .dispatch_subprogram_condition(
-                                    exec_err_to_cond(e),
-                                    rt,
-                                    trig,
-                                    database,
-                                    exec_privs,
-                                    savepoints,
-                                    ctx,
-                                    is_trigger,
+                                .dispatch_subprogram_error(
+                                    e, rt, trig, database, exec_privs, savepoints, ctx, is_trigger,
                                 )
                                 .await;
                         }
@@ -1443,7 +1462,13 @@ impl EngineTriggerHost {
                         .await
                     {
                         Ok(c) => c,
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            return self
+                                .dispatch_subprogram_error(
+                                    e, rt, trig, database, exec_privs, savepoints, ctx, is_trigger,
+                                )
+                                .await;
+                        }
                     };
                     self.dispatch_subprogram_condition(
                         cond, rt, trig, database, exec_privs, savepoints, ctx, is_trigger,
@@ -1453,13 +1478,24 @@ impl EngineTriggerHost {
 
                 RoutineStmt::Resignal { target, items } => {
                     if rt.active_conditions.is_empty() {
-                        return Err(ExecutorError::mysql(
-                            1645,
-                            "0K000",
-                            "RESIGNAL when handler not active",
-                        ));
+                        return self
+                            .dispatch_subprogram_condition(
+                                ConditionInfo {
+                                    code: 1645,
+                                    sqlstate: "0K000".to_string(),
+                                    message: "RESIGNAL when handler not active".to_string(),
+                                },
+                                rt,
+                                trig,
+                                database,
+                                exec_privs,
+                                savepoints,
+                                ctx,
+                                is_trigger,
+                            )
+                            .await;
                     }
-                    let cond = self
+                    let cond = match self
                         .build_signal_condition(
                             target.as_ref(),
                             items,
@@ -1469,7 +1505,17 @@ impl EngineTriggerHost {
                             exec_privs,
                             ctx,
                         )
-                        .await?;
+                        .await
+                    {
+                        Ok(c) => c,
+                        Err(e) => {
+                            return self
+                                .dispatch_subprogram_error(
+                                    e, rt, trig, database, exec_privs, savepoints, ctx, is_trigger,
+                                )
+                                .await;
+                        }
+                    };
                     self.dispatch_subprogram_condition(
                         cond, rt, trig, database, exec_privs, savepoints, ctx, is_trigger,
                     )
@@ -1539,15 +1585,8 @@ impl EngineTriggerHost {
                             Ok(RoutineFlow::Continue)
                         }
                         Err(e) => {
-                            self.dispatch_subprogram_condition(
-                                exec_err_to_cond(e),
-                                rt,
-                                trig,
-                                database,
-                                exec_privs,
-                                savepoints,
-                                ctx,
-                                is_trigger,
+                            self.dispatch_subprogram_error(
+                                e, rt, trig, database, exec_privs, savepoints, ctx, is_trigger,
                             )
                             .await
                         }
@@ -1796,15 +1835,8 @@ impl EngineTriggerHost {
                         Ok(res) => res,
                         Err(e) => {
                             return self
-                                .dispatch_subprogram_condition(
-                                    exec_err_to_cond(e),
-                                    rt,
-                                    trig,
-                                    database,
-                                    exec_privs,
-                                    savepoints,
-                                    ctx,
-                                    is_trigger,
+                                .dispatch_subprogram_error(
+                                    e, rt, trig, database, exec_privs, savepoints, ctx, is_trigger,
                                 )
                                 .await;
                         }
@@ -1926,15 +1958,8 @@ impl EngineTriggerHost {
                             Ok(RoutineFlow::Continue)
                         }
                         Err(e) => {
-                            self.dispatch_subprogram_condition(
-                                exec_err_to_cond(e),
-                                rt,
-                                trig,
-                                database,
-                                exec_privs,
-                                savepoints,
-                                ctx,
-                                is_trigger,
+                            self.dispatch_subprogram_error(
+                                e, rt, trig, database, exec_privs, savepoints, ctx, is_trigger,
                             )
                             .await
                         }
@@ -2103,6 +2128,40 @@ impl EngineTriggerHost {
         }
     }
 
+    /// Dispatch an `ExecutorError` through handlers, EXCEPT fatal/unhandleable
+    /// errors (`QueryInterrupted` / `KILL QUERY` 1317 and `LockDeadlock` 1213),
+    /// which must escape immediately without being swallowed by `SQLEXCEPTION`.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_subprogram_error<'t>(
+        &self,
+        err: ExecutorError,
+        rt: &mut RoutineRuntime,
+        trig: Option<&mut TriggerRowCtx<'t>>,
+        database: &str,
+        exec_privs: &EffectivePrivileges,
+        savepoints: &mut Vec<(String, crate::txn::write_set::Mark)>,
+        ctx: &mut TransactionContext,
+        is_trigger: bool,
+    ) -> ExecutorResult<RoutineFlow> {
+        if matches!(
+            err,
+            ExecutorError::QueryInterrupted | ExecutorError::LockDeadlock
+        ) {
+            return Err(err);
+        }
+        self.dispatch_subprogram_condition(
+            exec_err_to_cond(err),
+            rt,
+            trig,
+            database,
+            exec_privs,
+            savepoints,
+            ctx,
+            is_trigger,
+        )
+        .await
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn dispatch_subprogram_condition<'t>(
         &self,
@@ -2115,17 +2174,31 @@ impl EngineTriggerHost {
         ctx: &mut TransactionContext,
         is_trigger: bool,
     ) -> ExecutorResult<RoutineFlow> {
+        // Never allow SQLEXCEPTION handlers to swallow KILL QUERY (1317) or deadlock (1213).
+        if cond.code == 1317 || cond.code == 1213 {
+            return Err(ExecutorError::mysql(cond.code, cond.sqlstate, cond.message));
+        }
         let Some((frame_idx, _h_idx, handler)) = rt.find_handler(&cond) else {
-            // Unhandled NOT FOUND or SQLWARNING does not abort the subprogram.
-            if cond.sqlstate.starts_with("01") || cond.sqlstate.starts_with("02") {
+            // Unhandled SQLWARNING (01xxx) or silent cursor/SELECT INTO NOT FOUND (1329)
+            // does not abort; an explicit `SIGNAL SQLSTATE '02...'` (1643) DOES abort!
+            if cond.sqlstate.starts_with("01")
+                || (cond.sqlstate.starts_with("02") && cond.code == 1329)
+            {
                 return Ok(RoutineFlow::Continue);
             }
             return Err(ExecutorError::mysql(cond.code, cond.sqlstate, cond.message));
         };
 
         let target_block_id = rt.scopes[frame_idx].block_id;
-        let prev_active = rt.scopes[frame_idx].handlers_active;
-        rt.scopes[frame_idx].handlers_active = false;
+        // Mask handlers in the declaring frame AND all inner frames so an error
+        // raised inside an outer handler never dispatches back into dead inner frames.
+        let prev_active: Vec<bool> = rt.scopes[frame_idx..]
+            .iter()
+            .map(|f| f.handlers_active)
+            .collect();
+        for f in &mut rt.scopes[frame_idx..] {
+            f.handlers_active = false;
+        }
         rt.active_conditions.push(cond);
 
         let body_res = self
@@ -2142,8 +2215,10 @@ impl EngineTriggerHost {
             .await;
 
         rt.active_conditions.pop();
-        if let Some(frame) = rt.scopes.get_mut(frame_idx) {
-            frame.handlers_active = prev_active;
+        for (i, was_active) in prev_active.into_iter().enumerate() {
+            if let Some(frame) = rt.scopes.get_mut(frame_idx + i) {
+                frame.handlers_active = was_active;
+            }
         }
 
         let flow = body_res?;
@@ -2167,38 +2242,39 @@ impl EngineTriggerHost {
         exec_privs: &EffectivePrivileges,
         ctx: &TransactionContext,
     ) -> ExecutorResult<ConditionInfo> {
+        let default_for_state = |s: &str| -> (u16, String) {
+            if s.starts_with("01") {
+                (1642, "Unhandled user-defined warning condition".to_string())
+            } else if s.starts_with("02") {
+                (
+                    1643,
+                    "Unhandled user-defined not found condition".to_string(),
+                )
+            } else {
+                (
+                    1644,
+                    "Unhandled user-defined exception condition".to_string(),
+                )
+            }
+        };
         let (mut code, sqlstate, mut message) = match target {
             Some(SignalTarget::SqlState(s)) => {
-                let default_code = if s.starts_with("01") {
-                    1642
-                } else if s.starts_with("02") {
-                    1643
-                } else {
-                    1644
-                };
-                let default_msg = if s.starts_with("01") {
-                    "Unhandled user-defined warning condition".to_string()
-                } else if s.starts_with("02") {
-                    "Unhandled user-defined not found condition".to_string()
-                } else {
-                    "Unhandled user-defined exception condition".to_string()
-                };
-                (default_code, s.clone(), default_msg)
+                let (c, m) = default_for_state(s);
+                (c, s.clone(), m)
             }
             Some(SignalTarget::ConditionName(name)) => {
                 let Some(cv) = rt.resolve_named_condition(name) else {
                     return Err(ExecutorError::mysql(
-                        1337,
+                        1319,
                         "42000",
                         format!("Undefined CONDITION: {name}"),
                     ));
                 };
                 match cv {
-                    ConditionValue::SqlState(s) => (
-                        1644,
-                        s.clone(),
-                        "Unhandled user-defined exception condition".to_string(),
-                    ),
+                    ConditionValue::SqlState(s) => {
+                        let (c, m) = default_for_state(s);
+                        (c, s.clone(), m)
+                    }
                     ConditionValue::MysqlError(c) => {
                         (*c, "HY000".to_string(), format!("Error {c}"))
                     }
@@ -2224,21 +2300,21 @@ impl EngineTriggerHost {
                 .await?;
             match item {
                 SignalItem::MessageText => {
-                    message = val.to_display_string();
+                    let s = val.to_display_string();
+                    message = s.chars().take(128).collect();
                 }
-                SignalItem::MysqlErrno => {
-                    if let Some(n) = val.as_int() {
-                        if (1..=65535).contains(&n) {
-                            code = n as u16;
-                        } else {
-                            return Err(ExecutorError::mysql(
-                                1647,
-                                "HY000",
-                                "Value out of range for MYSQL_ERRNO",
-                            ));
-                        }
+                SignalItem::MysqlErrno => match val.as_int() {
+                    Some(n) if (1..=65535).contains(&n) => {
+                        code = n as u16;
                     }
-                }
+                    _ => {
+                        return Err(ExecutorError::mysql(
+                            1647,
+                            "HY000",
+                            "Value out of range for MYSQL_ERRNO",
+                        ));
+                    }
+                },
                 SignalItem::ClassOrigin
                 | SignalItem::SubclassOrigin
                 | SignalItem::ConstraintCatalog
@@ -2282,7 +2358,7 @@ impl StoredFunctionHost for EngineTriggerHost {
             return Some((def.database.clone(), def.name.clone()));
         }
         let upper = raw_name.trim().trim_matches('`').to_ascii_uppercase();
-        if is_unqualified_native_function(&upper) {
+        if crate::executor::eval::is_builtin_function(&upper) {
             return None;
         }
         let db = self.session_db.as_deref()?;
@@ -2381,7 +2457,12 @@ impl StoredFunctionHost for EngineTriggerHost {
             ),
         };
         let mut savepoints = Vec::new();
-        let child_host = self.make_child_host(Arc::clone(&self.active_tables), &proc_def.database);
+        let child_host = self.make_child_host(
+            Arc::clone(&self.active_tables),
+            &proc_def.database,
+            &exec_privs,
+            1,
+        );
         let flow = child_host
             .exec_subprogram_stmt(
                 &body,
@@ -2484,17 +2565,20 @@ impl TriggerHost for EngineTriggerHost {
                 old_row,
                 new_row: new_row.as_deref_mut(),
             };
-            self.exec_subprogram_stmt(
-                &trigger.body_ast,
-                &mut rt,
-                Some(&mut trig_ctx),
-                db,
-                &definer_privs,
-                &mut savepoints,
-                ctx,
-                true,
-            )
-            .await?;
+            let child_host =
+                self.make_child_host(Arc::clone(&self.active_tables), db, &definer_privs, 1);
+            child_host
+                .exec_subprogram_stmt(
+                    &trigger.body_ast,
+                    &mut rt,
+                    Some(&mut trig_ctx),
+                    db,
+                    &definer_privs,
+                    &mut savepoints,
+                    ctx,
+                    true,
+                )
+                .await?;
         }
 
         Ok(())
@@ -2534,6 +2618,8 @@ fn is_ddl_resolved(stmt: &ResolvedStatement) -> bool {
             | ResolvedStatement::AlterTable { .. }
             | ResolvedStatement::RenameTable { .. }
             | ResolvedStatement::TruncateTable { .. }
+            | ResolvedStatement::AnalyzeTable { .. }
+            | ResolvedStatement::CheckTable { .. }
     )
 }
 

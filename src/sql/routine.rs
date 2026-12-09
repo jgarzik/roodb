@@ -233,21 +233,41 @@ struct Tok {
     end: usize,
 }
 
-fn tokenize_spans(sql: &str) -> RoutineParseResult<Vec<Tok>> {
+/// Maximum compound-statement nesting depth accepted by the routine parser.
+const MAX_PARSE_DEPTH: usize = 128;
+
+/// Convert `(1-based line, 1-based char col)` token spans from `Tokenizer` into
+/// exact byte offsets in `sql` in O(N) total time (safe against huge single-line SQL).
+pub(crate) fn tokenize_with_byte_spans(sql: &str) -> Result<Vec<(Token, usize, usize)>, String> {
     let dialect = MySqlDialect {};
     let raw = Tokenizer::new(&dialect, sql)
         .tokenize_with_location()
-        .map_err(|e| RoutineParseError::syntax(format!("Syntax error: {e}")))?;
+        .map_err(|e| format!("Syntax error: {e}"))?;
 
-    let line_starts: Vec<usize> = std::iter::once(0)
-        .chain(sql.match_indices('\n').map(|(i, _)| i + 1))
-        .collect();
-    let loc_to_byte = |line: u64, col: u64| -> Option<usize> {
-        let line_idx = (line as usize).checked_sub(1)?;
-        let start = *line_starts.get(line_idx)?;
-        let rest = &sql[start..];
-        let skip = (col as usize).checked_sub(1)?;
-        Some(start + rest.char_indices().nth(skip).map_or(rest.len(), |(i, _)| i))
+    // Monotonic O(N) cursor tracking (line, col, byte_offset) across `sql`.
+    let mut cur_line: u64 = 1;
+    let mut cur_col: u64 = 1;
+    let mut cur_byte: usize = 0;
+    let bytes_len = sql.len();
+    let mut advance_to = |target_line: u64, target_col: u64| -> usize {
+        if target_line < cur_line || (target_line == cur_line && target_col < cur_col) {
+            cur_line = 1;
+            cur_col = 1;
+            cur_byte = 0;
+        }
+        while cur_byte < bytes_len
+            && (cur_line < target_line || (cur_line == target_line && cur_col < target_col))
+        {
+            let ch = sql[cur_byte..].chars().next().unwrap();
+            cur_byte += ch.len_utf8();
+            if ch == '\n' {
+                cur_line += 1;
+                cur_col = 1;
+            } else {
+                cur_col += 1;
+            }
+        }
+        cur_byte
     };
 
     let mut out = Vec::with_capacity(raw.len());
@@ -255,15 +275,19 @@ fn tokenize_spans(sql: &str) -> RoutineParseResult<Vec<Tok>> {
         if matches!(tws.token, Token::Whitespace(_)) {
             continue;
         }
-        let start = loc_to_byte(tws.span.start.line, tws.span.start.column).unwrap_or(sql.len());
-        let end = loc_to_byte(tws.span.end.line, tws.span.end.column).unwrap_or(sql.len());
-        out.push(Tok {
-            token: tws.token,
-            start,
-            end: end.max(start),
-        });
+        let start = advance_to(tws.span.start.line, tws.span.start.column);
+        let end = advance_to(tws.span.end.line, tws.span.end.column).max(start);
+        out.push((tws.token, start, end));
     }
     Ok(out)
+}
+
+fn tokenize_spans(sql: &str) -> RoutineParseResult<Vec<Tok>> {
+    let raw = tokenize_with_byte_spans(sql).map_err(RoutineParseError::syntax)?;
+    Ok(raw
+        .into_iter()
+        .map(|(token, start, end)| Tok { token, start, end })
+        .collect())
 }
 
 /// Recursive-descent parser over tokenized MySQL compound statements.
@@ -271,12 +295,18 @@ struct Cursor<'a> {
     src: &'a str,
     toks: Vec<Tok>,
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Cursor<'a> {
     fn new(src: &'a str) -> RoutineParseResult<Self> {
         let toks = tokenize_spans(src)?;
-        Ok(Self { src, toks, pos: 0 })
+        Ok(Self {
+            src,
+            toks,
+            pos: 0,
+            depth: 0,
+        })
     }
 
     fn is_eof(&self) -> bool {
@@ -506,6 +536,18 @@ impl<'a> Cursor<'a> {
     /// SIGNAL/RESIGNAL, cursor op, RETURN, SELECT..INTO, or leaf SQL).
     /// Consumes a trailing `;` if present when `consume_semi` is true.
     fn parse_stmt(&mut self) -> RoutineParseResult<RoutineStmt> {
+        if self.depth >= MAX_PARSE_DEPTH {
+            return Err(RoutineParseError::syntax(
+                "Maximum compound statement nesting depth exceeded",
+            ));
+        }
+        self.depth += 1;
+        let res = self.parse_stmt_inner();
+        self.depth -= 1;
+        res
+    }
+
+    fn parse_stmt_inner(&mut self) -> RoutineParseResult<RoutineStmt> {
         // Optional leading label: `<ident> : {BEGIN | WHILE | LOOP | REPEAT}`
         let label = if matches!(
             self.peek(),
@@ -1315,6 +1357,7 @@ pub fn extract_select_into(sql: &str) -> RoutineParseResult<Option<SelectIntoPar
         src: sql,
         toks,
         pos: into_pos + 1,
+        depth: 0,
     };
     let mut targets = Vec::new();
     loop {
@@ -1365,12 +1408,24 @@ pub fn parse_create_routine(sql: &str) -> RoutineParseResult<Option<ParsedCreate
             })
         ) {
             look += 1;
-            // Skip definer tokens until PROCEDURE or FUNCTION (max ~8 tokens)
+            // Skip definer tokens until PROCEDURE or FUNCTION (max ~8 tokens),
+            // stopping immediately if another CREATE object keyword appears so
+            // `CREATE DEFINER = ... VIEW v AS SELECT function FROM t` is not misclassified.
             let limit = (look + 10).min(cur.toks.len());
             while look < limit
                 && !cur.is_kw_at(look, "PROCEDURE")
                 && !cur.is_kw_at(look, "FUNCTION")
             {
+                if cur.is_kw_at(look, "VIEW")
+                    || cur.is_kw_at(look, "TRIGGER")
+                    || cur.is_kw_at(look, "EVENT")
+                    || cur.is_kw_at(look, "TABLE")
+                    || cur.is_kw_at(look, "INDEX")
+                    || cur.is_kw_at(look, "ALGORITHM")
+                    || cur.is_kw_at(look, "SQL")
+                {
+                    return Ok(None);
+                }
                 look += 1;
             }
         }
@@ -1476,23 +1531,42 @@ pub fn parse_create_routine(sql: &str) -> RoutineParseResult<Option<ParsedCreate
     let returns_type = if kind == RoutineKind::Function {
         cur.expect_kw("RETURNS")?;
         let r_start = cur.pos;
-        let mut r_end = cur.pos;
+        let mut kept_parts: Vec<String> = Vec::new();
+        let mut seg_start = cur.pos;
         let mut paren_depth = 0usize;
         while !cur.is_eof() {
             if paren_depth == 0 {
-                if is_routine_characteristic_or_body_start(&cur) {
+                // Allow `RETURNS SET('a','b')` (where `SET` is the return type, not a SET statement).
+                let is_set_type = cur.pos == r_start
+                    && cur.is_kw("SET")
+                    && matches!(
+                        cur.peek_at(1),
+                        Some(Tok {
+                            token: Token::LParen,
+                            ..
+                        })
+                    );
+                if !is_set_type && is_routine_characteristic_or_body_start(&cur) {
                     break;
                 }
                 // Consume trailing CHARSET / CHARACTER SET / COLLATE modifiers on the
                 // return type without including them in `returns_type` (MySQL
                 // `information_schema.ROUTINES.DTD_IDENTIFIER` excludes them).
                 if cur.eat_kw("CHARSET") || cur.eat_kw("COLLATE") {
+                    if cur.pos > seg_start + 1 {
+                        kept_parts.push(cur.slice_range(seg_start, cur.pos - 1));
+                    }
                     let _ = cur.parse_ident()?;
+                    seg_start = cur.pos;
                     continue;
                 }
                 if cur.is_kw("CHARACTER") && cur.is_kw_at(1, "SET") {
+                    if cur.pos > seg_start {
+                        kept_parts.push(cur.slice_range(seg_start, cur.pos));
+                    }
                     cur.pos += 2;
                     let _ = cur.parse_ident()?;
+                    seg_start = cur.pos;
                     continue;
                 }
             }
@@ -1502,9 +1576,11 @@ pub fn parse_create_routine(sql: &str) -> RoutineParseResult<Option<ParsedCreate
                 _ => {}
             }
             cur.pos += 1;
-            r_end = cur.pos;
         }
-        let rt = normalize_type_spacing(&cur.slice_range(r_start, r_end));
+        if cur.pos > seg_start {
+            kept_parts.push(cur.slice_range(seg_start, cur.pos));
+        }
+        let rt = normalize_type_spacing(&kept_parts.join(" "));
         if rt.is_empty() {
             return Err(RoutineParseError::syntax(
                 "Missing return data type after RETURNS",
@@ -1722,6 +1798,35 @@ pub fn contains_lock_tables(stmt: &RoutineStmt) -> Option<&'static str> {
     }
 }
 
+/// Return `true` if `stmt` contains any `RETURN` statement (MySQL 1313:
+/// `RETURN is only allowed in a FUNCTION` — rejected in triggers and procedures).
+pub fn contains_return(stmt: &RoutineStmt) -> bool {
+    match stmt {
+        RoutineStmt::Return { .. } => true,
+        RoutineStmt::Block(b) => {
+            b.handlers.iter().any(|h| contains_return(&h.body))
+                || b.stmts.iter().any(contains_return)
+        }
+        RoutineStmt::If {
+            branches,
+            else_stmts,
+        } => {
+            branches.iter().any(|(_, s)| s.iter().any(contains_return))
+                || else_stmts.iter().any(contains_return)
+        }
+        RoutineStmt::Case {
+            whens, else_stmts, ..
+        } => {
+            whens.iter().any(|(_, s)| s.iter().any(contains_return))
+                || else_stmts.iter().any(contains_return)
+        }
+        RoutineStmt::While { stmts, .. }
+        | RoutineStmt::Loop { stmts, .. }
+        | RoutineStmt::Repeat { stmts, .. } => stmts.iter().any(contains_return),
+        _ => false,
+    }
+}
+
 /// Collect every SQL statement / query / expression string inside a routine body
 /// (used by `LOCK TABLES` prelocking to discover tables and nested stored functions).
 pub fn collect_routine_sql_fragments<'a>(stmt: &'a RoutineStmt, out: &mut Vec<&'a str>) {
@@ -1796,6 +1901,11 @@ pub fn collect_routine_sql_fragments<'a>(stmt: &'a RoutineStmt, out: &mut Vec<&'
             out.push(until_sql);
         }
         RoutineStmt::Return { expr_sql: Some(e) } => out.push(e),
+        RoutineStmt::Signal { items, .. } | RoutineStmt::Resignal { items, .. } => {
+            for (_, expr) in items {
+                out.push(expr);
+            }
+        }
         RoutineStmt::SelectInto { select_sql, .. } => out.push(select_sql),
         RoutineStmt::Sql(s) => out.push(s),
         _ => {}
@@ -1963,11 +2073,20 @@ mod tests {
         assert_eq!(f.name, "db1.f1");
         assert_eq!(f.params.len(), 2);
         assert_eq!(f.params[1].data_type, "DECIMAL(5, 2)");
-        assert_eq!(
-            f.returns_type.as_deref(),
-            Some("VARCHAR(20) CHARSET utf8mb4")
-        );
+        assert_eq!(f.returns_type.as_deref(), Some("VARCHAR(20)"));
         assert_eq!(f.sql_security, Some(SqlSecurity::Invoker));
         assert!(matches!(f.body, RoutineStmt::Block(_)));
+
+        // DEFINER lookahead must not misclassify CREATE VIEW containing the word `function`
+        assert!(parse_create_routine(
+            "CREATE DEFINER = root@localhost VIEW v AS SELECT function FROM t"
+        )
+        .unwrap()
+        .is_none());
+        // RETURNS SET('a','b') must not treat SET as a body-start statement
+        let f_set = parse_create_routine("CREATE FUNCTION f_set() RETURNS SET('a','b') RETURN 'a'")
+            .unwrap()
+            .unwrap();
+        assert_eq!(f_set.returns_type.as_deref(), Some("SET('a','b')"));
     }
 }

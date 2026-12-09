@@ -3173,6 +3173,18 @@ fn resolved_query_has_stored_function(
                     resolved_expr_has_stored_function(expr, is_stored_fn)
                 }
                 crate::planner::logical::ResolvedSelectItem::Columns(_) => false,
+            }) || sel.from.iter().any(|t| {
+                t.inner_query
+                    .as_ref()
+                    .is_some_and(|q| resolved_query_has_stored_function(q, is_stored_fn))
+            }) || sel.joins.iter().any(|j| {
+                j.table
+                    .inner_query
+                    .as_ref()
+                    .is_some_and(|q| resolved_query_has_stored_function(q, is_stored_fn))
+                    || j.condition
+                        .as_ref()
+                        .is_some_and(|e| resolved_expr_has_stored_function(e, is_stored_fn))
             }) || sel
                 .filter
                 .as_ref()

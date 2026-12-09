@@ -387,8 +387,10 @@ SHOW CREATE PROCEDURE name
 Procedures are stored in `mysql.procedures`, are visible to every session
 and survive restarts. A procedure belongs to a database (`CALL db.p()`, or
 `CALL p()` for one in the current database), and its body runs in that
-database. Creating a routine that exists is error 1304, calling or dropping
-one that does not is 1305 (`PROCEDURE db.name does not exist`). `OUT` and
+database. Procedures and functions share a per-database namespace in
+`mysql.procedures`, so creating a routine whose name already exists in the
+database returns error 1304, and calling or dropping one that does not returns
+1305 (`PROCEDURE db.name does not exist`). `OUT` and
 `INOUT` arguments accept user variables (`@v`) or caller routine locals;
 `IN` arguments are evaluated through the full SQL pipeline (supporting
 subqueries such as `CALL p((1) IN (SELECT ...))`). Single-statement bodies
@@ -415,8 +417,7 @@ Statements supported inside a body:
 | `INSERT`, `UPDATE`, `DELETE`, DDL, transaction statements | |
 | `CALL other_procedure(...)` | Nested calls up to recursion limit (1456); `OUT`/`INOUT` back-propagation |
 | `DECLARE name CURSOR FOR select`, `OPEN`, `FETCH name INTO vars`, `CLOSE` | Materializes on `OPEN`; supports `CLOSE` + re-`OPEN` and enforces 1324/1325/1326/1328/1329 |
-| `DECLARE {CONTINUE \| EXIT} HANDLER FOR cond [, ...] {statement \| BEGIN ... END}` | Supports numeric errno, `SQLSTATE`, named `CONDITION`, `NOT FOUND`, `SQLWARNING`, `SQLEXCEPTION` with exact MySQL precedence (errno > SQLSTATE/named > class); `EXIT` unwinds its declaring block; handled conditions leave no warning |
-| `RETURN` | Ends the procedure |
+| `DECLARE {CONTINUE \| EXIT} HANDLER FOR cond [, ...] {statement \| BEGIN ... END}` | Supports numeric errno, `SQLSTATE`, named `CONDITION`, `NOT FOUND`, `SQLWARNING` (fires on `SIGNAL SQLSTATE '01...'`), `SQLEXCEPTION` with exact MySQL precedence (errno > SQLSTATE/named > class); `EXIT` unwinds its declaring block; handled conditions leave no warning |
 
 Routine locals and parameters are bound natively inside `Resolver` (never via
 string substitution), shadowing unqualified table columns while evaluating as

@@ -1264,21 +1264,38 @@ impl QueryEngine {
         };
 
         // Handle top-level `SELECT ... INTO @a, @b` (multi-variable, quoted names,
-        // pre-FROM or trailing position) before sqlparser sees it.
-        if starts_with_ci("SELECT ") || starts_with_ci("WITH ") {
-            match crate::sql::routine::extract_select_into(trimmed) {
-                Ok(Some(parts)) => {
-                    return match self
-                        .execute_select_into(&parts.select_sql, &parts.targets, false)
-                        .await
-                    {
-                        Ok(_) => self.send_ok().await,
-                        Err(e) => self.send_error(e.code, &e.sqlstate, &e.message).await,
-                    };
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    return self.send_error(e.code, e.sqlstate, &e.message).await;
+        // pre-FROM or trailing position, comments/newlines/parentheses) before sqlparser sees it.
+        if trimmed
+            .as_bytes()
+            .windows(4)
+            .any(|w| w.eq_ignore_ascii_case(b"into"))
+        {
+            let starts_select_like = crate::sql::routine::tokenize_with_byte_spans(trimmed)
+                .ok()
+                .and_then(|ts| ts.into_iter().next())
+                .is_some_and(|(t, _, _)| match t {
+                    sqlparser::tokenizer::Token::LParen => true,
+                    sqlparser::tokenizer::Token::Word(w) if w.quote_style.is_none() => {
+                        w.value.eq_ignore_ascii_case("SELECT")
+                            || w.value.eq_ignore_ascii_case("WITH")
+                    }
+                    _ => false,
+                });
+            if starts_select_like {
+                match crate::sql::routine::extract_select_into(trimmed) {
+                    Ok(Some(parts)) => {
+                        return match self
+                            .execute_select_into(&parts.select_sql, &parts.targets, false, None)
+                            .await
+                        {
+                            Ok(_) => self.send_ok().await,
+                            Err(e) => self.send_error(e.code, &e.sqlstate, &e.message).await,
+                        };
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        return self.send_error(e.code, e.sqlstate, &e.message).await;
+                    }
                 }
             }
         }
@@ -1817,9 +1834,11 @@ impl QueryEngine {
                     .get_stored_function(db.trim().trim_matches('`'), func.trim().trim_matches('`'))
                     .is_some()
             } else if let Some(db) = session_db {
-                catalog
-                    .get_stored_function(db, raw_name.trim().trim_matches('`'))
-                    .is_some()
+                let clean = raw_name.trim().trim_matches('`');
+                if crate::executor::eval::is_builtin_function(&clean.to_ascii_uppercase()) {
+                    return false;
+                }
+                catalog.get_stored_function(db, clean).is_some()
             } else {
                 false
             }
@@ -5980,6 +5999,8 @@ impl QueryEngine {
         // `self.temp` so `CREATE TEMPORARY TABLE t AS SELECT * FROM t` reads
         // from the existing permanent table `t` and a failing SELECT leaves no
         // temporary table behind.
+        let mut temp_stmt_start = None;
+        let mut temp_implicit_txn_id = None;
         let source_rows = if let Some(source_stmt) = source_opt {
             self.lock_used_now(&temp_auth, &plan_use, &[], TableUse::Read)
                 .await?;
@@ -6016,13 +6037,20 @@ impl QueryEngine {
                 self.session.collation_connection,
             );
             self.populate_plan_sysvars(&compiled);
-            // The source query reads in the session's transaction; the rows
-            // it gives go to the session's own storage, not through Raft.
-            let (txn_ctx, implicit_txn_id) = self.begin_statement(false, false)?;
-            debug_assert!(
-                implicit_txn_id.is_none(),
-                "a plain read opens no transaction"
-            );
+            let calls_stored_fn = self.compiled_calls_stored_function(&compiled);
+            // The source query reads in the session's transaction; if it invokes
+            // a stored function under autocommit on the primary, open an implicit
+            // transaction so any DML performed by the function commits atomically
+            // with this statement (or rolls back if evaluation/population fails).
+            let start = self.statement_start();
+            let (mut txn_ctx, implicit_txn_id) =
+                self.begin_statement(calls_stored_fn && !self.read_only(), false)?;
+            temp_stmt_start = Some(start);
+            temp_implicit_txn_id = implicit_txn_id;
+            if let Err(err) = self.consistent_read(&mut txn_ctx, &plan_use).await {
+                self.abandon_statement(start).await;
+                return Err(err);
+            }
             let active_tables: std::collections::HashSet<TableName> =
                 plan_use.used.iter().map(|(n, _)| n.clone()).collect();
             let host = self.make_trigger_host(active_tables);
@@ -6064,7 +6092,11 @@ impl QueryEngine {
             match run_res {
                 Ok(rows) => rows,
                 Err(err) => {
+                    self.abandon_statement(start).await;
                     let (code, state, msg) = executor_error_code_and_state(&err);
+                    if code == 1213 {
+                        self.roll_back_open_transaction().await;
+                    }
                     return Ok(Some(Err(QueryError::new(code, state, &msg))));
                 }
             }
@@ -6074,9 +6106,12 @@ impl QueryEngine {
 
         let has_auto_inc = table_def.columns.iter().any(|c| c.auto_increment);
         // Store both definition and row range exclusively in this session.
-        self.temp
-            .add_table(table_def.clone())
-            .map_err(ProtocolError::Executor)?;
+        if let Err(err) = self.temp.add_table(table_def.clone()) {
+            if let Some(start) = temp_stmt_start {
+                self.abandon_statement(start).await;
+            }
+            return Err(ProtocolError::Executor(err));
+        }
 
         let mut affected = 0u64;
         let mut next_auto_inc = auto_increment.unwrap_or(1).max(1);
@@ -6095,9 +6130,19 @@ impl QueryEngine {
                 Err(err) => {
                     self.temp.remove_table(&name);
                     self.txn_manager.auto_increment().forget(table_id);
+                    if let Some(start) = temp_stmt_start {
+                        self.abandon_statement(start).await;
+                    }
                     let (code, state, msg) = executor_error_code_and_state(&err);
                     return Ok(Some(Err(QueryError::new(code, state, &msg))));
                 }
+            }
+        }
+        if let Some(txn_id) = temp_implicit_txn_id {
+            if let Err(err) = self.end_implicit_txn(txn_id, false).await {
+                self.temp.remove_table(&name);
+                self.txn_manager.auto_increment().forget(table_id);
+                return Err(err);
             }
         }
         if has_auto_inc && (auto_increment.is_some() || next_auto_inc > 1) {
@@ -6247,6 +6292,32 @@ impl QueryEngine {
                                 })
                             })
                             .unwrap_or_default();
+                        let placeholder_count = |expr_sql: &str| -> usize {
+                            crate::sql::routine::tokenize_with_byte_spans(expr_sql)
+                                .map(|ts| {
+                                    ts.into_iter()
+                                        .filter(|(t, _, _)| {
+                                            matches!(
+                                                t,
+                                                sqlparser::tokenizer::Token::Placeholder(s)
+                                                    if s == "?"
+                                            )
+                                        })
+                                        .count()
+                                })
+                                .unwrap_or(0)
+                        };
+                        let total_placeholders: usize =
+                            raw_args.iter().map(|a| placeholder_count(a)).sum();
+                        if total_placeholders != vars.len() {
+                            self.send_error(
+                                1210,
+                                states::GENERAL_ERROR,
+                                "Incorrect arguments to EXECUTE",
+                            )
+                            .await?;
+                            return Ok(Some(()));
+                        }
                         let user_vars_arc = self.session.user_variables();
                         let user_vars = user_vars_arc.read();
                         let mut param_idx = 0usize;
@@ -6267,9 +6338,10 @@ impl QueryEngine {
                                     &[val],
                                 ));
                             } else {
-                                // Substitute any `?` embedded inside a compound arg expression
-                                let mut sub_vals = Vec::new();
-                                for _ in arg_sql.matches('?') {
+                                // Substitute only real `?` placeholder tokens (ignoring `?` inside strings/comments)
+                                let n_ph = placeholder_count(arg_sql);
+                                let mut sub_vals = Vec::with_capacity(n_ph);
+                                for _ in 0..n_ph {
                                     let val =
                                         vars.get(param_idx).and_then(|v| user_vars.get(v).cloned());
                                     param_idx += 1;
@@ -6280,7 +6352,12 @@ impl QueryEngine {
                                 ));
                             }
                         }
-                        format!("CALL {raw_proc}({})", bound_args.join(", "))
+                        let quoted_proc = raw_proc
+                            .split('.')
+                            .map(|part| format!("`{}`", part.trim_matches('`').replace('`', "``")))
+                            .collect::<Vec<_>>()
+                            .join(".");
+                        format!("CALL {quoted_proc}({})", bound_args.join(", "))
                     } else {
                         let values: Vec<_> = {
                             let user_vars = self.session.user_variables();
@@ -7737,6 +7814,12 @@ impl QueryEngine {
         let mut def = match TriggerDef::from_create_sql(sql) {
             Ok(def) => def,
             Err(message) => {
+                if message.contains("is not allowed in stored function or trigger") {
+                    return self.send_error(1314, "0A000", &message).await;
+                }
+                if message.contains("RETURN is only allowed in a FUNCTION") {
+                    return self.send_error(1313, "42000", &message).await;
+                }
                 return self
                     .send_error(codes::ER_PARSE_ERROR, states::SYNTAX_ERROR, &message)
                     .await;
@@ -8330,6 +8413,7 @@ impl QueryEngine {
         select_sql: &str,
         targets: &[crate::sql::routine::IntoTarget],
         allow_locals: bool,
+        local_types: Option<&std::collections::HashMap<String, String>>,
     ) -> Result<bool, QueryError> {
         use crate::sql::routine::IntoTarget;
 
@@ -8376,8 +8460,29 @@ impl QueryEngine {
         }
 
         let row = &rows[0];
+        let sql_mode = self.session.sql_mode();
+        let mut coerced_vals = Vec::with_capacity(targets.len());
         for (i, target) in targets.iter().enumerate() {
             let val = row.get_opt(i).cloned().unwrap_or(Datum::Null);
+            let final_val = match target {
+                IntoTarget::Local(name) => {
+                    if let Some(ty) = local_types.and_then(|m| m.get(name)) {
+                        routine::coerce_routine_datum(
+                            val,
+                            name,
+                            ty,
+                            sql_mode,
+                            self.session.diagnostics_mut(),
+                        )?
+                    } else {
+                        val
+                    }
+                }
+                IntoTarget::UserVar(_) => val,
+            };
+            coerced_vals.push(final_val);
+        }
+        for (target, val) in targets.iter().zip(coerced_vals) {
             match target {
                 IntoTarget::UserVar(name) => {
                     self.session.set_user_variable(name, val);

@@ -3447,8 +3447,45 @@ impl<'a> Resolver<'a> {
         }
     }
 
+    /// Resolve a `LIMIT` or `OFFSET` expression (integer literal or routine local).
+    fn resolve_limit_value(&self, expr: &sp::Expr, label: &str) -> SqlResult<Option<u64>> {
+        match expr {
+            sp::Expr::Value(val_with_span) => {
+                if let sp::Value::Number(ref n, _) = val_with_span.value {
+                    let parsed = n.parse::<u64>().map_err(|_| {
+                        SqlError::InvalidOperation(format!("Invalid {label} value: '{n}'"))
+                    })?;
+                    return Ok(Some(parsed));
+                }
+                Ok(None)
+            }
+            sp::Expr::Identifier(ident) if !matches!(ident.quote_style, Some('\'') | Some('"')) => {
+                if let Some(val) = self
+                    .routine_locals
+                    .and_then(|m| m.get(&ident.value.to_ascii_lowercase()))
+                {
+                    let n = val.as_int().ok_or_else(|| {
+                        SqlError::InvalidOperation(format!(
+                            "Invalid {label} value: '{}'",
+                            val.to_display_string()
+                        ))
+                    })?;
+                    if n < 0 {
+                        return Err(SqlError::InvalidOperation(format!(
+                            "Invalid {label} value: '{n}'"
+                        )));
+                    }
+                    return Ok(Some(n as u64));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// Parse LIMIT and OFFSET values from a `sp::LimitClause`.
     fn parse_limit_clause(
+        &self,
         limit_clause: &Option<sp::LimitClause>,
     ) -> SqlResult<(Option<u64>, Option<u64>)> {
         let mut limit_val = None;
@@ -3456,41 +3493,16 @@ impl<'a> Resolver<'a> {
         if let Some(ref lc) = limit_clause {
             match lc {
                 sp::LimitClause::LimitOffset { limit, offset, .. } => {
-                    if let Some(sp::Expr::Value(ref val_with_span)) = limit {
-                        if let sp::Value::Number(ref n, _) = val_with_span.value {
-                            limit_val = Some(n.parse().map_err(|_| {
-                                SqlError::InvalidOperation(format!("Invalid LIMIT value: '{}'", n))
-                            })?);
-                        }
+                    if let Some(lim_expr) = limit {
+                        limit_val = self.resolve_limit_value(lim_expr, "LIMIT")?;
                     }
                     if let Some(ref off) = offset {
-                        if let sp::Expr::Value(ref val_with_span) = off.value {
-                            if let sp::Value::Number(ref n, _) = val_with_span.value {
-                                offset_val = Some(n.parse().map_err(|_| {
-                                    SqlError::InvalidOperation(format!(
-                                        "Invalid OFFSET value: '{}'",
-                                        n
-                                    ))
-                                })?);
-                            }
-                        }
+                        offset_val = self.resolve_limit_value(&off.value, "OFFSET")?;
                     }
                 }
                 sp::LimitClause::OffsetCommaLimit { offset, limit } => {
-                    if let sp::Expr::Value(ref val_with_span) = limit {
-                        if let sp::Value::Number(ref n, _) = val_with_span.value {
-                            limit_val = Some(n.parse().map_err(|_| {
-                                SqlError::InvalidOperation(format!("Invalid LIMIT value: '{}'", n))
-                            })?);
-                        }
-                    }
-                    if let sp::Expr::Value(ref val_with_span) = offset {
-                        if let sp::Value::Number(ref n, _) = val_with_span.value {
-                            offset_val = Some(n.parse().map_err(|_| {
-                                SqlError::InvalidOperation(format!("Invalid OFFSET value: '{}'", n))
-                            })?);
-                        }
-                    }
+                    limit_val = self.resolve_limit_value(limit, "LIMIT")?;
+                    offset_val = self.resolve_limit_value(offset, "OFFSET")?;
                 }
             }
         }
@@ -3555,7 +3567,7 @@ impl<'a> Resolver<'a> {
             }
         }
 
-        let (lim, off) = Self::parse_limit_clause(&query.limit_clause)?;
+        let (lim, off) = self.parse_limit_clause(&query.limit_clause)?;
         if lim.is_some() {
             union.limit = lim;
         }
@@ -3680,7 +3692,7 @@ impl<'a> Resolver<'a> {
         }
 
         // Handle LIMIT/OFFSET
-        let (lim, off) = Self::parse_limit_clause(&query.limit_clause)?;
+        let (lim, off) = self.parse_limit_clause(&query.limit_clause)?;
         if lim.is_some() {
             result.limit = lim;
         }
@@ -4545,9 +4557,10 @@ impl<'a> Resolver<'a> {
                 // local resolves to a constant literal (MySQL `SELECT s1` -> header `s1`).
                 let alias = match expr {
                     sp::Expr::Identifier(ident)
-                        if self
-                            .routine_locals
-                            .is_some_and(|m| m.contains_key(&ident.value.to_ascii_lowercase())) =>
+                        if !matches!(ident.quote_style, Some('\'') | Some('"'))
+                            && self.routine_locals.is_some_and(|m| {
+                                m.contains_key(&ident.value.to_ascii_lowercase())
+                            }) =>
                     {
                         Some(ident.value.clone())
                     }

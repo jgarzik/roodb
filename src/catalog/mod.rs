@@ -1668,22 +1668,34 @@ impl TriggerDef {
                 "{what} TABLES is not allowed in stored function or trigger"
             ));
         }
+        if crate::sql::routine::contains_return(&body_ast) {
+            return Err("RETURN is only allowed in a FUNCTION".to_string());
+        }
         // Validate single-statement SQL bodies at CREATE TRIGGER time (matches MySQL
-        // parse validation) and collect plain SQL fragments for LOCK TABLES prelocking.
+        // parse validation) and collect plain SQL + expression fragments for
+        // LOCK TABLES prelocking.
         let mut fragments = Vec::new();
         crate::sql::routine::collect_routine_sql_fragments(&body_ast, &mut fragments);
         let mut body_stmts = Vec::new();
         for frag in fragments {
-            if let Ok(stmt) = crate::sql::Parser::parse_one(frag) {
-                body_stmts.push(stmt);
-            } else if matches!(&body_ast, crate::sql::routine::RoutineStmt::Sql(_)) {
-                // Single non-compound body that failed sqlparser (excluding txn_stmt/acl_stmt
-                // which have their own parsers and will be checked at runtime for 1422).
-                if crate::sql::txn_stmt::parse(frag).is_none()
-                    && crate::sql::acl_stmt::parse(frag).is_none()
-                {
-                    let err = crate::sql::Parser::parse_one(frag).unwrap_err();
-                    return Err(format!("Parse error in trigger body: {err}"));
+            match crate::sql::Parser::parse_one(frag) {
+                Ok(stmt) => body_stmts.push(stmt),
+                Err(err) => {
+                    if matches!(&body_ast, crate::sql::routine::RoutineStmt::Sql(_)) {
+                        // Single non-compound body that failed sqlparser (excluding txn_stmt/acl_stmt
+                        // which have their own parsers and will be checked at runtime for 1422).
+                        if crate::sql::txn_stmt::parse(frag).is_none()
+                            && crate::sql::acl_stmt::parse(frag).is_none()
+                        {
+                            return Err(format!("Parse error in trigger body: {err}"));
+                        }
+                    } else if let Ok(expr_stmt) =
+                        crate::sql::Parser::parse_one(&format!("SELECT ({frag})"))
+                    {
+                        // Preserve expression fragments (IF/WHILE/CASE/DECLARE DEFAULT/SIGNAL)
+                        // so LOCK TABLES prelocks any stored functions invoked in them.
+                        body_stmts.push(expr_stmt);
+                    }
                 }
             }
         }
