@@ -1027,7 +1027,8 @@ impl PhysicalPlan {
             match expr {
                 ResolvedExpr::ScalarSubquery { query, .. }
                 | ResolvedExpr::ExistsSubquery { query, .. } => query_lock_mode(query),
-                ResolvedExpr::InSubquery { expr, query, .. } => {
+                ResolvedExpr::InSubquery { expr, query, .. }
+                | ResolvedExpr::QuantifiedSubquery { expr, query, .. } => {
                     merge(expr_lock_mode(expr), query_lock_mode(query))
                 }
                 ResolvedExpr::BinaryOp { left, right, .. } => {
@@ -1335,7 +1336,7 @@ impl PhysicalPlan {
                 E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
                     collect_query(query, out);
                 }
-                E::InSubquery { expr, query, .. } => {
+                E::InSubquery { expr, query, .. } | E::QuantifiedSubquery { expr, query, .. } => {
                     collect_expr(expr, out);
                     collect_query(query, out);
                 }
@@ -1665,7 +1666,7 @@ impl PhysicalPlan {
                 E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
                     query_has_unlocked(query)
                 }
-                E::InSubquery { expr, query, .. } => {
+                E::InSubquery { expr, query, .. } | E::QuantifiedSubquery { expr, query, .. } => {
                     expr_has_unlocked(expr) || query_has_unlocked(query)
                 }
                 E::WindowFunction {

@@ -777,7 +777,10 @@ impl LogicalPlanBuilder {
             | ResolvedExpr::Cast { expr: inner, .. }
             | ResolvedExpr::BooleanTest { expr: inner, .. }
             | ResolvedExpr::Collate { expr: inner, .. }
-            | ResolvedExpr::InSubquery { expr: inner, .. } => Self::expr_has_window_function(inner),
+            | ResolvedExpr::InSubquery { expr: inner, .. }
+            | ResolvedExpr::QuantifiedSubquery { expr: inner, .. } => {
+                Self::expr_has_window_function(inner)
+            }
             ResolvedExpr::Function { args, order_by, .. } => {
                 args.iter().any(Self::expr_has_window_function)
                     || order_by
@@ -894,7 +897,8 @@ impl LogicalPlanBuilder {
             | ResolvedExpr::Cast { expr: inner, .. }
             | ResolvedExpr::BooleanTest { expr: inner, .. }
             | ResolvedExpr::Collate { expr: inner, .. }
-            | ResolvedExpr::InSubquery { expr: inner, .. } => {
+            | ResolvedExpr::InSubquery { expr: inner, .. }
+            | ResolvedExpr::QuantifiedSubquery { expr: inner, .. } => {
                 Self::extract_and_rewrite_window_funcs(
                     inner,
                     output_idx,
@@ -1094,7 +1098,8 @@ impl LogicalPlanBuilder {
             | ResolvedExpr::Cast { expr, .. }
             | ResolvedExpr::BooleanTest { expr, .. }
             | ResolvedExpr::Collate { expr, .. }
-            | ResolvedExpr::InSubquery { expr, .. } => {
+            | ResolvedExpr::InSubquery { expr, .. }
+            | ResolvedExpr::QuantifiedSubquery { expr, .. } => {
                 Self::expr_has_aggregate_inner(expr, include_any_value)
             }
             ResolvedExpr::Case {
@@ -1235,7 +1240,8 @@ impl LogicalPlanBuilder {
                 Self::collect_implicit_first_rows(low, group_by, out);
                 Self::collect_implicit_first_rows(high, group_by, out);
             }
-            ResolvedExpr::InSubquery { expr: inner, .. } => {
+            ResolvedExpr::InSubquery { expr: inner, .. }
+            | ResolvedExpr::QuantifiedSubquery { expr: inner, .. } => {
                 Self::collect_implicit_first_rows(inner, group_by, out);
             }
             _ => {}
@@ -1322,8 +1328,9 @@ impl LogicalPlanBuilder {
             ResolvedExpr::Collate { expr, .. } => {
                 Self::collect_aggregates(expr, idx, None, out);
             }
-            // InSubquery: collect aggregates from the outer expr only (subquery is self-contained)
-            ResolvedExpr::InSubquery { expr, .. } => {
+            // InSubquery / QuantifiedSubquery: collect aggregates from the outer expr only
+            ResolvedExpr::InSubquery { expr, .. }
+            | ResolvedExpr::QuantifiedSubquery { expr, .. } => {
                 Self::collect_aggregates(expr, idx, None, out);
             }
             ResolvedExpr::WindowFunction {
@@ -1678,6 +1685,17 @@ impl LogicalPlanBuilder {
                 expr: Box::new(Self::rewrite_agg_refs(inner, group_by, all_aggs)),
                 query: query.clone(),
                 negated: *negated,
+            },
+            ResolvedExpr::QuantifiedSubquery {
+                expr: inner,
+                op,
+                is_all,
+                query,
+            } => ResolvedExpr::QuantifiedSubquery {
+                expr: Box::new(Self::rewrite_agg_refs(inner, group_by, all_aggs)),
+                op: *op,
+                is_all: *is_all,
+                query: query.clone(),
             },
             ResolvedExpr::ExistsSubquery { .. } => expr.clone(),
             ResolvedExpr::WindowFunction {
@@ -2207,6 +2225,12 @@ impl LogicalPlanBuilder {
                 let neg = if *negated { " NOT" } else { "" };
                 format!("{}{} IN (SELECT ...)", Self::expr_to_sql(expr), neg)
             }
+            ResolvedExpr::QuantifiedSubquery {
+                expr, op, is_all, ..
+            } => {
+                let q = if *is_all { "ALL" } else { "ANY" };
+                format!("{} {:?} {} (SELECT ...)", Self::expr_to_sql(expr), op, q)
+            }
             ResolvedExpr::ExistsSubquery { negated, .. } => {
                 if *negated {
                     "NOT EXISTS (SELECT ...)".to_string()
@@ -2466,6 +2490,17 @@ impl LogicalPlanBuilder {
                 expr: Box::new(Self::transform_to_output_columns(inner, columns)),
                 query: query.clone(),
                 negated: *negated,
+            },
+            ResolvedExpr::QuantifiedSubquery {
+                expr: inner,
+                op,
+                is_all,
+                query,
+            } => ResolvedExpr::QuantifiedSubquery {
+                expr: Box::new(Self::transform_to_output_columns(inner, columns)),
+                op: *op,
+                is_all: *is_all,
+                query: query.clone(),
             },
             ResolvedExpr::ExistsSubquery { .. } => expr.clone(),
             // Other expression types pass through unchanged

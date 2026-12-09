@@ -7466,7 +7466,8 @@ fn substitute_outer_refs(expr: &mut ResolvedExpr, row: &super::row::Row) {
         ResolvedExpr::ScalarSubquery { query, .. } | ResolvedExpr::ExistsSubquery { query, .. } => {
             substitute_outer_refs_in_query(query, row);
         }
-        ResolvedExpr::InSubquery { expr, query, .. } => {
+        ResolvedExpr::InSubquery { expr, query, .. }
+        | ResolvedExpr::QuantifiedSubquery { expr, query, .. } => {
             substitute_outer_refs(expr, row);
             substitute_outer_refs_in_query(query, row);
         }

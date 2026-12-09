@@ -1441,6 +1441,15 @@ impl QueryEngine {
 
     /// Inner implementation of handle_query (separated to allow boxing for recursion)
     async fn handle_query_inner(&mut self, sql: &str) -> ProtocolResult<()> {
+        // Unwrap leading MySQL conditional comments (`/*!40100 SET @@SQL_MODE='' */`)
+        // before command dispatch so SET / DDL / ACL / transaction intercepts match them.
+        let unwrapped_sql = if sql.trim_start().starts_with("/*!") {
+            crate::sql::Parser::normalize_conditional_comments(sql)
+        } else {
+            std::borrow::Cow::Borrowed(sql)
+        };
+        let sql = unwrapped_sql.as_ref();
+
         // Handle XA distributed transaction statements (`XA START`, `XA END`,
         // `XA PREPARE`, `XA COMMIT`, `XA ROLLBACK`, `XA RECOVER`) first, and
         // refuse any non-XA statement while the session's XA branch is IDLE.
@@ -10937,7 +10946,7 @@ fn expr_privileges(
         E::ScalarSubquery { query, .. } | E::ExistsSubquery { query, .. } => {
             query_privileges(query, temp, catalog, session_db, required)
         }
-        E::InSubquery { expr, query, .. } => {
+        E::InSubquery { expr, query, .. } | E::QuantifiedSubquery { expr, query, .. } => {
             expr_privileges(expr, temp, catalog, session_db, required);
             query_privileges(query, temp, catalog, session_db, required);
         }

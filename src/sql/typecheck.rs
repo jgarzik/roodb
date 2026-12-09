@@ -155,6 +155,9 @@ impl TypeChecker {
             | ResolvedExpr::ExistsSubquery { query, .. } => Self::check_query(query, sql_mode),
             ResolvedExpr::InSubquery {
                 expr: inner, query, ..
+            }
+            | ResolvedExpr::QuantifiedSubquery {
+                expr: inner, query, ..
             } => {
                 Self::check_expr_subqueries(inner, sql_mode)?;
                 Self::check_query(query, sql_mode)
@@ -722,7 +725,8 @@ impl TypeChecker {
                     || Self::expr_has_aggregate(low)
                     || Self::expr_has_aggregate(high)
             }
-            ResolvedExpr::InSubquery { expr, .. } => Self::expr_has_aggregate(expr),
+            ResolvedExpr::InSubquery { expr, .. }
+            | ResolvedExpr::QuantifiedSubquery { expr, .. } => Self::expr_has_aggregate(expr),
             ResolvedExpr::WindowFunction {
                 args,
                 partition_by,
@@ -813,7 +817,8 @@ impl TypeChecker {
             } => Self::first_ungrouped_column(inner, group_by, determined)
                 .or_else(|| Self::first_ungrouped_column(low, group_by, determined))
                 .or_else(|| Self::first_ungrouped_column(high, group_by, determined)),
-            ResolvedExpr::InSubquery { expr: inner, .. } => {
+            ResolvedExpr::InSubquery { expr: inner, .. }
+            | ResolvedExpr::QuantifiedSubquery { expr: inner, .. } => {
                 Self::first_ungrouped_column(inner, group_by, determined)
             }
             ResolvedExpr::WindowFunction {

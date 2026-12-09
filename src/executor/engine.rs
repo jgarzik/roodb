@@ -450,6 +450,35 @@ impl ExecutorEngine {
                         negated: *negated,
                     })
                 }
+                ExecExpr::QuantifiedSubquery {
+                    expr: inner,
+                    op,
+                    is_all,
+                    query,
+                    collation,
+                } => {
+                    let mat_inner = Self::materialize_exec_expr_box(inner, env).await?;
+                    if query_has_outer_refs(query) {
+                        return Ok(ExecExpr::Correlated {
+                            test: SubqueryTest::Quantified {
+                                expr: Box::new(mat_inner),
+                                op: *op,
+                                is_all: *is_all,
+                                collation: *collation,
+                            },
+                            query: query.clone(),
+                            env: Arc::clone(env),
+                        });
+                    }
+                    let values = env.engine.execute_in_subquery(query, &env.params).await?;
+                    Ok(ExecExpr::QuantifiedList {
+                        expr: Box::new(mat_inner),
+                        op: *op,
+                        is_all: *is_all,
+                        values: Arc::from(values),
+                        collation: *collation,
+                    })
+                }
                 ExecExpr::ExistsSubquery { query, negated } => {
                     if query_has_outer_refs(query) {
                         return Ok(ExecExpr::Correlated {

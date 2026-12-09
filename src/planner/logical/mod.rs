@@ -259,6 +259,13 @@ pub enum ResolvedExpr {
         query: Box<ResolvedQuery>,
         negated: bool,
     },
+    /// Quantified comparison subquery: `expr <op> ANY|SOME|ALL (SELECT col FROM ...)`
+    QuantifiedSubquery {
+        expr: Box<ResolvedExpr>,
+        op: BinaryOp,
+        is_all: bool,
+        query: Box<ResolvedQuery>,
+    },
     /// EXISTS / NOT EXISTS subquery
     ExistsSubquery {
         query: Box<ResolvedQuery>,
@@ -437,6 +444,7 @@ impl ResolvedExpr {
             | ResolvedExpr::Between { .. }
             | ResolvedExpr::BooleanTest { .. }
             | ResolvedExpr::InSubquery { .. }
+            | ResolvedExpr::QuantifiedSubquery { .. }
             | ResolvedExpr::ExistsSubquery { .. } => CollationAttr::numeric(connection_collation),
         }
     }
@@ -509,6 +517,7 @@ impl ResolvedExpr {
             ResolvedExpr::Case { result_type, .. } => result_type.clone(),
             ResolvedExpr::ScalarSubquery { result_type, .. } => result_type.clone(),
             ResolvedExpr::InSubquery { .. } => DataType::Boolean,
+            ResolvedExpr::QuantifiedSubquery { .. } => DataType::Boolean,
             ResolvedExpr::ExistsSubquery { .. } => DataType::Boolean,
             ResolvedExpr::WindowFunction { result_type, .. } => result_type.clone(),
         }
@@ -548,6 +557,7 @@ impl ResolvedExpr {
             }
             ResolvedExpr::ScalarSubquery { .. } => true, // Subquery may return NULL or no rows
             ResolvedExpr::InSubquery { .. } => true,     // IN subquery can return NULL
+            ResolvedExpr::QuantifiedSubquery { .. } => true, // ANY/ALL subquery can return NULL
             ResolvedExpr::ExistsSubquery { .. } => false,
             ResolvedExpr::WindowFunction { .. } => true,
             ResolvedExpr::Collate { expr, .. } => expr.is_nullable(),

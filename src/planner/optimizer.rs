@@ -806,6 +806,7 @@ fn is_pure_deterministic(root: &ResolvedExpr) -> bool {
             | ResolvedExpr::SystemVariable { .. }
             | ResolvedExpr::ScalarSubquery { .. }
             | ResolvedExpr::InSubquery { .. }
+            | ResolvedExpr::QuantifiedSubquery { .. }
             | ResolvedExpr::ExistsSubquery { .. }
             | ResolvedExpr::WindowFunction { .. } => return false,
             ResolvedExpr::BinaryOp {

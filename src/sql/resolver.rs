@@ -542,6 +542,32 @@ impl<'a> Resolver<'a> {
                 }
             }
 
+            // CREATE SCHEMA [IF NOT EXISTS] name (MySQL synonym for CREATE DATABASE)
+            sp::Statement::CreateSchema {
+                schema_name,
+                if_not_exists,
+                default_collate_spec,
+                ..
+            } => {
+                use crate::collation::CollationId;
+                let raw_name = match schema_name {
+                    sp::SchemaName::Simple(name) => database_name(&name),
+                    sp::SchemaName::NamedAuthorization(name, _) => database_name(&name),
+                    sp::SchemaName::UnnamedAuthorization(ident) => ident.value,
+                };
+                let collation_name = default_collate_spec.map(|c| c.to_string());
+                let collation = CollationId::resolve_spec(
+                    None,
+                    collation_name.as_deref(),
+                    crate::catalog::DEFAULT_SCHEMA_COLLATION,
+                )?;
+                Ok(ResolvedStatement::CreateDatabase {
+                    name: raw_name,
+                    if_not_exists,
+                    collation,
+                })
+            }
+
             // ANALYZE TABLE
             sp::Statement::Analyze(analyze) => {
                 let table = match analyze.table_name.as_ref() {
@@ -3607,7 +3633,27 @@ impl<'a> Resolver<'a> {
         if let Some(ref with) = query.with {
             for cte in &with.cte_tables {
                 let cte_name = cte.alias.name.value.to_lowercase();
-                let cte_query = self.resolve_query_inner(&cte.query, outer_scope)?;
+                let mut cte_query = self.resolve_query_inner(&cte.query, outer_scope)?;
+                // Apply explicit CTE column list: `WITH cte(c1, c2) AS (SELECT ...)`
+                if !cte.alias.columns.is_empty() {
+                    let alias_names: Vec<String> = cte
+                        .alias
+                        .columns
+                        .iter()
+                        .map(|c| c.name.value.clone())
+                        .collect();
+                    let col_count = cte_query
+                        .output_columns_meta(self.connection_collation)
+                        .len();
+                    if alias_names.len() != col_count {
+                        return Err(SqlError::mysql(
+                            1353,
+                            "HY000",
+                            "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
+                        ));
+                    }
+                    Self::apply_cte_column_aliases(&mut cte_query, &alias_names);
+                }
                 self.ctes.borrow_mut().insert(cte_name, cte_query);
             }
         }
@@ -4086,7 +4132,8 @@ impl<'a> Resolver<'a> {
             | ResolvedExpr::IsNull { expr: inner, .. }
             | ResolvedExpr::BooleanTest { expr: inner, .. }
             | ResolvedExpr::Collate { expr: inner, .. }
-            | ResolvedExpr::InSubquery { expr: inner, .. } => {
+            | ResolvedExpr::InSubquery { expr: inner, .. }
+            | ResolvedExpr::QuantifiedSubquery { expr: inner, .. } => {
                 Self::validate_and_rewrite_grouping_expr(inner, group_by)
             }
             ResolvedExpr::Between {
@@ -4474,24 +4521,69 @@ impl<'a> Resolver<'a> {
                     resolved_from.push(table_ref);
                 }
 
-                // Add joined tables to scope (supporting ON, USING, and NATURAL JOIN)
+                // Add joined tables to scope (supporting ON, USING, NATURAL JOIN, and right-associative NestedJoin)
                 let mut resolved_joins = Vec::new();
                 for (_, joins) in &flat_from {
                     let mut queue: std::collections::VecDeque<&sp::Join> =
                         joins.iter().copied().collect();
                     while let Some(join) = queue.pop_front() {
-                        let mut nested_tail: Vec<&sp::Join> = Vec::new();
+                        let left_aliases: Vec<String> =
+                            scope.table_order.iter().map(|(a, _)| a.clone()).collect();
+                        let join_type = convert_join_type(&join.join_operator)?;
+
+                        // When a JOIN's RHS is a parenthesized multi-table NestedJoin
+                        // (e.g. `t1 LEFT JOIN (t2 a CROSS JOIN t2 b) ON (...)`), evaluate
+                        // the inner join tree as a single derived table while exposing each
+                        // inner table alias at its exact offset in the outer scope. This
+                        // preserves outer-join NULL-padding across the entire inner group
+                        // AND lets the outer ON / SELECT / WHERE reference `a.*` and `b.*`.
+                        let nested_has_joins = matches!(
+                            &join.relation,
+                            sp::TableFactor::NestedJoin { table_with_joins, .. }
+                                if !table_with_joins.joins.is_empty()
+                                    || matches!(
+                                        table_with_joins.relation,
+                                        sp::TableFactor::NestedJoin { .. }
+                                    )
+                        );
+                        if nested_has_joins {
+                            let sp::TableFactor::NestedJoin {
+                                table_with_joins, ..
+                            } = &join.relation
+                            else {
+                                unreachable!()
+                            };
+                            let (table_ref, inner_scope) =
+                                self.resolve_nested_join_group(table_with_joins, outer_scope)?;
+                            let right_aliases: Vec<String> = inner_scope
+                                .table_order
+                                .iter()
+                                .map(|(a, _)| a.clone())
+                                .collect();
+                            scope.merge_nested_scope(&inner_scope)?;
+                            let first_right =
+                                right_aliases.first().map(String::as_str).unwrap_or("");
+                            let condition = self.resolve_join_constraint(
+                                &join.join_operator,
+                                join_type,
+                                &left_aliases,
+                                first_right,
+                                &mut scope,
+                            )?;
+                            resolved_joins.push(ResolvedJoin {
+                                table: table_ref,
+                                join_type,
+                                condition,
+                            });
+                            continue;
+                        }
+
                         let join_relation = match &join.relation {
                             sp::TableFactor::NestedJoin {
                                 table_with_joins, ..
-                            } => unwrap_nested_join(table_with_joins, &mut nested_tail),
+                            } => &table_with_joins.relation,
                             other => other,
                         };
-                        for nj in nested_tail.into_iter().rev() {
-                            queue.push_front(nj);
-                        }
-                        let left_aliases: Vec<String> =
-                            scope.table_order.iter().map(|(a, _)| a.clone()).collect();
                         let table_ref = self.resolve_table_factor(join_relation)?;
 
                         let alias = table_ref
@@ -4522,7 +4614,6 @@ impl<'a> Resolver<'a> {
                             scope.add_table_unique(&alias, &table_ref.name, table_def)?;
                         }
 
-                        let join_type = convert_join_type(&join.join_operator)?;
                         let condition = self.resolve_join_constraint(
                             &join.join_operator,
                             join_type,
@@ -5343,6 +5434,37 @@ impl<'a> Resolver<'a> {
                     Ok(extract)
                 }
             }
+            // Row-value constructor comparisons: (a, b) <op> (c, d)
+            sp::Expr::BinaryOp { left, op, right }
+                if matches!(left.as_ref(), sp::Expr::Tuple(_))
+                    || matches!(right.as_ref(), sp::Expr::Tuple(_)) =>
+            {
+                let lhs_items = match left.as_ref() {
+                    sp::Expr::Tuple(v) => v.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                let rhs_items = match right.as_ref() {
+                    sp::Expr::Tuple(v) => v.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                if lhs_items.len() != rhs_items.len() {
+                    return Err(SqlError::mysql(
+                        1241,
+                        "21000",
+                        format!("Operand should contain {} column(s)", lhs_items.len()),
+                    ));
+                }
+                let binary_op = convert_binary_op(op)?;
+                let lvals: Vec<ResolvedExpr> = lhs_items
+                    .iter()
+                    .map(|e| self.resolve_expr_with_aliases(e, scope, select_columns))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                let rvals: Vec<ResolvedExpr> = rhs_items
+                    .iter()
+                    .map(|e| self.resolve_expr_with_aliases(e, scope, select_columns))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                Self::lower_tuple_comparison(&lvals, binary_op, &rvals)
+            }
             sp::Expr::BinaryOp { left, op, right } => {
                 let l = self.resolve_expr_with_aliases(left, scope, select_columns)?;
                 let r = self.resolve_expr_with_aliases(right, scope, select_columns)?;
@@ -5583,6 +5705,37 @@ impl<'a> Resolver<'a> {
                 } else {
                     Ok(extract)
                 }
+            }
+            // Row-value constructor comparisons: (a, b) <op> (c, d)
+            sp::Expr::BinaryOp { left, op, right }
+                if matches!(left.as_ref(), sp::Expr::Tuple(_))
+                    || matches!(right.as_ref(), sp::Expr::Tuple(_)) =>
+            {
+                let lhs_items = match left.as_ref() {
+                    sp::Expr::Tuple(v) => v.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                let rhs_items = match right.as_ref() {
+                    sp::Expr::Tuple(v) => v.as_slice(),
+                    other => std::slice::from_ref(other),
+                };
+                if lhs_items.len() != rhs_items.len() {
+                    return Err(SqlError::mysql(
+                        1241,
+                        "21000",
+                        format!("Operand should contain {} column(s)", lhs_items.len()),
+                    ));
+                }
+                let binary_op = convert_binary_op(op)?;
+                let lvals: Vec<ResolvedExpr> = lhs_items
+                    .iter()
+                    .map(|e| self.resolve_expr(e, scope))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                let rvals: Vec<ResolvedExpr> = rhs_items
+                    .iter()
+                    .map(|e| self.resolve_expr(e, scope))
+                    .collect::<SqlResult<Vec<_>>>()?;
+                Self::lower_tuple_comparison(&lvals, binary_op, &rvals)
             }
             sp::Expr::BinaryOp { left, op, right } => {
                 let resolved_left = self.resolve_expr(left, scope)?;
@@ -6261,6 +6414,73 @@ impl<'a> Resolver<'a> {
                 })
             }
 
+            // Quantified subquery comparisons: `expr <op> ANY|SOME (SELECT ...)`
+            sp::Expr::AnyOp {
+                left,
+                compare_op,
+                right,
+                ..
+            } => {
+                let binary_op = convert_binary_op(compare_op)?;
+                let resolved_left = self.resolve_expr(left, scope)?;
+                let subquery = match right.as_ref() {
+                    sp::Expr::Subquery(q) => q,
+                    other => {
+                        return Err(SqlError::Unsupported(format!(
+                            "ANY/SOME operand must be a subquery: {other:?}"
+                        )));
+                    }
+                };
+                let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                if binary_op == BinaryOp::Eq {
+                    Ok(ResolvedExpr::InSubquery {
+                        expr: Box::new(resolved_left),
+                        query: Box::new(inner_query),
+                        negated: false,
+                    })
+                } else {
+                    Ok(ResolvedExpr::QuantifiedSubquery {
+                        expr: Box::new(resolved_left),
+                        op: binary_op,
+                        is_all: false,
+                        query: Box::new(inner_query),
+                    })
+                }
+            }
+
+            // Quantified subquery comparisons: `expr <op> ALL (SELECT ...)`
+            sp::Expr::AllOp {
+                left,
+                compare_op,
+                right,
+            } => {
+                let binary_op = convert_binary_op(compare_op)?;
+                let resolved_left = self.resolve_expr(left, scope)?;
+                let subquery = match right.as_ref() {
+                    sp::Expr::Subquery(q) => q,
+                    other => {
+                        return Err(SqlError::Unsupported(format!(
+                            "ALL operand must be a subquery: {other:?}"
+                        )));
+                    }
+                };
+                let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                if binary_op == BinaryOp::NotEq {
+                    Ok(ResolvedExpr::InSubquery {
+                        expr: Box::new(resolved_left),
+                        query: Box::new(inner_query),
+                        negated: true,
+                    })
+                } else {
+                    Ok(ResolvedExpr::QuantifiedSubquery {
+                        expr: Box::new(resolved_left),
+                        op: binary_op,
+                        is_all: true,
+                        query: Box::new(inner_query),
+                    })
+                }
+            }
+
             // EXISTS / NOT EXISTS subquery
             sp::Expr::Exists { subquery, negated } => {
                 let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
@@ -6822,6 +7042,287 @@ impl<'a> Resolver<'a> {
     }
 
     /// Resolve a `ROWS` / `RANGE` window frame specification into a typed `WindowFrame`.
+    /// Apply explicit CTE column names (`WITH cte(c1, c2) AS (SELECT ...)`) to a resolved query.
+    fn apply_cte_column_aliases(rq: &mut ResolvedQuery, alias_names: &[String]) {
+        fn rename_select(select: &mut ResolvedSelect, alias_names: &[String]) {
+            let mut new_items = Vec::with_capacity(alias_names.len());
+            let mut pos = 0usize;
+            for item in std::mem::take(&mut select.columns) {
+                match item {
+                    ResolvedSelectItem::Expr { expr, .. } => {
+                        let alias = alias_names.get(pos).cloned();
+                        pos += 1;
+                        new_items.push(ResolvedSelectItem::Expr { expr, alias });
+                    }
+                    ResolvedSelectItem::Columns(cols) => {
+                        for col in cols {
+                            let alias = alias_names.get(pos).cloned();
+                            pos += 1;
+                            new_items.push(ResolvedSelectItem::Expr {
+                                expr: ResolvedExpr::Column(col),
+                                alias,
+                            });
+                        }
+                    }
+                }
+            }
+            select.columns = new_items;
+        }
+        match rq {
+            ResolvedQuery::Select(s) => rename_select(s, alias_names),
+            ResolvedQuery::Union(u) => Self::apply_cte_column_aliases(&mut u.left, alias_names),
+        }
+    }
+
+    /// Lower a row-value constructor comparison `(a1, ..., an) <op> (b1, ..., bn)`
+    /// into an equivalent boolean `ResolvedExpr` tree with exact SQL lexicographic semantics.
+    fn lower_tuple_comparison(
+        lvals: &[ResolvedExpr],
+        op: BinaryOp,
+        rvals: &[ResolvedExpr],
+    ) -> SqlResult<ResolvedExpr> {
+        let cmp = |l: &ResolvedExpr, o: BinaryOp, r: &ResolvedExpr| ResolvedExpr::BinaryOp {
+            left: Box::new(l.clone()),
+            op: o,
+            right: Box::new(r.clone()),
+            result_type: DataType::Boolean,
+        };
+        let and = |a: ResolvedExpr, b: ResolvedExpr| ResolvedExpr::BinaryOp {
+            left: Box::new(a),
+            op: BinaryOp::And,
+            right: Box::new(b),
+            result_type: DataType::Boolean,
+        };
+        let or = |a: ResolvedExpr, b: ResolvedExpr| ResolvedExpr::BinaryOp {
+            left: Box::new(a),
+            op: BinaryOp::Or,
+            right: Box::new(b),
+            result_type: DataType::Boolean,
+        };
+        if lvals.is_empty() {
+            return Err(SqlError::Parse("Empty row constructor".to_string()));
+        }
+        match op {
+            BinaryOp::Eq | BinaryOp::Spaceship => {
+                let mut acc = cmp(&lvals[0], op, &rvals[0]);
+                for (l, r) in lvals[1..].iter().zip(&rvals[1..]) {
+                    acc = and(acc, cmp(l, op, r));
+                }
+                Ok(acc)
+            }
+            BinaryOp::NotEq => {
+                let mut acc = cmp(&lvals[0], BinaryOp::NotEq, &rvals[0]);
+                for (l, r) in lvals[1..].iter().zip(&rvals[1..]) {
+                    acc = or(acc, cmp(l, BinaryOp::NotEq, r));
+                }
+                Ok(acc)
+            }
+            BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                let strict_op = match op {
+                    BinaryOp::Lt | BinaryOp::LtEq => BinaryOp::Lt,
+                    BinaryOp::Gt | BinaryOp::GtEq => BinaryOp::Gt,
+                    _ => unreachable!(),
+                };
+                // Build right-to-left:
+                // (a1, a2, a3) <= (b1, b2, b3)
+                //   === (a1 < b1) OR (a1 = b1 AND ((a2 < b2) OR (a2 = b2 AND (a3 <= b3))))
+                let last = lvals.len() - 1;
+                let mut acc = cmp(&lvals[last], op, &rvals[last]);
+                for i in (0..last).rev() {
+                    let eq_and_rest = and(cmp(&lvals[i], BinaryOp::Eq, &rvals[i]), acc);
+                    acc = or(cmp(&lvals[i], strict_op, &rvals[i]), eq_and_rest);
+                }
+                Ok(acc)
+            }
+            _ => Err(SqlError::Unsupported(format!(
+                "Row-value tuple comparison with operator {op:?}"
+            ))),
+        }
+    }
+
+    /// Resolve a parenthesized multi-table `NestedJoin` RHS into an inline derived
+    /// `ResolvedTableRef` plus its internal `Scope` (so all constituent table aliases
+    /// are exposed in the outer query while preserving atomic outer-join NULL-padding).
+    fn resolve_nested_join_group(
+        &self,
+        twj: &sp::TableWithJoins,
+        outer_scope: Option<&Scope>,
+    ) -> SqlResult<(ResolvedTableRef, Scope)> {
+        fn unwrap_left<'a>(
+            twj: &'a sp::TableWithJoins,
+            out_joins: &mut Vec<&'a sp::Join>,
+        ) -> &'a sp::TableFactor {
+            let base = match &twj.relation {
+                sp::TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } => unwrap_left(table_with_joins, out_joins),
+                other => other,
+            };
+            for j in &twj.joins {
+                out_joins.push(j);
+            }
+            base
+        }
+
+        let mut inner_joins_ast = Vec::new();
+        let base_factor = unwrap_left(twj, &mut inner_joins_ast);
+        let mut inner_scope = match outer_scope {
+            Some(o) => Scope::with_outer(o),
+            None => Scope::new(),
+        };
+
+        let base_ref = self.resolve_table_factor(base_factor)?;
+        let base_alias = base_ref
+            .alias
+            .clone()
+            .unwrap_or_else(|| base_ref.name.clone());
+        if base_ref.inner_query.is_some()
+            || base_ref
+                .table
+                .as_ref()
+                .is_some_and(|t| crate::catalog::info_schema::is_info_schema_db(&t.database))
+        {
+            let db = base_ref
+                .table
+                .as_ref()
+                .filter(|_| base_alias.eq_ignore_ascii_case(&base_ref.name))
+                .map(|t| t.database.as_str());
+            inner_scope.add_derived_table_unique_with_db(&base_alias, db, &base_ref.columns)?;
+        } else {
+            let table_def = self
+                .table_of(&base_ref)
+                .ok_or_else(|| SqlError::TableNotFound(base_ref.name.clone()))?;
+            inner_scope.add_table_unique(&base_alias, &base_ref.name, table_def)?;
+        }
+
+        let mut resolved_joins = Vec::with_capacity(inner_joins_ast.len());
+        for join in inner_joins_ast {
+            let left_aliases: Vec<String> = inner_scope
+                .table_order
+                .iter()
+                .map(|(a, _)| a.clone())
+                .collect();
+            let join_type = convert_join_type(&join.join_operator)?;
+            let nested_rhs = matches!(
+                &join.relation,
+                sp::TableFactor::NestedJoin { table_with_joins, .. }
+                    if !table_with_joins.joins.is_empty()
+                        || matches!(
+                            table_with_joins.relation,
+                            sp::TableFactor::NestedJoin { .. }
+                        )
+            );
+            let (j_ref, right_alias) = if nested_rhs {
+                let sp::TableFactor::NestedJoin {
+                    table_with_joins, ..
+                } = &join.relation
+                else {
+                    unreachable!()
+                };
+                let (tr, sub_scope) =
+                    self.resolve_nested_join_group(table_with_joins, outer_scope)?;
+                let first_alias = sub_scope
+                    .table_order
+                    .first()
+                    .map(|(a, _)| a.clone())
+                    .unwrap_or_default();
+                inner_scope.merge_nested_scope(&sub_scope)?;
+                (tr, first_alias)
+            } else {
+                let rel = match &join.relation {
+                    sp::TableFactor::NestedJoin {
+                        table_with_joins, ..
+                    } => &table_with_joins.relation,
+                    other => other,
+                };
+                let tr = self.resolve_table_factor(rel)?;
+                let alias = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
+                if tr.inner_query.is_some()
+                    || tr.table.as_ref().is_some_and(|t| {
+                        crate::catalog::info_schema::is_info_schema_db(&t.database)
+                    })
+                {
+                    let db = tr
+                        .table
+                        .as_ref()
+                        .filter(|_| alias.eq_ignore_ascii_case(&tr.name))
+                        .map(|t| t.database.as_str());
+                    inner_scope.add_derived_table_unique_with_db(&alias, db, &tr.columns)?;
+                } else {
+                    let table_def = self
+                        .table_of(&tr)
+                        .ok_or_else(|| SqlError::TableNotFound(tr.name.clone()))?;
+                    inner_scope.add_table_unique(&alias, &tr.name, table_def)?;
+                }
+                (tr, alias.to_lowercase())
+            };
+            let condition = self.resolve_join_constraint(
+                &join.join_operator,
+                join_type,
+                &left_aliases,
+                &right_alias,
+                &mut inner_scope,
+            )?;
+            resolved_joins.push(ResolvedJoin {
+                table: j_ref,
+                join_type,
+                condition,
+            });
+        }
+
+        // Project every column in exact `inner_scope` offset order so outer scope offsets match 1:1.
+        let mut all_cols = Vec::with_capacity(inner_scope.total_columns);
+        let mut cols_meta = Vec::with_capacity(inner_scope.total_columns);
+        for (alias, _) in &inner_scope.table_order {
+            if let Some(info) = inner_scope.tables.get(alias) {
+                for (local_idx, (col_name, dt, nullable, coll)) in info.columns.iter().enumerate() {
+                    let idx = info.global_index(local_idx);
+                    let type_meta = info.col_metas.get(local_idx).copied().unwrap_or_default();
+                    all_cols.push(ResolvedColumn {
+                        table: alias.clone(),
+                        name: col_name.clone(),
+                        index: idx,
+                        data_type: dt.clone(),
+                        nullable: *nullable,
+                        default_value: None,
+                        is_outer_ref: false,
+                        collation: *coll,
+                        type_meta,
+                        enum_set: None,
+                    });
+                    cols_meta.push((col_name.clone(), dt.clone(), *nullable, *coll));
+                }
+            }
+        }
+        let inner_select = ResolvedSelect {
+            distinct: false,
+            columns: vec![ResolvedSelectItem::Columns(all_cols)],
+            from: vec![base_ref],
+            joins: resolved_joins,
+            filter: None,
+            group_by: Vec::new(),
+            with_rollup: false,
+            having: None,
+            order_by: Vec::new(),
+            limit: None,
+            offset: None,
+            suppressed_cols: Vec::new(),
+        };
+        let table_ref = ResolvedTableRef {
+            name: "__nested_join".to_string(),
+            table: None,
+            alias: None,
+            columns: cols_meta,
+            inner_query: Some(Box::new(ResolvedQuery::Select(Box::new(inner_select)))),
+            index_hints: Vec::new(),
+            view_security: None,
+            include_storage_key: false,
+            unique_not_null_keys: Vec::new(),
+            scan_lock: None,
+        };
+        Ok((table_ref, inner_scope))
+    }
+
     /// Resolve a `WindowType` (`OVER w` or `OVER (...)`) into a flattened `WindowSpec`
     /// by resolving any inherited `WINDOW` definitions in `scope.named_windows`.
     fn resolve_effective_window_spec(
@@ -7392,6 +7893,33 @@ impl Scope {
             ));
         }
         self.add_derived_table_with_db(alias, database, columns);
+        Ok(())
+    }
+
+    /// Merge all table entries from an inner `NestedJoin` scope into this scope,
+    /// shifting column offsets by `self.total_columns` and enforcing alias uniqueness (1066).
+    fn merge_nested_scope(&mut self, inner: &Scope) -> SqlResult<()> {
+        let base_offset = self.total_columns;
+        for (alias, _) in &inner.table_order {
+            if self.tables.contains_key(alias) {
+                return Err(SqlError::mysql(
+                    1066,
+                    "42000",
+                    format!("Not unique table/alias: '{}'", alias),
+                ));
+            }
+            if let Some(info) = inner.tables.get(alias) {
+                let mut shifted = info.clone();
+                shifted.column_offset += base_offset;
+                let new_offset = shifted.column_offset;
+                self.tables.insert(alias.clone(), shifted);
+                self.table_order.push((alias.clone(), new_offset));
+            }
+        }
+        for &sup in &inner.suppressed_cols {
+            self.suppressed_cols.insert(sup + base_offset);
+        }
+        self.total_columns += inner.total_columns;
         Ok(())
     }
 
@@ -9041,7 +9569,9 @@ fn expr_has_aggregate_or_window(expr: &ResolvedExpr) -> bool {
                 || expr_has_aggregate_or_window(low)
                 || expr_has_aggregate_or_window(high)
         }
-        ResolvedExpr::InSubquery { expr, .. } => expr_has_aggregate_or_window(expr),
+        ResolvedExpr::InSubquery { expr, .. } | ResolvedExpr::QuantifiedSubquery { expr, .. } => {
+            expr_has_aggregate_or_window(expr)
+        }
         _ => false,
     }
 }
@@ -9055,7 +9585,8 @@ fn check_target_not_in_subqueries(targets: &[TableName], expr: &ResolvedExpr) ->
         ResolvedExpr::ScalarSubquery { query, .. } | ResolvedExpr::ExistsSubquery { query, .. } => {
             check_query_for_target_1093(targets, query)
         }
-        ResolvedExpr::InSubquery { expr, query, .. } => {
+        ResolvedExpr::InSubquery { expr, query, .. }
+        | ResolvedExpr::QuantifiedSubquery { expr, query, .. } => {
             check_target_not_in_subqueries(targets, expr)?;
             check_query_for_target_1093(targets, query)
         }
@@ -9276,7 +9807,9 @@ fn shift_expr_columns(expr: &mut ResolvedExpr, offset: usize) {
             shift_expr_columns(low, offset);
             shift_expr_columns(high, offset);
         }
-        ResolvedExpr::InSubquery { expr, .. } => shift_expr_columns(expr, offset),
+        ResolvedExpr::InSubquery { expr, .. } | ResolvedExpr::QuantifiedSubquery { expr, .. } => {
+            shift_expr_columns(expr, offset)
+        }
         _ => {}
     }
 }
