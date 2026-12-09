@@ -774,6 +774,7 @@ impl Inner {
                 l0_trigger: config.l0_compaction_trigger,
                 level_base_bytes: config.level_base_bytes,
                 tombstone_trigger: config.tombstone_compaction_trigger,
+                ..CompactionLimits::default()
             },
             crash_point: config.crash_point,
             work: Arc::new(Notify::new()),
@@ -1202,18 +1203,33 @@ impl Inner {
         self.commit_manifest(Manifest::retire_forgotten).await
     }
 
-    /// Write a compaction's output and install it in the manifest.
+    /// Write a compaction's outputs and install them atomically in the manifest.
     async fn run_compaction(&self, job: &CompactionJob) -> StorageResult<()> {
-        let output = execute_compaction(&self.io, job, self.horizon()).await?;
+        let outputs = execute_compaction(
+            &self.io,
+            job,
+            self.horizon(),
+            self.limits.max_output_table_bytes,
+            || {
+                let mut m = self.manifest.write();
+                let name = m.next_sstable_name();
+                let path = m.sstable_path(&name);
+                (name, path)
+            },
+        )
+        .await?;
         self.crash_at(CrashPoint::CompactionAfterOutputWritten)?;
 
-        // The output becomes visible, and durable, before any input is
-        // touched. From here a crash leaves the inputs as unlisted files,
-        // which startup deletes.
-        if let Some(info) = &output {
-            self.register_table(info, &job.output_path).await?;
+        // Every output table becomes visible and durable before any input is
+        // touched. From here a crash leaves inputs as unlisted files (deleted
+        // on startup), and a crash before commit_manifest leaves outputs
+        // unlisted (also deleted on startup).
+        let mut infos = Vec::with_capacity(outputs.len());
+        for (info, path) in outputs {
+            self.register_table(&info, &path).await?;
+            infos.push(info);
         }
-        self.commit_manifest(|manifest| apply_compaction(manifest, job, output))
+        self.commit_manifest(|manifest| apply_compaction(manifest, job, infos))
             .await
     }
 

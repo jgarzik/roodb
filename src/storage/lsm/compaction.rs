@@ -54,6 +54,12 @@ pub const LAST_LEVEL: u32 = 6;
 /// what it holds, is compacted to be rid of them.
 pub const TOMBSTONE_TRIGGER: u64 = 1024;
 
+/// Target maximum size of a single compaction output SSTable (64 MiB).
+/// Compaction splits output cleanly on user-key boundaries once the active
+/// output table reaches this budget so all MVCC versions of a key remain in
+/// one file and deeper levels hold bounded, non-overlapping tables.
+pub const MAX_OUTPUT_TABLE_BYTES: u64 = 64 * 1024 * 1024;
+
 /// When compaction runs.
 #[derive(Debug, Clone, Copy)]
 pub struct CompactionLimits {
@@ -64,6 +70,9 @@ pub struct CompactionLimits {
     pub level_base_bytes: u64,
     /// Tombstones that, at half or more of a table, have it compacted.
     pub tombstone_trigger: u64,
+    /// Soft cap on a single compaction output SSTable size before splitting at
+    /// the next user-key boundary.
+    pub max_output_table_bytes: u64,
 }
 
 impl Default for CompactionLimits {
@@ -72,6 +81,7 @@ impl Default for CompactionLimits {
             l0_trigger: L0_COMPACTION_TRIGGER,
             level_base_bytes: L1_BASE_SIZE,
             tombstone_trigger: TOMBSTONE_TRIGGER,
+            max_output_table_bytes: MAX_OUTPUT_TABLE_BYTES,
         }
     }
 }
@@ -522,17 +532,28 @@ async fn merged_stretch(
 }
 
 /// Merge the inputs and write the output table, leaving out what the job's
-/// forgotten ranges forget of each input. Returns `None` if nothing is left
-/// to write (every entry was forgotten, or a tombstone with nothing to
-/// hide).
+/// Execute a compaction job, splitting output into tables of at most
+/// `max_output_table_bytes` cleanly on user-key boundaries so that all MVCC
+/// versions of a given key remain in the same SSTable and all output tables
+/// cover strictly disjoint, ascending key ranges.
 ///
-/// The inputs are read and the output written a stretch at a time: what a
+/// The first output table uses `job.output_name` / `job.output_path`; any
+/// subsequent split tables obtain fresh names/paths via `alloc_output`.
+/// Returns an empty `Vec` if nothing is left to write (every entry was
+/// forgotten, or a tombstone with nothing to hide).
+///
+/// The inputs are read and the outputs written a stretch at a time: what a
 /// compaction holds in memory does not grow with the size of its tables.
-pub async fn execute_compaction(
+pub async fn execute_compaction<F>(
     engine: &IoEngine,
     job: &CompactionJob,
     horizon: u64,
-) -> StorageResult<Option<SstableInfo>> {
+    max_output_table_bytes: u64,
+    mut alloc_output: F,
+) -> StorageResult<Vec<(SstableInfo, PathBuf)>>
+where
+    F: FnMut() -> (String, PathBuf),
+{
     let gc = VersionGc {
         horizon,
         drop_tombstones: job.drop_tombstones,
@@ -547,10 +568,45 @@ pub async fn execute_compaction(
         });
     }
 
-    let mut writer: Option<SstableWriter> = None;
-    let mut min_key: Option<Vec<u8>> = None;
-    let mut max_key: Vec<u8> = Vec::new();
+    struct ActiveOutputTable {
+        writer: SstableWriter,
+        name: String,
+        path: PathBuf,
+        min_key: Vec<u8>,
+        max_key: Vec<u8>,
+        approx_bytes: u64,
+    }
+
+    let split_limit = max_output_table_bytes.max(1);
+    let mut outputs: Vec<(SstableInfo, PathBuf)> = Vec::new();
+    let mut active: Option<ActiveOutputTable> = None;
+    let mut used_initial_name = false;
     let mut after: Option<Vec<u8>> = None;
+
+    async fn finish_active(
+        active: Option<ActiveOutputTable>,
+        filtered_seq: u64,
+        outputs: &mut Vec<(SstableInfo, PathBuf)>,
+    ) -> StorageResult<()> {
+        if let Some(table) = active {
+            let contents = table.writer.contents();
+            table.writer.finish().await?;
+            let size = std::fs::metadata(&table.path)?.len();
+            outputs.push((
+                SstableInfo {
+                    name: table.name,
+                    min_key: table.min_key,
+                    max_key: table.max_key,
+                    size,
+                    filtered_seq,
+                    contents,
+                },
+                table.path,
+            ));
+        }
+        Ok(())
+    }
+
     loop {
         let (entries, reached, done) = merged_chunk(
             &inputs,
@@ -564,51 +620,57 @@ pub async fn execute_compaction(
             after = reached;
         }
         for (key, seq, value) in entries {
-            if writer.is_none() {
-                writer = Some(
-                    SstableWriter::create(engine, &job.output_path, Urgency::Background).await?,
-                );
-                min_key = Some(key.clone());
+            // Split only on user-key boundaries once the current output table reaches
+            // `split_limit`, keeping all MVCC versions of a key in one SSTable.
+            let should_split = active.as_ref().is_some_and(|t| {
+                t.approx_bytes >= split_limit && t.max_key.as_slice() != key.as_slice()
+            });
+            if should_split {
+                finish_active(active.take(), job.filtered_seq, &mut outputs).await?;
             }
-            max_key.clone_from(&key);
-            writer
-                .as_mut()
-                .expect("created above")
-                .add(key, seq, value)
-                .await?;
+
+            if active.is_none() {
+                let (name, path) = if !used_initial_name {
+                    used_initial_name = true;
+                    (job.output_name.clone(), job.output_path.clone())
+                } else {
+                    alloc_output()
+                };
+                let writer = SstableWriter::create(engine, &path, Urgency::Background).await?;
+                active = Some(ActiveOutputTable {
+                    writer,
+                    name,
+                    path,
+                    min_key: key.clone(),
+                    max_key: key.clone(),
+                    approx_bytes: 0,
+                });
+            }
+            let entry_bytes = (key.len() + value.as_ref().map_or(0, Vec::len) + 16) as u64;
+            let table = active.as_mut().expect("created above");
+            table.max_key.clone_from(&key);
+            table.approx_bytes = table.approx_bytes.saturating_add(entry_bytes);
+            table.writer.add(key, seq, value).await?;
         }
         if done {
             break;
         }
     }
-    let (Some(writer), Some(min_key)) = (writer, min_key) else {
-        return Ok(None);
-    };
-    let contents = writer.contents();
-    writer.finish().await?;
-
-    let size = std::fs::metadata(&job.output_path)?.len();
-    Ok(Some(SstableInfo {
-        name: job.output_name.clone(),
-        min_key,
-        max_key,
-        size,
-        filtered_seq: job.filtered_seq,
-        contents,
-    }))
+    finish_active(active.take(), job.filtered_seq, &mut outputs).await?;
+    Ok(outputs)
 }
 
-/// Record a finished job in the manifest: the inputs go, the output arrives.
+/// Record a finished job in the manifest: the inputs go, the outputs arrive.
 /// Memory only; the caller persists the manifest and deletes the input files
 /// afterwards, in that order.
-pub fn apply_compaction(manifest: &mut Manifest, job: &CompactionJob, output: Option<SstableInfo>) {
+pub fn apply_compaction(manifest: &mut Manifest, job: &CompactionJob, outputs: Vec<SstableInfo>) {
     for f in &job.source_files {
         manifest.remove_sstable(job.source_level, &f.name);
     }
     for f in &job.target_files {
         manifest.remove_sstable(job.target_level, &f.name);
     }
-    if let Some(file) = output {
+    for file in outputs {
         manifest.add_sstable(job.target_level, file);
     }
 }
@@ -761,7 +823,7 @@ mod tests {
         let names: Vec<&str> = job.input_names().collect();
         assert_eq!(names, ["large.sst", "under.sst"]);
 
-        apply_compaction(&mut m, &job, Some(info("out.sst", "d", "h", 1200)));
+        apply_compaction(&mut m, &job, vec![info("out.sst", "d", "h", 1200)]);
         let l1: Vec<&str> = m.get_level(1).iter().map(|f| f.name.as_str()).collect();
         let l2: Vec<&str> = m.get_level(2).iter().map(|f| f.name.as_str()).collect();
         assert_eq!(l1, ["small.sst"]);
@@ -795,7 +857,7 @@ mod tests {
             // pick, though it still spans the range.
             let mut out = info("out.sst", "k", "q", 90);
             out.filtered_seq = job.filtered_seq;
-            apply_compaction(&mut m, &job, Some(out));
+            apply_compaction(&mut m, &job, vec![out]);
             assert_eq!(m.level_count(level), 3);
             assert!(pick_compaction(&mut m, &limits, u64::MAX).is_none());
         }
@@ -847,6 +909,7 @@ mod tests {
             l0_trigger: 100,
             level_base_bytes: u64::MAX / 1000,
             tombstone_trigger: 10,
+            ..Default::default()
         };
         let pick = |m: &mut Manifest, horizon| {
             pick_compaction(m, &limits, horizon).map(|job| {
@@ -926,5 +989,88 @@ mod tests {
         };
         m.add_sstable(LAST_LEVEL, info("bottom.sst", "a", "z", u64::MAX / 2));
         assert!(pick_compaction(&mut m, &limits, u64::MAX).is_none());
+    }
+
+    #[tokio::test]
+    async fn compaction_splits_output_on_user_key_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let io = IoEngine::new(crate::io::IoBackend::from_env().unwrap()).unwrap();
+        let mut m = Manifest::open(dir.path()).unwrap();
+
+        // Write one L0 table with 20 distinct keys, each having 2 MVCC versions above horizon=0.
+        let src_name = m.next_sstable_name();
+        let src_path = m.sstable_path(&src_name);
+        let mut w = SstableWriter::create(&io, &src_path, Urgency::Background)
+            .await
+            .unwrap();
+        let payload = vec![b'x'; 256];
+        for i in 0..20u32 {
+            let k = format!("k{i:03}").into_bytes();
+            w.add(k.clone(), 200 + i as u64, Some(payload.clone()))
+                .await
+                .unwrap();
+            w.add(k, 100 + i as u64, Some(payload.clone()))
+                .await
+                .unwrap();
+        }
+        let contents = w.contents();
+        w.finish().await.unwrap();
+        let size = std::fs::metadata(&src_path).unwrap().len();
+        m.add_sstable(
+            0,
+            SstableInfo {
+                name: src_name,
+                min_key: b"k000".to_vec(),
+                max_key: b"k019".to_vec(),
+                size,
+                filtered_seq: 0,
+                contents,
+            },
+        );
+
+        let limits = CompactionLimits {
+            l0_trigger: 1,
+            max_output_table_bytes: 1024,
+            ..Default::default()
+        };
+        let job = pick_compaction(&mut m, &limits, 0).unwrap();
+        let outputs = execute_compaction(&io, &job, 0, limits.max_output_table_bytes, || {
+            let name = m.next_sstable_name();
+            let path = m.sstable_path(&name);
+            (name, path)
+        })
+        .await
+        .unwrap();
+
+        assert!(
+            outputs.len() >= 3,
+            "expected multiple split SSTables, got {}",
+            outputs.len()
+        );
+        // Key ranges must be strictly disjoint and ascending, and all 40 versioned entries preserved.
+        let mut total_entries = 0u64;
+        for pair in outputs.windows(2) {
+            assert!(
+                pair[0].0.max_key < pair[1].0.min_key,
+                "split tables must have strictly disjoint ascending ranges: {:?} vs {:?}",
+                pair[0].0.max_key,
+                pair[1].0.min_key
+            );
+        }
+        for (info, path) in &outputs {
+            total_entries += info.contents.entries;
+            let reader = SstableReader::open(&io, path, Urgency::Background)
+                .await
+                .unwrap();
+            // Every key in this table must have BOTH versions present in the same table.
+            let entries = reader.scan_range(None, None).await.unwrap();
+            assert_eq!(entries.len() as u64, info.contents.entries);
+            assert_eq!(entries.len() % 2, 0);
+            for chunk in entries.chunks(2) {
+                assert_eq!(chunk[0].0, chunk[1].0);
+                assert!(chunk[0].1 > chunk[1].1);
+            }
+        }
+        assert_eq!(total_entries, 40);
     }
 }
