@@ -197,15 +197,19 @@ where
             for p in 0..n {
                 let s = match frame.start {
                     WindowFrameBound::UnboundedPreceding => 0,
-                    WindowFrameBound::Preceding(k) => p.saturating_sub(k as usize),
+                    WindowFrameBound::Preceding(k) => {
+                        p.saturating_sub(k.as_u64().unwrap_or(0) as usize)
+                    }
                     WindowFrameBound::CurrentRow => p,
-                    WindowFrameBound::Following(k) => p.saturating_add(k as usize).min(n),
+                    WindowFrameBound::Following(k) => {
+                        p.saturating_add(k.as_u64().unwrap_or(0) as usize).min(n)
+                    }
                     WindowFrameBound::UnboundedFollowing => n,
                 };
                 let e = match frame.end {
                     WindowFrameBound::UnboundedPreceding => 0,
                     WindowFrameBound::Preceding(k) => {
-                        let k = k as usize;
+                        let k = k.as_u64().unwrap_or(0) as usize;
                         if k > p {
                             0
                         } else {
@@ -213,9 +217,10 @@ where
                         }
                     }
                     WindowFrameBound::CurrentRow => p + 1,
-                    WindowFrameBound::Following(k) => {
-                        p.saturating_add(k as usize).saturating_add(1).min(n)
-                    }
+                    WindowFrameBound::Following(k) => p
+                        .saturating_add(k.as_u64().unwrap_or(0) as usize)
+                        .saturating_add(1)
+                        .min(n),
                     WindowFrameBound::UnboundedFollowing => n,
                 };
                 if s < e {
@@ -258,10 +263,32 @@ where
                 // Use exact i128 arithmetic when all non-NULL keys are Int/UnsignedInt
                 // (avoiding f64 precision loss for BIGINT > 2^53), and f64 otherwise.
                 let (ref ord_expr, asc, _) = order_by[0];
-                let all_int_ord = partition.iter().all(|&row_idx| {
-                    let d = eval_row(ord_expr, row_idx);
-                    d.is_null() || matches!(d, Datum::Int(_) | Datum::UnsignedInt(_))
-                });
+                let bounds_all_int = matches!(
+                    frame.start,
+                    WindowFrameBound::UnboundedPreceding
+                        | WindowFrameBound::CurrentRow
+                        | WindowFrameBound::UnboundedFollowing
+                ) || matches!(
+                    frame.start,
+                    WindowFrameBound::Preceding(o) | WindowFrameBound::Following(o)
+                        if o.as_u64().is_some()
+                );
+                let end_all_int = matches!(
+                    frame.end,
+                    WindowFrameBound::UnboundedPreceding
+                        | WindowFrameBound::CurrentRow
+                        | WindowFrameBound::UnboundedFollowing
+                ) || matches!(
+                    frame.end,
+                    WindowFrameBound::Preceding(o) | WindowFrameBound::Following(o)
+                        if o.as_u64().is_some()
+                );
+                let all_int_ord = bounds_all_int
+                    && end_all_int
+                    && partition.iter().all(|&row_idx| {
+                        let d = eval_row(ord_expr, row_idx);
+                        d.is_null() || matches!(d, Datum::Int(_) | Datum::UnsignedInt(_))
+                    });
 
                 if all_int_ord {
                     let ord_vals: Vec<Option<i128>> = partition
@@ -300,7 +327,7 @@ where
                             WindowFrameBound::UnboundedFollowing => n,
                             WindowFrameBound::CurrentRow => peer_start[p],
                             WindowFrameBound::Preceding(k) => {
-                                let k = i128::from(k);
+                                let k = i128::from(k.as_u64().unwrap_or(0));
                                 let target = if asc {
                                     cur.saturating_sub(k)
                                 } else {
@@ -317,7 +344,7 @@ where
                                 lo_ptr
                             }
                             WindowFrameBound::Following(k) => {
-                                let k = i128::from(k);
+                                let k = i128::from(k.as_u64().unwrap_or(0));
                                 let target = if asc {
                                     cur.saturating_add(k)
                                 } else {
@@ -339,7 +366,7 @@ where
                             WindowFrameBound::UnboundedFollowing => n,
                             WindowFrameBound::CurrentRow => peer_end[p] + 1,
                             WindowFrameBound::Preceding(k) => {
-                                let k = i128::from(k);
+                                let k = i128::from(k.as_u64().unwrap_or(0));
                                 let target = if asc {
                                     cur.saturating_sub(k)
                                 } else {
@@ -356,7 +383,7 @@ where
                                 hi_ptr
                             }
                             WindowFrameBound::Following(k) => {
-                                let k = i128::from(k);
+                                let k = i128::from(k.as_u64().unwrap_or(0));
                                 let target = if asc {
                                     cur.saturating_add(k)
                                 } else {
@@ -420,7 +447,11 @@ where
                             WindowFrameBound::UnboundedFollowing => n,
                             WindowFrameBound::CurrentRow => peer_start[p],
                             WindowFrameBound::Preceding(k) => {
-                                let target = if asc { cur - k as f64 } else { cur + k as f64 };
+                                let target = if asc {
+                                    cur - k.as_f64()
+                                } else {
+                                    cur + k.as_f64()
+                                };
                                 while lo_ptr < end_non_null {
                                     let Some(v) = ord_vals[lo_ptr] else { break };
                                     if if asc { v < target } else { v > target } {
@@ -432,7 +463,11 @@ where
                                 lo_ptr
                             }
                             WindowFrameBound::Following(k) => {
-                                let target = if asc { cur + k as f64 } else { cur - k as f64 };
+                                let target = if asc {
+                                    cur + k.as_f64()
+                                } else {
+                                    cur - k.as_f64()
+                                };
                                 while lo_ptr < end_non_null {
                                     let Some(v) = ord_vals[lo_ptr] else { break };
                                     if if asc { v < target } else { v > target } {
@@ -450,7 +485,11 @@ where
                             WindowFrameBound::UnboundedFollowing => n,
                             WindowFrameBound::CurrentRow => peer_end[p] + 1,
                             WindowFrameBound::Preceding(k) => {
-                                let target = if asc { cur - k as f64 } else { cur + k as f64 };
+                                let target = if asc {
+                                    cur - k.as_f64()
+                                } else {
+                                    cur + k.as_f64()
+                                };
                                 while hi_ptr < end_non_null {
                                     let Some(v) = ord_vals[hi_ptr] else { break };
                                     if if asc { v <= target } else { v >= target } {
@@ -462,7 +501,11 @@ where
                                 hi_ptr
                             }
                             WindowFrameBound::Following(k) => {
-                                let target = if asc { cur + k as f64 } else { cur - k as f64 };
+                                let target = if asc {
+                                    cur + k.as_f64()
+                                } else {
+                                    cur - k.as_f64()
+                                };
                                 while hi_ptr < end_non_null {
                                     let Some(v) = ord_vals[hi_ptr] else { break };
                                     if if asc { v <= target } else { v >= target } {
@@ -1238,8 +1281,12 @@ mod tests {
                 result_type: DataType::Int,
                 frame: Some(WindowFrame {
                     units: WindowFrameUnits::Rows,
-                    start: WindowFrameBound::Preceding(1),
-                    end: WindowFrameBound::Following(1),
+                    start: WindowFrameBound::Preceding(
+                        crate::planner::logical::WindowFrameOffset::from_int(1),
+                    ),
+                    end: WindowFrameBound::Following(
+                        crate::planner::logical::WindowFrameOffset::from_int(1),
+                    ),
                 }),
             },
             // PERCENT_RANK

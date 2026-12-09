@@ -50,7 +50,7 @@ Every declared type is stored as one of the following.
 | `JSON` | `JSON` | |
 | `GEOMETRY` | `GEOMETRY`, `POINT`, `LINESTRING`, `POLYGON`, `MULTIPOINT`, `MULTILINESTRING`, `MULTIPOLYGON`, `GEOMETRYCOLLECTION` | Stored as WKB |
 
-`DESCRIBE`, `SHOW [FULL] COLUMNS`, `SHOW CREATE TABLE`, and `INFORMATION_SCHEMA.COLUMNS` emit MySQL 8.0 canonical lowercase type names, including exact subtypes persisted in `ColumnTypeMeta` (`CURRENT_SCHEMA_VERSION = 12`): `tinyint(1)` for `BOOL`/`BOOLEAN`, `char(n)` vs `varchar(n)`, `tinyblob`/`blob`/`mediumblob`/`longblob`, `tinytext`/`text`/`mediumtext`/`longtext`, `date`/`datetime`/`time`/`timestamp`, `binary(n)`/`varbinary(n)`, `mediumint`, `year`, signed/unsigned, display widths, `ZEROFILL` (which left-pads displayed integers with `'0'`), and `EnumSetDef` declared member lists for `enum(...)`/`set(...)`. Declaring integer display widths or `ZEROFILL` emits MySQL 8.0 deprecation warning 1681. `CHARACTER SET` and `COLLATE` (and the column-level `BINARY` shorthand) on string columns are stored, inherited from the table/database/server default (`utf8mb4_0900_ai_ci`), and enforced across comparisons, indexes, and operators.
+`DESCRIBE`, `SHOW [FULL] COLUMNS`, `SHOW CREATE TABLE`, and `INFORMATION_SCHEMA.COLUMNS` emit MySQL 8.0 canonical lowercase type names, including exact subtypes persisted in `ColumnTypeMeta` (`CURRENT_SCHEMA_VERSION = 13`): `tinyint(1)` for `BOOL`/`BOOLEAN`, `char(n)` vs `varchar(n)`, `tinyblob`/`blob`/`mediumblob`/`longblob`, `tinytext`/`text`/`mediumtext`/`longtext`, `date`/`datetime`/`time`/`timestamp`, `binary(n)`/`varbinary(n)`, `mediumint`, `year`, signed/unsigned, display widths, `ZEROFILL` (which left-pads displayed integers with `'0'`), and `EnumSetDef` declared member lists for `enum(...)`/`set(...)`. Declaring integer display widths, `ZEROFILL`, or `FLOAT(M,D)`/`DOUBLE(M,D)` digits emits MySQL 8.0 deprecation warning 1681. `CHARACTER SET` and `COLLATE` (and the column-level `BINARY` shorthand) on string columns are stored, inherited from the table/database/server default (`utf8mb4_0900_ai_ci`), and enforced across comparisons, indexes, and operators.
 
 **Strict and non-strict coercion:** writes (`INSERT`, `INSERT ... SELECT`,
 `UPDATE`, multi-table DML, `LOAD DATA`, `ALTER TABLE` rebuilds) run through
@@ -146,14 +146,14 @@ is done: the query's rows are not stored.
 | `PRIMARY KEY` | Enforced. One or more columns; the columns become `NOT NULL`. A duplicate key is error 1062. Rows are stored and looked up by primary key. |
 | No primary key | Allowed. Rows get a hidden internal identifier; duplicates are permitted. |
 | `NOT NULL` | Enforced for a single-row `INSERT` (error 1048). In a multi-row `INSERT`, in `INSERT IGNORE` and in `UPDATE`, a `NULL` is replaced by the column default or the type's zero value (`0`, `''`) instead of being refused. |
-| `DEFAULT value` | Literal defaults and `DEFAULT CURRENT_TIMESTAMP` (honouring `SET timestamp` and statement-fixed time) are applied when a column is omitted and for the `DEFAULT` keyword in `VALUES`. |
+| `DEFAULT value` / `DEFAULT (expr)` | Literal defaults, `DEFAULT CURRENT_TIMESTAMP` (honouring `SET timestamp` and statement-fixed time), and parenthesized `DEFAULT (expr)` expressions (rejecting column references with 3770 and subqueries with 3763) are evaluated when a column is omitted and for the `DEFAULT` keyword in `VALUES`. |
 | `AUTO_INCREMENT` | When the column is omitted, `NULL` or `0` (unless `NO_AUTO_VALUE_ON_ZERO` is set in `sql_mode`), the table's next number is generated according to `auto_increment_increment` and `auto_increment_offset` (default `1`, `1`). Each table counts for itself, from 1 (or the `AUTO_INCREMENT=n` table option), up to the column type's maximum (including `BIGINT UNSIGNED` up to `u64::MAX`), returning MySQL error 1467 when exhausted. `ALTER TABLE ... AUTO_INCREMENT=n` sets the counter to `max(n, max_existing + 1)`. A value given explicitly moves the counter past it. A number once generated is not generated again, also when its insert is rolled back or ignored. `TRUNCATE TABLE` resets the counter to 1. The counter survives restarts and is the same on every node of a cluster. `LAST_INSERT_ID()` is the first number the session's last generating statement produced. |
 | `UNIQUE` (table-level and column-level) | Enforced via per-table secondary indexes (`NULL` values never conflict; returns MySQL error 1062 `Duplicate entry '...' for key 'table.index'`), at both statement time (with prefix locking) and Raft apply |
 | `FOREIGN KEY` (table-level) | Enforced on `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA`, `ALTER TABLE`, `DROP TABLE` (3730), and `TRUNCATE TABLE` (1701). Supports `ON DELETE`/`ON UPDATE` `RESTRICT`, `NO ACTION`, `CASCADE`, `SET NULL` (recursive cascades up to depth 15; `SET DEFAULT` refused with 1215), self-referencing and composite keys, `MATCH SIMPLE`/`FULL`/`PARTIAL`, and `@@foreign_key_checks` (forward-referenced parents created under `foreign_key_checks = 0` re-bind automatically when the parent table is created). Requires an existing index on the referenced parent columns (1822), auto-creates a supporting child index if absent, protects supporting indexes from `DROP INDEX`/`DROP PRIMARY KEY` (1553), and tracks parent table/column renames and `ALGORITHM=COPY` table rebuilds by ID. Inline column-level `REFERENCES` is parsed and ignored, matching MySQL 8.0. Not supported on temporary tables (1215). |
 | `CHECK` (table-level and column-level) | Enforced on all writes (`INSERT`, `UPDATE`, `REPLACE`, `ODKU`, `LOAD DATA`, multi-table DML, temporary tables, and `CREATE TABLE ... LIKE`), evaluated after `BEFORE` triggers using SQL three-valued logic (`TRUE` and `NULL` pass; `FALSE` fails with 3819; `IGNORE` skips the row). Supports `[NOT] ENFORCED`, `ALTER TABLE ... ALTER CHECK ... [NOT] ENFORCED`, `ALTER TABLE ... DROP CHECK`, and MySQL 8.0 validation error codes (3812–3823, 3940, 3959). |
 | `KEY` / `INDEX` / `UNIQUE KEY` inside `CREATE TABLE` | Recorded as per-table secondary indexes (including prefix lengths, `ASC`/`DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`). |
-| Generated columns (`GENERATED ALWAYS AS`) | Accepted; the expression is not evaluated (the column reads `NULL`). |
-| `ON UPDATE CURRENT_TIMESTAMP` | Accepted and ignored. |
+| Generated columns (`GENERATED ALWAYS AS (expr) [VIRTUAL \| STORED]`) | Validated and evaluated on `INSERT`, `UPDATE`, `REPLACE`, `INSERT ... ON DUPLICATE KEY UPDATE`, `LOAD DATA`, `CREATE TABLE ... AS SELECT`, and `ALTER TABLE` table rebuilds (with chained generated columns evaluated in column order). Enforces MySQL 8.0 errors 1221 (`DEFAULT`/`AUTO_INCREMENT` conflict), 3102 (disallowed functions/subqueries/variables), 3105 (non-`DEFAULT` write to generated column), 3106 (flipping `VIRTUAL` ↔ `STORED`), 3107 (self/forward generated reference), and 3109 (`AUTO_INCREMENT` reference). Reported in `SHOW [FULL] COLUMNS`, `DESCRIBE`, `SHOW CREATE TABLE`, and `INFORMATION_SCHEMA.COLUMNS` (`EXTRA` and `GENERATION_EXPRESSION`). Secondary indexes on generated columns are not yet supported. |
+| `ON UPDATE CURRENT_TIMESTAMP` | Persisted and evaluated automatically on `UPDATE`, multi-table `UPDATE`, and `INSERT ... ON DUPLICATE KEY UPDATE` whenever the column is not explicitly assigned in the update. |
 
 `CREATE TABLE ... LIKE` copies columns, indexes, and `CHECK` constraints (not
 `FOREIGN KEY` constraints, matching MySQL 8.0).
@@ -266,11 +266,12 @@ atomically. A table's indexes stay with it through `ALTER TABLE`, including
 ### Views
 
 ```
-CREATE [OR REPLACE] VIEW name AS select_statement
+CREATE [OR REPLACE] VIEW name [(column_list)] AS select_statement
+ALTER VIEW name [(column_list)] AS select_statement
 DROP VIEW [IF EXISTS] name [, name ...]
 ```
 
-A view stores its query text (`mysql.views`) and is expanded when used in
+A view stores its query text and optional explicit column list (`mysql.views`) and is expanded when used in
 `FROM`; it survives restarts. Views can be queried, joined, and defined on
 other views. Simple single-table views (no `DISTINCT`, `GROUP BY`, `HAVING`,
 aggregates, windows, `UNION`, joins, or `LIMIT`) are updatable in `INSERT`,
@@ -279,13 +280,14 @@ aggregates, windows, `UNION`, joins, or `LIMIT`) are updatable in `INSERT`,
 and `DELETE`); updating or deleting through a
 non-updatable view or derived table returns error 1288, inserting into a
 non-insertable view returns error 1471, and writing to a computed view column
-returns error 1348. The query is only
+returns error 1348. Explicit column lists validate duplicate names (error 1060)
+and column count parity (error 1353). The query is only
 checked for syntax at creation, so a view on a
 missing table is created and fails when used. A view cannot be defined on a
-temporary table (error 1352). A column list
-(`CREATE VIEW v (a, b) AS ...`) is ignored. `SHOW CREATE VIEW [db.]view`
-and `SHOW CREATE TABLE [db.]view` show the definition; `DESCRIBE view` does
-not work. Views appear in `SHOW [FULL] TABLES`.
+temporary table (error 1352). `SHOW CREATE VIEW [db.]view`,
+`SHOW CREATE TABLE [db.]view`, `DESCRIBE [db.]view`, `EXPLAIN [db.]view`, and
+`SHOW [FULL] COLUMNS FROM [db.]view` report the view definition and columns.
+Views appear in `SHOW [FULL] TABLES`.
 
 ### Temporary tables
 
@@ -796,10 +798,12 @@ LOAD DATA [LOW_PRIORITY | CONCURRENT] INFILE 'path'
 | Pattern | `[NOT] LIKE` (with `ESCAPE`), `[NOT] REGEXP`, `[NOT] RLIKE` |
 | Assignment | `@var := expr` |
 
-`||` is logical OR, not concatenation. `/` yields a floating-point result
-when it is not exact (`10 / 3` is `3.333333333333333`). Division or modulo
-by zero yields `NULL`. Integer arithmetic that overflows 64 bits is an
-error (1690).
+`||` is logical OR by default, or string concatenation when `PIPES_AS_CONCAT`
+(or `ANSI`) is set in `sql_mode`. `/` performs exact `DECIMAL` division on
+exact numeric operands (scale `dividend_scale + @@div_precision_increment`,
+default increment `4`, half-away-from-zero rounding) and floating-point
+division when either operand is `FLOAT`/`DOUBLE`. Division or modulo by zero
+yields `NULL`. Integer arithmetic that overflows 64 bits is an error (1690).
 
 ### Other expressions
 
@@ -1280,13 +1284,13 @@ functions, triggers, `LOAD DATA INFILE`, `SET GLOBAL`, `LOCK TABLES`,
 | `SHOW CREATE {DATABASE \| SCHEMA} name` | Reconstructed `CREATE DATABASE` statement with `DEFAULT CHARACTER SET` and `COLLATE` |
 | `SHOW CREATE TABLE [db.]name` | Reconstructed `CREATE [TEMPORARY] TABLE` (columns with non-default charset/collation, keys, prefixes, `DESC`, `VISIBLE`/`INVISIBLE`, `COMMENT`, `DEFAULT CHARSET=... COLLATE=...`, live `AUTO_INCREMENT=n`), or the view definition |
 | `SHOW CREATE VIEW [db.]name` | 4-column MySQL 8.0 output (`View`, `Create View`, `character_set_client`, `collation_connection`; error 1347 if `name` is a base table) |
-| `DESCRIBE [db.]t`, `DESC [db.]t`, `SHOW [FULL] {COLUMNS \| FIELDS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | 6 columns (`Field`, `Type`, `Null`, `Key`, `Default`, `Extra`), or 9 columns with `FULL` (adds real `Collation` — `NULL` for non-string columns — plus `Privileges`, `Comment`); also supports `information_schema` virtual tables; a `LIKE` clause is ignored; `DESC`/`DESCRIBE` followed by a DML/query statement or `FORMAT=...` passes through to `EXPLAIN` |
+| `DESCRIBE [db.]t [col \| 'pat']`, `DESC [db.]t [col \| 'pat']`, `EXPLAIN [db.]t [col \| 'pat']`, `SHOW [FULL] {COLUMNS \| FIELDS} {FROM \| IN} [db.]t [{FROM \| IN} db] [LIKE 'pat']` | 6 columns (`Field`, `Type`, `Null`, `Key`, `Default`, `Extra`), or 9 columns with `FULL` (adds real `Collation` — `NULL` for non-string columns — plus `Privileges`, `Comment`); supports base tables, temporary tables, views, and `information_schema` virtual tables, with `LIKE`/column filtering; `DESC`/`DESCRIBE`/`EXPLAIN` followed by a DML/query statement or `FORMAT=...` passes through to query `EXPLAIN` |
 | `SHOW [EXTENDED] {INDEX \| INDEXES \| KEYS} {FROM \| IN} [db.]t [{FROM \| IN} db]` | Full 15-column MySQL index metadata (`Table`, `Non_unique`, `Key_name`, `Seq_in_index`, `Column_name`, `Collation`, `Cardinality`, `Sub_part`, `Packed`, `Null`, `Index_type`, `Comment`, `Index_comment`, `Visible`, `Expression`), `PRIMARY` first then secondary indexes |
 | `SHOW PROCEDURE STATUS`, `SHOW FUNCTION STATUS` `[LIKE 'pattern']` | |
 | `SHOW CREATE PROCEDURE [db.]name`, `SHOW CREATE FUNCTION [db.]name` | Reconstructed `CREATE PROCEDURE` / `CREATE FUNCTION` DDL |
 | `SHOW WARNINGS [LIMIT [off,] n]`, `SHOW ERRORS [LIMIT [off,] n]`, `SHOW COUNT(*) WARNINGS`, `SHOW COUNT(*) ERRORS` | Unified session `DiagnosticsArea` recording warnings, notes, and errors from the previous non-diagnostic statement (including failed queries and failed `COM_STMT_PREPARE` 1295), capped by `max_error_count` while `@@warning_count` / `@@error_count` and typed `BIGINT` `SHOW COUNT(*)` report exact totals. Diagnostic statements leave the diagnostics area untouched and cannot be prepared (1295) |
 | `SHOW ENGINES` | Supported storage engine (`RooDB`) |
-| `SHOW CHARACTER SET [LIKE 'pattern']`, `SHOW CHARSET [LIKE 'pattern']` | Supported character sets (`utf8mb4`, `utf8mb3`, `latin1`, `ascii`, `binary`, `utf16`, `utf32`, `ucs2`, `koi8r`, `latin2`, `cp1251`, `cp1250`, `latin5`, `cp866`, `filename`) with default collation and maxlen |
+| `SHOW CHARACTER SET [LIKE 'pattern']`, `SHOW CHARSET [LIKE 'pattern']` | Supported character sets (`utf8mb4`, `utf8mb3`, `latin1`, `ascii`, `binary`, `utf16`, `utf16le`, `utf32`, `ucs2`, `koi8r`, `latin2`, `cp1251`, `cp1250`, `latin5`, `cp866`, `filename`) with default collation and maxlen |
 | `SHOW COLLATION [LIKE 'pattern']` | All supported collations with charset, MySQL ID, default flag, sortlen, and `PAD SPACE` / `NO PAD` attribute |
 | `SHOW [GLOBAL \| SESSION] VARIABLES [LIKE 'pattern']`, `SHOW [GLOBAL \| SESSION] STATUS` | `VARIABLES` lists all registered typed system variables at the requested scope; `STATUS` reports live lock and storage counters |
 | `SHOW [FULL] PROCESSLIST` | One row per open connection, both protocols: `Id`, `User`, `Host` (`ip:port`), `db`, `Command` (`Query`, `Execute`, `Sleep`, `Connect` before login), `Time` (seconds in it), `State`, `Info` (the statement, without the `;` it was sent with, passwords shown as `<secret>`; its first 100 characters without `FULL`). `State` names a wait as MySQL does (`Waiting for table metadata lock`, `User lock`, `User sleep`); otherwise the statement's stage: `updating` (`UPDATE`, `DELETE`, also while waiting for a row lock), `update` (`INSERT`, `REPLACE`), `init` (`SHOW PROCESSLIST`), `executing`; empty while idle. Shows connections owned by the caller's `user@host` account, or all connections with `PROCESS` or `SUPER`. Also `information_schema.PROCESSLIST` |
@@ -1299,7 +1303,7 @@ functions, triggers, `LOAD DATA INFILE`, `SET GLOBAL`, `LOCK TABLES`,
 `SHOW CREATE PROCEDURE/FUNCTION` filter output by the caller's effective
 privileges.
 
-Not supported: `SHOW TABLES LIKE`, `SHOW PLUGINS`, `EXPLAIN table`.
+Not supported: `SHOW PLUGINS`.
 
 ### `information_schema` and `performance_schema`
 
@@ -1595,7 +1599,9 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - `NULLS FIRST/LAST` is parsed and ignored. `ONLY_FULL_GROUP_BY` is enforced
   by default (1055/1140). Optimizer comment hints (`/*+ ... */`) are not yet
   supported; table index hints (`USE`/`FORCE`/`IGNORE INDEX`) are enforced.
-- `/` is floating-point; division by zero gives `NULL`.
+- `/` uses exact `DECIMAL` arithmetic (honoring `@@div_precision_increment`)
+  on exact numeric operands and floating-point on `FLOAT`/`DOUBLE`; division by
+  zero gives `NULL`.
 - One statement per request.
 
 **Schema objects and names**
@@ -1604,8 +1610,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
   (non-insertable views return 1471, computed columns 1348, non-updatable
   `UPDATE`/`DELETE` views 1288); view definitions are not validated against the
   catalog when created.
-- No generated columns, `ON UPDATE CURRENT_TIMESTAMP`,
-  partitioning, `FULLTEXT`, `SPATIAL`, or functional indexes.
+- No partitioning, `FULLTEXT`, `SPATIAL`, or functional indexes (or secondary
+  indexes on generated columns).
 
 **Administration through SQL**
 

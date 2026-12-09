@@ -391,6 +391,9 @@ TIERS = {
     52: [
         "mts_official_suite_wave3",           # Official MTR wave 3: schema v12 column subtypes (BLOB/TEXT/CHAR/DATE/DATETIME/TIME), 4-col SHOW CREATE VIEW, uppercase I_S headers, ANSI/PIPES_AS_CONCAT, REPEAT(BINARY), TZ UNIX_TIMESTAMP/FROM_UNIXTIME, INTERSECT/EXCEPT ALL|DISTINCT, REGEXP_*, TIMESTAMP(d,t), ROW()/tuple IN (SELECT ...), non-strict ALTER NOT NULL + no-op ALTER opts + '$' checks, 1052/1054/1056/1059/1167/1250/1303/1351/3589 + RESET, koi8r/latin2/cp1251/cp1250/latin5/cp866/filename, 21 SysVars + dynamic read_only/super_read_only + 12 dynamic privs, virtual mysql.tables_priv + SHOW CREATE/INDEX + 3554
     ],
+    53: [
+        "mts_official_suite_wave4",           # Official MTR wave 4: Note 1050/Warning 1681/3702/1301/1292, Unknown table 1051, raw-case @@GLOBAL headers, SHOW TABLES/COLUMNS LIKE & EXPLAIN table, SP ROW_COUNT(), schema v13 DEFAULT (expr)/ON UPDATE CURRENT_TIMESTAMP/view column lists & DESCRIBE view/GENERATED ALWAYS AS VIRTUAL|STORED (1221/3102/3105/3106/3107/3109), bool-num compare, exact DECIMAL `/` + div_precision_increment, nested comma-joins, WINDOW RANGE decimal, temporal 1525, DROP INDEX `PRIMARY`, utf16le + 12 collations, 15 compat SysVars, deterministic GROUP BY
+    ],
 }
 
 

@@ -326,7 +326,7 @@ impl InsertSelect {
 
         // Validate NOT NULL constraints (when BEFORE INSERT triggers exist,
         // RowMutator enforces NOT NULL after the trigger populates NEW.col).
-        if !mutator.has_before_insert() {
+        if !mutator.defers_not_null() {
             for (col_idx, datum) in datums.iter_mut().enumerate() {
                 if col_idx < self.columns.len()
                     && !self.columns[col_idx].nullable

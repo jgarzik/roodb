@@ -141,7 +141,7 @@ impl fmt::Display for ExecutorError {
                 )
             }
             ExecutorError::NullValue(context) => write!(f, "null value in {}", context),
-            ExecutorError::TableNotFound(name) => write!(f, "table not found: {}", name),
+            ExecutorError::TableNotFound(name) => write!(f, "Unknown table '{}'", name),
             ExecutorError::DatabaseExists(name) => {
                 write!(f, "Can't create database '{}'; database exists", name)
             }

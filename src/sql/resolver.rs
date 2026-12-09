@@ -1060,7 +1060,7 @@ impl<'a> Resolver<'a> {
                     options,
                     column_position,
                 } => {
-                    let opts = extract_alter_column_options(options);
+                    let opts = extract_alter_column_options(options, &col_name.value)?;
                     let (new_type, type_meta) =
                         convert_data_type_with_meta(data_type, opts.zerofill)?;
                     let enum_set = extract_enum_set_def(data_type, &col_name.value)?;
@@ -1084,6 +1084,9 @@ impl<'a> Resolver<'a> {
                         collation,
                         type_meta,
                         enum_set,
+                        default_is_expr: opts.default_is_expr,
+                        on_update_current_timestamp: opts.on_update_current_timestamp,
+                        generated: opts.generated,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -1101,7 +1104,7 @@ impl<'a> Resolver<'a> {
                     options,
                     column_position,
                 } => {
-                    let opts = extract_alter_column_options(options);
+                    let opts = extract_alter_column_options(options, &new_name.value)?;
                     let (new_type, type_meta) =
                         convert_data_type_with_meta(data_type, opts.zerofill)?;
                     let enum_set = extract_enum_set_def(data_type, &new_name.value)?;
@@ -1126,6 +1129,9 @@ impl<'a> Resolver<'a> {
                         collation,
                         type_meta,
                         enum_set,
+                        default_is_expr: opts.default_is_expr,
+                        on_update_current_timestamp: opts.on_update_current_timestamp,
+                        generated: opts.generated,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -1215,9 +1221,12 @@ impl<'a> Resolver<'a> {
                     } else {
                         match op {
                             sp::AlterColumnOperation::SetDefault { value } => {
+                                let (default, is_expr) =
+                                    extract_default_option(value, &column_name.value)?;
                                 ops.push(AlterTableOp::AlterColumnSetDefault {
                                     name: column_name.value.clone(),
-                                    default: value.to_string(),
+                                    default,
+                                    is_expr,
                                 });
                             }
                             sp::AlterColumnOperation::DropDefault => {
@@ -1370,6 +1379,16 @@ impl<'a> Resolver<'a> {
                         lock = parse_lock_str(lock_str)?;
                     } else if table.is_none() {
                         table = Some(self.canonical(extra)?);
+                    }
+                }
+                if name.eq_ignore_ascii_case("PRIMARY") {
+                    if let Some(table_name) = table {
+                        return Ok(ResolvedStatement::AlterTable {
+                            table: table_name,
+                            ops: vec![crate::planner::logical::AlterTableOp::DropPrimaryKey],
+                            algorithm,
+                            lock,
+                        });
                     }
                 }
                 Ok(ResolvedStatement::DropIndex {
@@ -1561,8 +1580,33 @@ impl<'a> Resolver<'a> {
                 // When inserting into a view without explicit columns, map via the view's ordered columns.
                 let column_map = if insert.columns.is_empty() {
                     if view_col_order.is_some() {
-                        Some(implicit_target_indices()?)
+                        let map = implicit_target_indices()?;
+                        for &idx in &map {
+                            if table_def.columns[idx].generated.is_some() {
+                                return Err(SqlError::mysql(
+                                    3105,
+                                    "HY000",
+                                    format!(
+                                        "The value specified for generated column '{}' in table '{}' is not allowed.",
+                                        table_def.columns[idx].name, table.table
+                                    ),
+                                ));
+                            }
+                        }
+                        Some(map)
                     } else {
+                        for col_def in &table_def.columns {
+                            if col_def.generated.is_some() {
+                                return Err(SqlError::mysql(
+                                    3105,
+                                    "HY000",
+                                    format!(
+                                        "The value specified for generated column '{}' in table '{}' is not allowed.",
+                                        col_def.name, table.table
+                                    ),
+                                ));
+                            }
+                        }
                         None
                     }
                 } else {
@@ -1575,6 +1619,16 @@ impl<'a> Resolver<'a> {
                                 1110,
                                 "42000",
                                 format!("Column '{}' specified twice", col_ident.value),
+                            ));
+                        }
+                        if table_def.columns[idx].generated.is_some() {
+                            return Err(SqlError::mysql(
+                                3105,
+                                "HY000",
+                                format!(
+                                    "The value specified for generated column '{}' in table '{}' is not allowed.",
+                                    table_def.columns[idx].name, table.table
+                                ),
                             ));
                         }
                         map.push(idx);
@@ -1638,7 +1692,7 @@ impl<'a> Resolver<'a> {
             let col_def = &table_def.columns[*idx];
             column_indices.push((
                 *idx,
-                col_def.nullable || col_def.auto_increment,
+                col_def.nullable || col_def.auto_increment || col_def.generated.is_some(),
                 col_name.clone(),
             ));
         }
@@ -1698,20 +1752,30 @@ impl<'a> Resolver<'a> {
                         .is_empty());
             for (value_idx, expr) in row.iter().enumerate() {
                 let (col_idx, nullable, col_name) = &column_indices[value_idx];
+                let target_col_def = &table_def.columns[*col_idx];
+                let is_default_kw = matches!(
+                    expr,
+                    sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
+                );
+                if target_col_def.generated.is_some() {
+                    if !is_default_kw {
+                        return Err(SqlError::mysql(
+                            3105,
+                            "HY000",
+                            format!(
+                                "The value specified for generated column '{}' in table '{}' is not allowed.",
+                                target_col_def.name, table.table
+                            ),
+                        ));
+                    }
+                    full_row[*col_idx] = ResolvedExpr::Literal(Literal::Null);
+                    continue;
+                }
 
                 // Handle the __ROODB_DEFAULT__ marker: substitute column's actual default value.
                 // This marker is generated by normalize_sql when DEFAULT keyword is used in VALUES.
-                let resolved_expr = if let sp::Expr::Identifier(ident) = expr {
-                    if ident.value == "__ROODB_DEFAULT__" {
-                        let col_def = &table_def.columns[*col_idx];
-                        if let Some(ref default_expr) = col_def.default {
-                            resolve_default_expr(default_expr)
-                        } else {
-                            ResolvedExpr::Literal(Literal::Null)
-                        }
-                    } else {
-                        self.resolve_expr(expr, &scope)?
-                    }
+                let resolved_expr = if is_default_kw {
+                    resolve_column_default_expr(target_col_def)
                 } else {
                     self.resolve_expr(expr, &scope)?
                 };
@@ -1746,10 +1810,10 @@ impl<'a> Resolver<'a> {
                 }
                 let was_specified = specified_indices.contains(&idx);
                 if !was_specified {
-                    if let Some(ref default_expr) = col_def.default {
+                    if col_def.default.is_some() {
                         // Apply column DEFAULT for unspecified columns
-                        full_row[idx] = resolve_default_expr(default_expr);
-                    } else if !col_def.nullable && !defer_not_null {
+                        full_row[idx] = resolve_column_default_expr(col_def);
+                    } else if !col_def.nullable && !defer_not_null && col_def.generated.is_none() {
                         return Err(SqlError::InvalidOperation(format!(
                             "Column '{}' cannot be NULL and was not specified",
                             col_def.name
@@ -1932,17 +1996,26 @@ impl<'a> Resolver<'a> {
                     .get_column_index(&col_name)
                     .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
             };
-            let value = if let sp::Expr::Identifier(ident) = &assign.value {
-                if ident.value == "__ROODB_DEFAULT__" {
-                    let col_def = &table_def.columns[col_idx];
-                    if let Some(ref default_expr) = col_def.default {
-                        ResolvedExpr::Literal(parse_default_value(default_expr))
-                    } else {
-                        ResolvedExpr::Literal(Literal::Null)
-                    }
-                } else {
-                    self.resolve_expr(&assign.value, &odku_scope)?
+            let is_default_kw = matches!(
+                &assign.value,
+                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
+            );
+            let col_def = &table_def.columns[col_idx];
+            if col_def.generated.is_some() {
+                if !is_default_kw {
+                    return Err(SqlError::mysql(
+                        3105,
+                        "HY000",
+                        format!(
+                            "The value specified for generated column '{}' in table '{}' is not allowed.",
+                            col_def.name, table.table
+                        ),
+                    ));
                 }
+                continue;
+            }
+            let value = if is_default_kw {
+                resolve_column_default_expr(col_def)
             } else {
                 self.resolve_expr(&assign.value, &odku_scope)?
             };
@@ -2021,17 +2094,27 @@ impl<'a> Resolver<'a> {
                     format!("Column '{}' specified twice", col_name),
                 ));
             }
-            let resolved_expr = if let sp::Expr::Identifier(ident) = &assign.value {
-                if ident.value == "__ROODB_DEFAULT__" {
-                    let col_def = &table_def.columns[idx];
-                    if let Some(ref default_expr) = col_def.default {
-                        ResolvedExpr::Literal(parse_default_value(default_expr))
-                    } else {
-                        ResolvedExpr::Literal(Literal::Null)
-                    }
-                } else {
-                    self.resolve_expr(&assign.value, &scope)?
+            let is_default_kw = matches!(
+                &assign.value,
+                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
+            );
+            let col_def = &table_def.columns[idx];
+            if col_def.generated.is_some() {
+                if !is_default_kw {
+                    return Err(SqlError::mysql(
+                        3105,
+                        "HY000",
+                        format!(
+                            "The value specified for generated column '{}' in table '{}' is not allowed.",
+                            col_def.name, table.table
+                        ),
+                    ));
                 }
+                full_row[idx] = ResolvedExpr::Literal(Literal::Null);
+                continue;
+            }
+            let resolved_expr = if is_default_kw {
+                resolve_column_default_expr(col_def)
             } else {
                 self.resolve_expr(&assign.value, &scope)?
             };
@@ -2040,10 +2123,11 @@ impl<'a> Resolver<'a> {
 
         // Apply defaults for unspecified columns
         for (idx, col_def) in table_def.columns.iter().enumerate() {
-            if !col_def.auto_increment && !specified_indices.contains(&idx) {
-                if let Some(ref default_expr) = col_def.default {
-                    full_row[idx] = resolve_default_expr(default_expr);
-                }
+            if !col_def.auto_increment
+                && !specified_indices.contains(&idx)
+                && col_def.default.is_some()
+            {
+                full_row[idx] = resolve_column_default_expr(col_def);
             }
         }
 
@@ -2077,10 +2161,7 @@ impl<'a> Resolver<'a> {
     ) -> SqlResult<ResolvedExpr> {
         if raw_expr.trim().eq_ignore_ascii_case("DEFAULT") {
             let col_def = &table_def.columns[target_col_idx];
-            return Ok(match col_def.default {
-                Some(ref d) => resolve_default_expr(d),
-                None => ResolvedExpr::Literal(Literal::Null),
-            });
+            return Ok(resolve_column_default_expr(col_def));
         }
         let select_sql = format!("SELECT {raw_expr}");
         let parsed = crate::sql::Parser::parse_one(&select_sql)?;
@@ -2305,6 +2386,23 @@ impl<'a> Resolver<'a> {
                 }
             }
 
+            if !view_def.columns.is_empty() {
+                if view_def.columns.len() != col_order.len() {
+                    return Err(SqlError::mysql(
+                        1353,
+                        "HY000",
+                        "In definition of view, derived table or common table expression, \
+                         SELECT list and column names list have different column counts",
+                    ));
+                }
+                col_map.clear();
+                for ((name, mapped), alias) in col_order.iter_mut().zip(view_def.columns.iter()) {
+                    let lower = alias.to_lowercase();
+                    *name = lower.clone();
+                    col_map.insert(lower, *mapped);
+                }
+            }
+
             let this_filter = select
                 .selection
                 .as_ref()
@@ -2448,6 +2546,23 @@ impl<'a> Resolver<'a> {
                     .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
             };
             let col_def = &table_def.columns[idx];
+            let is_default_kw = matches!(
+                &assign.value,
+                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
+            );
+            if col_def.generated.is_some() {
+                if !is_default_kw {
+                    return Err(SqlError::mysql(
+                        3105,
+                        "HY000",
+                        format!(
+                            "The value specified for generated column '{}' in table '{}' is not allowed.",
+                            col_def.name, table_name.table
+                        ),
+                    ));
+                }
+                continue;
+            }
 
             let column = ResolvedColumn {
                 table: table_name.table.clone(),
@@ -2461,7 +2576,11 @@ impl<'a> Resolver<'a> {
                 type_meta: col_def.type_meta,
                 enum_set: col_def.enum_set.clone().map(std::sync::Arc::new),
             };
-            let value = self.resolve_expr(&assign.value, &scope)?;
+            let value = if is_default_kw {
+                resolve_column_default_expr(col_def)
+            } else {
+                self.resolve_expr(&assign.value, &scope)?
+            };
             check_target_not_in_subqueries(&target_tables, &value)?;
 
             resolved_assignments.push(ResolvedAssignment { column, value });
@@ -2985,6 +3104,23 @@ impl<'a> Resolver<'a> {
                     .ok_or_else(|| SqlError::ColumnNotFound(col_name.clone()))?
             };
             let col_def = &base_def.columns[idx];
+            let is_default_kw = matches!(
+                &assign.value,
+                sp::Expr::Identifier(ident) if ident.value == "__ROODB_DEFAULT__"
+            );
+            if col_def.generated.is_some() {
+                if !is_default_kw {
+                    return Err(SqlError::mysql(
+                        3105,
+                        "HY000",
+                        format!(
+                            "The value specified for generated column '{}' in table '{}' is not allowed.",
+                            col_def.name, base_name.table
+                        ),
+                    ));
+                }
+                continue;
+            }
             let column = ResolvedColumn {
                 table: base_name.table.clone(),
                 name: col_def.name.clone(),
@@ -4670,12 +4806,29 @@ impl<'a> Resolver<'a> {
                     base
                 }
 
+                // SQL/MySQL precedence: `JOIN` binds tighter than `,`.
+                // When `FROM` has multiple comma-separated items and an item after
+                // the first has explicit `JOIN`s (e.g. `FROM t1, (t3, t4) RIGHT JOIN t2 ON ...`),
+                // resolve that item as an atomic join subtree joined with `CROSS JOIN`
+                // so outer joins inside it cannot NULL-pad preceding comma-separated tables.
                 let mut flat_from: Vec<(&sp::TableFactor, Vec<&sp::Join>)> =
                     Vec::with_capacity(select.from.len());
-                for twj in &select.from {
-                    let mut joins = Vec::new();
-                    let base = unwrap_nested_join(twj, &mut joins);
-                    flat_from.push((base, joins));
+                let mut deferred_comma_subtrees: Vec<&sp::TableWithJoins> = Vec::new();
+                for (i, twj) in select.from.iter().enumerate() {
+                    let has_joins = !twj.joins.is_empty()
+                        || matches!(
+                            &twj.relation,
+                            sp::TableFactor::NestedJoin {
+                                table_with_joins, ..
+                            } if !table_with_joins.joins.is_empty()
+                        );
+                    if i > 0 && has_joins {
+                        deferred_comma_subtrees.push(twj);
+                    } else {
+                        let mut joins = Vec::new();
+                        let base = unwrap_nested_join(twj, &mut joins);
+                        flat_from.push((base, joins));
+                    }
                 }
 
                 let mut resolved_from = Vec::with_capacity(flat_from.len());
@@ -4823,6 +4976,17 @@ impl<'a> Resolver<'a> {
                             condition,
                         });
                     }
+                }
+
+                for twj in deferred_comma_subtrees {
+                    let (table_ref, inner_scope) =
+                        self.resolve_nested_join_group(twj, outer_scope)?;
+                    scope.merge_nested_scope(&inner_scope)?;
+                    resolved_joins.push(ResolvedJoin {
+                        table: table_ref,
+                        join_type: JoinType::Cross,
+                        condition: None,
+                    });
                 }
 
                 // Register named windows from `WINDOW w AS (...)` before resolving projection / ORDER BY
@@ -5380,7 +5544,21 @@ impl<'a> Resolver<'a> {
                         if within.used_info_schema() {
                             self.used_info_schema.set(true);
                         }
-                        let columns = inner_query.output_columns_meta(within.connection_collation);
+                        let mut columns =
+                            inner_query.output_columns_meta(within.connection_collation);
+                        if !view_def.columns.is_empty() {
+                            if view_def.columns.len() != columns.len() {
+                                return Err(SqlError::mysql(
+                                    1353,
+                                    "HY000",
+                                    "In definition of view, derived table or common table expression, \
+                                     SELECT list and column names list have different column counts",
+                                ));
+                            }
+                            for (col, alias) in columns.iter_mut().zip(view_def.columns.iter()) {
+                                col.0 = alias.clone();
+                            }
+                        }
                         let effective_alias =
                             alias_name.unwrap_or_else(|| table_name.table.clone());
                         let view_security = crate::planner::logical::ViewSecurity {
@@ -7756,11 +7934,11 @@ impl<'a> Resolver<'a> {
                 sp::WindowFrameBound::Preceding(None) => Ok(WindowFrameBound::UnboundedPreceding),
                 sp::WindowFrameBound::Following(None) => Ok(WindowFrameBound::UnboundedFollowing),
                 sp::WindowFrameBound::Preceding(Some(expr)) => {
-                    let n = Self::parse_frame_offset(expr)?;
+                    let n = Self::parse_frame_offset(expr, units)?;
                     Ok(WindowFrameBound::Preceding(n))
                 }
                 sp::WindowFrameBound::Following(Some(expr)) => {
-                    let n = Self::parse_frame_offset(expr)?;
+                    let n = Self::parse_frame_offset(expr, units)?;
                     Ok(WindowFrameBound::Following(n))
                 }
             }
@@ -7801,20 +7979,34 @@ impl<'a> Resolver<'a> {
         Ok(WindowFrame { units, start, end })
     }
 
-    fn parse_frame_offset(expr: &sp::Expr) -> SqlResult<u64> {
+    fn parse_frame_offset(
+        expr: &sp::Expr,
+        units: WindowFrameUnits,
+    ) -> SqlResult<crate::planner::logical::WindowFrameOffset> {
+        use crate::planner::logical::WindowFrameOffset;
         match expr {
             sp::Expr::Value(v) => match &v.value {
-                sp::Value::Number(s, _) => s.parse::<u64>().map_err(|_| {
-                    SqlError::mysql(
+                sp::Value::Number(s, _) => {
+                    if let Ok(n) = s.parse::<u64>() {
+                        return Ok(WindowFrameOffset::from_int(n));
+                    }
+                    if units == WindowFrameUnits::Range {
+                        if let Ok(f) = s.parse::<f64>() {
+                            if f.is_finite() && f >= 0.0 {
+                                return Ok(WindowFrameOffset::from_f64(f));
+                            }
+                        }
+                    }
+                    Err(SqlError::mysql(
                         3586,
                         "HY000",
                         format!("Invalid window frame bound offset '{s}'"),
-                    )
-                }),
+                    ))
+                }
                 _ => Err(SqlError::mysql(
                     3586,
                     "HY000",
-                    "Window frame bound offset must be a non-negative integer",
+                    "Window frame bound offset must be a non-negative number",
                 )),
             },
             sp::Expr::Interval(_) => Err(SqlError::mysql(
@@ -7825,7 +8017,7 @@ impl<'a> Resolver<'a> {
             _ => Err(SqlError::mysql(
                 3586,
                 "HY000",
-                "Window frame bound offset must be a non-negative integer",
+                "Window frame bound offset must be a non-negative number",
             )),
         }
     }
@@ -8558,7 +8750,27 @@ fn convert_column_def_with_default(
                 col_def = col_def.nullable(false);
             }
             sp::ColumnOption::Default(expr) => {
-                col_def = col_def.default(expr.to_string());
+                let (default_str, is_expr) = extract_default_option(expr, &col_def.name)?;
+                col_def = col_def.default(default_str).default_is_expr(is_expr);
+            }
+            sp::ColumnOption::OnUpdate(expr) => {
+                if is_on_update_current_timestamp(expr) {
+                    col_def = col_def.on_update_current_timestamp(true);
+                }
+            }
+            sp::ColumnOption::Generated {
+                generation_expr: Some(expr),
+                generation_expr_mode,
+                ..
+            } => {
+                let stored = matches!(
+                    generation_expr_mode,
+                    Some(sp::GeneratedExpressionMode::Stored)
+                );
+                col_def = col_def.generated(Some(crate::catalog::GeneratedColumnDef {
+                    expr_sql: expr.to_string(),
+                    stored,
+                }));
             }
             sp::ColumnOption::CharacterSet(name) => {
                 col_charset = Some(
@@ -8743,9 +8955,23 @@ fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
             unsigned: true,
             ..Default::default()
         },
-        sp::DataType::FloatUnsigned(_)
-        | sp::DataType::RealUnsigned
-        | sp::DataType::DoubleUnsigned(_)
+        sp::DataType::Float(sp::ExactNumberInfo::PrecisionAndScale(p, _))
+        | sp::DataType::Double(sp::ExactNumberInfo::PrecisionAndScale(p, _)) => ColumnTypeMeta {
+            display_width: opt_u64_to_width(&Some(*p)),
+            ..Default::default()
+        },
+        sp::DataType::FloatUnsigned(info) | sp::DataType::DoubleUnsigned(info) => {
+            let display_width = match info {
+                sp::ExactNumberInfo::PrecisionAndScale(p, _) => opt_u64_to_width(&Some(*p)),
+                _ => None,
+            };
+            ColumnTypeMeta {
+                unsigned: true,
+                display_width,
+                ..Default::default()
+            }
+        }
+        sp::DataType::RealUnsigned
         | sp::DataType::DoublePrecisionUnsigned
         | sp::DataType::DecimalUnsigned(_)
         | sp::DataType::DecUnsigned(_) => ColumnTypeMeta {
@@ -9415,6 +9641,9 @@ fn validate_index_spec_with_binary_bounds(
 struct AlterColOptions {
     nullable: bool,
     default: Option<String>,
+    default_is_expr: bool,
+    on_update_current_timestamp: bool,
+    generated: Option<crate::catalog::GeneratedColumnDef>,
     auto_increment: bool,
     inline_primary_key: bool,
     inline_unique: bool,
@@ -9423,10 +9652,121 @@ struct AlterColOptions {
     zerofill: bool,
 }
 
-fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions {
+fn is_on_update_current_timestamp(expr: &sp::Expr) -> bool {
+    let u = expr.to_string().trim().to_ascii_uppercase();
+    matches!(
+        u.as_str(),
+        "CURRENT_TIMESTAMP"
+            | "CURRENT_TIMESTAMP()"
+            | "NOW()"
+            | "LOCALTIME"
+            | "LOCALTIME()"
+            | "LOCALTIMESTAMP"
+            | "LOCALTIMESTAMP()"
+    ) || (u.starts_with("CURRENT_TIMESTAMP(") && u.ends_with(')'))
+        || (u.starts_with("LOCALTIMESTAMP(") && u.ends_with(')'))
+        || (u.starts_with("LOCALTIME(") && u.ends_with(')'))
+}
+
+fn expr_contains_column_or_subquery(expr: &sp::Expr) -> (bool, bool) {
+    match expr {
+        sp::Expr::Identifier(_) | sp::Expr::CompoundIdentifier(_) => (true, false),
+        sp::Expr::Subquery(_) | sp::Expr::InSubquery { .. } | sp::Expr::Exists { .. } => {
+            (false, true)
+        }
+        sp::Expr::Nested(inner) | sp::Expr::UnaryOp { expr: inner, .. } => {
+            expr_contains_column_or_subquery(inner)
+        }
+        sp::Expr::BinaryOp { left, right, .. } => {
+            let (c1, s1) = expr_contains_column_or_subquery(left);
+            let (c2, s2) = expr_contains_column_or_subquery(right);
+            (c1 || c2, s1 || s2)
+        }
+        sp::Expr::Cast { expr: inner, .. } => expr_contains_column_or_subquery(inner),
+        sp::Expr::Function(f) => {
+            let mut has_col = false;
+            let mut has_sub = false;
+            if let sp::FunctionArguments::List(list) = &f.args {
+                for arg in &list.args {
+                    if let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e))
+                    | sp::FunctionArg::Named {
+                        arg: sp::FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        let (c, s) = expr_contains_column_or_subquery(e);
+                        has_col |= c;
+                        has_sub |= s;
+                    }
+                }
+            }
+            (has_col, has_sub)
+        }
+        sp::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            let mut has_col = false;
+            let mut has_sub = false;
+            if let Some(op) = operand {
+                let (c, s) = expr_contains_column_or_subquery(op);
+                has_col |= c;
+                has_sub |= s;
+            }
+            for cw in conditions {
+                let (c1, s1) = expr_contains_column_or_subquery(&cw.condition);
+                let (c2, s2) = expr_contains_column_or_subquery(&cw.result);
+                has_col |= c1 || c2;
+                has_sub |= s1 || s2;
+            }
+            if let Some(el) = else_result {
+                let (c, s) = expr_contains_column_or_subquery(el);
+                has_col |= c;
+                has_sub |= s;
+            }
+            (has_col, has_sub)
+        }
+        _ => (false, false),
+    }
+}
+
+fn extract_default_option(expr: &sp::Expr, col_name: &str) -> SqlResult<(String, bool)> {
+    if let sp::Expr::Nested(inner) = expr {
+        let (has_col, has_sub) = expr_contains_column_or_subquery(inner);
+        if has_sub {
+            return Err(SqlError::mysql(
+                3763,
+                "HY000",
+                format!(
+                    "Expression of default value of column '{col_name}' contains a disallowed function or subquery."
+                ),
+            ));
+        }
+        if has_col {
+            return Err(SqlError::mysql(
+                3770,
+                "HY000",
+                format!("Default value expression of column '{col_name}' cannot refer to a column"),
+            ));
+        }
+        Ok((inner.to_string(), true))
+    } else {
+        Ok((expr.to_string(), false))
+    }
+}
+
+fn extract_alter_column_options(
+    options: &[sp::ColumnOption],
+    col_name: &str,
+) -> SqlResult<AlterColOptions> {
     let mut out = AlterColOptions {
         nullable: true,
         default: None,
+        default_is_expr: false,
+        on_update_current_timestamp: false,
+        generated: None,
         auto_increment: false,
         inline_primary_key: false,
         inline_unique: false,
@@ -9441,7 +9781,30 @@ fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions
             }
             sp::ColumnOption::Null => out.nullable = true,
             sp::ColumnOption::NotNull => out.nullable = false,
-            sp::ColumnOption::Default(expr) => out.default = Some(expr.to_string()),
+            sp::ColumnOption::Default(expr) => {
+                let (d, is_expr) = extract_default_option(expr, col_name)?;
+                out.default = Some(d);
+                out.default_is_expr = is_expr;
+            }
+            sp::ColumnOption::OnUpdate(expr) => {
+                if is_on_update_current_timestamp(expr) {
+                    out.on_update_current_timestamp = true;
+                }
+            }
+            sp::ColumnOption::Generated {
+                generation_expr: Some(expr),
+                generation_expr_mode,
+                ..
+            } => {
+                let stored = matches!(
+                    generation_expr_mode,
+                    Some(sp::GeneratedExpressionMode::Stored)
+                );
+                out.generated = Some(crate::catalog::GeneratedColumnDef {
+                    expr_sql: expr.to_string(),
+                    stored,
+                });
+            }
             sp::ColumnOption::CharacterSet(name) => {
                 out.charset = Some(
                     name.0
@@ -9479,7 +9842,7 @@ fn extract_alter_column_options(options: &[sp::ColumnOption]) -> AlterColOptions
             _ => {}
         }
     }
-    out
+    Ok(out)
 }
 
 fn convert_column_place(position: Option<&sp::MySQLColumnPosition>) -> crate::catalog::ColumnPlace {
@@ -10258,6 +10621,46 @@ fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
         ));
     }
     Ok(())
+}
+
+/// Resolve a column's `DEFAULT` (literal, temporal keyword, or MySQL 8.0
+/// parenthesized expression `DEFAULT (expr)`) into a [`ResolvedExpr`].
+pub fn resolve_column_default_expr(col: &ColumnDef) -> ResolvedExpr {
+    let Some(ref expr) = col.default else {
+        return ResolvedExpr::Literal(Literal::Null);
+    };
+    if col.default_is_expr {
+        if let Ok(resolved) = resolve_scalar_default_expr(expr) {
+            return resolved;
+        }
+    }
+    resolve_default_expr(expr)
+}
+
+/// Parse and resolve a standalone scalar SQL expression (no table references),
+/// used for MySQL 8.0 `DEFAULT (expr)` column defaults.
+pub fn resolve_scalar_default_expr(expr_sql: &str) -> SqlResult<ResolvedExpr> {
+    let select_sql = format!("SELECT ({expr_sql})");
+    let parsed = crate::sql::Parser::parse_one(&select_sql)?;
+    let sp::Statement::Query(q) = parsed else {
+        return Err(SqlError::Parse(format!(
+            "Invalid default expression: {expr_sql}"
+        )));
+    };
+    let sp::SetExpr::Select(sel) = *q.body else {
+        return Err(SqlError::Parse(format!(
+            "Invalid default expression: {expr_sql}"
+        )));
+    };
+    let Some(sp::SelectItem::UnnamedExpr(inner_expr)) = sel.projection.first() else {
+        return Err(SqlError::Parse(format!(
+            "Invalid default expression: {expr_sql}"
+        )));
+    };
+    let empty_catalog = Catalog::new();
+    let resolver = Resolver::new(&empty_catalog);
+    let empty_scope = Scope::new();
+    resolver.resolve_expr(inner_expr, &empty_scope)
 }
 
 /// Resolve a stored column `DEFAULT` expression string into a [`ResolvedExpr`].

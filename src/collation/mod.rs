@@ -48,6 +48,7 @@ pub enum CharsetId {
     Latin5 = 13,
     Cp866 = 14,
     Filename = 15,
+    Utf16le = 16,
 }
 
 impl CharsetId {
@@ -71,6 +72,7 @@ impl CharsetId {
         Self::Latin5,
         Self::Cp866,
         Self::Filename,
+        Self::Utf16le,
     ];
 
     /// Parse a SQL character set name (case-insensitive; `utf8` aliases `utf8mb3`).
@@ -92,6 +94,7 @@ impl CharsetId {
             "latin5" => Some(Self::Latin5),
             "cp866" => Some(Self::Cp866),
             "filename" => Some(Self::Filename),
+            "utf16le" => Some(Self::Utf16le),
             _ => None,
         }
     }
@@ -106,10 +109,10 @@ impl CharsetId {
         }
         let lower = name.trim().to_ascii_lowercase();
         match lower.as_str() {
-            "utf16le" | "eucjpms" | "ujis" | "sjis" | "cp932" | "latin7" | "cp1256" | "cp1257"
-            | "koi8u" | "gbk" | "gb2312" | "gb18030" | "big5" | "euckr" | "tis620" | "greek"
-            | "hebrew" | "macce" | "macroman" | "cp850" | "cp852" | "dec8" | "hp8" | "keybcs2"
-            | "swe7" | "armscii8" | "geostd8" => Some(Self::Utf8mb4),
+            "eucjpms" | "ujis" | "sjis" | "cp932" | "latin7" | "cp1256" | "cp1257" | "koi8u"
+            | "gbk" | "gb2312" | "gb18030" | "big5" | "euckr" | "tis620" | "greek" | "hebrew"
+            | "macce" | "macroman" | "cp850" | "cp852" | "dec8" | "hp8" | "keybcs2" | "swe7"
+            | "armscii8" | "geostd8" => Some(Self::Utf8mb4),
             _ => None,
         }
     }
@@ -132,6 +135,7 @@ impl CharsetId {
             Self::Latin5 => "latin5",
             Self::Cp866 => "cp866",
             Self::Filename => "filename",
+            Self::Utf16le => "utf16le",
         }
     }
 
@@ -153,6 +157,7 @@ impl CharsetId {
             Self::Latin5 => CollationId::Latin5TurkishCi,
             Self::Cp866 => CollationId::Cp866GeneralCi,
             Self::Filename => CollationId::Filename,
+            Self::Utf16le => CollationId::Utf16leGeneralCi,
         }
     }
 
@@ -174,6 +179,7 @@ impl CharsetId {
             Self::Latin5 => CollationId::Latin5Bin,
             Self::Cp866 => CollationId::Cp866Bin,
             Self::Filename => CollationId::Filename,
+            Self::Utf16le => CollationId::Utf16leBin,
         }
     }
 
@@ -181,7 +187,7 @@ impl CharsetId {
     pub const fn max_len(self) -> u8 {
         match self {
             Self::Filename => 5,
-            Self::Utf8mb4 | Self::Utf16 | Self::Utf32 => 4,
+            Self::Utf8mb4 | Self::Utf16 | Self::Utf16le | Self::Utf32 => 4,
             Self::Utf8mb3 => 3,
             Self::Ucs2 => 2,
             Self::Latin1
@@ -214,6 +220,7 @@ impl CharsetId {
             Self::Latin5 => "ISO 8859-9 Turkish",
             Self::Cp866 => "DOS Russian",
             Self::Filename => "MySQL filename charset",
+            Self::Utf16le => "UTF-16LE Unicode",
         }
     }
 
@@ -373,6 +380,30 @@ pub enum CollationId {
     Cp866Bin = 68,
     /// `filename` — internal MySQL filename collation, NO PAD.
     Filename = 17,
+    /// `utf16le_general_ci` — default for `utf16le`, PAD SPACE.
+    Utf16leGeneralCi = 56,
+    /// `utf16le_bin` — PAD SPACE.
+    Utf16leBin = 62,
+    /// `utf8mb4_unicode_520_ci` — UCA 5.2.0 primary weights, PAD SPACE.
+    Utf8mb4Unicode520Ci = 246,
+    /// `utf8mb3_unicode_520_ci` (alias `utf8_unicode_520_ci`) — UCA 5.2.0 primary weights, PAD SPACE.
+    Utf8mb3Unicode520Ci = 214,
+    /// `utf16_unicode_520_ci` — UCA 5.2.0 primary weights, PAD SPACE.
+    Utf16Unicode520Ci = 123,
+    /// `ucs2_unicode_520_ci` — UCA 5.2.0 primary weights, PAD SPACE.
+    Ucs2Unicode520Ci = 150,
+    /// `utf32_unicode_520_ci` — UCA 5.2.0 primary weights, PAD SPACE.
+    Utf32Unicode520Ci = 182,
+    /// `latin1_spanish_ci` — Spanish order, PAD SPACE.
+    Latin1SpanishCi = 94,
+    /// `latin2_czech_cs` — Czech case-sensitive order, PAD SPACE.
+    Latin2CzechCs = 2,
+    /// `utf8mb4_ja_0900_as_cs` — UCA 9.0.0 Japanese accent+case sensitive, NO PAD.
+    Utf8mb4Ja0900AsCs = 303,
+    /// `utf8mb4_ja_0900_as_cs_ks` — UCA 9.0.0 Japanese accent+case+kana sensitive, NO PAD.
+    Utf8mb4Ja0900AsCsKs = 304,
+    /// `utf8mb4_0900_bin` — UTF-8 codepoint/byte order, NO PAD.
+    Utf8mb40900Bin = 309,
 }
 
 impl CollationId {
@@ -426,6 +457,18 @@ impl CollationId {
         Self::Cp866GeneralCi,
         Self::Cp866Bin,
         Self::Filename,
+        Self::Utf16leGeneralCi,
+        Self::Utf16leBin,
+        Self::Utf8mb4Unicode520Ci,
+        Self::Utf8mb3Unicode520Ci,
+        Self::Utf16Unicode520Ci,
+        Self::Ucs2Unicode520Ci,
+        Self::Utf32Unicode520Ci,
+        Self::Latin1SpanishCi,
+        Self::Latin2CzechCs,
+        Self::Utf8mb4Ja0900AsCs,
+        Self::Utf8mb4Ja0900AsCsKs,
+        Self::Utf8mb40900Bin,
     ];
 
     /// Exact MySQL 8.0 numeric collation ID (used in wire protocol column headers
@@ -480,6 +523,18 @@ impl CollationId {
             36 => Some(Self::Cp866GeneralCi),
             68 => Some(Self::Cp866Bin),
             17 => Some(Self::Filename),
+            56 => Some(Self::Utf16leGeneralCi),
+            62 => Some(Self::Utf16leBin),
+            246 => Some(Self::Utf8mb4Unicode520Ci),
+            214 => Some(Self::Utf8mb3Unicode520Ci),
+            123 => Some(Self::Utf16Unicode520Ci),
+            150 => Some(Self::Ucs2Unicode520Ci),
+            182 => Some(Self::Utf32Unicode520Ci),
+            94 => Some(Self::Latin1SpanishCi),
+            2 => Some(Self::Latin2CzechCs),
+            303 => Some(Self::Utf8mb4Ja0900AsCs),
+            304 => Some(Self::Utf8mb4Ja0900AsCsKs),
+            309 => Some(Self::Utf8mb40900Bin),
             _ => None,
         }
     }
@@ -530,6 +585,18 @@ impl CollationId {
             "cp866_general_ci" => Some(Self::Cp866GeneralCi),
             "cp866_bin" => Some(Self::Cp866Bin),
             "filename" => Some(Self::Filename),
+            "utf16le_general_ci" => Some(Self::Utf16leGeneralCi),
+            "utf16le_bin" => Some(Self::Utf16leBin),
+            "utf8mb4_unicode_520_ci" => Some(Self::Utf8mb4Unicode520Ci),
+            "utf8mb3_unicode_520_ci" | "utf8_unicode_520_ci" => Some(Self::Utf8mb3Unicode520Ci),
+            "utf16_unicode_520_ci" => Some(Self::Utf16Unicode520Ci),
+            "ucs2_unicode_520_ci" => Some(Self::Ucs2Unicode520Ci),
+            "utf32_unicode_520_ci" => Some(Self::Utf32Unicode520Ci),
+            "latin1_spanish_ci" => Some(Self::Latin1SpanishCi),
+            "latin2_czech_cs" => Some(Self::Latin2CzechCs),
+            "utf8mb4_ja_0900_as_cs" => Some(Self::Utf8mb4Ja0900AsCs),
+            "utf8mb4_ja_0900_as_cs_ks" => Some(Self::Utf8mb4Ja0900AsCsKs),
+            "utf8mb4_0900_bin" => Some(Self::Utf8mb40900Bin),
             _ => None,
         }
     }
@@ -579,6 +646,18 @@ impl CollationId {
             Self::Cp866GeneralCi => "cp866_general_ci",
             Self::Cp866Bin => "cp866_bin",
             Self::Filename => "filename",
+            Self::Utf16leGeneralCi => "utf16le_general_ci",
+            Self::Utf16leBin => "utf16le_bin",
+            Self::Utf8mb4Unicode520Ci => "utf8mb4_unicode_520_ci",
+            Self::Utf8mb3Unicode520Ci => "utf8mb3_unicode_520_ci",
+            Self::Utf16Unicode520Ci => "utf16_unicode_520_ci",
+            Self::Ucs2Unicode520Ci => "ucs2_unicode_520_ci",
+            Self::Utf32Unicode520Ci => "utf32_unicode_520_ci",
+            Self::Latin1SpanishCi => "latin1_spanish_ci",
+            Self::Latin2CzechCs => "latin2_czech_cs",
+            Self::Utf8mb4Ja0900AsCs => "utf8mb4_ja_0900_as_cs",
+            Self::Utf8mb4Ja0900AsCsKs => "utf8mb4_ja_0900_as_cs_ks",
+            Self::Utf8mb40900Bin => "utf8mb4_0900_bin",
         }
     }
 
@@ -588,26 +667,41 @@ impl CollationId {
             Self::Utf8mb40900AiCi
             | Self::Utf8mb40900AsCi
             | Self::Utf8mb40900AsCs
+            | Self::Utf8mb40900Bin
+            | Self::Utf8mb4Ja0900AsCs
+            | Self::Utf8mb4Ja0900AsCsKs
             | Self::Utf8mb4Bin
             | Self::Utf8mb4GeneralCi
-            | Self::Utf8mb4UnicodeCi => CharsetId::Utf8mb4,
-            Self::Utf8mb3GeneralCi | Self::Utf8mb3Bin | Self::Utf8mb3UnicodeCi => {
-                CharsetId::Utf8mb3
-            }
+            | Self::Utf8mb4UnicodeCi
+            | Self::Utf8mb4Unicode520Ci => CharsetId::Utf8mb4,
+            Self::Utf8mb3GeneralCi
+            | Self::Utf8mb3Bin
+            | Self::Utf8mb3UnicodeCi
+            | Self::Utf8mb3Unicode520Ci => CharsetId::Utf8mb3,
             Self::Latin1SwedishCi
             | Self::Latin1Bin
             | Self::Latin1GeneralCi
             | Self::Latin1GeneralCs
             | Self::Latin1DanishCi
             | Self::Latin1German1Ci
-            | Self::Latin1German2Ci => CharsetId::Latin1,
+            | Self::Latin1German2Ci
+            | Self::Latin1SpanishCi => CharsetId::Latin1,
             Self::AsciiGeneralCi | Self::AsciiBin => CharsetId::Ascii,
             Self::Binary => CharsetId::Binary,
-            Self::Utf16GeneralCi | Self::Utf16Bin | Self::Utf16UnicodeCi => CharsetId::Utf16,
-            Self::Utf32GeneralCi | Self::Utf32Bin | Self::Utf32UnicodeCi => CharsetId::Utf32,
-            Self::Ucs2GeneralCi | Self::Ucs2Bin | Self::Ucs2UnicodeCi => CharsetId::Ucs2,
+            Self::Utf16GeneralCi
+            | Self::Utf16Bin
+            | Self::Utf16UnicodeCi
+            | Self::Utf16Unicode520Ci => CharsetId::Utf16,
+            Self::Utf16leGeneralCi | Self::Utf16leBin => CharsetId::Utf16le,
+            Self::Utf32GeneralCi
+            | Self::Utf32Bin
+            | Self::Utf32UnicodeCi
+            | Self::Utf32Unicode520Ci => CharsetId::Utf32,
+            Self::Ucs2GeneralCi | Self::Ucs2Bin | Self::Ucs2UnicodeCi | Self::Ucs2Unicode520Ci => {
+                CharsetId::Ucs2
+            }
             Self::Koi8rGeneralCi | Self::Koi8rBin => CharsetId::Koi8r,
-            Self::Latin2GeneralCi | Self::Latin2Bin => CharsetId::Latin2,
+            Self::Latin2GeneralCi | Self::Latin2Bin | Self::Latin2CzechCs => CharsetId::Latin2,
             Self::Cp1251GeneralCi | Self::Cp1251Bin | Self::Cp1251GeneralCs => CharsetId::Cp1251,
             Self::Cp1250GeneralCi | Self::Cp1250Bin => CharsetId::Cp1250,
             Self::Latin5TurkishCi | Self::Latin5Bin => CharsetId::Latin5,
@@ -624,6 +718,9 @@ impl CollationId {
             Self::Utf8mb40900AiCi
                 | Self::Utf8mb40900AsCi
                 | Self::Utf8mb40900AsCs
+                | Self::Utf8mb40900Bin
+                | Self::Utf8mb4Ja0900AsCs
+                | Self::Utf8mb4Ja0900AsCsKs
                 | Self::Binary
                 | Self::Filename
         )
@@ -649,11 +746,13 @@ impl CollationId {
         matches!(
             self,
             Self::Utf8mb4Bin
+                | Self::Utf8mb40900Bin
                 | Self::Utf8mb3Bin
                 | Self::Latin1Bin
                 | Self::AsciiBin
                 | Self::Binary
                 | Self::Utf16Bin
+                | Self::Utf16leBin
                 | Self::Utf32Bin
                 | Self::Ucs2Bin
                 | Self::Koi8rBin
@@ -669,12 +768,22 @@ impl CollationId {
     /// Sort length reported in `SHOW COLLATION` / `INFORMATION_SCHEMA.COLLATIONS`.
     pub const fn sortlen(self) -> u8 {
         match self {
-            Self::Utf8mb40900AiCi | Self::Utf8mb40900AsCi | Self::Utf8mb40900AsCs => 0,
+            Self::Utf8mb40900AiCi
+            | Self::Utf8mb40900AsCi
+            | Self::Utf8mb40900AsCs
+            | Self::Utf8mb4Ja0900AsCs => 0,
+            Self::Utf8mb4Ja0900AsCsKs => 24,
             Self::Utf8mb4UnicodeCi
+            | Self::Utf8mb4Unicode520Ci
             | Self::Utf8mb3UnicodeCi
+            | Self::Utf8mb3Unicode520Ci
             | Self::Utf16UnicodeCi
+            | Self::Utf16Unicode520Ci
             | Self::Utf32UnicodeCi
-            | Self::Ucs2UnicodeCi => 8,
+            | Self::Utf32Unicode520Ci
+            | Self::Ucs2UnicodeCi
+            | Self::Ucs2Unicode520Ci => 8,
+            Self::Latin2CzechCs => 4,
             Self::Latin1German2Ci => 2,
             _ => 1,
         }
@@ -726,15 +835,23 @@ impl CollationId {
         match self {
             Self::Utf8mb40900AiCi => uca_sort_key(text, UcaLevel::Primary, false, out),
             Self::Utf8mb40900AsCi => uca_sort_key(text, UcaLevel::Secondary, false, out),
-            Self::Utf8mb40900AsCs => uca_sort_key(text, UcaLevel::Tertiary, false, out),
+            Self::Utf8mb40900AsCs | Self::Utf8mb4Ja0900AsCs | Self::Utf8mb4Ja0900AsCsKs => {
+                uca_sort_key(text, UcaLevel::Tertiary, false, out)
+            }
             Self::Utf8mb4UnicodeCi
+            | Self::Utf8mb4Unicode520Ci
             | Self::Utf8mb3UnicodeCi
+            | Self::Utf8mb3Unicode520Ci
             | Self::Utf16UnicodeCi
+            | Self::Utf16Unicode520Ci
             | Self::Utf32UnicodeCi
-            | Self::Ucs2UnicodeCi => uca_sort_key(text, UcaLevel::Primary, true, out),
+            | Self::Utf32Unicode520Ci
+            | Self::Ucs2UnicodeCi
+            | Self::Ucs2Unicode520Ci => uca_sort_key(text, UcaLevel::Primary, true, out),
             Self::Utf8mb4GeneralCi
             | Self::Utf8mb3GeneralCi
             | Self::Utf16GeneralCi
+            | Self::Utf16leGeneralCi
             | Self::Utf32GeneralCi
             | Self::Ucs2GeneralCi
             | Self::Koi8rGeneralCi
@@ -748,23 +865,29 @@ impl CollationId {
             | Self::Latin1Bin
             | Self::AsciiBin
             | Self::Utf16Bin
+            | Self::Utf16leBin
             | Self::Utf32Bin
             | Self::Ucs2Bin
             | Self::Koi8rBin
             | Self::Latin2Bin
+            | Self::Latin2CzechCs
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => pad_bin_sort_key(text, out),
             Self::Latin1SwedishCi => single_byte_pad_sort_key(text, latin1_swedish_ci_weight, out),
-            Self::Latin1GeneralCi => single_byte_pad_sort_key(text, latin1_general_ci_weight, out),
+            Self::Latin1GeneralCi | Self::Latin1SpanishCi => {
+                single_byte_pad_sort_key(text, latin1_general_ci_weight, out)
+            }
             Self::Latin1GeneralCs => single_byte_pad_sort_key(text, latin1_general_cs_weight, out),
             Self::Latin1DanishCi => single_byte_pad_sort_key(text, latin1_danish_ci_weight, out),
             Self::Latin1German1Ci => single_byte_pad_sort_key(text, latin1_german1_ci_weight, out),
             Self::Latin1German2Ci => german2_pad_sort_key(text, out),
             Self::AsciiGeneralCi => single_byte_pad_sort_key(text, ascii_general_ci_weight, out),
-            Self::Binary | Self::Filename => out.extend_from_slice(text.as_bytes()),
+            Self::Binary | Self::Filename | Self::Utf8mb40900Bin => {
+                out.extend_from_slice(text.as_bytes())
+            }
         }
     }
 
@@ -773,15 +896,23 @@ impl CollationId {
         match self {
             Self::Utf8mb40900AiCi => uca_weight_string(text, UcaLevel::Primary, false),
             Self::Utf8mb40900AsCi => uca_weight_string(text, UcaLevel::Secondary, false),
-            Self::Utf8mb40900AsCs => uca_weight_string(text, UcaLevel::Tertiary, false),
+            Self::Utf8mb40900AsCs | Self::Utf8mb4Ja0900AsCs | Self::Utf8mb4Ja0900AsCsKs => {
+                uca_weight_string(text, UcaLevel::Tertiary, false)
+            }
             Self::Utf8mb4UnicodeCi
+            | Self::Utf8mb4Unicode520Ci
             | Self::Utf8mb3UnicodeCi
+            | Self::Utf8mb3Unicode520Ci
             | Self::Utf16UnicodeCi
+            | Self::Utf16Unicode520Ci
             | Self::Utf32UnicodeCi
-            | Self::Ucs2UnicodeCi => uca_weight_string(text, UcaLevel::Primary, true),
+            | Self::Utf32Unicode520Ci
+            | Self::Ucs2UnicodeCi
+            | Self::Ucs2Unicode520Ci => uca_weight_string(text, UcaLevel::Primary, true),
             Self::Utf8mb4GeneralCi
             | Self::Utf8mb3GeneralCi
             | Self::Utf16GeneralCi
+            | Self::Utf16leGeneralCi
             | Self::Utf32GeneralCi
             | Self::Ucs2GeneralCi
             | Self::Koi8rGeneralCi
@@ -795,23 +926,27 @@ impl CollationId {
             | Self::Latin1Bin
             | Self::AsciiBin
             | Self::Utf16Bin
+            | Self::Utf16leBin
             | Self::Utf32Bin
             | Self::Ucs2Bin
             | Self::Koi8rBin
             | Self::Latin2Bin
+            | Self::Latin2CzechCs
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => text.trim_end_matches(' ').as_bytes().to_vec(),
             Self::Latin1SwedishCi => single_byte_weight_string(text, latin1_swedish_ci_weight),
-            Self::Latin1GeneralCi => single_byte_weight_string(text, latin1_general_ci_weight),
+            Self::Latin1GeneralCi | Self::Latin1SpanishCi => {
+                single_byte_weight_string(text, latin1_general_ci_weight)
+            }
             Self::Latin1GeneralCs => single_byte_weight_string(text, latin1_general_cs_weight),
             Self::Latin1DanishCi => single_byte_weight_string(text, latin1_danish_ci_weight),
             Self::Latin1German1Ci => single_byte_weight_string(text, latin1_german1_ci_weight),
             Self::Latin1German2Ci => german2_weight_string(text),
             Self::AsciiGeneralCi => single_byte_weight_string(text, ascii_general_ci_weight),
-            Self::Binary | Self::Filename => text.as_bytes().to_vec(),
+            Self::Binary | Self::Filename | Self::Utf8mb40900Bin => text.as_bytes().to_vec(),
         }
     }
 
@@ -821,15 +956,23 @@ impl CollationId {
         match self {
             Self::Utf8mb40900AiCi => uca_cmp_str(a, b, UcaLevel::Primary, false),
             Self::Utf8mb40900AsCi => uca_cmp_str(a, b, UcaLevel::Secondary, false),
-            Self::Utf8mb40900AsCs => uca_cmp_str(a, b, UcaLevel::Tertiary, false),
+            Self::Utf8mb40900AsCs | Self::Utf8mb4Ja0900AsCs | Self::Utf8mb4Ja0900AsCsKs => {
+                uca_cmp_str(a, b, UcaLevel::Tertiary, false)
+            }
             Self::Utf8mb4UnicodeCi
+            | Self::Utf8mb4Unicode520Ci
             | Self::Utf8mb3UnicodeCi
+            | Self::Utf8mb3Unicode520Ci
             | Self::Utf16UnicodeCi
+            | Self::Utf16Unicode520Ci
             | Self::Utf32UnicodeCi
-            | Self::Ucs2UnicodeCi => uca_cmp_str(a, b, UcaLevel::Primary, true),
+            | Self::Utf32Unicode520Ci
+            | Self::Ucs2UnicodeCi
+            | Self::Ucs2Unicode520Ci => uca_cmp_str(a, b, UcaLevel::Primary, true),
             Self::Utf8mb4GeneralCi
             | Self::Utf8mb3GeneralCi
             | Self::Utf16GeneralCi
+            | Self::Utf16leGeneralCi
             | Self::Utf32GeneralCi
             | Self::Ucs2GeneralCi
             | Self::Koi8rGeneralCi
@@ -843,23 +986,27 @@ impl CollationId {
             | Self::Latin1Bin
             | Self::AsciiBin
             | Self::Utf16Bin
+            | Self::Utf16leBin
             | Self::Utf32Bin
             | Self::Ucs2Bin
             | Self::Koi8rBin
             | Self::Latin2Bin
+            | Self::Latin2CzechCs
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => pad_bin_cmp(a, b),
             Self::Latin1SwedishCi => single_byte_pad_cmp(a, b, latin1_swedish_ci_weight),
-            Self::Latin1GeneralCi => single_byte_pad_cmp(a, b, latin1_general_ci_weight),
+            Self::Latin1GeneralCi | Self::Latin1SpanishCi => {
+                single_byte_pad_cmp(a, b, latin1_general_ci_weight)
+            }
             Self::Latin1GeneralCs => single_byte_pad_cmp(a, b, latin1_general_cs_weight),
             Self::Latin1DanishCi => single_byte_pad_cmp(a, b, latin1_danish_ci_weight),
             Self::Latin1German1Ci => single_byte_pad_cmp(a, b, latin1_german1_ci_weight),
             Self::Latin1German2Ci => german2_pad_cmp(a, b),
             Self::AsciiGeneralCi => single_byte_pad_cmp(a, b, ascii_general_ci_weight),
-            Self::Binary | Self::Filename => a.as_bytes().cmp(b.as_bytes()),
+            Self::Binary | Self::Filename | Self::Utf8mb40900Bin => a.as_bytes().cmp(b.as_bytes()),
         }
     }
 
@@ -878,15 +1025,23 @@ impl CollationId {
         match self {
             Self::Utf8mb40900AiCi
             | Self::Utf8mb4UnicodeCi
+            | Self::Utf8mb4Unicode520Ci
             | Self::Utf8mb3UnicodeCi
+            | Self::Utf8mb3Unicode520Ci
             | Self::Utf16UnicodeCi
+            | Self::Utf16Unicode520Ci
             | Self::Utf32UnicodeCi
-            | Self::Ucs2UnicodeCi => uca_char_eq(a, b, UcaLevel::Primary),
+            | Self::Utf32Unicode520Ci
+            | Self::Ucs2UnicodeCi
+            | Self::Ucs2Unicode520Ci => uca_char_eq(a, b, UcaLevel::Primary),
             Self::Utf8mb40900AsCi => uca_char_eq(a, b, UcaLevel::Secondary),
-            Self::Utf8mb40900AsCs => uca_char_eq(a, b, UcaLevel::Tertiary),
+            Self::Utf8mb40900AsCs | Self::Utf8mb4Ja0900AsCs | Self::Utf8mb4Ja0900AsCsKs => {
+                uca_char_eq(a, b, UcaLevel::Tertiary)
+            }
             Self::Utf8mb4GeneralCi
             | Self::Utf8mb3GeneralCi
             | Self::Utf16GeneralCi
+            | Self::Utf16leGeneralCi
             | Self::Utf32GeneralCi
             | Self::Ucs2GeneralCi
             | Self::Koi8rGeneralCi
@@ -896,7 +1051,9 @@ impl CollationId {
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => general_ci_weight(a) == general_ci_weight(b),
             Self::Latin1SwedishCi => latin1_swedish_ci_weight(a) == latin1_swedish_ci_weight(b),
-            Self::Latin1GeneralCi => latin1_general_ci_weight(a) == latin1_general_ci_weight(b),
+            Self::Latin1GeneralCi | Self::Latin1SpanishCi => {
+                latin1_general_ci_weight(a) == latin1_general_ci_weight(b)
+            }
             Self::Latin1GeneralCs => latin1_general_cs_weight(a) == latin1_general_cs_weight(b),
             Self::Latin1DanishCi => latin1_danish_ci_weight(a) == latin1_danish_ci_weight(b),
             Self::Latin1German1Ci => latin1_german1_ci_weight(a) == latin1_german1_ci_weight(b),
@@ -907,15 +1064,18 @@ impl CollationId {
             }
             Self::AsciiGeneralCi => ascii_general_ci_weight(a) == ascii_general_ci_weight(b),
             Self::Utf8mb4Bin
+            | Self::Utf8mb40900Bin
             | Self::Utf8mb3Bin
             | Self::Latin1Bin
             | Self::AsciiBin
             | Self::Binary
             | Self::Utf16Bin
+            | Self::Utf16leBin
             | Self::Utf32Bin
             | Self::Ucs2Bin
             | Self::Koi8rBin
             | Self::Latin2Bin
+            | Self::Latin2CzechCs
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
@@ -1003,7 +1163,7 @@ impl CollationId {
         }
         let mut lower = Vec::new();
         let (ok, exact) = match self {
-            Self::Binary | Self::Filename => {
+            Self::Binary | Self::Filename | Self::Utf8mb40900Bin => {
                 lower.extend_from_slice(prefix.as_bytes());
                 (true, true)
             }
@@ -1013,23 +1173,32 @@ impl CollationId {
                 // ignorable control chars, keep residual LIKE check for full fidelity.
                 (ok, false)
             }
-            Self::Utf8mb40900AsCi | Self::Utf8mb40900AsCs => {
+            Self::Utf8mb40900AsCi
+            | Self::Utf8mb40900AsCs
+            | Self::Utf8mb4Ja0900AsCs
+            | Self::Utf8mb4Ja0900AsCsKs => {
                 // Multi-level sort key starts with L1 weights; scan L1 prefix and
                 // let residual LIKE verify L2/L3.
                 let ok = uca_like_prefix_primary_weights(prefix, false, &mut lower);
                 (ok, false)
             }
             Self::Utf8mb4UnicodeCi
+            | Self::Utf8mb4Unicode520Ci
             | Self::Utf8mb3UnicodeCi
+            | Self::Utf8mb3Unicode520Ci
             | Self::Utf16UnicodeCi
+            | Self::Utf16Unicode520Ci
             | Self::Utf32UnicodeCi
-            | Self::Ucs2UnicodeCi => {
+            | Self::Utf32Unicode520Ci
+            | Self::Ucs2UnicodeCi
+            | Self::Ucs2Unicode520Ci => {
                 let ok = uca_like_prefix_primary_weights(prefix, true, &mut lower);
                 (ok, false)
             }
             Self::Utf8mb4GeneralCi
             | Self::Utf8mb3GeneralCi
             | Self::Utf16GeneralCi
+            | Self::Utf16leGeneralCi
             | Self::Utf32GeneralCi
             | Self::Ucs2GeneralCi
             | Self::Koi8rGeneralCi
@@ -1046,10 +1215,12 @@ impl CollationId {
             | Self::Latin1Bin
             | Self::AsciiBin
             | Self::Utf16Bin
+            | Self::Utf16leBin
             | Self::Utf32Bin
             | Self::Ucs2Bin
             | Self::Koi8rBin
             | Self::Latin2Bin
+            | Self::Latin2CzechCs
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
@@ -1062,7 +1233,7 @@ impl CollationId {
                 let ok = single_byte_like_prefix(prefix, latin1_swedish_ci_weight, &mut lower);
                 (ok, false)
             }
-            Self::Latin1GeneralCi => {
+            Self::Latin1GeneralCi | Self::Latin1SpanishCi => {
                 let ok = single_byte_like_prefix(prefix, latin1_general_ci_weight, &mut lower);
                 (ok, false)
             }
@@ -1320,7 +1491,11 @@ pub fn derive_collation(
             | CharsetId::Latin5
             | CharsetId::Cp866 => 2,
             CharsetId::Utf8mb3 | CharsetId::Ucs2 => 3,
-            CharsetId::Utf8mb4 | CharsetId::Utf16 | CharsetId::Utf32 | CharsetId::Filename => 4,
+            CharsetId::Utf8mb4
+            | CharsetId::Utf16
+            | CharsetId::Utf16le
+            | CharsetId::Utf32
+            | CharsetId::Filename => 4,
             CharsetId::Binary => 5,
         }
     };

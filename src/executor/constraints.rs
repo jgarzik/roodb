@@ -1241,6 +1241,20 @@ pub struct TableConstraints {
     /// Current FK cascade depth (`0` for user statements; `> 0` suppresses
     /// child table triggers per MySQL 8.0 InnoDB rules).
     pub cascade_depth: u32,
+    /// Columns declared `ON UPDATE CURRENT_TIMESTAMP` (index + column metadata).
+    pub on_update_ts_cols: Vec<(usize, ColumnDef)>,
+    /// Compiled generated columns (`GENERATED ALWAYS AS (...) [VIRTUAL | STORED]`),
+    /// evaluated in column order after `BEFORE` triggers and before `CHECK`/indexes.
+    pub generated_cols: Vec<CompiledGeneratedCol>,
+}
+
+/// A compiled generated column evaluator ready for per-row execution inside
+/// [`super::row_mutator::RowMutator`] and `ALTER TABLE` rebuilds.
+#[derive(Clone)]
+pub struct CompiledGeneratedCol {
+    pub col_index: usize,
+    pub expr: Arc<ExecExpr>,
+    pub col_def: ColumnDef,
 }
 
 impl TableConstraints {
@@ -1253,6 +1267,8 @@ impl TableConstraints {
             fk_host: None,
             user_variables: UserVariables::default(),
             cascade_depth: 0,
+            on_update_ts_cols: Vec::new(),
+            generated_cols: Vec::new(),
         }
     }
 
@@ -1264,6 +1280,7 @@ impl TableConstraints {
         cascade_depth: u32,
     ) -> ExecutorResult<Self> {
         let checks = compile_enforced_checks(table_def, catalog)?;
+        let generated_cols = validate_and_compile_generated_columns(table_def, catalog)?;
         let fkc_on = fk_host.foreign_key_checks() && !table_def.is_temporary;
         let has_child_fks = fkc_on && !table_def.foreign_keys.is_empty();
         let has_parent_fks =
@@ -1274,6 +1291,13 @@ impl TableConstraints {
         } else {
             None
         };
+        let on_update_ts_cols: Vec<(usize, ColumnDef)> = table_def
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.on_update_current_timestamp)
+            .map(|(i, c)| (i, c.clone()))
+            .collect();
         Ok(Self {
             checks,
             has_child_fks,
@@ -1281,12 +1305,58 @@ impl TableConstraints {
             fk_host: host,
             user_variables,
             cascade_depth,
+            on_update_ts_cols,
+            generated_cols,
         })
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.checks.is_empty() && !self.has_child_fks && !self.has_parent_fks
+        self.checks.is_empty()
+            && !self.has_child_fks
+            && !self.has_parent_fks
+            && self.on_update_ts_cols.is_empty()
+            && self.generated_cols.is_empty()
+    }
+
+    /// Evaluate all generated columns in left-to-right column order and write
+    /// their coerced values into `row`.
+    pub fn evaluate_generated_columns(
+        &self,
+        row: &mut Row,
+        sql_mode: crate::sql::SqlMode,
+        ignore: bool,
+        row_num: u64,
+    ) -> ExecutorResult<Vec<crate::sql::DiagnosticCondition>> {
+        eval_compiled_generated_columns(
+            &self.generated_cols,
+            row,
+            &self.user_variables,
+            sql_mode,
+            ignore,
+            row_num,
+        )
+    }
+
+    /// Populate any `ON UPDATE CURRENT_TIMESTAMP` columns that were not
+    /// explicitly assigned when an `UPDATE` or `ON DUPLICATE KEY UPDATE`
+    /// actually modifies the row.
+    pub fn apply_on_update_timestamps(
+        &self,
+        old_row: &Row,
+        new_row: &mut Row,
+        explicit_col_indices: &[usize],
+        vars: &UserVariables,
+    ) {
+        if self.on_update_ts_cols.is_empty() || old_row.values() == new_row.values() {
+            return;
+        }
+        for (idx, col) in &self.on_update_ts_cols {
+            if !explicit_col_indices.contains(idx) {
+                let ts = super::eval::eval_on_update_timestamp(col, Some(vars));
+                let _ = new_row.set(*idx, ts);
+            }
+        }
     }
 }
 
@@ -2094,6 +2164,262 @@ pub fn validate_and_compile_check(
         enforced: spec.enforced,
     };
     Ok((def, compiled))
+}
+
+/// Validate and compile all generated columns on `table` in column order.
+/// Enforces MySQL 8.0 errors 3102 (disallowed function/subquery), 3108
+/// (DEFAULT/AUTO_INCREMENT conflict or forward/self generated reference),
+/// 3109 (auto-increment column reference), and 1054 (unknown column).
+pub fn validate_and_compile_generated_columns(
+    table: &TableDef,
+    catalog: &Catalog,
+) -> ExecutorResult<Vec<CompiledGeneratedCol>> {
+    if !table.columns.iter().any(|c| c.generated.is_some()) {
+        return Ok(Vec::new());
+    }
+    let resolver = Resolver::new(catalog).for_session(None, Some(table.name.database.clone()));
+    let mut compiled = Vec::new();
+    for (idx, col) in table.columns.iter().enumerate() {
+        let Some(ref gen_def) = col.generated else {
+            continue;
+        };
+        if col.default.is_some() {
+            return Err(ExecutorError::mysql(
+                1221,
+                "HY000",
+                "Incorrect usage of DEFAULT and generated column",
+            ));
+        }
+        if col.auto_increment {
+            return Err(ExecutorError::mysql(
+                1221,
+                "HY000",
+                "Incorrect usage of AUTO_INCREMENT and generated column",
+            ));
+        }
+        let ast = parse_check_expr(&gen_def.expr_sql).map_err(|_| {
+            ExecutorError::mysql(
+                1064,
+                "42000",
+                format!(
+                    "Invalid generated column expression for '{}': {}",
+                    col.name, gen_def.expr_sql
+                ),
+            )
+        })?;
+        validate_generated_ast(&ast, table, idx, &col.name)?;
+        let resolved = resolver.resolve_table_expr(&ast, table).map_err(|e| {
+            ExecutorError::mysql(
+                1054,
+                "42S22",
+                format!(
+                    "Unknown column or invalid expression in generated column '{}': {e}",
+                    col.name
+                ),
+            )
+        })?;
+        compiled.push(CompiledGeneratedCol {
+            col_index: idx,
+            expr: ExecExpr::compile_arc(&resolved),
+            col_def: col.clone(),
+        });
+    }
+    Ok(compiled)
+}
+
+fn validate_generated_ast(
+    expr: &sp::Expr,
+    table: &TableDef,
+    col_idx: usize,
+    gen_col_name: &str,
+) -> ExecutorResult<()> {
+    match expr {
+        sp::Expr::Subquery(_) | sp::Expr::InSubquery { .. } | sp::Expr::Exists { .. } => {
+            return Err(ExecutorError::mysql(
+                3102,
+                "HY000",
+                format!(
+                    "Expression of generated column '{gen_col_name}' contains a disallowed function: subquery."
+                ),
+            ));
+        }
+        sp::Expr::Identifier(ident) => {
+            if ident.value.starts_with('@') {
+                return Err(ExecutorError::mysql(
+                    3102,
+                    "HY000",
+                    format!(
+                        "Expression of generated column '{gen_col_name}' contains a disallowed function: variable."
+                    ),
+                ));
+            }
+            let Some(ref_idx) = table.get_column_index(&ident.value) else {
+                return Err(ExecutorError::mysql(
+                    1054,
+                    "42S22",
+                    format!(
+                        "Unknown column '{}' in 'generated column function'",
+                        ident.value
+                    ),
+                ));
+            };
+            let ref_col = &table.columns[ref_idx];
+            if ref_col.auto_increment {
+                return Err(ExecutorError::mysql(
+                    3109,
+                    "HY000",
+                    format!(
+                        "Generated column '{gen_col_name}' cannot refer to auto-increment column."
+                    ),
+                ));
+            }
+            if ref_idx == col_idx || (ref_idx > col_idx && ref_col.generated.is_some()) {
+                return Err(ExecutorError::mysql(
+                    3107,
+                    "HY000",
+                    format!(
+                        "Generated column '{gen_col_name}' cannot refer to itself or a later generated column."
+                    ),
+                ));
+            }
+        }
+        sp::Expr::CompoundIdentifier(parts) => {
+            if let Some(last) = parts.last() {
+                if let Some(ref_idx) = table.get_column_index(&last.value) {
+                    let ref_col = &table.columns[ref_idx];
+                    if ref_col.auto_increment {
+                        return Err(ExecutorError::mysql(
+                            3109,
+                            "HY000",
+                            format!(
+                                "Generated column '{gen_col_name}' cannot refer to auto-increment column."
+                            ),
+                        ));
+                    }
+                    if ref_idx == col_idx || (ref_idx > col_idx && ref_col.generated.is_some()) {
+                        return Err(ExecutorError::mysql(
+                            3107,
+                            "HY000",
+                            format!(
+                                "Generated column '{gen_col_name}' cannot refer to itself or a later generated column."
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        sp::Expr::Function(f) => {
+            let fname = f
+                .name
+                .0
+                .last()
+                .map(|p| p.to_string().trim_matches('`').to_ascii_uppercase())
+                .unwrap_or_default();
+            if DISALLOWED_CHECK_FUNCTIONS.contains(&fname.as_str()) {
+                return Err(ExecutorError::mysql(
+                    3102,
+                    "HY000",
+                    format!(
+                        "Expression of generated column '{gen_col_name}' contains a disallowed function: {fname}."
+                    ),
+                ));
+            }
+            if let sp::FunctionArguments::List(list) = &f.args {
+                for arg in &list.args {
+                    if let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e))
+                    | sp::FunctionArg::Named {
+                        arg: sp::FunctionArgExpr::Expr(e),
+                        ..
+                    } = arg
+                    {
+                        validate_generated_ast(e, table, col_idx, gen_col_name)?;
+                    }
+                }
+            }
+        }
+        sp::Expr::Nested(e)
+        | sp::Expr::UnaryOp { expr: e, .. }
+        | sp::Expr::IsNull(e)
+        | sp::Expr::IsNotNull(e)
+        | sp::Expr::IsTrue(e)
+        | sp::Expr::IsFalse(e)
+        | sp::Expr::IsUnknown(e)
+        | sp::Expr::IsNotTrue(e)
+        | sp::Expr::IsNotFalse(e)
+        | sp::Expr::IsNotUnknown(e)
+        | sp::Expr::Cast { expr: e, .. } => {
+            validate_generated_ast(e, table, col_idx, gen_col_name)?;
+        }
+        sp::Expr::BinaryOp { left, right, .. } => {
+            validate_generated_ast(left, table, col_idx, gen_col_name)?;
+            validate_generated_ast(right, table, col_idx, gen_col_name)?;
+        }
+        sp::Expr::Between {
+            expr, low, high, ..
+        } => {
+            validate_generated_ast(expr, table, col_idx, gen_col_name)?;
+            validate_generated_ast(low, table, col_idx, gen_col_name)?;
+            validate_generated_ast(high, table, col_idx, gen_col_name)?;
+        }
+        sp::Expr::InList { expr, list, .. } => {
+            validate_generated_ast(expr, table, col_idx, gen_col_name)?;
+            for item in list {
+                validate_generated_ast(item, table, col_idx, gen_col_name)?;
+            }
+        }
+        sp::Expr::Case {
+            operand,
+            conditions,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                validate_generated_ast(op, table, col_idx, gen_col_name)?;
+            }
+            for cw in conditions {
+                validate_generated_ast(&cw.condition, table, col_idx, gen_col_name)?;
+                validate_generated_ast(&cw.result, table, col_idx, gen_col_name)?;
+            }
+            if let Some(el) = else_result {
+                validate_generated_ast(el, table, col_idx, gen_col_name)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Evaluate a list of compiled generated columns in order and write their
+/// coerced values into `row`.
+pub fn eval_compiled_generated_columns(
+    generated_cols: &[CompiledGeneratedCol],
+    row: &mut Row,
+    vars: &UserVariables,
+    sql_mode: crate::sql::SqlMode,
+    ignore: bool,
+    row_num: u64,
+) -> ExecutorResult<Vec<crate::sql::DiagnosticCondition>> {
+    if generated_cols.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut diags = Vec::new();
+    for g in generated_cols {
+        let ctx = EvalCtx::new(row, &[], vars);
+        let raw_val = evaluate(&g.expr, &ctx)?;
+        let coerced = super::coerce::coerce_for_column_def(
+            raw_val,
+            &g.col_def,
+            super::coerce::CoerceContext {
+                col_name: &g.col_def.name,
+                row_num,
+                sql_mode,
+                ignore,
+            },
+        )?;
+        diags.extend(coerced.diagnostics);
+        row.set(g.col_index, coerced.value)?;
+    }
+    Ok(diags)
 }
 
 /// Compile all currently enforced `CHECK` constraints of `table` into executable

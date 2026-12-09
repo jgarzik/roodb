@@ -57,7 +57,7 @@ DROP TABLE w2_win;
 SET @w2_saved_mode = @@SESSION.sql_mode;
 /*!40100 SET @@SQL_MODE='' */;
 SELECT @@SESSION.sql_mode;
-@@session.sql_mode
+@@SESSION.sql_mode
 
 SET SESSION sql_mode = @w2_saved_mode;
 DROP SCHEMA IF EXISTS w2_schema;

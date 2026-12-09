@@ -3,6 +3,8 @@ DROP DATABASE IF EXISTS test_db;
 # 1. CREATE TABLE IF NOT EXISTS
 CREATE TABLE t1 (a INT);
 CREATE TABLE IF NOT EXISTS t1 (a INT);
+Warnings:
+Note	1050	Table 't1' already exists
 CREATE TABLE t1 (a INT);
 ERROR 42S01: Table 't1' already exists
 INSERT INTO t1 VALUES (1), (2), (3);
@@ -15,6 +17,8 @@ DROP TABLE t1;
 # 3. CREATE TABLE IF NOT EXISTS preserves original definition
 CREATE TABLE t1 (a INT, b VARCHAR(50), c DECIMAL(10,2));
 CREATE TABLE IF NOT EXISTS t1 (x INT);
+Warnings:
+Note	1050	Table 't1' already exists
 INSERT INTO t1 VALUES (1, 'test', 99.99);
 SELECT * FROM t1 ORDER BY a;
 a	b	c

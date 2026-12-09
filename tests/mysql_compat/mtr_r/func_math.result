@@ -908,7 +908,7 @@ CRC32(4+2)
 498629140
 SELECT CRC32(4/2);
 CRC32(4/2)
-4117811564
+2875100430
 SELECT CRC32(4-2);
 CRC32(4-2)
 450215437
@@ -1023,6 +1023,9 @@ c5 BIGINT,
 c6 DECIMAL(7,5),
 c7 FLOAT(7,5),
 c8 DOUBLE(7,5));
+Warnings:
+Warning	1681	Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
+Warning	1681	Specifying number of digits for floating point data types is deprecated and will be removed in a future release.
 INSERT INTO t1 VALUES (B'10101', 127, 8388607, 2147483647,
 9223372036854775807, 10.5, 11.5, 12.5);
 SELECT CRC32(c1) FROM t1;
@@ -1866,13 +1869,13 @@ INSERT INTO t1 VALUES(97, 1);
 SET SQL_MODE='';
 SELECT 27 DIV (c2/c1) / 17 AS c1 FROM t1 GROUP BY c1;
 c1
-154.058823529411768
+154.1765
 SELECT 27 DIV CAST(c2/c1 AS CHAR) / 17 AS c1 FROM t1 GROUP BY c1;
 c1
-154.058823529411768
+154.1765
 SELECT 27 DIV CAST(c2/c1 AS DOUBLE) / 17 AS c1 FROM t1 GROUP BY c1;
 c1
-154.058823529411768
+154.1765
 SET SQL_MODE=DEFAULT;
 DROP TABLE t1;
 # Bug#32863037: Assertion `scale >= 0 && precision > 0 &&

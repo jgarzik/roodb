@@ -116,7 +116,7 @@ SHOW BINLOG EVENTS;
 Log_name	Pos	Event_type	Server_id	End_log_pos	Info
 # 8. Raft-persisted Events & Tablespaces + event_scheduler sysvar
 SELECT @@GLOBAL.event_scheduler;
-@@global.event_scheduler
+@@GLOBAL.event_scheduler
 0
 SET GLOBAL event_scheduler = OFF;
 CREATE EVENT ev_a ON SCHEDULE EVERY 5 SECOND DO INSERT INTO t1 VALUES (10, 100);

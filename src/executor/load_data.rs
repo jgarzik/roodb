@@ -388,7 +388,7 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
             // NOT NULL validation (warning 1263 under IGNORE / non-strict).
             // When BEFORE INSERT triggers exist, RowMutator enforces NOT NULL after
             // BEFORE INSERT has had a chance to populate NEW.col.
-            if !mutator.has_before_insert() {
+            if !mutator.defers_not_null() {
                 for (col_idx, datum) in datums.iter_mut().enumerate() {
                     let col = &table_def.columns[col_idx];
                     if !col.nullable && !col.auto_increment && datum.is_null() {

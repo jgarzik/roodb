@@ -13,9 +13,9 @@ INSERT INTO t1 VALUES (5, 50, 500, NULL);
 # Arithmetic expressions
 SELECT id, a + b, a - b, a * b, a / b FROM t1 WHERE a IS NOT NULL AND b IS NOT NULL;
 id	a + b	a - b	a * b	a / b
-1	110	-90	1000	0.1
-2	220	-180	4000	0.1
-5	550	-450	25000	0.1
+1	110	-90	1000	0.1000
+2	220	-180	4000	0.1000
+5	550	-450	25000	0.1000
 # CASE expression
 SELECT id, CASE WHEN a > 30 THEN 'high' WHEN a > 10 THEN 'medium' ELSE 'low' END AS category FROM t1;
 id	category

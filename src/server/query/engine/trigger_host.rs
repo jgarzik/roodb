@@ -865,6 +865,9 @@ impl EngineTriggerHost {
             }
         }
         executor.close().await?;
+        self.user_variables
+            .write()
+            .insert("__sys_row_count".to_string(), Datum::Int(affected as i64));
         Ok(affected)
     }
 

@@ -510,8 +510,10 @@ pub struct HashAggregate {
     aggregates: Vec<CompiledAggregate>,
     /// Bound prepared-statement parameters
     params: Arc<[Datum]>,
-    /// Grouped results: canonical group key -> (group_values, accumulators)
-    groups: HashMap<Vec<CanonicalKey>, (Vec<Datum>, Vec<DistinctAccumulator>)>,
+    /// Grouped results in insertion order: (group_values, accumulators)
+    groups: Vec<(Vec<Datum>, Vec<DistinctAccumulator>)>,
+    /// Lookup index from canonical group key to position in `groups`
+    group_index: HashMap<Vec<CanonicalKey>, usize>,
     /// Iterator over groups for output
     output: Vec<Row>,
     /// Current position in output
@@ -582,7 +584,8 @@ impl HashAggregate {
             group_collations,
             aggregates,
             params,
-            groups: HashMap::new(),
+            groups: Vec::new(),
+            group_index: HashMap::new(),
             output: Vec::new(),
             position: 0,
             user_variables,
@@ -700,6 +703,7 @@ impl HashAggregate {
 impl Executor for HashAggregate {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.groups.clear();
+        self.group_index.clear();
         self.output.clear();
         self.position = 0;
 
@@ -834,13 +838,19 @@ impl Executor for HashAggregate {
 
                 let group_key = self.make_group_key(&group_values);
 
-                // Get or create group entry
-                let (_, accumulators) = self.groups.entry(group_key).or_insert_with(|| {
-                    (
+                // Get or create group entry in deterministic first-seen order
+                let idx = if let Some(&idx) = self.group_index.get(&group_key) {
+                    idx
+                } else {
+                    let idx = self.groups.len();
+                    self.group_index.insert(group_key, idx);
+                    self.groups.push((
                         group_values.clone(),
                         Self::make_accumulators(&self.aggregates),
-                    )
-                });
+                    ));
+                    idx
+                };
+                let accumulators = &mut self.groups[idx].1;
 
                 Self::accumulate_row(&self.aggregates, accumulators, &ctx).await?;
             }
@@ -849,7 +859,7 @@ impl Executor for HashAggregate {
 
         // Build output rows
         let detail_level = self.group_by.len();
-        for (group_values, accumulators) in self.groups.values() {
+        for (group_values, accumulators) in &self.groups {
             let mut row_values = group_values.clone();
             for (agg, acc) in self.aggregates.iter().zip(accumulators.iter()) {
                 row_values.push(
@@ -901,6 +911,7 @@ impl Executor for HashAggregate {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.groups.clear();
+        self.group_index.clear();
         self.output.clear();
         self.position = 0;
         self.input.close().await

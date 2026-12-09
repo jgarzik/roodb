@@ -276,6 +276,12 @@ pub fn apply_alter_table_ops(
                         column.name
                     )));
                 }
+                if column.generated.is_some() {
+                    return Err(needs_rebuild(format!(
+                        "adding generated column '{}'",
+                        column.name
+                    )));
+                }
                 let table_name = def.name.clone();
                 def.alter_add_column(column.clone(), place)
                     .map_err(|e| alter_error(e, &table_name, false))?;
@@ -336,6 +342,9 @@ pub fn apply_alter_table_ops(
                 collation,
                 type_meta,
                 enum_set,
+                default_is_expr,
+                on_update_current_timestamp,
+                generated,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -343,12 +352,22 @@ pub fn apply_alter_table_ops(
                     .iter()
                     .find(|c| c.name.eq_ignore_ascii_case(name))
                 {
+                    if let (Some(old_g), Some(new_g)) = (&existing.generated, generated) {
+                        if old_g.stored != new_g.stored {
+                            return Err(ExecutorError::mysql(
+                                3106,
+                                "HY000",
+                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                            ));
+                        }
+                    }
                     if existing.type_meta.unsigned != type_meta.unsigned
                         || existing.type_meta.medium_int != type_meta.medium_int
                         || existing.type_meta.is_year != type_meta.is_year
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
                         || existing.enum_set != *enum_set
+                        || existing.generated != *generated
                     {
                         return Err(needs_rebuild(format!(
                             "changing type attributes of column '{}'",
@@ -375,6 +394,9 @@ pub fn apply_alter_table_ops(
                     let old_c = col.effective_collation();
                     col.nullable = *nullable;
                     col.default = default.clone();
+                    col.default_is_expr = *default_is_expr;
+                    col.on_update_current_timestamp = *on_update_current_timestamp;
+                    col.generated = generated.clone();
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
                     col.enum_set = enum_set.clone();
@@ -456,6 +478,9 @@ pub fn apply_alter_table_ops(
                 collation,
                 type_meta,
                 enum_set,
+                default_is_expr,
+                on_update_current_timestamp,
+                generated,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -463,12 +488,22 @@ pub fn apply_alter_table_ops(
                     .iter()
                     .find(|c| c.name.eq_ignore_ascii_case(old_name))
                 {
+                    if let (Some(old_g), Some(new_g)) = (&existing.generated, generated) {
+                        if old_g.stored != new_g.stored {
+                            return Err(ExecutorError::mysql(
+                                3106,
+                                "HY000",
+                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                            ));
+                        }
+                    }
                     if existing.type_meta.unsigned != type_meta.unsigned
                         || existing.type_meta.medium_int != type_meta.medium_int
                         || existing.type_meta.is_year != type_meta.is_year
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
                         || existing.enum_set != *enum_set
+                        || existing.generated != *generated
                     {
                         return Err(needs_rebuild(format!(
                             "changing type attributes of column '{}'",
@@ -499,6 +534,9 @@ pub fn apply_alter_table_ops(
                     let old_c = col.effective_collation();
                     col.nullable = *nullable;
                     col.default = default.clone();
+                    col.default_is_expr = *default_is_expr;
+                    col.on_update_current_timestamp = *on_update_current_timestamp;
+                    col.generated = generated.clone();
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
                     col.enum_set = enum_set.clone();
@@ -585,7 +623,11 @@ pub fn apply_alter_table_ops(
                     .map_err(|e| alter_error(e, &table_name, false))?;
             }
 
-            AlterTableOp::AlterColumnSetDefault { name, default } => {
+            AlterTableOp::AlterColumnSetDefault {
+                name,
+                default,
+                is_expr,
+            } => {
                 let table_name = def.name.clone();
                 let col = def
                     .columns
@@ -595,6 +637,7 @@ pub fn apply_alter_table_ops(
                         alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
                     })?;
                 col.default = Some(default.clone());
+                col.default_is_expr = *is_expr;
             }
 
             AlterTableOp::AlterColumnDropDefault { name } => {
@@ -607,6 +650,7 @@ pub fn apply_alter_table_ops(
                         alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
                     })?;
                 col.default = None;
+                col.default_is_expr = false;
             }
 
             AlterTableOp::AlterColumnSetNotNull { name } => {
@@ -902,6 +946,8 @@ pub fn apply_alter_table_ops(
         }
     }
 
+    super::constraints::validate_and_compile_generated_columns(def, catalog)?;
+
     Ok(AlterOpsOutcome {
         requested_auto_inc,
         checks_to_validate,
@@ -1127,8 +1173,26 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 collation,
                 type_meta,
                 enum_set,
+                default_is_expr,
+                on_update_current_timestamp,
+                generated,
             } => {
                 let table_name = def.name.clone();
+                if let Some(existing) = def
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(name))
+                {
+                    if let (Some(old_g), Some(new_g)) = (&existing.generated, generated) {
+                        if old_g.stored != new_g.stored {
+                            return Err(ExecutorError::mysql(
+                                3106,
+                                "HY000",
+                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                            ));
+                        }
+                    }
+                }
                 def.alter_column_type_rebuild(name, data_type.clone())
                     .map_err(|e| alter_error(e, &table_name, false))?;
                 let col = def
@@ -1154,6 +1218,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     *nullable
                 };
                 col.default = default.clone();
+                col.default_is_expr = *default_is_expr;
+                col.on_update_current_timestamp = *on_update_current_timestamp;
+                col.generated = generated.clone();
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
                 col.enum_set = enum_set.clone();
@@ -1231,8 +1298,26 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 collation,
                 type_meta,
                 enum_set,
+                default_is_expr,
+                on_update_current_timestamp,
+                generated,
             } => {
                 let table_name = def.name.clone();
+                if let Some(existing) = def
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(old_name))
+                {
+                    if let (Some(old_g), Some(new_g)) = (&existing.generated, generated) {
+                        if old_g.stored != new_g.stored {
+                            return Err(ExecutorError::mysql(
+                                3106,
+                                "HY000",
+                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                            ));
+                        }
+                    }
+                }
                 def.alter_column_type_rebuild(old_name, data_type.clone())
                     .map_err(|e| alter_error(e, &table_name, false))?;
                 let col_id = def
@@ -1261,6 +1346,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     *nullable
                 };
                 col.default = default.clone();
+                col.default_is_expr = *default_is_expr;
+                col.on_update_current_timestamp = *on_update_current_timestamp;
+                col.generated = generated.clone();
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
                 col.enum_set = enum_set.clone();
@@ -1343,7 +1431,11 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     .map_err(|e| alter_error(e, &table_name, false))?;
             }
 
-            AlterTableOp::AlterColumnSetDefault { name, default } => {
+            AlterTableOp::AlterColumnSetDefault {
+                name,
+                default,
+                is_expr,
+            } => {
                 let table_name = def.name.clone();
                 let col = def
                     .columns
@@ -1353,6 +1445,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
                     })?;
                 col.default = Some(default.clone());
+                col.default_is_expr = *is_expr;
             }
 
             AlterTableOp::AlterColumnDropDefault { name } => {
@@ -1365,6 +1458,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
                     })?;
                 col.default = None;
+                col.default_is_expr = false;
             }
 
             AlterTableOp::AlterColumnSetNotNull { name } => {
@@ -1696,6 +1790,8 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
             .map_err(sql_to_exec_error)?;
     }
 
+    super::constraints::validate_and_compile_generated_columns(def, catalog)?;
+
     Ok(AlterOpsOutcome {
         requested_auto_inc,
         checks_to_validate,
@@ -2011,6 +2107,8 @@ pub struct CreateTable {
     catalog: Arc<RwLock<Catalog>>,
     /// Optional Raft node for replication
     raft_node: Option<Arc<RaftNode>>,
+    /// Diagnostics emitted during execution (e.g. Note 1050 on IF NOT EXISTS)
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
     /// Whether execution is complete
     done: bool,
 }
@@ -2037,6 +2135,7 @@ impl CreateTable {
             if_not_exists,
             catalog,
             raft_node: None,
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -2063,6 +2162,7 @@ impl CreateTable {
             if_not_exists,
             catalog,
             raft_node: Some(raft_node),
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -2152,6 +2252,12 @@ impl CreateTable {
             let catalog = self.catalog.read();
             if catalog.get_table(&self.name).is_some() || catalog.view_exists(&self.name) {
                 if self.if_not_exists {
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Note,
+                        code: 1050,
+                        sqlstate: "42S01".to_string(),
+                        message: format!("Table '{}' already exists", self.name.table),
+                    });
                     self.done = true;
                     return Ok(Some(Row::new(vec![Datum::Int(0)])));
                 }
@@ -2188,6 +2294,7 @@ impl CreateTable {
             let mut table_def = table_def.with_id(id);
             let rebound_children = {
                 let catalog = self.catalog.read();
+                super::constraints::validate_and_compile_generated_columns(&table_def, &catalog)?;
                 for spec in &self.check_constraints {
                     let (chk, _) = super::constraints::validate_and_compile_check(
                         &table_def, spec, &catalog, None,
@@ -2240,6 +2347,7 @@ impl CreateTable {
             // No Raft - update catalog directly (for tests without Raft)
             let mut table_def = table_def.with_id(super::encoding::local_table_id());
             let mut catalog = self.catalog.write();
+            super::constraints::validate_and_compile_generated_columns(&table_def, &catalog)?;
             for spec in &self.check_constraints {
                 let (chk, _) = super::constraints::validate_and_compile_check(
                     &table_def, spec, &catalog, None,
@@ -2274,7 +2382,29 @@ impl CreateTable {
     }
 }
 
-impl_one_shot_ddl!(CreateTable);
+#[async_trait]
+impl Executor for CreateTable {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.done = false;
+        self.diagnostics.clear();
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if let Some(row) = self.execute_one().await? {
+            out.push(row);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        Ok(())
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
+    }
+}
 
 /// The changes that drop a table: its record (and with it its definition
 /// and its indexes), its triggers, and forgetting its entire key range
@@ -3108,6 +3238,7 @@ impl RenameTable {
                 let orig_view = ViewDef {
                     name: orig_name,
                     query_sql: def.query_sql.clone(),
+                    columns: def.columns.clone(),
                     definer: def.definer.clone(),
                     sql_security: def.sql_security,
                 };
@@ -3245,11 +3376,25 @@ pub fn reconstruct_create_table(
                 col_str.push_str(&format!(" COLLATE {}", col_coll.sql_name()));
             }
         }
+        if let Some(ref gen_def) = col.generated {
+            let kind = if gen_def.stored { "STORED" } else { "VIRTUAL" };
+            col_str.push_str(&format!(
+                " GENERATED ALWAYS AS ({}) {kind}",
+                gen_def.expr_sql
+            ));
+        }
         if !col.nullable {
             col_str.push_str(" NOT NULL");
         }
         if let Some(ref default) = col.default {
-            col_str.push_str(&format!(" DEFAULT {}", default));
+            if col.default_is_expr {
+                col_str.push_str(&format!(" DEFAULT ({default})"));
+            } else {
+                col_str.push_str(&format!(" DEFAULT {default}"));
+            }
+        }
+        if col.on_update_current_timestamp {
+            col_str.push_str(" ON UPDATE CURRENT_TIMESTAMP");
         }
         if col.auto_increment {
             col_str.push_str(" AUTO_INCREMENT");
@@ -3613,9 +3758,15 @@ impl ShowCreateTable {
             let ddl = reconstruct_create_table(&td, next_auto_inc, Some(&self.catalog.read()));
             Row::new(vec![Datum::String(td.name.table), Datum::String(ddl)])
         } else if let Some(vd) = self.catalog.read().get_view(&self.table).cloned() {
+            let col_clause = if vd.columns.is_empty() {
+                String::new()
+            } else {
+                let cols: Vec<String> = vd.columns.iter().map(|c| format!("`{c}`")).collect();
+                format!(" ({})", cols.join(", "))
+            };
             let ddl = format!(
-                "CREATE ALGORITHM=UNDEFINED VIEW `{}` AS {}",
-                vd.name.table, vd.query_sql
+                "CREATE ALGORITHM=UNDEFINED VIEW `{}`{} AS {}",
+                vd.name.table, col_clause, vd.query_sql
             );
             Row::new(vec![
                 Datum::String(vd.name.table),
@@ -4560,6 +4711,7 @@ pub struct CreateTableAs {
     raft_node: Option<Arc<RaftNode>>,
     source: Box<dyn Executor>,
     txn_context: Option<TransactionContext>,
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
     done: bool,
     rows_inserted: u64,
 }
@@ -4603,6 +4755,7 @@ impl CreateTableAs {
             raft_node: params.raft_node,
             source: params.source,
             txn_context: params.txn_context,
+            diagnostics: Vec::new(),
             done: false,
             rows_inserted: 0,
         }
@@ -4625,6 +4778,12 @@ impl CreateTableAs {
             let catalog = self.catalog.read();
             if catalog.get_table(&self.name).is_some() || catalog.view_exists(&self.name) {
                 if self.if_not_exists {
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Note,
+                        code: 1050,
+                        sqlstate: "42S01".to_string(),
+                        message: format!("Table '{}' already exists", self.name.table),
+                    });
                     return Ok(None);
                 }
                 return Err(ExecutorError::mysql(
@@ -4669,6 +4828,7 @@ impl CreateTableAs {
             let mut table_def = table_def.with_id(id);
             let rebound_children = {
                 let catalog = self.catalog.read();
+                super::constraints::validate_and_compile_generated_columns(&table_def, &catalog)?;
                 for spec in &self.check_constraints {
                     let (chk, _) = super::constraints::validate_and_compile_check(
                         &table_def, spec, &catalog, None,
@@ -4721,6 +4881,7 @@ impl CreateTableAs {
             // No Raft: update catalog directly
             let mut table_def = table_def.with_id(super::encoding::local_table_id());
             let mut catalog = self.catalog.write();
+            super::constraints::validate_and_compile_generated_columns(&table_def, &catalog)?;
             for spec in &self.check_constraints {
                 let (chk, _) = super::constraints::validate_and_compile_check(
                     &table_def, spec, &catalog, None,
@@ -4811,7 +4972,22 @@ impl Executor for CreateTableAs {
                 break;
             }
             batches += 1;
-            for row in src_batch.drain(..) {
+            for mut row in src_batch.drain(..) {
+                if !ctas_constraints.generated_cols.is_empty() {
+                    let strict = super::eval::StrictFlags::from_vars(&self.user_variables);
+                    let sql_mode = if strict.strict_trans_tables {
+                        crate::sql::SqlMode::STRICT_TRANS_TABLES
+                    } else {
+                        crate::sql::SqlMode::from_bits_truncate(0)
+                    };
+                    let warns = ctas_constraints.evaluate_generated_columns(
+                        &mut row,
+                        sql_mode,
+                        false,
+                        self.rows_inserted + 1,
+                    )?;
+                    self.diagnostics.extend(warns);
+                }
                 // Encode storage key (PK-based or row-ID-based)
                 let key = if !needs_row_ids {
                     let pk_values: Vec<_> = pk_indices
@@ -4857,6 +5033,10 @@ impl Executor for CreateTableAs {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         self.source.close().await
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
     }
 }
 

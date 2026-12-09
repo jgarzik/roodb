@@ -701,22 +701,27 @@ impl QueryEngine {
                 "Expected view name in ALTER VIEW",
             ));
         };
-        // Skip optional column list `(c1, c2)`
+        // Parse optional column list `(c1, c2, ...)`
+        let mut columns: Vec<String> = Vec::new();
         if matches!(toks.get(pos), Some((Token::LParen, _, _))) {
-            let mut depth = 0usize;
+            pos += 1;
             while pos < toks.len() {
-                match toks[pos].0 {
-                    Token::LParen => depth += 1,
+                match &toks[pos].0 {
                     Token::RParen => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            pos += 1;
-                            break;
-                        }
+                        pos += 1;
+                        break;
                     }
-                    _ => {}
+                    Token::Comma => {
+                        pos += 1;
+                    }
+                    Token::Word(w) => {
+                        columns.push(w.value.clone());
+                        pos += 1;
+                    }
+                    _ => {
+                        pos += 1;
+                    }
                 }
-                pos += 1;
             }
         }
         if !toks.get(pos).is_some_and(|(t, _, _)| is_kw(t, "AS")) {
@@ -740,7 +745,42 @@ impl QueryEngine {
             .trim()
             .to_string();
         // Validate the new view query parses cleanly
-        crate::sql::Parser::parse_one(&query_sql).map_err(|e| super::sql_query_error(&e))?;
+        let view_stmt =
+            crate::sql::Parser::parse_one(&query_sql).map_err(|e| super::sql_query_error(&e))?;
+
+        if !columns.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for col_name in &columns {
+                if !seen.insert(col_name.to_ascii_lowercase()) {
+                    return Err(QueryError::new(
+                        1060,
+                        "42S21",
+                        format!("Duplicate column name '{col_name}'"),
+                    ));
+                }
+            }
+            let catalog = self.catalog.read();
+            let resolver = crate::sql::Resolver::new(&catalog)
+                .for_session(None, self.session.database.clone());
+            if let Ok(resolved) = resolver.resolve(view_stmt) {
+                let query_col_count = match &resolved {
+                    crate::planner::logical::ResolvedStatement::Select(s) => Some(s.columns.len()),
+                    crate::planner::logical::ResolvedStatement::Union(u) => {
+                        Some(u.left.leftmost_select().columns.len())
+                    }
+                    _ => None,
+                };
+                if let Some(n) = query_col_count {
+                    if n != columns.len() {
+                        return Err(QueryError::new(
+                            1353,
+                            states::GENERAL_ERROR,
+                            "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
+                        ));
+                    }
+                }
+            }
+        }
 
         let parts = match db_opt {
             Some(d) => vec![d, vname],
@@ -791,6 +831,7 @@ impl QueryEngine {
         let new_def = ViewDef {
             name: view_name,
             query_sql,
+            columns,
             definer,
             sql_security: opt_security.unwrap_or(prev.sql_security),
         };

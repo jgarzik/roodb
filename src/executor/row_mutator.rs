@@ -203,6 +203,12 @@ impl<'a> RowMutator<'a> {
         self.has_before_insert
     }
 
+    /// True if `NOT NULL` validation must be deferred until inside `insert_row`
+    /// (either because `BEFORE INSERT` triggers or generated columns will populate columns).
+    pub fn defers_not_null(&self) -> bool {
+        self.has_before_insert || !self.constraints.generated_cols.is_empty()
+    }
+
     /// True if any `DELETE` trigger, secondary index, or referencing foreign key
     /// requires the full decoded row on delete.
     #[inline]
@@ -340,6 +346,19 @@ impl<'a> RowMutator<'a> {
                     auto_next = Some(auto_next.map_or(next, |cur| cur.max(next)));
                 }
             }
+        }
+
+        // 1b. Evaluate generated columns (VIRTUAL & STORED) after BEFORE INSERT
+        // triggers and before NOT NULL, PK/index maintenance, and CHECK constraints.
+        if !self.constraints.generated_cols.is_empty() {
+            let sql_mode = super::coerce::sql_mode_from_vars(&self.constraints.user_variables);
+            let gen_diags =
+                self.constraints
+                    .evaluate_generated_columns(&mut row, sql_mode, opts.ignore, 1)?;
+            for d in gen_diags {
+                warnings.push((d.code, d.message));
+            }
+            self.enforce_not_null(&mut row, opts.ignore, opts.is_multi_row)?;
         }
 
         // 2. Compute PK storage key and encode row
@@ -672,6 +691,15 @@ impl<'a> RowMutator<'a> {
                 .map(|i| eval_row.get(i).cloned().unwrap_or(Datum::Null))
                 .collect(),
         );
+        if !self.constraints.on_update_ts_cols.is_empty() {
+            let explicit_cols: Vec<usize> = opts.on_duplicate.iter().map(|(i, _)| *i).collect();
+            self.constraints.apply_on_update_timestamps(
+                &old_row,
+                &mut updated_row,
+                &explicit_cols,
+                opts.user_variables,
+            );
+        }
 
         // Fire BEFORE UPDATE before comparing bytes so a BEFORE UPDATE trigger
         // can mutate NEW.col (even when the ODKU assignments were a no-op).
@@ -687,6 +715,20 @@ impl<'a> RowMutator<'a> {
                     ctx,
                 )
                 .await?;
+            }
+            self.enforce_not_null(&mut updated_row, opts.ignore, false)?;
+        }
+
+        if !self.constraints.generated_cols.is_empty() {
+            let sql_mode = super::coerce::sql_mode_from_vars(opts.user_variables);
+            let gen_diags = self.constraints.evaluate_generated_columns(
+                &mut updated_row,
+                sql_mode,
+                opts.ignore,
+                1,
+            )?;
+            for d in gen_diags {
+                odku_warnings.push((d.code, d.message));
             }
             self.enforce_not_null(&mut updated_row, opts.ignore, false)?;
         }
@@ -816,6 +858,19 @@ impl<'a> RowMutator<'a> {
                     ctx,
                 )
                 .await?;
+            }
+            self.enforce_not_null(&mut new_row, ignore, false)?;
+        }
+
+        // 1b. Recompute generated columns after BEFORE UPDATE triggers and
+        // before NOT NULL, unchanged-row check, PK/indexes, and CHECK constraints.
+        if !self.constraints.generated_cols.is_empty() {
+            let sql_mode = super::coerce::sql_mode_from_vars(&self.constraints.user_variables);
+            let gen_diags =
+                self.constraints
+                    .evaluate_generated_columns(&mut new_row, sql_mode, ignore, 1)?;
+            for d in gen_diags {
+                warnings.push((d.code, d.message));
             }
             self.enforce_not_null(&mut new_row, ignore, false)?;
         }

@@ -148,6 +148,34 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Enforce MySQL 8.0 error 1525 (`ER_WRONG_VALUE`) when comparing a
+    /// `DATE`/`DATETIME`/`TIMESTAMP` column against an invalid temporal string
+    /// literal (such as `'2005-12-01 24:00:00'` or `'2000-02-30'`).
+    fn check_temporal_literal_cmp(
+        col_side: &ResolvedExpr,
+        lit_side: &ResolvedExpr,
+        sql_mode: SqlMode,
+    ) -> SqlResult<()> {
+        if !matches!(col_side, ResolvedExpr::Column(c) if c.data_type == DataType::Timestamp) {
+            return Ok(());
+        }
+        let ResolvedExpr::Literal(Literal::String(s)) = lit_side else {
+            return Ok(());
+        };
+        let trimmed = s.trim();
+        // Zero dates (`0000-00-00`) are permitted in WHERE comparisons even under
+        // NO_ZERO_DATE; only structurally/calendrically impossible values fail with 1525.
+        let cmp_mode = sql_mode.without_zero_date_flags();
+        if !crate::executor::coerce::is_plausible_temporal_string(trimmed, cmp_mode) {
+            return Err(SqlError::mysql(
+                1525,
+                "HY000",
+                format!("Incorrect DATETIME value: '{s}'"),
+            ));
+        }
+        Ok(())
+    }
+
     /// Recursively check any subqueries nested inside an expression.
     fn check_expr_subqueries(expr: &ResolvedExpr, sql_mode: SqlMode) -> SqlResult<()> {
         match expr {
@@ -162,7 +190,21 @@ impl TypeChecker {
                 Self::check_expr_subqueries(inner, sql_mode)?;
                 Self::check_query(query, sql_mode)
             }
-            ResolvedExpr::BinaryOp { left, right, .. } => {
+            ResolvedExpr::BinaryOp {
+                op, left, right, ..
+            } => {
+                if matches!(
+                    op,
+                    crate::planner::logical::BinaryOp::Eq
+                        | crate::planner::logical::BinaryOp::NotEq
+                        | crate::planner::logical::BinaryOp::Lt
+                        | crate::planner::logical::BinaryOp::LtEq
+                        | crate::planner::logical::BinaryOp::Gt
+                        | crate::planner::logical::BinaryOp::GtEq
+                ) {
+                    Self::check_temporal_literal_cmp(left, right, sql_mode)?;
+                    Self::check_temporal_literal_cmp(right, left, sql_mode)?;
+                }
                 Self::check_expr_subqueries(left, sql_mode)?;
                 Self::check_expr_subqueries(right, sql_mode)
             }

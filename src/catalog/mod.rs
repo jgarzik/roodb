@@ -408,6 +408,12 @@ impl ColumnTypeMeta {
                     | DataType::BigIntUnsigned
             )
     }
+
+    /// Whether explicit `(M, D)` digits were declared on `FLOAT` or `DOUBLE`
+    /// (MySQL 8.0 warning 1681).
+    pub const fn has_deprecated_float_digits(&self, data_type: &DataType) -> bool {
+        self.display_width.is_some() && matches!(data_type, DataType::Float | DataType::Double)
+    }
 }
 
 /// Persisted member list for MySQL `ENUM(...)` and `SET(...)` columns.
@@ -456,6 +462,16 @@ impl EnumSetDef {
     }
 }
 
+/// Persisted definition of a MySQL generated column
+/// (`GENERATED ALWAYS AS (expr) [VIRTUAL | STORED]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeneratedColumnDef {
+    /// Generation expression SQL text (as declared inside `AS (...)`).
+    pub expr_sql: String,
+    /// `true` for `STORED`, `false` for `VIRTUAL` (the MySQL default).
+    pub stored: bool,
+}
+
 /// Column definition
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ColumnDef {
@@ -491,6 +507,15 @@ pub struct ColumnDef {
     /// Declared member list for `ENUM(...)` or `SET(...)` columns.
     #[serde(default)]
     pub enum_set: Option<EnumSetDef>,
+    /// `true` when `default` is a MySQL 8.0 parenthesized expression default (`DEFAULT (expr)`).
+    #[serde(default)]
+    pub default_is_expr: bool,
+    /// `true` when the column has `ON UPDATE CURRENT_TIMESTAMP`.
+    #[serde(default)]
+    pub on_update_current_timestamp: bool,
+    /// Generated column metadata (`GENERATED ALWAYS AS (expr) [VIRTUAL | STORED]`).
+    #[serde(default)]
+    pub generated: Option<GeneratedColumnDef>,
 }
 
 fn default_schema_collation() -> CollationId {
@@ -519,7 +544,62 @@ impl ColumnDef {
                 ..Default::default()
             },
             enum_set: None,
+            default_is_expr: false,
+            on_update_current_timestamp: false,
+            generated: None,
         }
+    }
+
+    /// Mark whether `default` is a parenthesized expression default (`DEFAULT (expr)`).
+    #[must_use]
+    pub fn default_is_expr(mut self, is_expr: bool) -> Self {
+        self.default_is_expr = is_expr;
+        self
+    }
+
+    /// Mark whether the column has `ON UPDATE CURRENT_TIMESTAMP`.
+    #[must_use]
+    pub fn on_update_current_timestamp(mut self, enabled: bool) -> Self {
+        self.on_update_current_timestamp = enabled;
+        self
+    }
+
+    /// Set generated column metadata (`GENERATED ALWAYS AS (expr) [VIRTUAL | STORED]`).
+    #[must_use]
+    pub fn generated(mut self, generated: Option<GeneratedColumnDef>) -> Self {
+        self.generated = generated;
+        self
+    }
+
+    /// Canonical MySQL 8.0 `EXTRA` string for `DESCRIBE`, `SHOW FULL COLUMNS`,
+    /// and `INFORMATION_SCHEMA.COLUMNS`.
+    pub fn extra_sql_string(&self) -> String {
+        let mut parts: Vec<&'static str> = Vec::new();
+        if self.auto_increment {
+            parts.push("auto_increment");
+        }
+        if let Some(ref g) = self.generated {
+            if g.stored {
+                parts.push("STORED GENERATED");
+            } else {
+                parts.push("VIRTUAL GENERATED");
+            }
+        } else {
+            let default_generated = self.default_is_expr
+                || self.default.as_deref().is_some_and(|d| {
+                    let u = d.trim().to_ascii_uppercase();
+                    u == "CURRENT_TIMESTAMP"
+                        || u == "CURRENT_TIMESTAMP()"
+                        || u.starts_with("CURRENT_TIMESTAMP(")
+                });
+            if default_generated {
+                parts.push("DEFAULT_GENERATED");
+            }
+        }
+        if self.on_update_current_timestamp {
+            parts.push("on update CURRENT_TIMESTAMP");
+        }
+        parts.join(" ")
     }
 
     /// Set fine-grained column type metadata.
@@ -1689,6 +1769,8 @@ pub struct ProcedureDef {
 pub struct ViewDef {
     pub name: TableName,
     pub query_sql: String,
+    /// Optional explicit column alias list from `CREATE VIEW v (c1, c2, ...) AS ...`.
+    pub columns: Vec<String>,
     /// Account that defined this view (for `SQL SECURITY DEFINER`).
     pub definer: crate::sql::AccountId,
     /// Whether the view checks underlying tables as `DEFINER` or `INVOKER`.

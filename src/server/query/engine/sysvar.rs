@@ -418,13 +418,7 @@ impl QueryEngine {
                 .or_else(|| c.get(5))
                 .or_else(|| c.get(6))
                 .map(|m| m.as_str().to_string())
-                .unwrap_or_else(|| {
-                    format!(
-                        "@@{}{}",
-                        raw_scope.to_ascii_lowercase(),
-                        var_name.to_ascii_lowercase()
-                    )
-                });
+                .unwrap_or_else(|| format!("@@{raw_scope}{var_name}"));
             items.push((explicit_scope, var_name, alias));
         }
 
@@ -1075,6 +1069,33 @@ impl QueryEngine {
                 }
                 Ok(())
             }
+            SysVar::LogErrorServices => {
+                let s = match rhs {
+                    RhsValue::Default => "log_filter_internal; log_sink_internal".to_string(),
+                    RhsValue::Datum(Datum::Null) => {
+                        return Err((
+                            1231,
+                            "42000",
+                            "Variable 'log_error_services' can't be set to the value of 'NULL'"
+                                .to_string(),
+                        ));
+                    }
+                    other => rhs_to_string(var.sql_name(), other)?,
+                };
+                if s.trim().is_empty() {
+                    self.session.add_warning(
+                        "Warning",
+                        3702,
+                        "Setting an empty log_error_services pipeline disables error logging!"
+                            .to_string(),
+                    );
+                }
+                self.global_sysvars
+                    .write()
+                    .compat
+                    .insert(SysVar::LogErrorServices, SysVarValue::String(s));
+                Ok(())
+            }
             // Compatibility variables: validate type/range & store in global or session map
             compat => {
                 let spec = compat.spec();
@@ -1116,6 +1137,14 @@ impl QueryEngine {
                 if global {
                     self.global_sysvars.write().compat.insert(compat, new_val);
                 } else {
+                    if compat == SysVar::DivPrecisionIncrement {
+                        if let SysVarValue::Uint(v) = new_val {
+                            self.session.set_user_variable(
+                                crate::executor::eval::DIV_PRECISION_INCREMENT_VAR,
+                                Datum::UnsignedInt(v),
+                            );
+                        }
+                    }
                     self.session.compat_sysvars.insert(compat, new_val);
                 }
                 Ok(())

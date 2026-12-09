@@ -223,6 +223,7 @@ impl Update {
         !self.indexes.is_empty()
             || self.constraints.has_child_fks
             || self.constraints.has_parent_fks
+            || !self.constraints.on_update_ts_cols.is_empty()
             || self.trigger_host.as_ref().is_some_and(|h| {
                 h.has_triggers(
                     &self.table,
@@ -257,6 +258,16 @@ impl Update {
         row: &Row,
         row_version: Option<u64>,
     ) -> ExecutorResult<()> {
+        let mut final_row = row.clone();
+        if !self.constraints.on_update_ts_cols.is_empty() {
+            let explicit_cols: Vec<usize> = self.assignments.iter().map(|(c, _)| c.index).collect();
+            self.constraints.apply_on_update_timestamps(
+                old_row,
+                &mut final_row,
+                &explicit_cols,
+                &self.user_variables,
+            );
+        }
         let mutator = RowMutator::new(
             &self.table,
             &self.layout,
@@ -274,7 +285,7 @@ impl Update {
             .update_row(
                 old_key,
                 old_row,
-                row.clone(),
+                final_row,
                 row_version,
                 None,
                 self.ignore,
