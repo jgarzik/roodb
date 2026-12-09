@@ -38,7 +38,9 @@ use self::command::{parse_command, ParsedCommand};
 use self::error::{codes, states, ProtocolError, ProtocolResult};
 use self::handshake::{capabilities, AUTH_PLUGIN_NAME};
 use self::packet::{PacketReader, MAX_TOTAL_PAYLOAD_SIZE};
-use self::prepared::{decode_execute_params, encode_prepare_ok, select_column_names};
+use self::prepared::{
+    decode_execute_params_with_long_data, encode_prepare_ok, select_column_names,
+};
 use self::resultset::{
     default_status, encode_eof_packet, encode_err_packet, encode_ok_packet, ColumnDefinition41,
 };
@@ -63,6 +65,9 @@ where
     /// Parameter types last bound per prepared statement; a client may
     /// omit them on later executions (new_params_bound_flag = 0)
     param_types: HashMap<u32, Vec<ColumnType>>,
+    /// Long-data buffers streamed via `COM_STMT_SEND_LONG_DATA`, keyed by
+    /// `statement_id -> (param_id -> bytes)`.
+    long_data: HashMap<u32, HashMap<u16, Vec<u8>>>,
     /// Statement execution and session state
     engine: QueryEngine,
 }
@@ -91,6 +96,7 @@ where
             scramble,
             client_capabilities: 0,
             param_types: HashMap::new(),
+            long_data: HashMap::new(),
             engine: QueryEngine::new(
                 connection_id,
                 peer_addr,
@@ -284,7 +290,7 @@ where
 
     async fn command_loop(
         &mut self,
-        mut requests: mpsc::Receiver<ProtocolResult<Vec<u8>>>,
+        mut requests: mpsc::Receiver<ProtocolResult<(u8, u8, Vec<u8>)>>,
         interrupt: &Interrupt,
     ) -> ProtocolResult<()> {
         let mut last_cmd_end = Instant::now();
@@ -303,7 +309,7 @@ where
                 }
                 packet = requests.recv() => packet,
             };
-            let packet = match packet {
+            let (start_seq, _next_seq, packet) = match packet {
                 Some(Ok(p)) => p,
                 Some(Err(ProtocolError::ConnectionClosed)) | None => {
                     debug!(connection_id = self.connection_id, "Client disconnected");
@@ -311,6 +317,11 @@ where
                 }
                 Some(Err(e)) => return Err(e),
             };
+            if start_seq != 0 {
+                return Err(ProtocolError::InvalidPacket(format!(
+                    "sequence mismatch: expected 0, got {start_seq}"
+                )));
+            }
 
             let read_wait_ns = metrics::elapsed_ns(last_cmd_end);
 
@@ -323,7 +334,13 @@ where
             };
             self.out().start_command(format);
 
-            let handled = self.handle_command(cmd).await;
+            let handled = match cmd {
+                ParsedCommand::Query(sql) => {
+                    self.handle_query_with_local_infile(&sql, &mut requests, interrupt)
+                        .await
+                }
+                other => self.handle_command(other).await,
+            };
             // A killed connection ends without its statement's result, as
             // in MySQL: the client sees the connection lost.
             if interrupt.has(reason::KILL_CONNECTION) {
@@ -358,6 +375,77 @@ where
                     let _ = self.out().finish().await;
                     return Err(e);
                 }
+            }
+        }
+    }
+
+    /// Handle `COM_QUERY`, intercepting `LOAD DATA LOCAL INFILE` to perform the
+    /// MySQL `0xFB` LOCAL_INFILE_Request / chunked-upload wire exchange before
+    /// executing the load inside the session's transaction.
+    async fn handle_query_with_local_infile(
+        &mut self,
+        sql: &str,
+        requests: &mut mpsc::Receiver<ProtocolResult<(u8, u8, Vec<u8>)>>,
+        interrupt: &Interrupt,
+    ) -> ProtocolResult<bool> {
+        debug!(connection_id = self.connection_id, sql = %sql, "COM_QUERY");
+        let client_has_local = (self.client_capabilities & capabilities::CLIENT_LOCAL_FILES) != 0;
+        match self.engine.precheck_load_data_local(sql, client_has_local) {
+            Ok(None) => {
+                self.engine.handle_statement(sql).await?;
+                debug!(connection_id = self.connection_id, "Query completed");
+                Ok(true)
+            }
+            Err(e) => {
+                self.engine.session.clear_warnings();
+                self.engine
+                    .send_error(e.code, &e.sqlstate, &e.message)
+                    .await?;
+                Ok(true)
+            }
+            Ok(Some(file_path)) => {
+                // Send 0xFB LOCAL_INFILE_Request (seq 1) and flush immediately.
+                let mut req_pkt = Vec::with_capacity(1 + file_path.len());
+                req_pkt.push(0xFB);
+                req_pkt.extend_from_slice(file_path.as_bytes());
+                self.out().packet(&req_pkt);
+                self.out().flush().await?;
+
+                // Receive client file chunks (seq 2, 3, ...) until empty packet.
+                let mut expected_seq: u8 = 2;
+                let mut data = Vec::new();
+                loop {
+                    let pkt = tokio::select! {
+                        biased;
+                        () = interrupt.killed() => return Ok(false),
+                        pkt = requests.recv() => pkt,
+                    };
+                    let (chunk_start, chunk_next, chunk) = match pkt {
+                        Some(Ok(p)) => p,
+                        Some(Err(ProtocolError::ConnectionClosed)) | None => return Ok(false),
+                        Some(Err(e)) => return Err(e),
+                    };
+                    if chunk_start != expected_seq {
+                        return Err(ProtocolError::InvalidPacket(format!(
+                            "LOCAL INFILE sequence mismatch: expected {expected_seq}, got {chunk_start}"
+                        )));
+                    }
+                    expected_seq = chunk_next;
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    if data.len().saturating_add(chunk.len()) > MAX_TOTAL_PAYLOAD_SIZE {
+                        return Err(ProtocolError::InvalidPacket(format!(
+                            "LOCAL INFILE exceeds maximum payload size of {MAX_TOTAL_PAYLOAD_SIZE} bytes"
+                        )));
+                    }
+                    data.extend_from_slice(&chunk);
+                }
+
+                // Final OK/ERR packet continues at `expected_seq`.
+                self.out().set_sequence(expected_seq);
+                self.engine.handle_load_data_local(sql, data).await?;
+                Ok(true)
             }
         }
     }
@@ -436,6 +524,33 @@ where
                 Ok(true)
             }
 
+            ParsedCommand::StmtSendLongData {
+                statement_id,
+                param_id,
+                data,
+            } => {
+                debug!(
+                    connection_id = self.connection_id,
+                    statement_id,
+                    param_id,
+                    len = data.len(),
+                    "COM_STMT_SEND_LONG_DATA"
+                );
+                if self.engine.prepared_stmts.get(statement_id).is_some() {
+                    let entry = self
+                        .long_data
+                        .entry(statement_id)
+                        .or_default()
+                        .entry(param_id)
+                        .or_default();
+                    if entry.len().saturating_add(data.len()) <= MAX_TOTAL_PAYLOAD_SIZE {
+                        entry.extend_from_slice(&data);
+                    }
+                }
+                // MySQL protocol: COM_STMT_SEND_LONG_DATA takes NO reply packet!
+                Ok(true)
+            }
+
             ParsedCommand::StmtClose(statement_id) => {
                 debug!(
                     connection_id = self.connection_id,
@@ -443,6 +558,7 @@ where
                 );
                 self.engine.prepared_stmts.close(statement_id);
                 self.param_types.remove(&statement_id);
+                self.long_data.remove(&statement_id);
                 // No response needed for STMT_CLOSE per MySQL protocol
                 Ok(true)
             }
@@ -452,7 +568,7 @@ where
                     connection_id = self.connection_id,
                     statement_id, "COM_STMT_RESET"
                 );
-                // No cursor state to reset; just return OK
+                self.long_data.remove(&statement_id);
                 self.engine.send_ok().await?;
                 Ok(true)
             }
@@ -465,6 +581,7 @@ where
                 // The selected database is kept.
                 self.engine.reset_session(false).await;
                 self.param_types.clear();
+                self.long_data.clear();
                 self.engine.send_ok().await?;
                 Ok(true)
             }
@@ -534,6 +651,7 @@ where
                 // Reset session state (transaction, temp tables, prepared statements, vars)
                 self.engine.reset_session(false).await;
                 self.param_types.clear();
+                self.long_data.clear();
                 self.engine.set_authenticated(auth_account);
 
                 if let Some(db) = database {
@@ -591,6 +709,18 @@ where
                     .await?;
                 Ok(true)
             }
+
+            ParsedCommand::Unknown(byte) => {
+                warn!(
+                    connection_id = self.connection_id,
+                    command = format!("{byte:#04x}"),
+                    "Unknown command"
+                );
+                self.engine
+                    .send_error(codes::ER_UNKNOWN_COM_ERROR, "08S01", "Unknown command")
+                    .await?;
+                Ok(true)
+            }
         }
     }
 
@@ -617,12 +747,20 @@ where
 
         let stmt_id = ps.id;
         let num_params = ps.param_count;
+        let parsed_stmt = ps.parsed_stmt.clone();
 
-        // Derive column names from AST for SELECT statements.
-        // The C MySQL client (libmysqlclient) requires column definitions
-        // in the prepare response; without them it hangs waiting for data.
-        let col_names = select_column_names(&ps.parsed_stmt).unwrap_or_default();
-        let num_columns = col_names.len() as u16;
+        // Derive full typed column metadata against the live catalog (expanding
+        // `SELECT *` and qualified wildcards for C client compatibility),
+        // falling back to AST-only projection names if the table doesn't exist yet.
+        let resolved_cols = self.engine.resolve_prepare_columns(&parsed_stmt, sql);
+        let fallback_names = if resolved_cols.is_none() {
+            select_column_names(&parsed_stmt).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        let num_columns = resolved_cols
+            .as_ref()
+            .map_or(fallback_names.len(), Vec::len) as u16;
         let warning_count = self.engine.session.warning_count();
 
         // Send COM_STMT_PREPARE_OK
@@ -652,20 +790,27 @@ where
             }
         }
 
-        // Send result column definitions (placeholder types for SELECT)
+        // Send result column definitions
         if num_columns > 0 {
-            let schema = self.engine.session.database.clone().unwrap_or_default();
-            for (i, name) in col_names.iter().enumerate() {
-                let col = crate::planner::logical::OutputColumn {
-                    id: i,
-                    name: name.clone(),
-                    data_type: crate::catalog::DataType::Varchar(255),
-                    nullable: true,
-                    collation: crate::collation::CollationId::DEFAULT,
-                    type_meta: Default::default(),
-                };
-                let def = ColumnDefinition41::from_output_column(&col, "", &schema);
-                self.out().packet(&def.encode());
+            if let Some(cols) = resolved_cols {
+                for (col, table, schema) in &cols {
+                    let def = ColumnDefinition41::from_output_column(col, table, schema);
+                    self.out().packet(&def.encode());
+                }
+            } else {
+                let schema = self.engine.session.database.clone().unwrap_or_default();
+                for (i, name) in fallback_names.iter().enumerate() {
+                    let col = crate::planner::logical::OutputColumn {
+                        id: i,
+                        name: name.clone(),
+                        data_type: crate::catalog::DataType::Varchar(255),
+                        nullable: true,
+                        collation: crate::collation::CollationId::DEFAULT,
+                        type_meta: Default::default(),
+                    };
+                    let def = ColumnDefinition41::from_output_column(&col, "", &schema);
+                    self.out().packet(&def.encode());
+                }
             }
 
             // EOF after column definitions
@@ -699,10 +844,15 @@ where
             }
         };
 
-        // Decode binary parameters from payload
+        // Decode binary parameters from payload, applying any COM_STMT_SEND_LONG_DATA buffers.
         let prev_types = self.param_types.get(&statement_id).map(Vec::as_slice);
-        let (params, used_types) = match decode_execute_params(raw_payload, param_count, prev_types)
-        {
+        let stmt_long = self.long_data.remove(&statement_id);
+        let (params, used_types) = match decode_execute_params_with_long_data(
+            raw_payload,
+            param_count,
+            prev_types,
+            stmt_long.as_ref(),
+        ) {
             Ok(p) => p,
             Err(e) => {
                 warn!(
@@ -722,23 +872,22 @@ where
     }
 }
 
+type ReaderPacket = (u8, u8, Vec<u8>);
+
 /// Read the client's commands on a task of their own, handing them over
 /// one at a time. A read that fails, the client having gone, interrupts
 /// the statement then running: nothing would read its result.
 fn spawn_reader<R>(
     mut reader: PacketReader<R>,
     interrupt: Arc<Interrupt>,
-) -> (mpsc::Receiver<ProtocolResult<Vec<u8>>>, JoinHandle<()>)
+) -> (mpsc::Receiver<ProtocolResult<ReaderPacket>>, JoinHandle<()>)
 where
     R: AsyncRead + Unpin + Send + 'static,
 {
     let (tx, rx) = mpsc::channel(1);
     let task = tokio::spawn(async move {
         loop {
-            // After the login every client message is a command, and a
-            // command starts a new packet sequence.
-            reader.reset_sequence();
-            let result = reader.read_packet().await;
+            let result = reader.read_packet_with_seq().await;
             let last = result.is_err();
             if last {
                 interrupt.raise(reason::CLIENT_GONE);

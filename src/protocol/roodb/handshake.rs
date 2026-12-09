@@ -93,6 +93,7 @@ impl HandshakeV10 {
             | capabilities::CLIENT_FOUND_ROWS
             | capabilities::CLIENT_LONG_FLAG
             | capabilities::CLIENT_CONNECT_WITH_DB
+            | capabilities::CLIENT_LOCAL_FILES
             | capabilities::CLIENT_PROTOCOL_41
             | capabilities::CLIENT_SSL // Required for STARTTLS
             | capabilities::CLIENT_TRANSACTIONS

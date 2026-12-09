@@ -8214,13 +8214,217 @@ impl QueryEngine {
 
     /// Find the matching closing paren for an opening paren at `start`,
     /// skipping parens inside single-quoted string literals.
+    /// Resolve exact output column metadata for `COM_STMT_PREPARE_OK` against the
+    /// live catalog and session temporary tables, expanding `SELECT *` and
+    /// qualified wildcards so C clients (`libmysqlclient`) receive accurate
+    /// `num_columns` and typed `ColumnDefinition41` packets.
+    pub(crate) fn resolve_prepare_columns(
+        &self,
+        stmt: &sqlparser::ast::Statement,
+        raw_sql: &str,
+    ) -> Option<Vec<(crate::planner::logical::OutputColumn, String, String)>> {
+        if !matches!(stmt, sqlparser::ast::Statement::Query(_)) {
+            return None;
+        }
+        let temp_map = self.temp.table_defs_snapshot();
+        let catalog_guard = self.catalog.read();
+        let resolver = Resolver::new_with_placeholders(&catalog_guard)
+            .for_session(temp_map.as_ref(), self.session.database.clone())
+            .with_connection_collation(self.session.collation_connection)
+            .with_raw_sql(raw_sql);
+        let resolved = resolver.resolve(stmt.clone()).ok()?;
+        let schema = self.session.database.clone().unwrap_or_default();
+        let conn_col = self.session.collation_connection;
+        let mut out = Vec::new();
+        match resolved {
+            crate::planner::logical::ResolvedStatement::Select(rs) => {
+                let mut id = 0usize;
+                for item in &rs.columns {
+                    match item {
+                        crate::planner::logical::ResolvedSelectItem::Columns(cols) => {
+                            for col in cols {
+                                out.push((
+                                    crate::planner::logical::OutputColumn {
+                                        id,
+                                        name: col.name.clone(),
+                                        data_type: col.data_type.clone(),
+                                        nullable: col.nullable,
+                                        collation: col.collation,
+                                        type_meta: col.type_meta,
+                                    },
+                                    col.table.clone(),
+                                    schema.clone(),
+                                ));
+                                id += 1;
+                            }
+                        }
+                        crate::planner::logical::ResolvedSelectItem::Expr { expr, alias } => {
+                            let name = alias
+                                .clone()
+                                .unwrap_or_else(|| LogicalPlanBuilder::expr_name(expr, id));
+                            let table = match expr {
+                                crate::planner::logical::ResolvedExpr::Column(c) => c.table.clone(),
+                                _ => String::new(),
+                            };
+                            out.push((
+                                crate::planner::logical::OutputColumn {
+                                    id,
+                                    name,
+                                    data_type: expr.data_type(),
+                                    nullable: expr.is_nullable(),
+                                    collation: expr.expr_collation(conn_col),
+                                    type_meta: match expr {
+                                        crate::planner::logical::ResolvedExpr::Column(c) => {
+                                            c.type_meta
+                                        }
+                                        _ => Default::default(),
+                                    },
+                                },
+                                table,
+                                schema.clone(),
+                            ));
+                            id += 1;
+                        }
+                    }
+                }
+            }
+            crate::planner::logical::ResolvedStatement::Union(u) => {
+                let meta =
+                    crate::planner::logical::ResolvedQuery::Union(u).output_columns_meta(conn_col);
+                for (id, (name, data_type, nullable, collation)) in meta.into_iter().enumerate() {
+                    out.push((
+                        crate::planner::logical::OutputColumn {
+                            id,
+                            name,
+                            data_type,
+                            nullable,
+                            collation,
+                            type_meta: Default::default(),
+                        },
+                        String::new(),
+                        schema.clone(),
+                    ));
+                }
+            }
+            _ => return None,
+        }
+        Some(out)
+    }
+
+    /// Pre-check a `LOAD DATA LOCAL INFILE` query before sending `0xFB`.
+    /// Returns `Ok(None)` if `sql` is not `LOAD DATA LOCAL INFILE`,
+    /// `Ok(Some(file_path))` if ready to request the client file, or `Err` with
+    /// exact MySQL error code (3948, 1148, 1290, 1792, 1100/1099, authz, 1146).
+    pub(crate) fn precheck_load_data_local(
+        &mut self,
+        sql: &str,
+        client_has_local_files: bool,
+    ) -> Result<Option<String>, QueryError> {
+        use crate::sql::load_data::{parse_load_data, LoadDataDuplicate};
+        let trimmed = sql.trim();
+        let upper_prefix: String = trimmed.chars().take(16).collect();
+        if !upper_prefix.to_ascii_uppercase().starts_with("LOAD DATA") {
+            return Ok(None);
+        }
+        let stmt = match parse_load_data(trimmed) {
+            Ok(s) => s,
+            Err(_) => return Ok(None), // Let normal handle_load_data emit exact parse error
+        };
+        if !stmt.local {
+            return Ok(None);
+        }
+        // 1. Server-side `local_infile` global sysvar must be ON (MySQL 3948).
+        let local_enabled = matches!(
+            self.global_sysvars
+                .read()
+                .get_compat(crate::sql::SysVar::LocalInfile),
+            crate::sql::SysVarValue::Bool(true)
+        );
+        if !local_enabled {
+            return Err(QueryError::new(
+                3948,
+                states::SYNTAX_ERROR,
+                "Loading local data is disabled; this must be enabled on both the client and server sides",
+            ));
+        }
+        // 2. Client must have negotiated CLIENT_LOCAL_FILES (MySQL 1148).
+        if !client_has_local_files {
+            return Err(QueryError::new(
+                1148,
+                states::SYNTAX_ERROR,
+                "The used command is not allowed with this MySQL version",
+            ));
+        }
+        if self.read_only() {
+            return Err(QueryError::new(1290, states::GENERAL_ERROR, NOT_PRIMARY));
+        }
+        let db = match &stmt.table_db {
+            Some(db) => db.clone(),
+            None => self
+                .session
+                .database
+                .clone()
+                .ok_or_else(|| QueryError::new(1046, "3D000", "No database selected"))?,
+        };
+        let table = TableName::new(&db, &stmt.table_name);
+        if crate::catalog::system_tables::is_system_table(&table) {
+            return Err(QueryError::new(
+                codes::ER_NO_SYSTEM_TABLE_ACCESS,
+                states::GENERAL_ERROR,
+                format!("Access to system table '{}' is rejected.", table),
+            ));
+        }
+        let is_temp = self.temp.is_temp_table(&table);
+        self.check_locked_write(&table)?;
+        if !is_temp && self.statement_read_only() {
+            return Err(read_only_transaction_error());
+        }
+        // LOAD DATA LOCAL INFILE requires INSERT (and DELETE for REPLACE), NOT FILE.
+        if !is_temp {
+            let mut privs: Vec<crate::sql::PrivilegeRequirement> =
+                vec![RequiredPrivilege::insert(&table.database, &table.table).into()];
+            if stmt.duplicate == LoadDataDuplicate::Replace {
+                privs.push(RequiredPrivilege::delete(&table.database, &table.table).into());
+            }
+            if let Err(e) = self.authorize_requirements(&privs) {
+                return Err(QueryError::new(e.code, e.sql_state, e.message));
+            }
+            if !self.catalog.read().table_exists(&table) {
+                return Err(QueryError::new(
+                    codes::ER_NO_SUCH_TABLE,
+                    states::NO_SUCH_TABLE,
+                    format!("Table '{}' doesn't exist", table),
+                ));
+            }
+        }
+        Ok(Some(stmt.file_path))
+    }
+
+    /// Execute `LOAD DATA LOCAL INFILE` after the client has streamed `data`
+    /// in response to the server's `0xFB` request packet.
+    pub(crate) async fn handle_load_data_local(
+        &mut self,
+        sql: &str,
+        data: Vec<u8>,
+    ) -> ProtocolResult<()> {
+        self.handle_load_data_impl(sql, Some(data)).await
+    }
+
     /// Handle `LOAD DATA INFILE` via the hand-written parser (`src/sql/load_data.rs`)
     /// and chunked streaming executor (`src/executor/load_data.rs`), enforcing
     /// `--secure-file-priv` (default `NULL` → error 1290).
     async fn handle_load_data(&mut self, sql: &str) -> ProtocolResult<()> {
+        self.handle_load_data_impl(sql, None).await
+    }
+
+    async fn handle_load_data_impl(
+        &mut self,
+        sql: &str,
+        local_bytes: Option<Vec<u8>>,
+    ) -> ProtocolResult<()> {
         use crate::executor::exec_expr::ExecExpr;
         use crate::executor::index_maint::TableIndexes;
-        use crate::executor::load_data::execute_load_data;
+        use crate::executor::load_data::{execute_load_data, execute_load_data_reader};
         use crate::executor::rowcodec::TableLayout;
         use crate::sql::load_data::{
             parse_load_data, resolve_secure_file_path, LoadDataDuplicate, SecureFileError,
@@ -8231,12 +8435,12 @@ impl QueryEngine {
             Err(e) => return self.send_error(e.code, e.sqlstate, &e.message).await,
         };
 
-        if stmt.local {
+        if stmt.local && local_bytes.is_none() {
             return self
                 .send_error(
-                    1235,
+                    3948,
                     states::SYNTAX_ERROR,
-                    "This version of RooDB doesn't yet support 'LOAD DATA LOCAL INFILE'",
+                    "Loading local data is disabled; this must be enabled on both the client and server sides",
                 )
                 .await;
         }
@@ -8271,10 +8475,12 @@ impl QueryEngine {
             return self.send_error(e.code, &e.sqlstate, &e.message).await;
         }
 
-        // Enforce FILE (server-side INFILE) + INSERT (and DELETE for REPLACE)
+        // Enforce FILE (server-side INFILE only) + INSERT (and DELETE for REPLACE)
         // BEFORE checking secure_file_priv, opening files, or taking MDL.
-        let mut privs: Vec<crate::sql::PrivilegeRequirement> =
-            vec![RequiredPrivilege::global(Privilege::File).into()];
+        let mut privs: Vec<crate::sql::PrivilegeRequirement> = Vec::new();
+        if !stmt.local {
+            privs.push(RequiredPrivilege::global(Privilege::File).into());
+        }
         if !is_temp {
             privs.push(RequiredPrivilege::insert(&table.database, &table.table).into());
             if stmt.duplicate == LoadDataDuplicate::Replace {
@@ -8286,28 +8492,29 @@ impl QueryEngine {
             Err(e) => return self.send_authz_error(&e).await,
         };
 
-        let resolved_path = match resolve_secure_file_path(
-            self.secure_file_priv.as_deref(),
-            &stmt.file_path,
-        ) {
-            Ok(p) => p,
-            Err(SecureFileError::PreventedByOption) => {
-                return self
-                    .send_error(
-                        1290,
-                        states::GENERAL_ERROR,
-                        "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement",
-                    )
-                    .await;
-            }
-            Err(SecureFileError::Io(e)) => {
-                return self
-                    .send_error(
-                        29,
-                        states::GENERAL_ERROR,
-                        &format!("File '{}' not found ({})", stmt.file_path, e),
-                    )
-                    .await;
+        let resolved_path = if stmt.local {
+            None
+        } else {
+            match resolve_secure_file_path(self.secure_file_priv.as_deref(), &stmt.file_path) {
+                Ok(p) => Some(p),
+                Err(SecureFileError::PreventedByOption) => {
+                    return self
+                        .send_error(
+                            1290,
+                            states::GENERAL_ERROR,
+                            "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement",
+                        )
+                        .await;
+                }
+                Err(SecureFileError::Io(e)) => {
+                    return self
+                        .send_error(
+                            29,
+                            states::GENERAL_ERROR,
+                            &format!("File '{}' not found ({})", stmt.file_path, e),
+                        )
+                        .await;
+                }
             }
         };
 
@@ -8404,21 +8611,41 @@ impl QueryEngine {
             crate::executor::constraints::TableConstraints::build(&table_def, &cat, fk_host, 0)
                 .map_err(ProtocolError::Executor)?
         };
-        let exec_res = execute_load_data(
-            &stmt,
-            &resolved_path,
-            &table,
-            &table_def,
-            &layout,
-            &indexes,
-            &compiled_sets,
-            &user_vars,
-            &mvcc,
-            &mut txn_context,
-            Some(&trigger_host),
-            &load_constraints,
-        )
-        .await;
+        let exec_res = if let Some(bytes) = local_bytes {
+            execute_load_data_reader(
+                &stmt,
+                std::io::Cursor::new(bytes),
+                &table,
+                &table_def,
+                &layout,
+                &indexes,
+                &compiled_sets,
+                &user_vars,
+                &mvcc,
+                &mut txn_context,
+                Some(&trigger_host),
+                &load_constraints,
+            )
+            .await
+        } else {
+            execute_load_data(
+                &stmt,
+                resolved_path
+                    .as_deref()
+                    .expect("server-side LOAD DATA path"),
+                &table,
+                &table_def,
+                &layout,
+                &indexes,
+                &compiled_sets,
+                &user_vars,
+                &mvcc,
+                &mut txn_context,
+                Some(&trigger_host),
+                &load_constraints,
+            )
+            .await
+        };
 
         let report = match exec_res {
             Ok(r) => r,
