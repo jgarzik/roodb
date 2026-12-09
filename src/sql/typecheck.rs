@@ -1007,9 +1007,9 @@ fn types_compatible(target: &DataType, source: &DataType) -> bool {
         (DataType::Geometry, DataType::Blob) | (DataType::Blob, DataType::Geometry) => true,
         (DataType::Geometry, DataType::Geometry) => true,
 
-        // JSON is compatible with string types (validated on INSERT)
-        (DataType::Json, DataType::Text)
-        | (DataType::Json, DataType::Varchar(_))
+        // JSON columns validate any incoming value at runtime via `coerce_json`
+        // (returning MySQL 3140 for non-JSON / invalid JSON text and 3144 for binary).
+        (DataType::Json, _)
         | (DataType::Text, DataType::Json)
         | (DataType::Varchar(_), DataType::Json) => true,
 

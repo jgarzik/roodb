@@ -176,6 +176,333 @@ fn replace_0b_literals_outside_quotes(sql: &str) -> Cow<'_, str> {
     }
 }
 
+/// Rewrite MySQL `JSON_VALUE(doc, path RETURNING <type> [CHARSET cs] [ON EMPTY|ERROR])`
+/// into `CAST(JSON_VALUE(doc, path) AS <type>)` (or `CONVERT(CAST(...) USING cs)` when
+/// `CHARSET cs` is present) so `sqlparser` 0.61 parses it cleanly.
+fn rewrite_json_value_returning(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' {
+                i = (i + 2).min(len);
+                continue;
+            }
+            if b == q {
+                if i + 1 < len && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if !word.eq_ignore_ascii_case("JSON_VALUE") {
+                continue;
+            }
+            let mut p = i;
+            while p < len && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= len || bytes[p] != b'(' {
+                continue;
+            }
+            // Scan to matching ')' while finding top-level `RETURNING` inside `JSON_VALUE(...)`.
+            let open_paren = p;
+            p += 1;
+            let mut depth = 1usize;
+            let mut iq: Option<u8> = None;
+            let mut returning_pos: Option<(usize, usize)> = None;
+            while p < len && depth > 0 {
+                let c = bytes[p];
+                if let Some(q) = iq {
+                    if c == b'\\' && q != b'`' {
+                        p = (p + 2).min(len);
+                        continue;
+                    }
+                    if c == q {
+                        if p + 1 < len && bytes[p + 1] == q {
+                            p += 2;
+                            continue;
+                        }
+                        iq = None;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if c == b'\'' || c == b'"' || c == b'`' {
+                    iq = Some(c);
+                    p += 1;
+                    continue;
+                }
+                if c == b'(' {
+                    depth += 1;
+                    p += 1;
+                    continue;
+                }
+                if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if depth == 1 && returning_pos.is_none() && (c.is_ascii_alphabetic() || c == b'_') {
+                    let ws = p;
+                    while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
+                        p += 1;
+                    }
+                    if sql[ws..p].eq_ignore_ascii_case("RETURNING") {
+                        returning_pos = Some((ws, p));
+                    }
+                    continue;
+                }
+                p += 1;
+            }
+            if depth != 0 {
+                continue;
+            }
+            let close_paren = p;
+            let Some((ret_start, ret_end)) = returning_pos else {
+                continue;
+            };
+            let args_part = sql[open_paren + 1..ret_start].trim();
+            let raw_tail = sql[ret_end..close_paren].trim();
+            // Strip optional `ON EMPTY` / `ON ERROR` suffixes and optional `CHARSET`/`CHARACTER SET`
+            let mut type_str = raw_tail;
+            // Truncate before `NULL ON`, `ERROR ON`, `DEFAULT ... ON`
+            for marker in [" NULL ON ", " ERROR ON ", " DEFAULT "] {
+                if let Some(idx) = type_str.to_ascii_uppercase().find(marker) {
+                    type_str = type_str[..idx].trim();
+                }
+            }
+            let mut charset_opt: Option<&str> = None;
+            let upper_t = type_str.to_ascii_uppercase();
+            if let Some(idx) = upper_t.find(" CHARACTER SET ") {
+                charset_opt = Some(type_str[idx + " CHARACTER SET ".len()..].trim());
+                type_str = type_str[..idx].trim();
+            } else if let Some(idx) = upper_t.find(" CHARSET ") {
+                charset_opt = Some(type_str[idx + " CHARSET ".len()..].trim());
+                type_str = type_str[..idx].trim();
+            }
+            if type_str.is_empty() {
+                continue;
+            }
+            // Map MySQL `RETURNING YEAR` -> `SIGNED` for CAST compatibility
+            let cast_type = if type_str.eq_ignore_ascii_case("YEAR") {
+                "SIGNED"
+            } else {
+                type_str
+            };
+            let upper_cast = cast_type.to_ascii_uppercase();
+            let buf = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
+            buf.push_str(&sql[last..start]);
+            if upper_cast == "JSON" {
+                buf.push_str("JSON_EXTRACT(");
+                buf.push_str(args_part);
+                buf.push(')');
+            } else if let Some(cs) = charset_opt {
+                buf.push_str("CONVERT(CAST(JSON_VALUE(");
+                buf.push_str(args_part);
+                buf.push_str(") AS ");
+                buf.push_str(cast_type);
+                buf.push_str(") USING ");
+                buf.push_str(cs.trim_matches('\''));
+                buf.push(')');
+            } else if upper_cast.starts_with("SIGNED")
+                || upper_cast.starts_with("UNSIGNED")
+                || upper_cast.starts_with("DECIMAL")
+                || upper_cast.starts_with("FLOAT")
+                || upper_cast.starts_with("DOUBLE")
+            {
+                buf.push_str("CAST(JSON_VALUE(");
+                buf.push_str(args_part);
+                buf.push_str(", 1) AS ");
+                buf.push_str(cast_type);
+                buf.push(')');
+            } else {
+                buf.push_str("CAST(JSON_VALUE(");
+                buf.push_str(args_part);
+                buf.push_str(") AS ");
+                buf.push_str(cast_type);
+                buf.push(')');
+            }
+            last = close_paren + 1;
+            i = close_paren + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
+/// Unwrap redundant parentheses around a single table factor immediately after `JOIN`
+/// (e.g. `LEFT JOIN (t3) ON ...` or `LEFT JOIN (t3 AS a) ON ...`), which MySQL allows
+/// but `sqlparser` 0.61 rejects because no nested `JOIN` keyword appears inside.
+fn unwrap_single_paren_join_tables(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' {
+                i = (i + 2).min(len);
+                continue;
+            }
+            if b == q {
+                if i + 1 < len && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if !word.eq_ignore_ascii_case("JOIN") && !word.eq_ignore_ascii_case("STRAIGHT_JOIN") {
+                continue;
+            }
+            let mut p = i;
+            while p < len && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= len || bytes[p] != b'(' {
+                continue;
+            }
+            let open_p = p;
+            p += 1;
+            let mut depth = 1usize;
+            let mut iq: Option<u8> = None;
+            let mut has_nested_or_comma = false;
+            while p < len && depth > 0 {
+                let c = bytes[p];
+                if let Some(q) = iq {
+                    if c == b'\\' && q != b'`' {
+                        p = (p + 2).min(len);
+                        continue;
+                    }
+                    if c == q {
+                        if p + 1 < len && bytes[p + 1] == q {
+                            p += 2;
+                            continue;
+                        }
+                        iq = None;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if c == b'\'' || c == b'"' || c == b'`' {
+                    iq = Some(c);
+                    p += 1;
+                    continue;
+                }
+                if c == b'(' {
+                    has_nested_or_comma = true;
+                    depth += 1;
+                    p += 1;
+                    continue;
+                }
+                if c == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    p += 1;
+                    continue;
+                }
+                if c == b',' {
+                    has_nested_or_comma = true;
+                }
+                p += 1;
+            }
+            if depth != 0 || has_nested_or_comma {
+                continue;
+            }
+            let close_p = p;
+            let inner = sql[open_p + 1..close_p].trim();
+            if inner.is_empty() {
+                continue;
+            }
+            // Only unwrap a simple table ref (`[db.]tbl [[AS] alias]`): 1..=3 tokens,
+            // none of which are SQL query/join keywords.
+            let words: Vec<&str> = inner.split_whitespace().collect();
+            if words.is_empty() || words.len() > 3 {
+                continue;
+            }
+            let is_simple = !words.iter().any(|w| {
+                w.eq_ignore_ascii_case("SELECT")
+                    || w.eq_ignore_ascii_case("WITH")
+                    || w.eq_ignore_ascii_case("VALUES")
+                    || w.eq_ignore_ascii_case("TABLE")
+                    || w.eq_ignore_ascii_case("JOIN")
+                    || w.eq_ignore_ascii_case("UNION")
+                    || w.eq_ignore_ascii_case("ON")
+                    || w.eq_ignore_ascii_case("USING")
+            });
+            if !is_simple {
+                continue;
+            }
+            let buf = out.get_or_insert_with(|| String::with_capacity(sql.len()));
+            buf.push_str(&sql[last..open_p]);
+            buf.push_str(inner);
+            last = close_p + 1;
+            i = close_p + 1;
+            continue;
+        }
+        i += 1;
+    }
+
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
 /// Rewrite MySQL parenthesized comma-joins `(t2 a, t2 b)` in `FROM` / `JOIN`
 /// table-factor positions into `(t2 a CROSS JOIN t2 b)` so `sqlparser` 0.61's
 /// `NestedJoin` parser accepts them.
@@ -775,6 +1102,15 @@ impl Parser {
             LazyLock::new(|| Regex::new(r"(?i)\bSERIAL\s+DEFAULT\s+VALUE\b").unwrap());
         static RE_COL_CHARSET: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bCHARSET\s+([A-Za-z0-9_]+)\b").unwrap());
+        static RE_QUOTED_CHARSET: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)\b(CHARACTER\s+SET|CHARSET)\s+'([A-Za-z0-9_]+)'").unwrap()
+        });
+        static RE_CAST_CHAR_CHARSET: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?i)\bCAST\s*\(([^()]+(?:\([^()]*\)[^()]*)*)\s+AS\s+(CHAR(?:\s*\(\s*\d+\s*\))?)\s+(?:CHARACTER\s+SET|CHARSET)\s+([A-Za-z0-9_]+)\s*\)",
+            )
+            .unwrap()
+        });
         static RE_EXPLAIN_TRADITIONAL: LazyLock<Regex> = LazyLock::new(|| {
             Regex::new(r"(?i)^(\s*(?:EXPLAIN|DESC|DESCRIBE)\s+)FORMAT\s*(?:=\s*|\s+)TRADITIONAL\b")
                 .unwrap()
@@ -919,6 +1255,33 @@ impl Parser {
             }
         }
 
+        // Unquote MySQL `CHARACTER SET 'utf8'` / `CHARSET 'binary'` syntax
+        if (contains_ascii_ci(&cur, "CHARACTER") || contains_ascii_ci(&cur, "CHARSET"))
+            && cur.contains('\'')
+        {
+            if let Cow::Owned(s) = RE_QUOTED_CHARSET.replace_all(&cur, "$1 $2") {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL `CAST(expr AS CHAR[(n)] CHARACTER SET cs)` -> `CONVERT(CAST(expr AS CHAR[(n)]) USING cs)`
+        if contains_ascii_ci(&cur, "CAST")
+            && (contains_ascii_ci(&cur, "CHARACTER") || contains_ascii_ci(&cur, "CHARSET"))
+        {
+            if let Cow::Owned(s) =
+                RE_CAST_CHAR_CHARSET.replace_all(&cur, "CONVERT(CAST($1 AS $2) USING $3)")
+            {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL `JSON_VALUE(doc, path RETURNING type [CHARSET cs])` -> `CAST(JSON_VALUE(doc, path) AS type)`
+        if contains_ascii_ci(&cur, "JSON_VALUE") && contains_ascii_ci(&cur, "RETURNING") {
+            if let Cow::Owned(s) = rewrite_json_value_returning(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
         // MySQL `SERIAL DEFAULT VALUE` column attribute = `NOT NULL AUTO_INCREMENT UNIQUE`
         if contains_ascii_ci(&cur, "SERIAL") && contains_ascii_ci(&cur, "DEFAULT") {
             if let Cow::Owned(s) =
@@ -1006,6 +1369,14 @@ impl Parser {
             && (contains_ascii_ci(&cur, "JOIN") || contains_ascii_ci(&cur, "FROM"))
         {
             if let Cow::Owned(s) = rewrite_paren_comma_joins_outside_quotes(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL allows a single parenthesized table factor `JOIN (t3) ON ...` which
+        // sqlparser rejects (`Expected: joined table, found: )`); unwrap simple `(t3 [AS a])`.
+        if cur.contains('(') && contains_ascii_ci(&cur, "JOIN") {
+            if let Cow::Owned(s) = unwrap_single_paren_join_tables(&cur) {
                 cur = Cow::Owned(s);
             }
         }

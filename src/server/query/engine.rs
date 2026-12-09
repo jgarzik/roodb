@@ -7693,6 +7693,20 @@ impl QueryEngine {
             .await
             .map(Some)
         }
+        // SHOW PROCEDURE CODE <name> / SHOW FUNCTION CODE <name>
+        // MySQL 8.0 release builds return ER_FEATURE_DISABLED (1289).
+        else if sql_upper.starts_with("SHOW PROCEDURE CODE")
+            || sql_upper.starts_with("SHOW FUNCTION CODE")
+        {
+            return self
+                .send_error(
+                    1289,
+                    "HY000",
+                    "The 'SHOW PROCEDURE|FUNCTION CODE' feature is disabled; you need MySQL built with '--with-debug' to have it working",
+                )
+                .await
+                .map(Some);
+        }
         // SHOW PROCEDURE STATUS [LIKE 'pattern']
         else if sql_upper.starts_with("SHOW PROCEDURE STATUS")
             || sql_upper.starts_with("SHOW FUNCTION STATUS")

@@ -6735,6 +6735,23 @@ impl<'a> Resolver<'a> {
                     sp::DataType::Char(None) | sp::DataType::Character(None) => DataType::Text,
                     _ => convert_data_type(data_type)?,
                 };
+                if target_type == DataType::Json
+                    && (resolved_expr.data_type() == DataType::Timestamp
+                        || is_temporal_ast_expr(expr))
+                {
+                    let quoted = ResolvedExpr::Function {
+                        name: "JSON_QUOTE".to_string(),
+                        args: vec![resolved_expr],
+                        distinct: false,
+                        result_type: DataType::Text,
+                        separator: None,
+                        order_by: Vec::new(),
+                    };
+                    return Ok(ResolvedExpr::Cast {
+                        expr: Box::new(quoted),
+                        target_type: DataType::Json,
+                    });
+                }
                 Ok(ResolvedExpr::Cast {
                     expr: Box::new(resolved_expr),
                     target_type,
@@ -10664,6 +10681,60 @@ fn reject_info_schema_write(name: &TableName) -> SqlResult<()> {
         ));
     }
     Ok(())
+}
+
+fn is_temporal_ast_expr(expr: &sp::Expr) -> bool {
+    match expr {
+        sp::Expr::Nested(inner) => is_temporal_ast_expr(inner),
+        sp::Expr::TypedString(ts) => matches!(
+            ts.data_type,
+            sp::DataType::Date
+                | sp::DataType::Time(_, _)
+                | sp::DataType::Datetime(_)
+                | sp::DataType::Timestamp(_, _)
+        ),
+        sp::Expr::Cast { data_type, .. } => matches!(
+            data_type,
+            sp::DataType::Date
+                | sp::DataType::Time(_, _)
+                | sp::DataType::Datetime(_)
+                | sp::DataType::Timestamp(_, _)
+        ),
+        sp::Expr::Function(f) => {
+            let name = f.name.to_string().to_ascii_uppercase();
+            matches!(
+                name.as_str(),
+                "CURDATE"
+                    | "CURRENT_DATE"
+                    | "CURTIME"
+                    | "CURRENT_TIME"
+                    | "NOW"
+                    | "CURRENT_TIMESTAMP"
+                    | "LOCALTIME"
+                    | "LOCALTIMESTAMP"
+                    | "SYSDATE"
+                    | "UTC_DATE"
+                    | "UTC_TIME"
+                    | "UTC_TIMESTAMP"
+                    | "DATE"
+                    | "TIME"
+                    | "TIMESTAMP"
+                    | "MAKEDATE"
+                    | "MAKETIME"
+                    | "STR_TO_DATE"
+                    | "FROM_UNIXTIME"
+                    | "DATE_ADD"
+                    | "DATE_SUB"
+                    | "ADDDATE"
+                    | "SUBDATE"
+                    | "ADDTIME"
+                    | "SUBTIME"
+                    | "TIMESTAMPADD"
+                    | "CONVERT_TZ"
+            )
+        }
+        _ => false,
+    }
 }
 
 /// Return `true` when `expr` is the SQL `DEFAULT` keyword (either normalized

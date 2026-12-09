@@ -2003,6 +2003,16 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
             // Parse string as JSON; return as Datum::Json if valid
             match val {
                 Datum::Json(_) => Ok(val.clone()),
+                Datum::Timestamp(_) => {
+                    Ok(Datum::Json(serde_json::Value::String(val.to_display_string())))
+                }
+                Datum::Bytes(b) => {
+                    use base64::Engine as _;
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(b);
+                    Ok(Datum::Json(serde_json::Value::String(format!(
+                        "base64:type15:{encoded}"
+                    ))))
+                }
                 Datum::String(s) => match serde_json::from_str(s) {
                     Ok(v) => Ok(Datum::Json(v)),
                     Err(_) => Err(ExecutorError::mysql(
@@ -5778,35 +5788,69 @@ pub(crate) fn eval_function_upper(
         }
 
         "JSON_VALUE" => {
-            if args.len() != 2 {
+            if args.len() < 2 || args.len() > 3 {
                 return Err(ExecutorError::InvalidOperation(
                     "JSON_VALUE requires 2 arguments".to_string(),
                 ));
             }
+            if args[0].is_null() || args[1].is_null() {
+                return Ok(Datum::Null);
+            }
+            let typed_scalar = args.len() == 3;
             let doc = match crate::executor::json::parse_json_arg(&args[0]) {
                 Some(v) => v,
-                None => return Ok(Datum::Null),
+                None => {
+                    return Err(ExecutorError::mysql(
+                        3141,
+                        "22032",
+                        "Invalid JSON text in argument 1 to function json_value: \"Invalid value.\" at position 0.",
+                    ));
+                }
             };
             let path_str = args[1].to_display_string();
             let path = match crate::executor::json::parse_json_path(&path_str) {
                 Some(p) => p,
-                None => return Ok(Datum::Null),
+                None => {
+                    return Err(ExecutorError::mysql(
+                        3143,
+                        "42000",
+                        "Invalid JSON path expression. The error is around character position 1.",
+                    ));
+                }
             };
             match crate::executor::json::json_extract(&doc, &path) {
                 Some(serde_json::Value::String(s)) => Ok(Datum::String(s.clone())),
                 Some(serde_json::Value::Number(n)) => {
-                    if let Some(i) = n.as_i64() {
-                        Ok(Datum::Int(i))
-                    } else if let Some(f) = n.as_f64() {
-                        Ok(Datum::Float(f))
+                    if typed_scalar {
+                        if let Some(i) = n.as_i64() {
+                            Ok(Datum::Int(i))
+                        } else if let Some(u) = n.as_u64() {
+                            Ok(Datum::UnsignedInt(u))
+                        } else if let Some(f) = n.as_f64() {
+                            Ok(Datum::Float(f))
+                        } else {
+                            Ok(Datum::String(n.to_string()))
+                        }
                     } else {
                         Ok(Datum::String(n.to_string()))
                     }
                 }
-                Some(serde_json::Value::Bool(b)) => Ok(Datum::Bool(*b)),
+                Some(serde_json::Value::Bool(b)) => {
+                    if typed_scalar {
+                        Ok(Datum::Bool(*b))
+                    } else {
+                        Ok(Datum::String(if *b {
+                            "true".to_string()
+                        } else {
+                            "false".to_string()
+                        }))
+                    }
+                }
                 Some(serde_json::Value::Null) => Ok(Datum::Null),
-                Some(other) => Ok(Datum::String(other.to_string())),
-                None => Ok(Datum::Null),
+                // MySQL JSON_VALUE extracts scalars only; objects/arrays default to NULL (NULL ON ERROR)
+                Some(serde_json::Value::Array(_) | serde_json::Value::Object(_)) | None => {
+                    Ok(Datum::Null)
+                }
             }
         }
 
@@ -6262,6 +6306,16 @@ pub(crate) fn eval_function_upper(
                     ));
                 }
             };
+            if !schema.is_object() {
+                return Err(ExecutorError::mysql(
+                    3853,
+                    "22032",
+                    format!(
+                        "Invalid JSON type in argument 1 to function {}; an object is required.",
+                        name_upper.to_ascii_lowercase()
+                    ),
+                ));
+            }
             let doc = match crate::executor::json::parse_json_arg(&args[1]) {
                 Some(v) => v,
                 None => {
