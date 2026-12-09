@@ -13,6 +13,7 @@ pub mod load_data;
 pub mod parser;
 pub mod privileges;
 pub mod resolver;
+pub mod routine;
 pub mod sql_mode;
 pub mod sysvar;
 pub mod txn_stmt;
