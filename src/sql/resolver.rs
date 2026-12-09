@@ -2640,7 +2640,11 @@ impl<'a> Resolver<'a> {
                 }
             } else {
                 let tr = if meta.is_derived || meta.resolved_ref.inner_query.is_some() {
-                    self.resolve_table_factor(factors[f_idx].0)?
+                    let saved_temps = self.opened_temps.borrow().clone();
+                    self.opened_temps.borrow_mut().clear();
+                    let res = self.resolve_table_factor(factors[f_idx].0);
+                    *self.opened_temps.borrow_mut() = saved_temps;
+                    res?
                 } else {
                     meta.resolved_ref.clone()
                 };
@@ -3231,7 +3235,11 @@ impl<'a> Resolver<'a> {
                             f
                         }
                     };
-                    self.resolve_table_factor(factor)?
+                    let saved_temps = self.opened_temps.borrow().clone();
+                    self.opened_temps.borrow_mut().clear();
+                    let res = self.resolve_table_factor(factor);
+                    *self.opened_temps.borrow_mut() = saved_temps;
+                    res?
                 } else {
                     meta.resolved_ref.clone()
                 };

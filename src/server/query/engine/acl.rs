@@ -27,7 +27,8 @@ use crate::sql::privileges::{
     PrivilegeObject, PrivilegeRequirement, RequiredPrivilege,
 };
 
-use super::QueryEngine;
+use super::{executor_error_code_and_state, lock_tables, metadata_lock_error, QueryEngine};
+use crate::server::query::error::ProtocolError;
 
 /// MySQL error codes specific to account and role management.
 const ER_PASSWORD_NO_MATCH: u16 = 1133;
@@ -251,6 +252,33 @@ impl QueryEngine {
     ) -> Result<(), (u16, &'static str, String)> {
         if changeset.changes.is_empty() {
             return Ok(());
+        }
+        if let Err(e) = self.check_not_in_xa() {
+            return Err((e.code, "XAE07", e.message));
+        }
+        if self.session.global_read_lock {
+            let e = lock_tables::global_read_lock_conflict();
+            return Err((e.code, states::GENERAL_ERROR, e.message));
+        }
+        let wait = self.session.metadata_lock_wait;
+        if let Err(e) = self
+            .mdl
+            .lock_shared_write(
+                self.lock_owner(),
+                &crate::txn::global_read_lock_name(),
+                wait,
+            )
+            .await
+        {
+            let (code, _, msg) = match metadata_lock_error(e) {
+                ProtocolError::Executor(ee) => executor_error_code_and_state(&ee),
+                other => (
+                    codes::ER_UNKNOWN_ERROR,
+                    std::borrow::Cow::Borrowed(states::GENERAL_ERROR),
+                    other.to_string(),
+                ),
+            };
+            return Err((code, states::GENERAL_ERROR, msg));
         }
         self.raft_node
             .propose_changes(changeset)

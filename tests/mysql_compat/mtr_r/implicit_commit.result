@@ -881,7 +881,7 @@ alter event ev1 rename to ev2 disable;
 #
 show create event ev2;
 Event	sql_mode	time_zone	Create Event	character_set_client	collation_connection	Database Collation
-ev2	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION	SYSTEM	CREATE DEFINER=`root`@`%` EVENT `ev2` ON SCHEDULE every 1 second DISABLED DO insert into t1 values (6)	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
+ev2	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION	SYSTEM	CREATE DEFINER=`root`@`%` EVENT `ev2` ON SCHEDULE every 1 second DISABLE DO insert into t1 values (6)	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
 #
 # SQLCOM_SHOW_EVENTS
 #

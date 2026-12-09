@@ -143,6 +143,14 @@ pub struct XaBranch {
     pub prepared_changes: Vec<RowChange>,
     /// Table schema versions at `XA PREPARE` time.
     pub prepared_tables: Vec<(crate::executor::encoding::TableId, u64)>,
+    /// True while `handle_xa_prepare` is proposing to Raft and detaching MDL,
+    /// preventing concurrent sessions from finishing the branch before detach completes.
+    pub preparing: bool,
+    /// True while `apply_storage_put` already persisted `xa:<xid>` during `preparing`.
+    pub prepare_applied: bool,
+    /// True while a session is currently proposing `XA COMMIT` or `XA ROLLBACK`
+    /// for this prepared branch, preventing concurrent double-finish.
+    pub finishing: bool,
 }
 
 /// MySQL 8.0 XA errors with exact codes and SQLSTATEs.
@@ -158,6 +166,8 @@ pub enum XaError {
     Outside,
     /// 1440 (`XAE08`): `XAER_DUPID: The XID already exists`
     DupId,
+    /// 1614 (`XA102`): `XA_RBDEADLOCK: Transaction branch was rolled back: deadlock was detected`
+    RbDeadlock,
 }
 
 impl XaError {
@@ -168,6 +178,7 @@ impl XaError {
             Self::RmFail(_) => 1399,
             Self::Outside => 1400,
             Self::DupId => 1440,
+            Self::RbDeadlock => 1614,
         }
     }
 
@@ -178,6 +189,7 @@ impl XaError {
             Self::RmFail(_) => "XAE07",
             Self::Outside => "XAE09",
             Self::DupId => "XAE08",
+            Self::RbDeadlock => "XA102",
         }
     }
 
@@ -194,6 +206,10 @@ impl XaError {
                 "XAER_OUTSIDE: Some work is done outside global transaction".to_string()
             }
             Self::DupId => "XAER_DUPID: The XID already exists".to_string(),
+            Self::RbDeadlock => {
+                "XA_RBDEADLOCK: Transaction branch was rolled back: deadlock was detected"
+                    .to_string()
+            }
         }
     }
 }
@@ -228,6 +244,9 @@ impl XaRegistry {
                 txn_id: Some(txn_id),
                 prepared_changes: Vec::new(),
                 prepared_tables: Vec::new(),
+                preparing: false,
+                prepare_applied: false,
+                finishing: false,
             },
         );
         Ok(())
@@ -251,23 +270,44 @@ impl XaRegistry {
         }
     }
 
-    /// Validate that `xid` is `IDLE` on `conn_id` prior to proposing `XA PREPARE`.
-    pub fn check_can_prepare(&self, xid: &XaXid, conn_id: u32) -> Result<Option<u64>, XaError> {
-        let map = self.branches.lock();
-        let Some(branch) = map.get(xid) else {
+    /// Mark `xid` as `preparing` (in-flight `XA PREPARE`) on `conn_id` so
+    /// concurrent sessions cannot observe or finish it before MDL detaches.
+    pub fn begin_prepare(&self, xid: &XaXid, conn_id: u32) -> Result<Option<u64>, XaError> {
+        let mut map = self.branches.lock();
+        let Some(branch) = map.get_mut(xid) else {
             return Err(XaError::UnknownXid);
         };
         if branch.owner_conn != Some(conn_id) {
             return Err(XaError::UnknownXid);
         }
+        if branch.preparing {
+            return Err(XaError::RmFail("IDLE"));
+        }
         match branch.state {
-            XaBranchState::Idle => Ok(branch.txn_id),
+            XaBranchState::Idle => {
+                branch.preparing = true;
+                branch.prepare_applied = false;
+                Ok(branch.txn_id)
+            }
             other => Err(XaError::RmFail(other.mysql_name())),
         }
     }
 
-    /// Transition an `IDLE` branch to detached `PREPARED` after Raft persists `xa:<xid>`.
-    pub fn mark_prepared(
+    /// Clear `preparing` after a failed `propose_changes` in `XA PREPARE`.
+    /// Returns `true` if Raft had actually applied `xa:<xid>` (ambiguous commit)
+    /// so the caller must finish detaching locks and clear session state.
+    pub fn abort_prepare(&self, xid: &XaXid) -> bool {
+        let mut map = self.branches.lock();
+        if let Some(branch) = map.get_mut(xid) {
+            branch.preparing = false;
+            return branch.prepare_applied;
+        }
+        false
+    }
+
+    /// Expose the branch as detached `PREPARED` ONLY after Raft persistence AND
+    /// `MdlSession::detach_owner` + `LockManager::unbind_session` have completed.
+    pub fn finish_prepare(
         &self,
         xid: &XaXid,
         changes: Vec<RowChange>,
@@ -277,24 +317,30 @@ impl XaRegistry {
         if let Some(branch) = map.get_mut(xid) {
             branch.state = XaBranchState::Prepared;
             branch.owner_conn = None;
+            branch.preparing = false;
+            branch.prepare_applied = true;
             branch.prepared_changes = changes;
             branch.prepared_tables = tables;
         }
     }
 
-    /// Inspect `xid` for `XA COMMIT [ONE PHASE]` or `XA ROLLBACK`.
-    /// Returns a cloned snapshot of the branch if valid for the requested operation.
-    pub fn lookup_for_finish(
+    /// Inspect `xid` for `XA COMMIT [ONE PHASE]` or `XA ROLLBACK` and reserve
+    /// exclusive finishing rights on the branch to prevent concurrent
+    /// double-apply or commit-after-rollback races.
+    pub fn begin_finish(
         &self,
         xid: &XaXid,
         conn_id: u32,
         one_phase: bool,
         is_commit: bool,
     ) -> Result<XaBranch, XaError> {
-        let map = self.branches.lock();
-        let Some(branch) = map.get(xid) else {
+        let mut map = self.branches.lock();
+        let Some(branch) = map.get_mut(xid) else {
             return Err(XaError::UnknownXid);
         };
+        if branch.preparing || branch.finishing {
+            return Err(XaError::RmFail(branch.state.mysql_name()));
+        }
         match branch.state {
             XaBranchState::Active => {
                 if branch.owner_conn == Some(conn_id) {
@@ -310,14 +356,25 @@ impl XaRegistry {
                 if is_commit && !one_phase {
                     return Err(XaError::RmFail("IDLE"));
                 }
+                branch.finishing = true;
                 Ok(branch.clone())
             }
             XaBranchState::Prepared => {
                 if is_commit && one_phase {
                     return Err(XaError::InvalidArgs);
                 }
+                branch.finishing = true;
                 Ok(branch.clone())
             }
+        }
+    }
+
+    /// Release the in-flight finish reservation if `XA COMMIT` / `XA ROLLBACK`
+    /// fails before removing the branch.
+    pub fn abort_finish(&self, xid: &XaXid) {
+        let mut map = self.branches.lock();
+        if let Some(branch) = map.get_mut(xid) {
+            branch.finishing = false;
         }
     }
 
@@ -331,11 +388,34 @@ impl XaRegistry {
         let map = self.branches.lock();
         let mut xids: Vec<XaXid> = map
             .values()
-            .filter(|b| b.state == XaBranchState::Prepared)
+            .filter(|b| b.state == XaBranchState::Prepared && !b.preparing)
             .map(|b| b.xid.clone())
             .collect();
         xids.sort();
         xids
+    }
+
+    /// Remove all `Active`/`Idle` branches and detach live `txn_id`s from
+    /// `Prepared` branches on leader step-down (`TransactionManager::abort_all`),
+    /// returning every `txn_id` whose row locks and MDL must be released.
+    pub fn abort_all_on_stepdown(&self) -> Vec<u64> {
+        let mut map = self.branches.lock();
+        let mut to_release = Vec::new();
+        map.retain(|_, b| {
+            if b.state == XaBranchState::Prepared && !b.preparing {
+                if let Some(tid) = b.txn_id.take() {
+                    to_release.push(tid);
+                }
+                b.finishing = false;
+                true
+            } else {
+                if let Some(tid) = b.txn_id.take() {
+                    to_release.push(tid);
+                }
+                false
+            }
+        });
+        to_release
     }
 
     /// Remove any un-prepared (`Active` or `Idle`) branch owned by `conn_id`
@@ -357,19 +437,27 @@ impl XaRegistry {
     }
 
     /// Sync a Raft-applied `xa:<xid>` put into memory (keeps followers warm
-    /// without clobbering a live leader entry that already owns `txn_id`).
+    /// without exposing an in-flight leader prepare before `detach_owner` runs).
     pub fn apply_storage_put(&self, record: PreparedXaRecord) {
         let mut map = self.branches.lock();
         match map.get_mut(&record.xid) {
+            Some(existing) if existing.preparing => {
+                // Leader's own Raft apply firing while `handle_xa_prepare` is
+                // still detaching MDL: record the payload and mark applied, but
+                // do NOT expose `Prepared` until `finish_prepare` completes!
+                existing.prepare_applied = true;
+                existing.prepared_changes = record.changes;
+                existing.prepared_tables = record.tables;
+            }
             Some(existing) if existing.state == XaBranchState::Prepared => {
                 existing.prepared_changes = record.changes;
                 existing.prepared_tables = record.tables;
             }
             Some(existing) => {
-                // Leader's own Raft apply firing before `mark_prepared` runs:
-                // keep `txn_id` intact and record the prepared payload.
                 existing.state = XaBranchState::Prepared;
                 existing.owner_conn = None;
+                existing.preparing = false;
+                existing.prepare_applied = true;
                 existing.prepared_changes = record.changes;
                 existing.prepared_tables = record.tables;
             }
@@ -383,6 +471,9 @@ impl XaRegistry {
                         txn_id: None,
                         prepared_changes: record.changes,
                         prepared_tables: record.tables,
+                        preparing: false,
+                        prepare_applied: true,
+                        finishing: false,
                     },
                 );
             }
@@ -394,7 +485,7 @@ impl XaRegistry {
         let mut map = self.branches.lock();
         if map
             .get(xid)
-            .is_some_and(|b| b.state == XaBranchState::Prepared)
+            .is_some_and(|b| b.state == XaBranchState::Prepared && !b.finishing)
         {
             map.remove(xid);
         }
@@ -415,6 +506,9 @@ impl XaRegistry {
                     txn_id: None,
                     prepared_changes: rec.changes,
                     prepared_tables: rec.tables,
+                    preparing: false,
+                    prepare_applied: true,
+                    finishing: false,
                 },
             );
         }
@@ -456,26 +550,28 @@ mod tests {
         reg.start(x1.clone(), 10, 100).unwrap();
         assert_eq!(reg.start(x1.clone(), 11, 101), Err(XaError::DupId));
         assert_eq!(reg.start(x1_diff_fmt, 11, 101), Err(XaError::DupId));
-        assert_eq!(
-            reg.check_can_prepare(&x1, 10),
-            Err(XaError::RmFail("ACTIVE"))
-        );
+        assert_eq!(reg.begin_prepare(&x1, 10), Err(XaError::RmFail("ACTIVE")));
         reg.end(&x1, 10).unwrap();
-        assert_eq!(reg.check_can_prepare(&x1, 10), Ok(Some(100)));
-        reg.mark_prepared(&x1, Vec::new(), Vec::new());
+        assert_eq!(reg.begin_prepare(&x1, 10), Ok(Some(100)));
+        reg.finish_prepare(&x1, Vec::new(), Vec::new());
         // Disconnect of conn 10 must NOT drop prepared XA
         assert!(reg.cleanup_connection(10).is_empty());
         assert_eq!(reg.recover_list(), vec![x1.clone()]);
-        // Another conn 20 can commit/rollback
-        let b = reg.lookup_for_finish(&x1, 20, false, true).unwrap();
+        // Another conn 20 can commit/rollback; concurrent finisher is blocked
+        let b = reg.begin_finish(&x1, 20, false, true).unwrap();
         assert_eq!(b.txn_id, Some(100));
         assert_eq!(
-            reg.lookup_for_finish(&x1, 20, true, true),
+            reg.begin_finish(&x1, 21, false, true),
+            Err(XaError::RmFail("PREPARED"))
+        );
+        reg.abort_finish(&x1);
+        assert_eq!(
+            reg.begin_finish(&x1, 20, true, true),
             Err(XaError::InvalidArgs)
         );
         reg.remove(&x1);
         assert_eq!(
-            reg.lookup_for_finish(&x1, 20, false, true),
+            reg.begin_finish(&x1, 20, false, true),
             Err(XaError::UnknownXid)
         );
     }

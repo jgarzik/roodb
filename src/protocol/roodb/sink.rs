@@ -96,9 +96,14 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> RooDbSink<W> {
         self.pending = None;
     }
 
-    /// Set the sequence ID of the next packet (handshake exchanges).
+    /// Set the sequence ID of the next packet (handshake exchanges and multi-packet requests).
     pub fn set_sequence(&mut self, sequence_id: u8) {
         self.sequence_id = sequence_id;
+    }
+
+    /// The sequence ID that will be assigned to the next outgoing packet.
+    pub fn sequence_id(&self) -> u8 {
+        self.sequence_id
     }
 
     /// Frame a raw packet payload into the output buffer, splitting payloads

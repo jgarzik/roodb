@@ -142,6 +142,12 @@ impl TransactionManager {
         for &txn_id in &aborted {
             self.locks.release_all(txn_id);
         }
+        // Release detached MDL and row locks held by any prepared/active/idle
+        // XA branches on this node when stepping down from leadership.
+        for txn_id in self.xa_registry.abort_all_on_stepdown() {
+            self.metadata_locks.release_all(txn_id);
+            self.locks.release_all(txn_id);
+        }
         aborted.len()
     }
 

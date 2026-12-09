@@ -371,7 +371,8 @@ multi-table `DELETE`):
   and its triggers commit together; inside a transaction they commit or roll
   back with it. Explicit or implicit commits inside a trigger are refused
   with error 1422 (temporary tables and trigger-local savepoints are allowed).
-  There is no `SHOW TRIGGERS` or `SHOW CREATE TRIGGER`; query `mysql.triggers`.
+  `SHOW TRIGGERS` and `SHOW CREATE TRIGGER` inspect triggers (as does
+  `mysql.triggers`).
 
 ### Stored procedures
 
@@ -1288,8 +1289,7 @@ functions, triggers, `LOAD DATA INFILE`, `SET GLOBAL`, `LOCK TABLES`,
 `SHOW CREATE PROCEDURE/FUNCTION` filter output by the caller's effective
 privileges.
 
-Not supported: `SHOW TABLES LIKE`, `SHOW TRIGGERS`,
-`SHOW CREATE TRIGGER`, `SHOW PLUGINS`, `EXPLAIN table`.
+Not supported: `SHOW TABLES LIKE`, `SHOW PLUGINS`, `EXPLAIN table`.
 
 ### `information_schema` and `performance_schema`
 
@@ -1561,7 +1561,8 @@ unknown function, duplicate view or procedure) are reported as 1105.
 - Row, index, and gap locks are taken by `UPDATE`, `DELETE`, `INSERT ... VALUES`,
   `INSERT ... SELECT` (and so by `REPLACE` and `LOAD DATA`, which insert that
   way) and by locking reads.
-- No `XA`.
+- `XA` transactions (`START`, `END`, `PREPARE`, `COMMIT [ONE PHASE]`,
+  `ROLLBACK`, `RECOVER`) persist prepared branches through Raft.
 - DDL (including `TRUNCATE`) is not transactional (as in MySQL, it commits
   the open transaction).
 

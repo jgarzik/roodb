@@ -2114,6 +2114,8 @@ impl Catalog {
         if self.databases.remove(name).is_none() {
             return Err(DatabaseError::DatabaseNotFound(name.to_string()));
         }
+        let lower_db = name.to_ascii_lowercase();
+        self.events.retain(|(db, _), _| db != &lower_db);
         self.bump_version();
         Ok(())
     }
@@ -2841,15 +2843,20 @@ impl Catalog {
     // ============ Event & Tablespace operations ============
 
     pub fn replace_event(&mut self, def: EventDef) {
-        self.events
-            .insert((def.database.clone(), def.name.to_ascii_lowercase()), def);
+        self.events.insert(
+            (
+                def.database.to_ascii_lowercase(),
+                def.name.to_ascii_lowercase(),
+            ),
+            def,
+        );
         self.bump_version();
     }
 
     pub fn drop_event(&mut self, database: &str, name: &str) -> Option<EventDef> {
         let removed = self
             .events
-            .remove(&(database.to_string(), name.to_ascii_lowercase()));
+            .remove(&(database.to_ascii_lowercase(), name.to_ascii_lowercase()));
         if removed.is_some() {
             self.bump_version();
         }
@@ -2858,7 +2865,7 @@ impl Catalog {
 
     pub fn get_event(&self, database: &str, name: &str) -> Option<&EventDef> {
         self.events
-            .get(&(database.to_string(), name.to_ascii_lowercase()))
+            .get(&(database.to_ascii_lowercase(), name.to_ascii_lowercase()))
     }
 
     pub fn get_events_in_database(&self, database: &str) -> Vec<&EventDef> {

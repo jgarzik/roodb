@@ -674,29 +674,113 @@ impl QueryEngine {
                 _ => true,
             },
             sqlparser::ast::Statement::Update(upd) => {
-                let mut perm = false;
-                if let sqlparser::ast::TableFactor::Table { name, .. } = &upd.table.relation {
-                    if !is_temp(name) {
-                        perm = true;
-                    }
-                }
-                for j in &upd.table.joins {
-                    if let sqlparser::ast::TableFactor::Table { name, .. } = &j.relation {
-                        if !is_temp(name) {
-                            perm = true;
+                // Map alias/table name -> underlying table name, then check only
+                // tables targeted by SET assignments.
+                fn register_factor<'a>(
+                    f: &'a sqlparser::ast::TableFactor,
+                    out: &mut Vec<(String, &'a sqlparser::ast::ObjectName)>,
+                ) {
+                    if let sqlparser::ast::TableFactor::Table { name, alias, .. } = f {
+                        if let Some(a) = alias {
+                            out.push((a.name.value.to_ascii_lowercase(), name));
+                        }
+                        if let Some(last) = name.0.last() {
+                            let bare = last
+                                .as_ident()
+                                .map_or_else(|| last.to_string(), |i| i.value.clone());
+                            out.push((bare.to_ascii_lowercase(), name));
                         }
                     }
                 }
-                perm
+                let mut alias_to_table: Vec<(String, &sqlparser::ast::ObjectName)> = Vec::new();
+                register_factor(&upd.table.relation, &mut alias_to_table);
+                for j in &upd.table.joins {
+                    register_factor(&j.relation, &mut alias_to_table);
+                }
+                let mut targets: Vec<&sqlparser::ast::ObjectName> = Vec::new();
+                for assign in &upd.assignments {
+                    if let sqlparser::ast::AssignmentTarget::ColumnName(col) = &assign.target {
+                        if col.0.len() >= 2 {
+                            let q = col.0[col.0.len() - 2]
+                                .as_ident()
+                                .map_or_else(
+                                    || col.0[col.0.len() - 2].to_string(),
+                                    |i| i.value.clone(),
+                                )
+                                .to_ascii_lowercase();
+                            if let Some((_, tn)) = alias_to_table.iter().find(|(k, _)| *k == q) {
+                                targets.push(*tn);
+                                continue;
+                            }
+                        }
+                    }
+                    if let sqlparser::ast::TableFactor::Table { name, .. } = &upd.table.relation {
+                        targets.push(name);
+                    }
+                }
+                if targets.is_empty() {
+                    if let sqlparser::ast::TableFactor::Table { name, .. } = &upd.table.relation {
+                        !is_temp(name)
+                    } else {
+                        false
+                    }
+                } else {
+                    targets.into_iter().any(|n| !is_temp(n))
+                }
             }
             sqlparser::ast::Statement::Delete(del) => {
+                fn register_factor<'a>(
+                    f: &'a sqlparser::ast::TableFactor,
+                    out: &mut Vec<(String, &'a sqlparser::ast::ObjectName)>,
+                ) {
+                    if let sqlparser::ast::TableFactor::Table { name, alias, .. } = f {
+                        if let Some(a) = alias {
+                            out.push((a.name.value.to_ascii_lowercase(), name));
+                        }
+                        if let Some(last) = name.0.last() {
+                            let bare = last
+                                .as_ident()
+                                .map_or_else(|| last.to_string(), |i| i.value.clone());
+                            out.push((bare.to_ascii_lowercase(), name));
+                        }
+                    }
+                }
+                let tables = match &del.from {
+                    sqlparser::ast::FromTable::WithFromKeyword(t)
+                    | sqlparser::ast::FromTable::WithoutKeyword(t) => t,
+                };
+                let mut alias_to_table: Vec<(String, &sqlparser::ast::ObjectName)> = Vec::new();
+                for twj in tables {
+                    register_factor(&twj.relation, &mut alias_to_table);
+                    for j in &twj.joins {
+                        register_factor(&j.relation, &mut alias_to_table);
+                    }
+                }
+                if let Some(using) = &del.using {
+                    for twj in using {
+                        register_factor(&twj.relation, &mut alias_to_table);
+                        for j in &twj.joins {
+                            register_factor(&j.relation, &mut alias_to_table);
+                        }
+                    }
+                }
                 if !del.tables.is_empty() {
-                    del.tables.iter().any(|n| !is_temp(n))
+                    del.tables.iter().any(|n| {
+                        let resolved = if n.0.len() == 1 {
+                            let bare = n.0[0]
+                                .as_ident()
+                                .map_or_else(|| n.0[0].to_string(), |i| i.value.clone())
+                                .to_ascii_lowercase();
+                            alias_to_table
+                                .iter()
+                                .find(|(k, _)| *k == bare)
+                                .map_or(n, |(_, tn)| *tn)
+                        } else {
+                            n
+                        };
+                        !is_temp(resolved)
+                    })
                 } else {
-                    let tables = match &del.from {
-                        sqlparser::ast::FromTable::WithFromKeyword(t)
-                        | sqlparser::ast::FromTable::WithoutKeyword(t) => t,
-                    };
                     let mut perm = false;
                     for twj in tables {
                         if let sqlparser::ast::TableFactor::Table { name, .. } = &twj.relation {
@@ -888,6 +972,9 @@ impl QueryEngine {
         statement_id: u32,
         params: &[Datum],
     ) -> ProtocolResult<()> {
+        if let Err(e) = self.check_not_xa_idle() {
+            return self.send_error(e.code, &e.sqlstate, &e.message).await;
+        }
         let Some(ps) = self.prepared_stmts.get(statement_id) else {
             return self
                 .send_error(
@@ -1576,7 +1663,7 @@ impl QueryEngine {
         // FLUSH PRIVILEGES, and acquires the Global Read Lock on
         // FLUSH TABLE[S] WITH READ LOCK.
         if starts_with_ci("FLUSH ") {
-            let flush_upper = trimmed.to_ascii_uppercase();
+            let flush_upper = trimmed.trim_end_matches(';').trim().to_ascii_uppercase();
             let flush_words: Vec<&str> = flush_upper.split_whitespace().collect();
             let with_read_lock = flush_words
                 .windows(3)
@@ -5382,6 +5469,38 @@ impl QueryEngine {
         Ok(true)
     }
 
+    /// Non-sending variant of `begin_schema_change` for callers that may run
+    /// silently inside a stored routine body (`silent = true`).
+    pub(super) async fn begin_schema_change_checked(
+        &mut self,
+        auth: &crate::sql::Authorized,
+        names: Vec<(TableName, crate::txn::MdlMode)>,
+    ) -> Result<(), QueryError> {
+        self.check_not_in_xa()?;
+        if self.trigger_depth > 0 {
+            return Err(QueryError::new(1422, "HY000", COMMIT_IN_TRIGGER));
+        }
+        if self.session.global_read_lock {
+            return Err(lock_tables::global_read_lock_conflict());
+        }
+        if let Err(message) = self.commit_open_transaction().await {
+            let (code, state, msg) = commit_error(&message);
+            return Err(QueryError::new(code, state, msg));
+        }
+        if self.next_traits(None).read_only {
+            return Err(read_only_transaction_error());
+        }
+        let mut all_names = Vec::with_capacity(names.len() + 1);
+        all_names.push((
+            crate::txn::global_read_lock_name(),
+            crate::txn::MdlMode::SharedWrite,
+        ));
+        all_names.extend(names);
+        self.lock_schema_change(auth, &all_names)
+            .await
+            .map_err(|e| protocol_error_to_query_error(&e))
+    }
+
     /// Begin a schema change: commit the open transaction, as MySQL does
     /// before any statement that changes the schema, then lock `names`.
     /// Requires an unforgeable [`Authorized`] proof token so no unprivileged
@@ -5391,31 +5510,10 @@ impl QueryEngine {
         auth: &crate::sql::Authorized,
         names: Vec<(TableName, crate::txn::MdlMode)>,
     ) -> ProtocolResult<bool> {
-        if self.session.global_read_lock {
-            let e = lock_tables::global_read_lock_conflict();
-            self.send_error(e.code, &e.sqlstate, &e.message).await?;
-            return Ok(false);
-        }
-        if !self.commit_implicitly().await? {
-            return Ok(false);
-        }
-        // Checked once the transaction is over: against the session's
-        // setting (MySQL 1792).
-        if self.next_traits(None).read_only {
-            let e = read_only_transaction_error();
-            self.send_error(e.code, &e.sqlstate, &e.message).await?;
-            return Ok(false);
-        }
-        let mut all_names = Vec::with_capacity(names.len() + 1);
-        all_names.push((
-            crate::txn::global_read_lock_name(),
-            crate::txn::MdlMode::SharedWrite,
-        ));
-        all_names.extend(names);
-        match self.lock_schema_change(auth, &all_names).await {
+        match self.begin_schema_change_checked(auth, names).await {
             Ok(()) => Ok(true),
             Err(e) => {
-                self.send_error_from_protocol_error(&e).await?;
+                self.send_error(e.code, &e.sqlstate, &e.message).await?;
                 Ok(false)
             }
         }
@@ -5485,6 +5583,9 @@ impl QueryEngine {
                 Err(e) => warn!(txn_id, error = %e, "Rollback failed"),
             }
             self.end_session_transaction();
+        }
+        if let Some(ref mut xa) = self.session.xa_state {
+            xa.rollback_only = true;
         }
     }
 
@@ -5561,6 +5662,11 @@ impl QueryEngine {
     /// (ALTER TABLE, CREATE or DROP INDEX, TRUNCATE TABLE) does first in
     /// MySQL; a schema change to an ordinary table does the same.
     async fn commit_for_temp_schema_change(&mut self) -> crate::executor::ExecutorResult<()> {
+        if let Err(e) = self.check_not_in_xa() {
+            return Err(crate::executor::ExecutorError::mysql(
+                e.code, e.sqlstate, e.message,
+            ));
+        }
         if self.trigger_depth > 0 {
             return Err(crate::executor::ExecutorError::mysql(
                 1422,
@@ -5630,6 +5736,7 @@ impl QueryEngine {
     /// statement does.)
     async fn set_autocommit(&mut self, value: bool) -> Result<(), QueryError> {
         if value && !self.session.autocommit {
+            self.check_not_in_xa()?;
             if let Err(e) = self.commit_open_transaction().await {
                 self.session.set_autocommit(value);
                 let (code, state, message) = commit_error(&e);
@@ -7898,25 +8005,47 @@ impl QueryEngine {
             return Ok(());
         }
 
-        // Check if view already exists
-        let exists = {
+        // Check if view or base table already exists under this name
+        let (view_exists, table_exists) = {
             let catalog = self.catalog.read();
-            catalog.view_exists(&view_name)
+            (
+                catalog.view_exists(&view_name),
+                catalog.table_exists(&view_name),
+            )
         };
 
-        if exists && !or_replace {
+        if table_exists {
+            if or_replace {
+                return self
+                    .send_error(
+                        1347,
+                        states::GENERAL_ERROR,
+                        &format!("'{}.{}' is not VIEW", view_name.database, view_name.table),
+                    )
+                    .await;
+            }
             return self
                 .send_error(
-                    codes::ER_UNKNOWN_ERROR,
-                    states::GENERAL_ERROR,
-                    &format!("View '{}' already exists", view_name),
+                    1050,
+                    states::TABLE_EXISTS,
+                    &format!("Table '{}' already exists", view_name.table),
+                )
+                .await;
+        }
+
+        if view_exists && !or_replace {
+            return self
+                .send_error(
+                    1050,
+                    states::TABLE_EXISTS,
+                    &format!("Table '{}' already exists", view_name.table),
                 )
                 .await;
         }
 
         // If replacing, delete old row first
         let mut changes = Vec::new();
-        if exists && or_replace {
+        if view_exists && or_replace {
             if let Some(delete_change) = self.find_view_row_for_delete(&view_name).await? {
                 changes.push(delete_change);
             }
@@ -8432,6 +8561,7 @@ impl QueryEngine {
         if !stmt.local {
             return Ok(None);
         }
+        self.check_not_xa_idle()?;
         // 1. Server-side `local_infile` global sysvar must be ON (MySQL 3948).
         let local_enabled = matches!(
             self.global_sysvars
@@ -8503,13 +8633,31 @@ impl QueryEngine {
     }
 
     /// Execute `LOAD DATA LOCAL INFILE` after the client has streamed `data`
-    /// in response to the server's `0xFB` request packet.
+    /// in response to the server's `0xFB` request packet, running inside the
+    /// full statement lifecycle so `global_read_lock` MDL and warnings are
+    /// always finalized and released.
     pub(crate) async fn handle_load_data_local(
         &mut self,
         sql: &str,
         data: Vec<u8>,
     ) -> ProtocolResult<()> {
-        self.handle_load_data_impl(sql, Some(data)).await
+        self.start_statement();
+        self.session.clear_warnings();
+        let stage = stage_of(sql);
+        self.registration
+            .begin("Query", stage, sql, self.session.database.as_deref());
+        let start = self.statement_start();
+        let result = match self.handle_load_data_impl(sql, Some(data)).await {
+            Err(e) if e.fails_statement_only() => {
+                debug!(error = %e, "LOAD DATA LOCAL statement failed");
+                self.abandon_statement(start).await;
+                self.send_error_from_protocol_error(&e).await
+            }
+            other => other,
+        };
+        self.report_warnings(false);
+        self.end_of_statement();
+        result
     }
 
     /// Handle `LOAD DATA INFILE` via the hand-written parser (`src/sql/load_data.rs`)
@@ -8728,9 +8876,22 @@ impl QueryEngine {
                 user_vars.clone(),
                 self.session.foreign_key_checks,
             ));
-            let cat = self.catalog.read();
-            crate::executor::constraints::TableConstraints::build(&table_def, &cat, fk_host, 0)
-                .map_err(ProtocolError::Executor)?
+            let built = {
+                let cat = self.catalog.read();
+                crate::executor::constraints::TableConstraints::build(&table_def, &cat, fk_host, 0)
+            };
+            match built {
+                Ok(c) => c,
+                Err(e) => {
+                    self.abandon_statement(start).await;
+                    if !is_temp && implicit_txn_id.is_none() {
+                        self.mdl.release(mdl_owner);
+                    }
+                    return self
+                        .send_error_from_protocol_error(&ProtocolError::Executor(e))
+                        .await;
+                }
+            }
         };
         let exec_res = if let Some(bytes) = local_bytes {
             execute_load_data_reader(
@@ -9221,6 +9382,9 @@ impl QueryEngine {
         }
 
         // Admin / Event / Tablespace / ALTER VIEW|PROCEDURE|FUNCTION inside a routine body
+        if self.trigger_depth > 0 && ends_transaction(sql) {
+            return Err(QueryError::new(1422, "HY000", COMMIT_IN_TRIGGER));
+        }
         if let Some(res) = self
             .try_handle_admin_ddl(sql, true)
             .await
@@ -9301,22 +9465,28 @@ impl QueryEngine {
             // it changes; anything else takes what it uses shared.
             if is_ddl {
                 self.check_locked_schema_change(&plan)?;
-                let mut names = self.schema_change_names(&plan);
-                for (_, mode) in &mut names {
+                self.check_not_in_xa()?;
+                if self.session.global_read_lock {
+                    return Err(lock_tables::global_read_lock_conflict());
+                }
+                let mut names = vec![(
+                    crate::txn::global_read_lock_name(),
+                    crate::txn::MdlMode::SharedWrite,
+                )];
+                let mut table_names = self.schema_change_names(&plan);
+                for (_, mode) in &mut table_names {
                     if *mode == crate::txn::MdlMode::SharedNoWrite {
                         *mode = crate::txn::MdlMode::Exclusive;
                     }
                 }
+                names.extend(table_names);
                 // A schema change commits; a trigger or stored function may not (MySQL 1422).
                 if self.trigger_depth > 0 {
                     return Err(QueryError::new(1422, "HY000", COMMIT_IN_TRIGGER));
                 }
                 self.commit_open_transaction().await.map_err(|msg| {
-                    if msg.contains(DEADLOCK_TEXT) {
-                        QueryError::new(1213, "40001", msg)
-                    } else {
-                        QueryError::new(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
-                    }
+                    let (code, state, message) = commit_error(&msg);
+                    QueryError::new(code, state, message)
                 })?;
                 // Checked once the transaction is over: against the
                 // session's setting.
@@ -9329,18 +9499,30 @@ impl QueryEngine {
                 break (plan, plan_use, sp_deferred_temps, is_ddl);
             } else {
                 if let Some(commits) = commits_around(&plan) {
+                    self.check_not_in_xa()?;
                     if self.trigger_depth > 0 {
                         return Err(QueryError::new(1422, "HY000", COMMIT_IN_TRIGGER));
                     }
+                    if commits == CommitsAround::Writes && self.session.global_read_lock {
+                        return Err(lock_tables::global_read_lock_conflict());
+                    }
                     self.commit_open_transaction().await.map_err(|msg| {
-                        if msg.contains(DEADLOCK_TEXT) {
-                            QueryError::new(1213, "40001", msg)
-                        } else {
-                            QueryError::new(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg)
-                        }
+                        let (code, state, message) = commit_error(&msg);
+                        QueryError::new(code, state, message)
                     })?;
-                    if commits == CommitsAround::Writes && self.next_traits(None).read_only {
-                        return Err(read_only_transaction_error());
+                    if commits == CommitsAround::Writes {
+                        if self.next_traits(None).read_only {
+                            return Err(read_only_transaction_error());
+                        }
+                        self.lock_schema_change(
+                            &auth,
+                            &[(
+                                crate::txn::global_read_lock_name(),
+                                crate::txn::MdlMode::SharedWrite,
+                            )],
+                        )
+                        .await
+                        .map_err(|e| protocol_error_to_query_error(&e))?;
                     }
                 }
                 if self.writes_in_read_only(&plan) {

@@ -472,6 +472,9 @@ fn bytes_to_u64(b: &[u8]) -> u64 {
 /// string into MySQL's numeric representation (`YYYYMMDD`, `YYYYMMDDHHMMSS`, or
 /// `Decimal(YYYYMMDDHHMMSS.frac)`).
 fn parse_iso_temporal_to_numeric(s: &str) -> Option<Datum> {
+    if !s.is_ascii() {
+        return None;
+    }
     let bytes = s.as_bytes();
     if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
         return None;
@@ -2643,16 +2646,54 @@ pub(crate) fn eval_function_upper(
                 }
                 Ok(best.clone())
             } else {
-                // Mixed string/numeric or temporal/numeric: MySQL compares as strings.
-                let mut best_str = args[0].to_display_string();
-                for arg in &args[1..] {
-                    let s = arg.to_display_string();
-                    let ord = collation.cmp_str(&s, &best_str);
-                    if (is_greatest && ord.is_gt()) || (!is_greatest && ord.is_lt()) {
-                        best_str = s;
+                let format_for_cmp = |d: &Datum| -> String {
+                    match d {
+                        Datum::Timestamp(ms) => {
+                            let total_secs = ms.div_euclid(1000);
+                            let sub_ms = ms.rem_euclid(1000);
+                            let days = total_secs.div_euclid(86_400);
+                            let day_secs = total_secs.rem_euclid(86_400);
+                            let (y, mo, day) = days_from_epoch_to_ymd(days);
+                            let h = day_secs / 3600;
+                            let mi = (day_secs % 3600) / 60;
+                            let s = day_secs % 60;
+                            if sub_ms == 0 {
+                                format!("{y:04}-{mo:02}-{day:02} {h:02}:{mi:02}:{s:02}")
+                            } else {
+                                format!("{y:04}-{mo:02}-{day:02} {h:02}:{mi:02}:{s:02}.{sub_ms:03}")
+                            }
+                        }
+                        other => other.to_display_string(),
                     }
+                };
+                if args.iter().any(|d| matches!(d, Datum::Bytes(_))) {
+                    let to_bytes = |d: &Datum| -> Vec<u8> {
+                        match d {
+                            Datum::Bytes(b) => b.clone(),
+                            other => format_for_cmp(other).into_bytes(),
+                        }
+                    };
+                    let mut best_bytes = to_bytes(&args[0]);
+                    for arg in &args[1..] {
+                        let b = to_bytes(arg);
+                        let ord = b.cmp(&best_bytes);
+                        if (is_greatest && ord.is_gt()) || (!is_greatest && ord.is_lt()) {
+                            best_bytes = b;
+                        }
+                    }
+                    Ok(Datum::Bytes(best_bytes))
+                } else {
+                    // Mixed string/numeric or temporal/numeric: MySQL compares as strings.
+                    let mut best_str = format_for_cmp(&args[0]);
+                    for arg in &args[1..] {
+                        let s = format_for_cmp(arg);
+                        let ord = collation.cmp_str(&s, &best_str);
+                        if (is_greatest && ord.is_gt()) || (!is_greatest && ord.is_lt()) {
+                            best_str = s;
+                        }
+                    }
+                    Ok(Datum::String(best_str))
                 }
-                Ok(Datum::String(best_str))
             }
         }
 
@@ -3257,19 +3298,39 @@ pub(crate) fn eval_function_upper(
                 if arg.is_null() {
                     continue;
                 }
-                let code = match arg {
-                    Datum::Int(i) => *i,
-                    Datum::UnsignedInt(u) => *u as i64,
-                    Datum::Float(f) => f.round() as i64,
-                    Datum::Decimal { value, scale } => {
-                        super::coerce::round_decimal_to_i128(*value, *scale).0 as i64
+                let u: u64 = match arg {
+                    Datum::Int(i) => {
+                        if *i < 0 {
+                            continue;
+                        }
+                        *i as u64
                     }
-                    other => other.as_int().unwrap_or(0),
+                    Datum::UnsignedInt(u) => *u,
+                    Datum::Float(f) => {
+                        if !f.is_finite() || *f < 0.0 {
+                            continue;
+                        }
+                        if *f >= u64::MAX as f64 {
+                            u64::MAX
+                        } else {
+                            f.round() as u64
+                        }
+                    }
+                    Datum::Decimal { value, scale } => {
+                        let r = super::coerce::round_decimal_to_i128(*value, *scale).0;
+                        if r < 0 {
+                            continue;
+                        }
+                        r.min(i128::from(u64::MAX)) as u64
+                    }
+                    other => {
+                        let i = other.as_int().unwrap_or(0);
+                        if i < 0 {
+                            continue;
+                        }
+                        i as u64
+                    }
                 };
-                if code < 0 {
-                    continue;
-                }
-                let u = code as u64;
                 if u == 0 {
                     bytes.push(0);
                 } else {

@@ -74,7 +74,7 @@ upgrade ever needs a dump and reload.
 Deferred from issue #27 until real profiles justify each item.
 
 - Specialized typed expression opcodes / compact bytecode interpreter in
-  `ExecExpr` (once MTS freezes remaining coercion rules; no JIT).
+  `ExecExpr` (no JIT).
 - Columnar vectorized execution (`ColumnBatch`, selection bitmasks, SIMD)
   for analytical scans, filters and aggregates, preserving the scalar fast
   path for point queries.
@@ -82,8 +82,7 @@ Deferred from issue #27 until real profiles justify each item.
 - Automatic background statistics, column histograms and lightweight
   cost-model calibration.
 - MySQL optimizer comment hints (`/*+ INDEX(...) */`, `/*+ NO_INDEX(...) */`).
-- Correlated-subquery memoization and `EXISTS` semi-join rewrites (pull
-  earlier only if an MTS test hits a timeout).
+- Correlated-subquery memoization and `EXISTS` semi-join rewrites.
 - Mid-query adaptive algorithm switching and moving connections to quieter
   connection threads between statements.
 - Lock-free read path for storage: the engine's read state (memtables,

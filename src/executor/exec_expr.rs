@@ -676,7 +676,7 @@ impl ExecExpr {
                 let mut r = Self::compile_with_collation(right, conn_col);
                 if is_arith
                     && left.data_type() == DataType::Timestamp
-                    && right.data_type().is_numeric()
+                    && (right.data_type().is_numeric() || right.data_type() == DataType::Timestamp)
                 {
                     l = ExecExpr::Function {
                         name: "__TEMPORAL_TO_NUM".to_string(),
@@ -687,7 +687,7 @@ impl ExecExpr {
                 }
                 if is_arith
                     && right.data_type() == DataType::Timestamp
-                    && left.data_type().is_numeric()
+                    && (left.data_type().is_numeric() || left.data_type() == DataType::Timestamp)
                 {
                     r = ExecExpr::Function {
                         name: "__TEMPORAL_TO_NUM".to_string(),
@@ -1244,6 +1244,7 @@ impl ExecExpr {
             | ExecExpr::IsNull { expr, .. }
             | ExecExpr::BooleanTest { expr, .. }
             | ExecExpr::InPrepared { expr, .. }
+            | ExecExpr::InSubquery { expr, .. }
             | ExecExpr::Regex { expr, .. }
             | ExecExpr::Cast { expr, .. } => expr.has_side_effects(),
             ExecExpr::BinaryOp { left, right, .. } => {
@@ -1281,7 +1282,6 @@ impl ExecExpr {
             }
             ExecExpr::ScalarSubquery { .. }
             | ExecExpr::ExistsSubquery { .. }
-            | ExecExpr::InSubquery { .. }
             | ExecExpr::Literal(_)
             | ExecExpr::Param(_)
             | ExecExpr::Column(_)

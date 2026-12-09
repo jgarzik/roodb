@@ -174,6 +174,15 @@ impl WriteSet {
         }
     }
 
+    /// Clone every live change in the order made without clearing the set.
+    pub fn snapshot_changes(&self) -> Vec<RowChange> {
+        self.log
+            .iter()
+            .filter(|entry| !entry.dead)
+            .map(|entry| entry.change.clone())
+            .collect()
+    }
+
     /// Take every change, in the order made, leaving the set empty.
     pub fn drain(&mut self) -> Vec<RowChange> {
         self.index.clear();

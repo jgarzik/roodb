@@ -135,6 +135,10 @@ pub struct TxnView {
 pub struct SessionXaState {
     pub xid: crate::txn::XaXid,
     pub idle: bool,
+    /// Set when the XA transaction's underlying local txn was rolled back by
+    /// deadlock (1213), requiring `XA ROLLBACK` and rejecting other work with
+    /// `1614 XA_RBDEADLOCK`.
+    pub rollback_only: bool,
 }
 
 /// Per-connection session state
@@ -622,6 +626,11 @@ impl Session {
     /// table dropped while they were uncommitted).
     pub fn forget_writes_in(&self, start: &[u8], end: &[u8]) {
         self.writes.lock().forget_range(start, end);
+    }
+
+    /// Clone every uncommitted change without clearing the write set.
+    pub fn clone_pending_changes(&self) -> Vec<RowChange> {
+        self.writes.lock().snapshot_changes()
     }
 
     /// Take every change, in the order made (to commit them).

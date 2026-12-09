@@ -1023,12 +1023,26 @@ impl LsmRaftStorage {
                 (ChangeOp::Delete, value) => {
                     active_insert = None;
                     skipped_insert = None;
-                    plan.writes.push(WriteOp::Delete(change.key.clone()));
                     if change.key.starts_with(crate::txn::XA_KEY_PREFIX) {
+                        // Guard against concurrent/stale-leader double XA COMMIT or
+                        // commit-after-rollback: the prepared marker MUST still exist!
+                        let exists = match live.get(change.key.as_slice()) {
+                            Some(&is_live) => is_live,
+                            None => self
+                                .storage
+                                .get(&change.key)
+                                .await
+                                .map_err(read_err)?
+                                .is_some(),
+                        };
+                        if !exists {
+                            return Ok(Err("XAER_NOTA: Unknown XID".to_string()));
+                        }
                         if let Some(xid) = crate::txn::XaXid::decode_key(&change.key) {
                             plan.xa_ops.push(XaOp::Delete(xid));
                         }
                     }
+                    plan.writes.push(WriteOp::Delete(change.key.clone()));
                     live.insert(change.key.as_slice(), false);
                     if change.table() == Some(system_table_id(SYSTEM_TABLES)) {
                         // A drop means the table with the ID it carries, as

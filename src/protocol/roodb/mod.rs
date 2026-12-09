@@ -68,6 +68,11 @@ where
     /// Long-data buffers streamed via `COM_STMT_SEND_LONG_DATA`, keyed by
     /// `statement_id -> (param_id -> bytes)`.
     long_data: HashMap<u32, HashMap<u16, Vec<u8>>>,
+    /// Prepared statements whose `COM_STMT_SEND_LONG_DATA` exceeded
+    /// `MAX_TOTAL_PAYLOAD_SIZE` (next `COM_STMT_EXECUTE` returns error 1153).
+    long_data_overflow: std::collections::HashSet<u32>,
+    /// Total bytes currently buffered across all `long_data` entries on this connection.
+    long_data_total_bytes: usize,
     /// Statement execution and session state
     engine: QueryEngine,
 }
@@ -97,6 +102,8 @@ where
             client_capabilities: 0,
             param_types: HashMap::new(),
             long_data: HashMap::new(),
+            long_data_overflow: std::collections::HashSet::new(),
+            long_data_total_bytes: 0,
             engine: QueryEngine::new(
                 connection_id,
                 peer_addr,
@@ -309,7 +316,7 @@ where
                 }
                 packet = requests.recv() => packet,
             };
-            let (start_seq, _next_seq, packet) = match packet {
+            let (start_seq, next_seq, packet) = match packet {
                 Some(Ok(p)) => p,
                 Some(Err(ProtocolError::ConnectionClosed)) | None => {
                     debug!(connection_id = self.connection_id, "Client disconnected");
@@ -333,6 +340,7 @@ where
                 _ => RowFormat::Text,
             };
             self.out().start_command(format);
+            self.out().set_sequence(next_seq);
 
             let handled = match cmd {
                 ParsedCommand::Query(sql) => {
@@ -404,15 +412,15 @@ where
                 Ok(true)
             }
             Ok(Some(file_path)) => {
-                // Send 0xFB LOCAL_INFILE_Request (seq 1) and flush immediately.
+                // Send 0xFB LOCAL_INFILE_Request and flush immediately.
                 let mut req_pkt = Vec::with_capacity(1 + file_path.len());
                 req_pkt.push(0xFB);
                 req_pkt.extend_from_slice(file_path.as_bytes());
                 self.out().packet(&req_pkt);
                 self.out().flush().await?;
 
-                // Receive client file chunks (seq 2, 3, ...) until empty packet.
-                let mut expected_seq: u8 = 2;
+                // Receive client file chunks starting at the sequence ID after 0xFB.
+                let mut expected_seq: u8 = self.out().sequence_id();
                 let mut data = Vec::new();
                 loop {
                     let pkt = tokio::select! {
@@ -536,15 +544,31 @@ where
                     len = data.len(),
                     "COM_STMT_SEND_LONG_DATA"
                 );
-                if self.engine.prepared_stmts.get(statement_id).is_some() {
-                    let entry = self
-                        .long_data
-                        .entry(statement_id)
-                        .or_default()
-                        .entry(param_id)
-                        .or_default();
-                    if entry.len().saturating_add(data.len()) <= MAX_TOTAL_PAYLOAD_SIZE {
-                        entry.extend_from_slice(&data);
+                if let Some(ps) = self.engine.prepared_stmts.get(statement_id) {
+                    if (param_id as usize) < ps.param_count as usize
+                        && !self.long_data_overflow.contains(&statement_id)
+                    {
+                        if self.long_data_total_bytes.saturating_add(data.len())
+                            > MAX_TOTAL_PAYLOAD_SIZE
+                        {
+                            // Reject overflow on the next COM_STMT_EXECUTE (1153)
+                            // rather than silently truncating or allowing memory DoS.
+                            if let Some(removed) = self.long_data.remove(&statement_id) {
+                                let freed: usize = removed.values().map(Vec::len).sum();
+                                self.long_data_total_bytes =
+                                    self.long_data_total_bytes.saturating_sub(freed);
+                            }
+                            self.long_data_overflow.insert(statement_id);
+                        } else {
+                            let entry = self
+                                .long_data
+                                .entry(statement_id)
+                                .or_default()
+                                .entry(param_id)
+                                .or_default();
+                            entry.extend_from_slice(&data);
+                            self.long_data_total_bytes += data.len();
+                        }
                     }
                 }
                 // MySQL protocol: COM_STMT_SEND_LONG_DATA takes NO reply packet!
@@ -558,7 +582,11 @@ where
                 );
                 self.engine.prepared_stmts.close(statement_id);
                 self.param_types.remove(&statement_id);
-                self.long_data.remove(&statement_id);
+                if let Some(removed) = self.long_data.remove(&statement_id) {
+                    let freed: usize = removed.values().map(Vec::len).sum();
+                    self.long_data_total_bytes = self.long_data_total_bytes.saturating_sub(freed);
+                }
+                self.long_data_overflow.remove(&statement_id);
                 // No response needed for STMT_CLOSE per MySQL protocol
                 Ok(true)
             }
@@ -568,7 +596,11 @@ where
                     connection_id = self.connection_id,
                     statement_id, "COM_STMT_RESET"
                 );
-                self.long_data.remove(&statement_id);
+                if let Some(removed) = self.long_data.remove(&statement_id) {
+                    let freed: usize = removed.values().map(Vec::len).sum();
+                    self.long_data_total_bytes = self.long_data_total_bytes.saturating_sub(freed);
+                }
+                self.long_data_overflow.remove(&statement_id);
                 self.engine.send_ok().await?;
                 Ok(true)
             }
@@ -582,6 +614,8 @@ where
                 self.engine.reset_session(false).await;
                 self.param_types.clear();
                 self.long_data.clear();
+                self.long_data_overflow.clear();
+                self.long_data_total_bytes = 0;
                 self.engine.send_ok().await?;
                 Ok(true)
             }
@@ -652,6 +686,8 @@ where
                 self.engine.reset_session(false).await;
                 self.param_types.clear();
                 self.long_data.clear();
+                self.long_data_overflow.clear();
+                self.long_data_total_bytes = 0;
                 self.engine.set_authenticated(auth_account);
 
                 if let Some(db) = database {
@@ -843,10 +879,28 @@ where
                     .await;
             }
         };
+        if self.long_data_overflow.remove(&statement_id) {
+            if let Some(removed) = self.long_data.remove(&statement_id) {
+                let freed: usize = removed.values().map(Vec::len).sum();
+                self.long_data_total_bytes = self.long_data_total_bytes.saturating_sub(freed);
+            }
+            return self
+                .engine
+                .send_error(
+                    1153,
+                    "08S01",
+                    "Got a packet bigger than 'max_allowed_packet' bytes",
+                )
+                .await;
+        }
 
         // Decode binary parameters from payload, applying any COM_STMT_SEND_LONG_DATA buffers.
         let prev_types = self.param_types.get(&statement_id).map(Vec::as_slice);
         let stmt_long = self.long_data.remove(&statement_id);
+        if let Some(ref removed) = stmt_long {
+            let freed: usize = removed.values().map(Vec::len).sum();
+            self.long_data_total_bytes = self.long_data_total_bytes.saturating_sub(freed);
+        }
         let (params, used_types) = match decode_execute_params_with_long_data(
             raw_payload,
             param_count,

@@ -4352,7 +4352,7 @@ impl DropDatabase {
         if let (Some(raft_node), Some(mvcc)) = (&self.raft_node, &self.mvcc) {
             use crate::catalog::store::{delete_keyed, delete_row, scan_rows};
             use crate::catalog::system_tables::{
-                SYSTEM_DATABASES, SYSTEM_PROCEDURES, SYSTEM_VIEWS,
+                SYSTEM_DATABASES, SYSTEM_EVENTS, SYSTEM_PROCEDURES, SYSTEM_VIEWS,
             };
             let internal = |e: crate::storage::StorageError| ExecutorError::Internal(e.to_string());
 
@@ -4388,6 +4388,16 @@ impl DropDatabase {
                 if matches!(routine.row.values().first(), Some(Datum::String(database)) if *database == self.name)
                 {
                     changeset.push(delete_row(&routine));
+                }
+            }
+            // Its events likewise.
+            for ev in scan_rows(mvcc.inner().as_ref(), SYSTEM_EVENTS)
+                .await
+                .map_err(internal)?
+            {
+                if matches!(ev.row.values().first(), Some(Datum::String(database)) if database.eq_ignore_ascii_case(&self.name))
+                {
+                    changeset.push(delete_row(&ev));
                 }
             }
             // The database's own row is keyed by its name.

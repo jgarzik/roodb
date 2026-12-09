@@ -22,7 +22,7 @@ use crate::protocol::roodb::error::{codes, states};
 use crate::raft::ChangeSet;
 use crate::server::query::error::{ProtocolResult, QueryError};
 use crate::sql::routine::tokenize_with_byte_spans;
-use crate::sql::{RequiredPrivilege, RoutineKind, SqlSecurity};
+use crate::sql::{Privilege, PrivilegeObject, RequiredPrivilege, RoutineKind, SqlSecurity};
 
 use super::{lock_tables, QueryEngine};
 
@@ -396,6 +396,10 @@ impl QueryEngine {
     }
 
     async fn commit_before_admin_ddl(&mut self) -> Result<(), QueryError> {
+        self.check_not_in_xa()?;
+        if self.trigger_depth > 0 {
+            return Err(QueryError::new(1422, "HY000", super::COMMIT_IN_TRIGGER));
+        }
         if self.read_only() {
             return Err(QueryError::new(
                 1290,
@@ -406,10 +410,21 @@ impl QueryEngine {
         if self.statement_read_only() {
             return Err(super::read_only_transaction_error());
         }
+        if self.session.global_read_lock {
+            return Err(lock_tables::global_read_lock_conflict());
+        }
         if let Err(e) = self.commit_open_transaction().await {
             let (code, state, message) = super::commit_error(&e);
             return Err(QueryError::new(code, state, message));
         }
+        self.mdl
+            .lock_shared_write(
+                self.lock_owner(),
+                &crate::txn::global_read_lock_name(),
+                self.session.metadata_lock_wait,
+            )
+            .await
+            .map_err(|e| super::protocol_error_to_query_error(&super::metadata_lock_error(e)))?;
         Ok(())
     }
 
@@ -589,6 +604,10 @@ impl QueryEngine {
         }
 
         // MySQL commits implicitly around CACHE INDEX / LOAD INDEX INTO CACHE.
+        self.check_not_in_xa()?;
+        if self.trigger_depth > 0 {
+            return Err(QueryError::new(1422, "HY000", super::COMMIT_IN_TRIGGER));
+        }
         if let Err(e) = self.commit_open_transaction().await {
             let (code, state, message) = super::commit_error(&e);
             return Err(QueryError::new(code, state, message));
@@ -705,21 +724,23 @@ impl QueryEngine {
             ])
             .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
 
+        if self.read_only() {
+            return Err(QueryError::new(
+                1290,
+                states::GENERAL_ERROR,
+                super::NOT_PRIMARY,
+            ));
+        }
         if self.session.locked_tables.is_some() {
             return Err(lock_tables::locked_or_active());
         }
 
         // Implicit commit + exclusive MDL on the view name
-        if !self
-            .begin_schema_change(
-                &auth,
-                vec![(view_name.clone(), crate::txn::MdlMode::Exclusive)],
-            )
-            .await
-            .map_err(|e| super::protocol_error_to_query_error(&e))?
-        {
-            return Ok(());
-        }
+        self.begin_schema_change_checked(
+            &auth,
+            vec![(view_name.clone(), crate::txn::MdlMode::Exclusive)],
+        )
+        .await?;
 
         let existing = self.catalog.read().get_view(&view_name).cloned();
         let Some(prev) = existing else {
@@ -782,17 +803,18 @@ impl QueryEngine {
             .authorize_requirements(&[RequiredPrivilege::alter_routine(kind, &db, &name).into()])
             .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
 
+        if self.read_only() {
+            return Err(QueryError::new(
+                1290,
+                states::GENERAL_ERROR,
+                super::NOT_PRIMARY,
+            ));
+        }
         if self.session.locked_tables.is_some() {
             return Err(lock_tables::locked_or_active());
         }
 
-        if !self
-            .begin_schema_change(&auth, Vec::new())
-            .await
-            .map_err(|e| super::protocol_error_to_query_error(&e))?
-        {
-            return Ok(());
-        }
+        self.begin_schema_change_checked(&auth, Vec::new()).await?;
 
         let existing = self.catalog.read().get_procedure(&db, &name).cloned();
         let Some(mut def) = existing.filter(|p| match kind {
@@ -887,6 +909,13 @@ impl QueryEngine {
             .resolve_and_check_definer(opt_definer)
             .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
 
+        self.authorize_requirements(&[RequiredPrivilege::new(
+            Privilege::Event,
+            PrivilegeObject::Database(db.to_ascii_lowercase()),
+        )
+        .into()])
+            .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
+
         let mut schedule_sql = String::new();
         let mut body_sql = String::new();
         let mut status = "ENABLED".to_string();
@@ -903,8 +932,9 @@ impl QueryEngine {
             .map(|i| pos + i + 2);
         if let Some(dp) = do_pos {
             if let Some(sp) = sched_pos {
-                if sp < dp {
-                    schedule_sql = sql[toks[sp].1..toks[dp - 1].2].trim().to_string();
+                let sched_end = find_schedule_end(toks, sp, dp);
+                if sp < sched_end {
+                    schedule_sql = sql[toks[sp].1..toks[sched_end - 1].2].trim().to_string();
                 }
             }
             if dp + 1 < toks.len() {
@@ -1017,6 +1047,37 @@ impl QueryEngine {
                 .ok_or_else(|| QueryError::new(1046, "3D000", "No database selected"))?,
         };
 
+        // Check EVENT privilege on source DB (and target DB if RENAME TO targets another DB)
+        let mut reqs = vec![RequiredPrivilege::new(
+            Privilege::Event,
+            PrivilegeObject::Database(db.to_ascii_lowercase()),
+        )
+        .into()];
+        let mut scan = pos;
+        while scan < toks.len() {
+            if is_kw(&toks[scan].0, "DO") {
+                break;
+            }
+            if is_kw(&toks[scan].0, "RENAME")
+                && toks.get(scan + 1).is_some_and(|(t, _, _)| is_kw(t, "TO"))
+            {
+                let mut rpos = scan + 2;
+                if let Some((Some(ndb), _)) = parse_qualified_name(toks, &mut rpos) {
+                    reqs.push(
+                        RequiredPrivilege::new(
+                            Privilege::Event,
+                            PrivilegeObject::Database(ndb.to_ascii_lowercase()),
+                        )
+                        .into(),
+                    );
+                }
+                break;
+            }
+            scan += 1;
+        }
+        self.authorize_requirements(&reqs)
+            .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
+
         if self.session.locked_tables.is_some() {
             return Err(lock_tables::locked_or_active());
         }
@@ -1039,7 +1100,20 @@ impl QueryEngine {
         }
         let mut i = pos;
         while i < toks.len() {
-            if is_kw(&toks[i].0, "RENAME")
+            if is_kw(&toks[i].0, "ON")
+                && toks
+                    .get(i + 1)
+                    .is_some_and(|(t, _, _)| is_kw(t, "SCHEDULE"))
+            {
+                let sp = i + 2;
+                let sched_end = find_schedule_end(toks, sp, toks.len());
+                if sp < sched_end {
+                    new_def.schedule_sql =
+                        sql[toks[sp].1..toks[sched_end - 1].2].trim().to_string();
+                }
+                i = sched_end;
+                continue;
+            } else if is_kw(&toks[i].0, "RENAME")
                 && toks.get(i + 1).is_some_and(|(t, _, _)| is_kw(t, "TO"))
             {
                 let mut rpos = i + 2;
@@ -1073,18 +1147,44 @@ impl QueryEngine {
             }
             i += 1;
         }
+        let renamed = !old_def.database.eq_ignore_ascii_case(&new_def.database)
+            || !old_def.name.eq_ignore_ascii_case(&new_def.name);
+        if renamed
+            && self
+                .catalog
+                .read()
+                .get_event(&new_def.database, &new_def.name)
+                .is_some()
+        {
+            return Err(QueryError::new(
+                1537,
+                states::GENERAL_ERROR,
+                format!("Event '{}' already exists", new_def.name),
+            ));
+        }
+        let status_sql = match new_def.status.as_str() {
+            "DISABLED" => "DISABLE",
+            "SLAVESIDE_DISABLED" => "DISABLE ON SLAVE",
+            _ => "ENABLE",
+        };
+        let comment_sql = if new_def.comment.is_empty() {
+            String::new()
+        } else {
+            format!(" COMMENT '{}'", new_def.comment.replace('\'', "''"))
+        };
         new_def.create_sql = format!(
-            "CREATE DEFINER=`{}`@`{}` EVENT `{}` ON SCHEDULE {} {} DO {}",
+            "CREATE DEFINER=`{}`@`{}` EVENT `{}` ON SCHEDULE {} {}{} DO {}",
             new_def.definer.user,
             new_def.definer.host,
             new_def.name,
             new_def.schedule_sql,
-            new_def.status,
+            status_sql,
+            comment_sql,
             new_def.body_sql
         );
 
         let mut changes = Vec::new();
-        if old_def.database != new_def.database || old_def.name != new_def.name {
+        if renamed {
             changes.push(crate::catalog::store::delete_keyed(
                 SYSTEM_EVENTS,
                 &event_def_to_row(&old_def),
@@ -1142,6 +1242,13 @@ impl QueryEngine {
                 .clone()
                 .ok_or_else(|| QueryError::new(1046, "3D000", "No database selected"))?,
         };
+
+        self.authorize_requirements(&[RequiredPrivilege::new(
+            Privilege::Event,
+            PrivilegeObject::Database(db.to_ascii_lowercase()),
+        )
+        .into()])
+            .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
 
         if self.session.locked_tables.is_some() {
             return Err(lock_tables::locked_or_active());
@@ -1224,6 +1331,13 @@ impl QueryEngine {
             i += 1;
         }
 
+        self.authorize_requirements(&[RequiredPrivilege::new(
+            Privilege::CreateTablespace,
+            PrivilegeObject::Global,
+        )
+        .into()])
+            .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
+
         if self.session.locked_tables.is_some() {
             return Err(lock_tables::locked_or_active());
         }
@@ -1273,6 +1387,13 @@ impl QueryEngine {
                 "Expected tablespace name in DROP TABLESPACE",
             ));
         };
+        self.authorize_requirements(&[RequiredPrivilege::new(
+            Privilege::CreateTablespace,
+            PrivilegeObject::Global,
+        )
+        .into()])
+            .map_err(|e| QueryError::new(e.code, e.sql_state, e.message))?;
+
         if self.session.locked_tables.is_some() {
             return Err(lock_tables::locked_or_active());
         }
@@ -1311,52 +1432,59 @@ impl QueryEngine {
         sql: &str,
         toks: &[(Token, usize, usize)],
     ) -> ProtocolResult<()> {
-        let (db, like_pat, where_sql) = self.parse_show_db_like_where(sql, toks, 2)?;
+        let (db_opt, like_pat, where_sql) = self.parse_show_db_like_where(sql, toks, 2)?;
+        let Some(db) = db_opt else {
+            return self.send_error(1046, "3D000", "No database selected").await;
+        };
+        let mut where_matches = true;
         if let Some(ref wsql) = where_sql {
             // Evaluate WHERE clause (including subqueries like `WHERE (1) IN (SELECT * FROM t1)`)
             // so transaction/table/subquery semantics execute accurately.
-            if let Err(e) = self.eval_show_where_clause(wsql).await {
-                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            match self.eval_show_where_clause(wsql).await {
+                Ok(m) => where_matches = m,
+                Err(e) => return self.send_error(e.code, &e.sqlstate, &e.message).await,
             }
         }
-        let mut triggers: Vec<crate::catalog::TriggerDef> = {
-            let cat = self.catalog.read();
-            cat.list_triggers()
-                .into_iter()
-                .filter(|t| t.table_name.database.eq_ignore_ascii_case(&db))
-                .cloned()
-                .collect()
-        };
-        triggers.sort_by(|a, b| a.name.cmp(&b.name));
         let mut rows = Vec::new();
-        for t in triggers {
-            if let Some(ref pat) = like_pat {
-                if !like_match_ci(pat, &t.table_name.table) {
-                    continue;
+        if where_matches {
+            let mut triggers: Vec<crate::catalog::TriggerDef> = {
+                let cat = self.catalog.read();
+                cat.list_triggers()
+                    .into_iter()
+                    .filter(|t| t.table_name.database.eq_ignore_ascii_case(&db))
+                    .cloned()
+                    .collect()
+            };
+            triggers.sort_by(|a, b| a.name.cmp(&b.name));
+            for t in triggers {
+                if let Some(ref pat) = like_pat {
+                    if !like_match_ci(pat, &t.table_name.table) {
+                        continue;
+                    }
                 }
+                let event = match t.event {
+                    crate::catalog::TriggerEvent::Insert => "INSERT",
+                    crate::catalog::TriggerEvent::Update => "UPDATE",
+                    crate::catalog::TriggerEvent::Delete => "DELETE",
+                };
+                let timing = match t.timing {
+                    crate::catalog::TriggerTiming::Before => "BEFORE",
+                    crate::catalog::TriggerTiming::After => "AFTER",
+                };
+                rows.push(Row::new(vec![
+                    Datum::String(t.name),
+                    Datum::String(event.to_string()),
+                    Datum::String(t.table_name.table),
+                    Datum::String(t.body_sql),
+                    Datum::String(timing.to_string()),
+                    Datum::Null,
+                    Datum::String(self.session.sql_mode().to_string()),
+                    Datum::String(format!("{}@{}", t.definer.user, t.definer.host)),
+                    Datum::String("utf8mb4".to_string()),
+                    Datum::String(self.session.collation_connection.sql_name().to_string()),
+                    Datum::String("utf8mb4_0900_ai_ci".to_string()),
+                ]));
             }
-            let event = match t.event {
-                crate::catalog::TriggerEvent::Insert => "INSERT",
-                crate::catalog::TriggerEvent::Update => "UPDATE",
-                crate::catalog::TriggerEvent::Delete => "DELETE",
-            };
-            let timing = match t.timing {
-                crate::catalog::TriggerTiming::Before => "BEFORE",
-                crate::catalog::TriggerTiming::After => "AFTER",
-            };
-            rows.push(Row::new(vec![
-                Datum::String(t.name),
-                Datum::String(event.to_string()),
-                Datum::String(t.table_name.table),
-                Datum::String(t.body_sql),
-                Datum::String(timing.to_string()),
-                Datum::Null,
-                Datum::String(self.session.sql_mode().to_string()),
-                Datum::String(format!("{}@{}", t.definer.user, t.definer.host)),
-                Datum::String("utf8mb4".to_string()),
-                Datum::String(self.session.collation_connection.sql_name().to_string()),
-                Datum::String("utf8mb4_0900_ai_ci".to_string()),
-            ]));
         }
         self.send_typed_result_set(
             &[
@@ -1445,41 +1573,49 @@ impl QueryEngine {
         sql: &str,
         toks: &[(Token, usize, usize)],
     ) -> ProtocolResult<()> {
-        let (db, like_pat, where_sql) = self.parse_show_db_like_where(sql, toks, 3)?;
+        let (db_opt, like_pat, where_sql) = self.parse_show_db_like_where(sql, toks, 3)?;
+        let mut where_matches = true;
         if let Some(ref wsql) = where_sql {
-            if let Err(e) = self.eval_show_where_clause(wsql).await {
-                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            match self.eval_show_where_clause(wsql).await {
+                Ok(m) => where_matches = m,
+                Err(e) => return self.send_error(e.code, &e.sqlstate, &e.message).await,
             }
         }
-        let locked_set: std::collections::HashSet<TableName> = self
-            .session
-            .locked_tables
-            .as_ref()
-            .map(|lt| lt.locks.iter().map(|l| l.table.clone()).collect())
-            .unwrap_or_default();
-        let mut tables: Vec<TableName> = {
-            let cat = self.catalog.read();
-            cat.list_tables()
-                .into_iter()
-                .filter(|t| t.database.eq_ignore_ascii_case(&db))
-                .cloned()
-                .collect()
-        };
-        tables.sort_by(|a, b| (&a.database, &a.table).cmp(&(&b.database, &b.table)));
         let mut rows = Vec::new();
-        for t in tables {
-            if let Some(ref pat) = like_pat {
-                if !like_match_ci(pat, &t.table) {
-                    continue;
+        if where_matches {
+            let locked_set: std::collections::HashSet<TableName> = self
+                .session
+                .locked_tables
+                .as_ref()
+                .map(|lt| lt.locks.iter().map(|l| l.table.clone()).collect())
+                .unwrap_or_default();
+            let mut tables: Vec<TableName> = {
+                let cat = self.catalog.read();
+                cat.list_tables()
+                    .into_iter()
+                    .filter(|t| {
+                        db_opt
+                            .as_ref()
+                            .is_none_or(|db| t.database.eq_ignore_ascii_case(db))
+                    })
+                    .cloned()
+                    .collect()
+            };
+            tables.sort_by(|a, b| (&a.database, &a.table).cmp(&(&b.database, &b.table)));
+            for t in tables {
+                if let Some(ref pat) = like_pat {
+                    if !like_match_ci(pat, &t.table) {
+                        continue;
+                    }
                 }
+                let in_use = if locked_set.contains(&t) { 1i64 } else { 0i64 };
+                rows.push(Row::new(vec![
+                    Datum::String(t.database),
+                    Datum::String(t.table),
+                    Datum::Int(in_use),
+                    Datum::Int(0),
+                ]));
             }
-            let in_use = if locked_set.contains(&t) { 1i64 } else { 0i64 };
-            rows.push(Row::new(vec![
-                Datum::String(t.database),
-                Datum::String(t.table),
-                Datum::Int(in_use),
-                Datum::Int(0),
-            ]));
         }
         self.send_typed_result_set(
             &[
@@ -1527,44 +1663,51 @@ impl QueryEngine {
         sql: &str,
         toks: &[(Token, usize, usize)],
     ) -> ProtocolResult<()> {
-        let (db, like_pat, where_sql) = self.parse_show_db_like_where(sql, toks, 2)?;
+        let (db_opt, like_pat, where_sql) = self.parse_show_db_like_where(sql, toks, 2)?;
+        let Some(db) = db_opt else {
+            return self.send_error(1046, "3D000", "No database selected").await;
+        };
+        let mut where_matches = true;
         if let Some(ref wsql) = where_sql {
-            if let Err(e) = self.eval_show_where_clause(wsql).await {
-                return self.send_error(e.code, &e.sqlstate, &e.message).await;
+            match self.eval_show_where_clause(wsql).await {
+                Ok(m) => where_matches = m,
+                Err(e) => return self.send_error(e.code, &e.sqlstate, &e.message).await,
             }
         }
-        let mut events: Vec<EventDef> = self
-            .catalog
-            .read()
-            .get_events_in_database(&db)
-            .into_iter()
-            .cloned()
-            .collect();
-        events.sort_by(|a, b| a.name.cmp(&b.name));
         let mut rows = Vec::new();
-        for ev in events {
-            if let Some(ref pat) = like_pat {
-                if !like_match_ci(pat, &ev.name) {
-                    continue;
+        if where_matches {
+            let mut events: Vec<EventDef> = self
+                .catalog
+                .read()
+                .get_events_in_database(&db)
+                .into_iter()
+                .cloned()
+                .collect();
+            events.sort_by(|a, b| a.name.cmp(&b.name));
+            for ev in events {
+                if let Some(ref pat) = like_pat {
+                    if !like_match_ci(pat, &ev.name) {
+                        continue;
+                    }
                 }
+                rows.push(Row::new(vec![
+                    Datum::String(ev.database),
+                    Datum::String(ev.name),
+                    Datum::String(format!("{}@{}", ev.definer.user, ev.definer.host)),
+                    Datum::String("SYSTEM".to_string()),
+                    Datum::String("RECURRING".to_string()),
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::Null,
+                    Datum::String(ev.status),
+                    Datum::Int(1),
+                    Datum::String("utf8mb4".to_string()),
+                    Datum::String(self.session.collation_connection.sql_name().to_string()),
+                    Datum::String("utf8mb4_0900_ai_ci".to_string()),
+                ]));
             }
-            rows.push(Row::new(vec![
-                Datum::String(ev.database),
-                Datum::String(ev.name),
-                Datum::String(format!("{}@{}", ev.definer.user, ev.definer.host)),
-                Datum::String("SYSTEM".to_string()),
-                Datum::String("RECURRING".to_string()),
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                Datum::Null,
-                Datum::String(ev.status),
-                Datum::Int(1),
-                Datum::String("utf8mb4".to_string()),
-                Datum::String(self.session.collation_connection.sql_name().to_string()),
-                Datum::String("utf8mb4_0900_ai_ci".to_string()),
-            ]));
         }
         self.send_typed_result_set(
             &[
@@ -1648,7 +1791,7 @@ impl QueryEngine {
         sql: &str,
         toks: &[(Token, usize, usize)],
         mut pos: usize,
-    ) -> ProtocolResult<(String, Option<String>, Option<String>)> {
+    ) -> ProtocolResult<(Option<String>, Option<String>, Option<String>)> {
         let mut db_opt = None;
         if toks
             .get(pos)
@@ -1660,9 +1803,7 @@ impl QueryEngine {
                 pos += 1;
             }
         }
-        let db = db_opt
-            .or_else(|| self.session.database.clone())
-            .unwrap_or_else(|| "test".to_string());
+        let db = db_opt.or_else(|| self.session.database.clone());
 
         let mut like_pat = None;
         let mut where_sql = None;
@@ -1682,18 +1823,46 @@ impl QueryEngine {
         Ok((db, like_pat, where_sql))
     }
 
-    async fn eval_show_where_clause(&mut self, where_sql: &str) -> Result<(), QueryError> {
+    async fn eval_show_where_clause(&mut self, where_sql: &str) -> Result<bool, QueryError> {
         // Evaluate standalone subquery/constant predicates like `WHERE (1) IN (SELECT * FROM t1)`
         // Ignore unknown-column errors when the predicate references SHOW result columns.
         match self
             .execute_select_buffered_typed(&format!("SELECT ({where_sql})"))
             .await
         {
-            Ok(_) => Ok(()),
-            Err(e) if e.code == 1054 => Ok(()),
+            Ok((_, rows)) => {
+                let truthy = rows
+                    .first()
+                    .and_then(|r| r.values().first())
+                    .and_then(|d| d.as_bool())
+                    .unwrap_or(false);
+                Ok(truthy)
+            }
+            Err(e) if e.code == 1054 => Ok(true),
             Err(e) => Err(e),
         }
     }
+}
+
+fn find_schedule_end(toks: &[(Token, usize, usize)], start: usize, end_limit: usize) -> usize {
+    let mut i = start;
+    while i < end_limit.min(toks.len()) {
+        if matches!(toks[i].0, Token::SemiColon)
+            || is_kw(&toks[i].0, "ENABLE")
+            || is_kw(&toks[i].0, "DISABLE")
+            || is_kw(&toks[i].0, "COMMENT")
+            || is_kw(&toks[i].0, "RENAME")
+            || is_kw(&toks[i].0, "DO")
+            || (is_kw(&toks[i].0, "ON")
+                && toks
+                    .get(i + 1)
+                    .is_some_and(|(t, _, _)| is_kw(t, "COMPLETION")))
+        {
+            break;
+        }
+        i += 1;
+    }
+    i
 }
 
 fn find_clause_kw(toks: &[(Token, usize, usize)], kw: &str, limit: usize) -> Option<usize> {

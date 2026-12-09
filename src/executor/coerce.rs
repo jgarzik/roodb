@@ -781,7 +781,13 @@ fn coerce_decimal(
                         // `val` may genuinely fit within `p - s` integer digits while
                         // padding all `scale - src_scale` trailing zeros overflows i128.
                         let int_digits = precision.saturating_sub(scale);
-                        let int_part = round_decimal_to_i128(val, src_scale).0;
+                        let int_part = if src_scale == 0 {
+                            val
+                        } else if let Some(div) = 10i128.checked_pow(u32::from(src_scale)) {
+                            val / div
+                        } else {
+                            0
+                        };
                         let fits_int = if meta.unsigned && val < 0 {
                             false
                         } else if int_digits >= 38 {

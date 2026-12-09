@@ -15,6 +15,7 @@ use std::sync::Arc;
 use mysql_async::prelude::*;
 use mysql_async::{Conn, Opts, OptsBuilder, SslOpts};
 use parking_lot::RwLock;
+use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -26,8 +27,40 @@ use roodb::raft::{Durability, LogStore, LogStoreConfig};
 use roodb::server::listener::{start_test_server, ServerHandle};
 use roodb::storage::{LsmConfig, LsmEngine, StorageEngine};
 
-use crate::roodb_suite::TestServer;
 use crate::test_utils;
+
+/// Dedicated single-node server so tests that mutate `@@GLOBAL.local_infile`
+/// or acquire `FLUSH TABLES WITH READ LOCK` never interfere with parallel
+/// tests running against the shared `TestServer`.
+struct IsolatedServer {
+    _dir: TempDir,
+    handle: ServerHandle,
+    port: u16,
+}
+
+impl IsolatedServer {
+    async fn start() -> Self {
+        let dir = TempDir::new().expect("tempdir");
+        let (handle, _storage, port) = start_persistent_node(dir.path(), true).await;
+        Self {
+            _dir: dir,
+            handle,
+            port,
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
+    }
+
+    async fn connect(&self) -> Conn {
+        connect_port(self.port).await
+    }
+
+    async fn shutdown(self) {
+        self.handle.shutdown().await;
+    }
+}
 
 async fn read_pkt<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> (u8, Vec<u8>) {
     let mut hdr = [0u8; 4];
@@ -93,7 +126,7 @@ const CLIENT_LOCAL_FILES: u32 = 0x0080;
 
 #[tokio::test]
 async fn test_mts_p4_wire_protocol_prepare_star_long_data_unknown_cmd_and_local_infile() {
-    let server = TestServer::start("mts_p4_wire_proto").await;
+    let server = IsolatedServer::start().await;
     let mut conn = server.connect().await;
     conn.query_drop("CREATE DATABASE p4_wire_db").await.unwrap();
     conn.query_drop("USE p4_wire_db").await.unwrap();
@@ -291,7 +324,7 @@ async fn test_mts_p4_wire_protocol_prepare_star_long_data_unknown_cmd_and_local_
 
 #[tokio::test]
 async fn test_mts_p4_p5_kill_expr_and_ftwrl_disconnect_release() {
-    let server = TestServer::start("mts_p4_p5_kill_ftwrl").await;
+    let server = IsolatedServer::start().await;
     let mut c1 = server.connect().await;
     let mut c2 = server.connect().await;
     c1.query_drop("CREATE DATABASE p5_kf_db").await.unwrap();
@@ -311,7 +344,24 @@ async fn test_mts_p4_p5_kill_expr_and_ftwrl_disconnect_release() {
         let res: Result<Option<i64>, _> = c2.query_first("SELECT SLEEP(30)").await;
         (c2, res)
     });
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    // Deterministically wait until c2 is actively executing SLEEP(30) in SHOW PROCESSLIST.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let procs: Vec<mysql_async::Row> = c1.query("SHOW PROCESSLIST").await.unwrap();
+        let in_sleep = procs.iter().any(|r| {
+            let id: u64 = r.get("Id").unwrap_or(0);
+            let info: Option<String> = r.get::<Option<String>, _>("Info").unwrap_or(None);
+            id == target_id && info.as_deref().is_some_and(|s| s.contains("SLEEP"))
+        });
+        if in_sleep {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for target session to enter SLEEP"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     c1.query_drop(format!("SET @kid = {target_id}"))
         .await
         .unwrap();
@@ -328,12 +378,34 @@ async fn test_mts_p4_p5_kill_expr_and_ftwrl_disconnect_release() {
     }
 
     // 2. FTWRL held by c1 is released automatically when c1 disconnects, unblocking c2's INSERT!
-    c1.query_drop("FLUSH TABLES WITH READ LOCK").await.unwrap();
+    // Also exercise trailing semicolon handling in FLUSH TABLES WITH READ LOCK;
+    c1.query_drop("FLUSH TABLES WITH READ LOCK;").await.unwrap();
     let write_task = tokio::spawn(async move {
         c2.query_drop("INSERT INTO t1 VALUES (42)").await.unwrap();
         c2
     });
-    tokio::time::sleep(std::time::Duration::from_millis(120)).await;
+    // Deterministically wait until c2 is blocked waiting for the global read lock.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        let procs: Vec<mysql_async::Row> = c1.query("SHOW PROCESSLIST").await.unwrap();
+        let waiting_grl = procs.iter().any(|r| {
+            let id: u64 = r.get("Id").unwrap_or(0);
+            let state: Option<String> = r.get::<Option<String>, _>("State").unwrap_or(None);
+            id == target_id && state.as_deref() == Some("Waiting for global read lock")
+        });
+        if waiting_grl {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for writer to block on global read lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(
+        !write_task.is_finished(),
+        "writer must still be blocked while FTWRL is held"
+    );
     // Disconnect c1 without UNLOCK TABLES
     drop(c1);
     let mut c2 = tokio::time::timeout(std::time::Duration::from_secs(5), write_task)
@@ -530,4 +602,152 @@ async fn test_mts_p5_xa_prepare_and_events_survive_server_restart() {
     }
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn test_mts_p4_p5_phase9_hardening_regressions() {
+    let server = IsolatedServer::start().await;
+    let mut root = server.connect().await;
+    root.query_drop("CREATE DATABASE p9_db").await.unwrap();
+    root.query_drop("USE p9_db").await.unwrap();
+    root.query_drop("CREATE TABLE base_t (id INT PRIMARY KEY, val INT)")
+        .await
+        .unwrap();
+    root.query_drop("INSERT INTO base_t VALUES (1, 10)")
+        .await
+        .unwrap();
+
+    // 1. LOAD DATA LOCAL INFILE must release its SharedWrite GRL MDL at statement end
+    //    so another session can immediately acquire FLUSH TABLES WITH READ LOCK.
+    root.query_drop("SET GLOBAL local_infile = ON")
+        .await
+        .unwrap();
+    {
+        let mut raw =
+            raw_mysql_login(server.port(), BASE_CAPS | CLIENT_LOCAL_FILES, Some("p9_db")).await;
+        let mut q = vec![0x03];
+        q.extend_from_slice(
+            b"LOAD DATA LOCAL INFILE 'f.csv' INTO TABLE base_t FIELDS TERMINATED BY ','",
+        );
+        write_pkt(&mut raw, 0, &q).await;
+        let (_seq, req) = read_pkt(&mut raw).await;
+        assert_eq!(req[0], 0xFB);
+        write_pkt(&mut raw, 2, b"2,20\n").await;
+        write_pkt(&mut raw, 3, b"").await;
+        let (_seq, ok) = read_pkt(&mut raw).await;
+        assert_eq!(ok[0], 0x00, "LOAD DATA LOCAL INFILE failed: {ok:?}");
+        // Keep `raw` connected while `root` acquires FTWRL!
+        root.query_drop("FLUSH TABLES WITH READ LOCK")
+            .await
+            .expect("FTWRL must not be blocked by leaked LOAD DATA LOCAL MDL");
+        root.query_drop("UNLOCK TABLES").await.unwrap();
+    }
+    root.query_drop("SET GLOBAL local_infile = OFF")
+        .await
+        .unwrap();
+
+    // 2. Privilege checks on CREATE EVENT and CREATE TABLESPACE.
+    root.query_drop("CREATE USER 'p9_unpriv'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    root.query_drop("GRANT SELECT ON p9_db.* TO 'p9_unpriv'@'%'")
+        .await
+        .unwrap();
+    let unpriv_opts: Opts = OptsBuilder::default()
+        .db_name(Some("p9_db"))
+        .ip_or_hostname("127.0.0.1")
+        .tcp_port(server.port())
+        .user(Some("p9_unpriv"))
+        .pass(Some("pw"))
+        .ssl_opts(SslOpts::default().with_danger_accept_invalid_certs(true))
+        .into();
+    let mut unpriv = Conn::new(unpriv_opts).await.unwrap();
+    let ev_err = unpriv
+        .query_drop("CREATE EVENT denied_ev ON SCHEDULE EVERY 1 HOUR DO SELECT 1")
+        .await
+        .expect_err("unprivileged user must not create event");
+    assert!(
+        matches!(ev_err, mysql_async::Error::Server(ref se) if se.code == 1044 || se.code == 1227),
+        "unexpected error for unprivileged CREATE EVENT: {ev_err:?}"
+    );
+    let ts_err = unpriv
+        .query_drop("CREATE TABLESPACE denied_ts ADD DATAFILE 'd.ibd' ENGINE=InnoDB")
+        .await
+        .expect_err("unprivileged user must not create tablespace");
+    assert!(
+        matches!(ts_err, mysql_async::Error::Server(ref se) if se.code == 1044 || se.code == 1227),
+        "unexpected error for unprivileged CREATE TABLESPACE: {ts_err:?}"
+    );
+    drop(unpriv);
+
+    // 3. Symmetric CREATE VIEW / CREATE OR REPLACE VIEW collision with base table.
+    let cv_err = root
+        .query_drop("CREATE VIEW base_t AS SELECT 1")
+        .await
+        .expect_err("CREATE VIEW over existing table must fail with 1050");
+    assert!(
+        matches!(cv_err, mysql_async::Error::Server(ref se) if se.code == 1050),
+        "expected 1050, got {cv_err:?}"
+    );
+    let crv_err = root
+        .query_drop("CREATE OR REPLACE VIEW base_t AS SELECT 1")
+        .await
+        .expect_err("CREATE OR REPLACE VIEW over existing table must fail with 1347");
+    assert!(
+        matches!(crv_err, mysql_async::Error::Server(ref se) if se.code == 1347),
+        "expected 1347, got {crv_err:?}"
+    );
+
+    // 4. ALTER EVENT RENAME TO collision (1537) & DROP DATABASE cleans up events.
+    root.query_drop("CREATE DATABASE p9_ev_db").await.unwrap();
+    root.query_drop("CREATE EVENT p9_ev_db.e1 ON SCHEDULE EVERY 1 HOUR DO SELECT 1")
+        .await
+        .unwrap();
+    root.query_drop("CREATE EVENT p9_ev_db.e2 ON SCHEDULE EVERY 1 HOUR DO SELECT 2")
+        .await
+        .unwrap();
+    let ren_err = root
+        .query_drop("ALTER EVENT p9_ev_db.e1 RENAME TO p9_ev_db.e2")
+        .await
+        .expect_err("RENAME TO existing event must fail with 1537");
+    assert!(
+        matches!(ren_err, mysql_async::Error::Server(ref se) if se.code == 1537),
+        "expected 1537, got {ren_err:?}"
+    );
+    root.query_drop("DROP DATABASE p9_ev_db").await.unwrap();
+    root.query_drop("CREATE DATABASE p9_ev_db").await.unwrap();
+    let evs_after: Vec<mysql_async::Row> = root.query("SHOW EVENTS FROM p9_ev_db").await.unwrap();
+    assert!(
+        evs_after.is_empty(),
+        "DROP DATABASE must delete its events so recreating the DB does not resurrect them"
+    );
+
+    // 5. Non-ASCII temporal-to-numeric coercion must not panic.
+    let v: Option<f64> = root
+        .query_first("SELECT IF(1, '2020-01-aé', CAST('2020-01-01' AS DATE)) + 0")
+        .await
+        .unwrap();
+    assert!(v.is_some());
+
+    // 6. Multi-table UPDATE with single temp-table derived factor must not falsely trigger 1137.
+    root.query_drop("CREATE TEMPORARY TABLE p9_tmp (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    root.query_drop("INSERT INTO p9_tmp VALUES (1)")
+        .await
+        .unwrap();
+    root.query_drop(
+        "UPDATE base_t JOIN (SELECT id FROM p9_tmp) d ON base_t.id = d.id SET base_t.val = 99",
+    )
+    .await
+    .unwrap();
+    let updated_val: i64 = root
+        .query_first("SELECT val FROM base_t WHERE id = 1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated_val, 99);
+
+    drop(root);
+    server.shutdown().await;
 }

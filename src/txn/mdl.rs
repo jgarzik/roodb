@@ -638,9 +638,14 @@ impl Table {
                 blockers.push(holder);
             }
         }
-        // A holder asking for more is upgrading, and waits for the other
-        // holders only: the requests queued before it wait for it.
-        if self.held_by(owner).is_none() {
+        // A holder (or another owner on the same connection, e.g. TABLE_LOCKS
+        // beside STATEMENT) asking for more is upgrading, and waits for the
+        // other holders only: the requests queued before it wait for it.
+        let session_holds = self
+            .holders
+            .iter()
+            .any(|&(h, _)| h == owner || same_connection(h, owner));
+        if !session_holds {
             for waiter in &self.waiters {
                 if Some(waiter.id) == before {
                     break;

@@ -727,6 +727,14 @@ impl LockManager {
             .insert(txn, session_key(connection));
     }
 
+    /// Detach transaction `txn` from its originating connection's session
+    /// (used by `XA PREPARE` so subsequent transactions on that connection are
+    /// not falsely merged with the detached prepared branch during deadlock
+    /// detection).
+    pub fn unbind_session(&self, txn: u64) {
+        self.state.lock().sessions.remove(&txn);
+    }
+
     /// Record that `txn` is about to wait, outside this table, for
     /// `blockers`, a wait of weight `weight`. If that would close a cycle
     /// of waits (through this table, the waits recorded from outside, or

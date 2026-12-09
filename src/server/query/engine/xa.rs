@@ -10,23 +10,33 @@ use crate::sql::xa_stmt::{parse_xa_stmt, XaParseError, XaStmt};
 use crate::txn::{PreparedXaRecord, XaBranchState, XaError, XaXid};
 
 impl QueryEngine {
-    /// Return an `XAER_RMFAIL` error if this session is currently inside an
-    /// `ACTIVE` or `IDLE` XA transaction (for commands forbidden in XA such as
-    /// `BEGIN`, `COMMIT`, `ROLLBACK`, `LOCK TABLES`, `FLUSH TABLES WITH READ
-    /// LOCK`, or implicit-commit DDL).
+    /// Return an `XAER_RMFAIL` (or `XA_RBDEADLOCK` if rollback-only) error if
+    /// this session is currently inside an `ACTIVE` or `IDLE` XA transaction
+    /// (for commands forbidden in XA such as `BEGIN`, `COMMIT`, `ROLLBACK`,
+    /// `LOCK TABLES`, `FLUSH TABLES WITH READ LOCK`, `SET autocommit = 1`, or
+    /// implicit-commit DDL).
     pub(super) fn check_not_in_xa(&self) -> Result<(), QueryError> {
         if let Some(ref xa) = self.session.xa_state {
+            if xa.rollback_only {
+                let err = XaError::RbDeadlock;
+                return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
+            }
             let err = XaError::RmFail(if xa.idle { "IDLE" } else { "ACTIVE" });
             return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
         }
         Ok(())
     }
 
-    /// Return an `XAER_RMFAIL` error if this session's XA branch is `IDLE`
-    /// (no regular SQL statements are permitted between `XA END` and `XA PREPARE`/
-    /// `XA COMMIT ONE PHASE`/`XA ROLLBACK`).
+    /// Return an `XAER_RMFAIL` (or `XA_RBDEADLOCK`) error if this session's XA
+    /// branch is `IDLE` or marked `rollback_only` (no regular SQL statements are
+    /// permitted between `XA END` and `XA PREPARE`/`XA COMMIT ONE PHASE`/
+    /// `XA ROLLBACK`, or after deadlock rollback).
     pub(super) fn check_not_xa_idle(&self) -> Result<(), QueryError> {
         if let Some(ref xa) = self.session.xa_state {
+            if xa.rollback_only {
+                let err = XaError::RbDeadlock;
+                return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
+            }
             if xa.idle {
                 let err = XaError::RmFail("IDLE");
                 return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
@@ -106,6 +116,10 @@ impl QueryEngine {
             return Err(lock_tables::locked_or_active());
         }
         if let Some(ref xa) = self.session.xa_state {
+            if xa.rollback_only {
+                let err = XaError::RbDeadlock;
+                return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
+            }
             let err = XaError::RmFail(if xa.idle { "IDLE" } else { "ACTIVE" });
             return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
         }
@@ -133,7 +147,11 @@ impl QueryEngine {
             self.end_session_transaction();
             return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
         }
-        self.session.xa_state = Some(SessionXaState { xid, idle: false });
+        self.session.xa_state = Some(SessionXaState {
+            xid,
+            idle: false,
+            rollback_only: false,
+        });
         Ok(())
     }
 
@@ -144,6 +162,10 @@ impl QueryEngine {
         };
         if xa.xid != xid {
             let err = XaError::UnknownXid;
+            return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
+        }
+        if xa.rollback_only {
+            let err = XaError::RbDeadlock;
             return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
         }
         if xa.idle {
@@ -159,43 +181,81 @@ impl QueryEngine {
     }
 
     async fn handle_xa_prepare(&mut self, xid: XaXid) -> Result<(), QueryError> {
+        if self
+            .session
+            .xa_state
+            .as_ref()
+            .is_some_and(|xa| xa.xid == xid && xa.rollback_only)
+        {
+            let err = XaError::RbDeadlock;
+            return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
+        }
         let txn_id_opt = self
             .txn_manager
             .xa_registry()
-            .check_can_prepare(&xid, self.connection_id)
+            .begin_prepare(&xid, self.connection_id)
             .map_err(|e| QueryError::new(e.code(), e.sqlstate(), e.message()))?;
+
+        let active_txn_id = txn_id_opt.or(self.session.current_txn);
+        if let Some(tid) = active_txn_id {
+            if !self.txn_manager.is_active(tid) {
+                // Transaction was aborted by leader failover; do not persist stale writes.
+                self.txn_manager.xa_registry().remove(&xid);
+                self.session.clear_pending_changes();
+                self.end_session_transaction();
+                self.session.xa_state = None;
+                self.txn_manager.locks().release_all(tid);
+                return Err(QueryError::new(
+                    codes::ER_UNKNOWN_ERROR,
+                    states::GENERAL_ERROR,
+                    ROLLED_BACK_BY_FAILOVER,
+                ));
+            }
+        }
+
         if self.read_only() {
+            self.txn_manager.xa_registry().abort_prepare(&xid);
             return Err(QueryError::new(1290, states::GENERAL_ERROR, NOT_PRIMARY));
         }
         if self.session.global_read_lock {
+            self.txn_manager.xa_registry().abort_prepare(&xid);
             return Err(lock_tables::global_read_lock_conflict());
         }
         let wait = self.session.metadata_lock_wait;
-        self.mdl
+        if let Err(e) = self
+            .mdl
             .lock_shared_write(
                 self.lock_owner(),
                 &crate::txn::global_read_lock_name(),
                 wait,
             )
             .await
-            .map_err(|e| {
-                let (code, state, msg) = match metadata_lock_error(e) {
-                    ProtocolError::Executor(ee) => executor_error_code_and_state(&ee),
-                    other => (
-                        codes::ER_UNKNOWN_ERROR,
-                        std::borrow::Cow::Borrowed(states::GENERAL_ERROR),
-                        other.to_string(),
-                    ),
-                };
-                QueryError::new(code, state, msg)
-            })?;
+        {
+            self.txn_manager.xa_registry().abort_prepare(&xid);
+            let (code, state, msg) = match metadata_lock_error(e) {
+                ProtocolError::Executor(ee) => executor_error_code_and_state(&ee),
+                other => (
+                    codes::ER_UNKNOWN_ERROR,
+                    std::borrow::Cow::Borrowed(states::GENERAL_ERROR),
+                    other.to_string(),
+                ),
+            };
+            return Err(QueryError::new(code, state, msg));
+        }
 
-        let changes = self.session.take_pending_changes();
+        // Snapshot pending changes WITHOUT clearing them so a failed Raft
+        // proposal leaves the IDLE branch intact for retry or XA ROLLBACK.
+        let changes = self.session.clone_pending_changes();
         let (temporary, shared) = self.temp.split(changes);
         if !temporary.is_empty() {
-            self.temp
-                .check(&temporary, false)
-                .map_err(|e| QueryError::new(codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, e))?;
+            if let Err(e) = self.temp.check(&temporary, false) {
+                self.txn_manager.xa_registry().abort_prepare(&xid);
+                return Err(QueryError::new(
+                    codes::ER_UNKNOWN_ERROR,
+                    states::GENERAL_ERROR,
+                    e,
+                ));
+            }
         }
         let tables = self.collect_changeset_tables(&shared);
         let rec = PreparedXaRecord {
@@ -206,39 +266,72 @@ impl QueryEngine {
         let prepare_cs =
             ChangeSet::new_with_changes(vec![RowChange::insert(xid.encode_key(), rec.encode())]);
         if let Err(e) = self.raft_node.propose_changes(prepare_cs).await {
+            let applied = self.txn_manager.xa_registry().abort_prepare(&xid);
+            if applied {
+                // Ambiguous commit: Raft applied `xa:<xid>` before returning an error.
+                // Complete detach + session cleanup so locks and state stay consistent.
+                if let Some(tid) = active_txn_id {
+                    self.mdl.detach_owner(tid);
+                    self.txn_manager.locks().unbind_session(tid);
+                }
+                self.txn_manager
+                    .xa_registry()
+                    .finish_prepare(&xid, shared, tables);
+                self.session.clear_pending_changes();
+                self.session.end_transaction();
+                self.session.xa_state = None;
+            }
             let (code, state, message) = commit_error(&e.to_string());
             return Err(QueryError::new(code, state, message));
         }
+
+        // Raft succeeded: clear buffered changes, apply any temp writes,
+        // detach MDL + unbind deadlock session, and ONLY THEN expose `Prepared`.
+        self.session.clear_pending_changes();
         if !temporary.is_empty() {
             self.temp.apply(temporary, false);
         }
-
-        // Detach the transaction's MDL from this session so row locks and MDL
-        // survive client disconnect until XA COMMIT or XA ROLLBACK.
-        if let Some(txn_id) = txn_id_opt.or(self.session.current_txn) {
-            self.mdl.detach_owner(txn_id);
+        if let Some(tid) = active_txn_id {
+            self.mdl.detach_owner(tid);
+            self.txn_manager.locks().unbind_session(tid);
         }
         self.txn_manager
             .xa_registry()
-            .mark_prepared(&xid, shared, tables);
+            .finish_prepare(&xid, shared, tables);
         self.session.end_transaction();
         self.session.xa_state = None;
         Ok(())
     }
 
     async fn handle_xa_commit(&mut self, xid: XaXid, one_phase: bool) -> Result<(), QueryError> {
+        if self
+            .session
+            .xa_state
+            .as_ref()
+            .is_some_and(|xa| xa.xid == xid && xa.rollback_only)
+        {
+            let err = XaError::RbDeadlock;
+            return Err(QueryError::new(err.code(), err.sqlstate(), err.message()));
+        }
         let branch = self
             .txn_manager
             .xa_registry()
-            .lookup_for_finish(&xid, self.connection_id, one_phase, true)
+            .begin_finish(&xid, self.connection_id, one_phase, true)
             .map_err(|e| QueryError::new(e.code(), e.sqlstate(), e.message()))?;
 
         match branch.state {
             XaBranchState::Idle => {
                 // `XA COMMIT xid ONE PHASE` on this session's IDLE branch.
                 let res = self.commit_open_transaction().await;
-                self.txn_manager.xa_registry().remove(&xid);
-                self.session.xa_state = None;
+                if self.session.current_txn.is_none() {
+                    // Transaction ended (either committed or rolled back on Raft error).
+                    self.txn_manager.xa_registry().remove(&xid);
+                    self.session.xa_state = None;
+                } else {
+                    // Transaction still open (e.g. blocked by FTWRL 1223/1205):
+                    // preserve IDLE XA state so caller can retry or XA ROLLBACK.
+                    self.txn_manager.xa_registry().abort_finish(&xid);
+                }
                 if let Err(e) = res {
                     let (code, state, message) = commit_error(&e);
                     return Err(QueryError::new(code, state, message));
@@ -247,37 +340,47 @@ impl QueryEngine {
             }
             XaBranchState::Prepared => {
                 if self.read_only() {
+                    self.txn_manager.xa_registry().abort_finish(&xid);
                     return Err(QueryError::new(1290, states::GENERAL_ERROR, NOT_PRIMARY));
                 }
                 if self.session.global_read_lock {
+                    self.txn_manager.xa_registry().abort_finish(&xid);
                     return Err(lock_tables::global_read_lock_conflict());
                 }
                 let wait = self.session.metadata_lock_wait;
-                self.mdl
+                if let Err(e) = self
+                    .mdl
                     .lock_shared_write(
                         self.lock_owner(),
                         &crate::txn::global_read_lock_name(),
                         wait,
                     )
                     .await
-                    .map_err(|e| {
-                        let (code, state, msg) = match metadata_lock_error(e) {
-                            ProtocolError::Executor(ee) => executor_error_code_and_state(&ee),
-                            other => (
-                                codes::ER_UNKNOWN_ERROR,
-                                std::borrow::Cow::Borrowed(states::GENERAL_ERROR),
-                                other.to_string(),
-                            ),
-                        };
-                        QueryError::new(code, state, msg)
-                    })?;
+                {
+                    self.txn_manager.xa_registry().abort_finish(&xid);
+                    let (code, state, msg) = match metadata_lock_error(e) {
+                        ProtocolError::Executor(ee) => executor_error_code_and_state(&ee),
+                        other => (
+                            codes::ER_UNKNOWN_ERROR,
+                            std::borrow::Cow::Borrowed(states::GENERAL_ERROR),
+                            other.to_string(),
+                        ),
+                    };
+                    return Err(QueryError::new(code, state, msg));
+                }
 
                 // Atomically apply the prepared row changes AND delete `xa:<xid>` in one Raft proposal.
                 let mut changes = branch.prepared_changes;
                 changes.push(RowChange::delete(xid.encode_key()));
                 let cs = ChangeSet::new_with_changes(changes).for_tables(branch.prepared_tables);
                 if let Err(e) = self.raft_node.propose_changes(cs).await {
-                    let (code, state, message) = commit_error(&e.to_string());
+                    self.txn_manager.xa_registry().abort_finish(&xid);
+                    let err_str = e.to_string();
+                    if err_str.contains("XAER_NOTA") {
+                        let xe = XaError::UnknownXid;
+                        return Err(QueryError::new(xe.code(), xe.sqlstate(), xe.message()));
+                    }
+                    let (code, state, message) = commit_error(&err_str);
                     return Err(QueryError::new(code, state, message));
                 }
                 if let Some(txn_id) = branch.txn_id {
@@ -289,6 +392,7 @@ impl QueryEngine {
                 Ok(())
             }
             XaBranchState::Active => {
+                self.txn_manager.xa_registry().abort_finish(&xid);
                 let err = XaError::RmFail("ACTIVE");
                 Err(QueryError::new(err.code(), err.sqlstate(), err.message()))
             }
@@ -296,10 +400,28 @@ impl QueryEngine {
     }
 
     async fn handle_xa_rollback(&mut self, xid: XaXid) -> Result<(), QueryError> {
+        // If this session's XA branch was marked rollback-only by deadlock (1213),
+        // `XA ROLLBACK` is allowed from ACTIVE or IDLE to clean up the branch.
+        if self
+            .session
+            .xa_state
+            .as_ref()
+            .is_some_and(|xa| xa.xid == xid && xa.rollback_only)
+        {
+            self.session.clear_pending_changes();
+            if let Some(txn_id) = self.session.current_txn {
+                let _ = self.txn_manager.rollback(txn_id).await;
+                self.end_session_transaction();
+            }
+            self.txn_manager.xa_registry().remove(&xid);
+            self.session.xa_state = None;
+            return Ok(());
+        }
+
         let branch = self
             .txn_manager
             .xa_registry()
-            .lookup_for_finish(&xid, self.connection_id, false, false)
+            .begin_finish(&xid, self.connection_id, false, false)
             .map_err(|e| QueryError::new(e.code(), e.sqlstate(), e.message()))?;
 
         match branch.state {
@@ -315,14 +437,43 @@ impl QueryEngine {
             }
             XaBranchState::Prepared => {
                 if self.read_only() {
+                    self.txn_manager.xa_registry().abort_finish(&xid);
                     return Err(QueryError::new(1290, states::GENERAL_ERROR, NOT_PRIMARY));
                 }
                 if self.session.global_read_lock {
+                    self.txn_manager.xa_registry().abort_finish(&xid);
                     return Err(lock_tables::global_read_lock_conflict());
+                }
+                let wait = self.session.metadata_lock_wait;
+                if let Err(e) = self
+                    .mdl
+                    .lock_shared_write(
+                        self.lock_owner(),
+                        &crate::txn::global_read_lock_name(),
+                        wait,
+                    )
+                    .await
+                {
+                    self.txn_manager.xa_registry().abort_finish(&xid);
+                    let (code, state, msg) = match metadata_lock_error(e) {
+                        ProtocolError::Executor(ee) => executor_error_code_and_state(&ee),
+                        other => (
+                            codes::ER_UNKNOWN_ERROR,
+                            std::borrow::Cow::Borrowed(states::GENERAL_ERROR),
+                            other.to_string(),
+                        ),
+                    };
+                    return Err(QueryError::new(code, state, msg));
                 }
                 let cs = ChangeSet::new_with_changes(vec![RowChange::delete(xid.encode_key())]);
                 if let Err(e) = self.raft_node.propose_changes(cs).await {
-                    let (code, state, message) = commit_error(&e.to_string());
+                    self.txn_manager.xa_registry().abort_finish(&xid);
+                    let err_str = e.to_string();
+                    if err_str.contains("XAER_NOTA") {
+                        let xe = XaError::UnknownXid;
+                        return Err(QueryError::new(xe.code(), xe.sqlstate(), xe.message()));
+                    }
+                    let (code, state, message) = commit_error(&err_str);
                     return Err(QueryError::new(code, state, message));
                 }
                 if let Some(txn_id) = branch.txn_id {
@@ -334,6 +485,7 @@ impl QueryEngine {
                 Ok(())
             }
             XaBranchState::Active => {
+                self.txn_manager.xa_registry().abort_finish(&xid);
                 let err = XaError::RmFail("ACTIVE");
                 Err(QueryError::new(err.code(), err.sqlstate(), err.message()))
             }

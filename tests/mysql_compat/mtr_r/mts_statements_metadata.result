@@ -126,7 +126,7 @@ Db	Name	Definer	Time zone	Type	Execute at	Interval value	Interval field	Starts	E
 mts_p4_db	ev_b	root@%	SYSTEM	RECURRING	NULL	NULL	NULL	NULL	NULL	DISABLED	1	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
 SHOW CREATE EVENT ev_b;
 Event	sql_mode	time_zone	Create Event	character_set_client	collation_connection	Database Collation
-ev_b	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION	SYSTEM	CREATE DEFINER=`root`@`%` EVENT `ev_b` ON SCHEDULE EVERY 5 SECOND DISABLED DO INSERT INTO t1 VALUES (10, 100)	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
+ev_b	ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION	SYSTEM	CREATE DEFINER=`root`@`%` EVENT `ev_b` ON SCHEDULE EVERY 5 SECOND DISABLE DO INSERT INTO t1 VALUES (10, 100)	utf8mb4	utf8mb4_0900_ai_ci	utf8mb4_0900_ai_ci
 DROP EVENT ev_b;
 SHOW EVENTS;
 Db	Name	Definer	Time zone	Type	Execute at	Interval value	Interval field	Starts	Ends	Status	Originator	character_set_client	collation_connection	Database Collation
