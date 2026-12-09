@@ -1,0 +1,89 @@
+# MTS Pillar 3: Stored functions in engine, return coercion, DML commit, 1422/1442/1321, DROP FUNCTION 1305, LOCK TABLES prelocking
+DROP VIEW IF EXISTS v_sf;
+DROP TABLE IF EXISTS sf_src, sf_log, sf_ref;
+DROP FUNCTION IF EXISTS fn_loop, fn_lookup, fn_short, fn_no_ret, fn_write, fn_commit, fn_read_ref;
+CREATE TABLE sf_src (id INT PRIMARY KEY, v INT);
+INSERT INTO sf_src VALUES (1, 10), (2, 20);
+CREATE TABLE sf_log (id INT PRIMARY KEY, msg VARCHAR(32));
+CREATE TABLE sf_ref (id INT PRIMARY KEY, n INT);
+INSERT INTO sf_ref VALUES (1, 42);
+CREATE FUNCTION fn_loop(n INT) RETURNS INT
+BEGIN
+DECLARE i INT DEFAULT 1;
+DECLARE s INT DEFAULT 0;
+WHILE i <= n DO
+SET s = s + i;
+SET i = i + 1;
+END WHILE;
+RETURN s;
+END//
+CREATE FUNCTION fn_lookup(k INT) RETURNS DECIMAL(5,2)
+BEGIN
+DECLARE res INT DEFAULT 0;
+DECLARE CONTINUE HANDLER FOR NOT FOUND SET res = -1;
+SELECT v INTO res FROM sf_src WHERE id = k;
+RETURN res + 0.5;
+END//
+CREATE FUNCTION fn_short() RETURNS VARCHAR(3) RETURN 'abcdef'//
+CREATE FUNCTION fn_no_ret(x INT) RETURNS INT
+BEGIN
+IF x > 0 THEN RETURN x; END IF;
+END//
+CREATE FUNCTION fn_write(k INT, m VARCHAR(32)) RETURNS INT
+BEGIN
+INSERT INTO sf_log VALUES (k, m);
+RETURN k;
+END//
+CREATE FUNCTION fn_commit() RETURNS INT
+BEGIN
+COMMIT;
+RETURN 1;
+END//
+CREATE FUNCTION fn_read_ref() RETURNS INT
+BEGIN
+DECLARE x INT DEFAULT 0;
+SELECT n INTO x FROM sf_ref WHERE id = 1;
+RETURN x;
+END//
+SELECT fn_loop(5) AS sum5;
+sum5
+15
+SELECT fn_lookup(2) AS hit, fn_lookup(99) AS miss;
+hit	miss
+20.50	-0.50
+SELECT fn_short();
+ERROR 22001: Data too long for column 'fn_short' at row 1
+SELECT fn_no_ret(0);
+ERROR 2F005: FUNCTION test.fn_no_ret ended without RETURN
+SELECT fn_write(1, 'hello') AS written_id;
+written_id
+1
+SELECT id, msg FROM sf_log;
+id	msg
+1	hello
+SELECT fn_commit();
+ERROR HY000: Explicit or implicit commit is not allowed in stored function or trigger.
+SELECT fn_write(id + 10, 'dup') FROM sf_log;
+ERROR HY000: Can't update table 'sf_log' in stored function/trigger because it is already used by statement which invoked this stored function/trigger.
+DROP FUNCTION no_such_sf;
+ERROR 42000: FUNCTION test.no_such_sf does not exist
+CREATE VIEW v_sf AS SELECT id, fn_read_ref() AS r FROM sf_src;
+LOCK TABLES v_sf READ;
+SELECT id, r FROM v_sf ORDER BY id;
+id	r
+1	42
+2	42
+UNLOCK TABLES;
+LOCK TABLES sf_src READ;
+SELECT fn_read_ref();
+ERROR HY000: Table 'sf_ref' was not locked with LOCK TABLES
+UNLOCK TABLES;
+DROP VIEW v_sf;
+DROP FUNCTION fn_loop;
+DROP FUNCTION fn_lookup;
+DROP FUNCTION fn_short;
+DROP FUNCTION fn_no_ret;
+DROP FUNCTION fn_write;
+DROP FUNCTION fn_commit;
+DROP FUNCTION fn_read_ref;
+DROP TABLE sf_src, sf_log, sf_ref;

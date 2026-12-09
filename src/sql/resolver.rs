@@ -4540,10 +4540,24 @@ impl<'a> Resolver<'a> {
         scope: &Scope,
     ) -> SqlResult<ResolvedSelectItem> {
         match item {
-            sp::SelectItem::UnnamedExpr(expr) => Ok(ResolvedSelectItem::Expr {
-                expr: self.resolve_expr(expr, scope)?,
-                alias: None,
-            }),
+            sp::SelectItem::UnnamedExpr(expr) => {
+                // Preserve the identifier name as column header when a routine
+                // local resolves to a constant literal (MySQL `SELECT s1` -> header `s1`).
+                let alias = match expr {
+                    sp::Expr::Identifier(ident)
+                        if self
+                            .routine_locals
+                            .is_some_and(|m| m.contains_key(&ident.value.to_ascii_lowercase())) =>
+                    {
+                        Some(ident.value.clone())
+                    }
+                    _ => None,
+                };
+                Ok(ResolvedSelectItem::Expr {
+                    expr: self.resolve_expr(expr, scope)?,
+                    alias,
+                })
+            }
             sp::SelectItem::ExprWithAlias { expr, alias } => Ok(ResolvedSelectItem::Expr {
                 expr: self.resolve_expr(expr, scope)?,
                 alias: Some(alias.value.clone()),

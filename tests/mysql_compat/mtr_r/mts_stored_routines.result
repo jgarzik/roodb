@@ -1,0 +1,136 @@
+# MTS Pillar 3: Stored procedures, lossless errors, handlers, loops/labels, locals, prepared CALL
+DROP TABLE IF EXISTS sp_t, sp_idx;
+DROP PROCEDURE IF EXISTS p_dup, p_prec, p_exit, p_loops, p_ord, p_grp, p_sub, p_str, p_ddl, p_ps;
+CREATE TABLE sp_t (id INT PRIMARY KEY, grp INT, v INT NOT NULL);
+INSERT INTO sp_t VALUES (1, 10, 100), (2, 10, 200), (3, 20, 300);
+# --- Lossless MySQL error codes (1062, never 1105) ---
+CREATE PROCEDURE p_dup()
+BEGIN
+INSERT INTO sp_t VALUES (1, 10, 999);
+END//
+# --- Handler precedence, compound handler block, and cleared warnings ---
+CREATE PROCEDURE p_prec()
+BEGIN
+DECLARE dup_cond CONDITION FOR 1062;
+DECLARE trace VARCHAR(100) DEFAULT '';
+DECLARE CONTINUE HANDLER FOR SQLEXCEPTION SET trace = CONCAT(trace, 'exc,');
+DECLARE CONTINUE HANDLER FOR SQLSTATE '23000' SET trace = CONCAT(trace, 'state,');
+DECLARE CONTINUE HANDLER FOR dup_cond
+BEGIN
+SET trace = CONCAT(trace, 'errno-block,');
+END;
+INSERT INTO sp_t VALUES (1, 10, 999);
+SET trace = CONCAT(trace, 'done');
+SELECT trace AS result;
+END//
+# --- EXIT handler unwinds only its declaring block ---
+CREATE PROCEDURE p_exit()
+BEGIN
+DECLARE s VARCHAR(64) DEFAULT '';
+BEGIN
+DECLARE EXIT HANDLER FOR 1062 SET s = CONCAT(s, 'inner-exit,');
+INSERT INTO sp_t VALUES (1, 10, 999);
+SET s = CONCAT(s, 'unreachable,');
+END;
+SET s = CONCAT(s, 'outer-ok');
+SELECT s AS result;
+END//
+# --- LOOP / REPEAT / LEAVE / ITERATE / labels ---
+CREATE PROCEDURE p_loops()
+BEGIN
+DECLARE i INT DEFAULT 0;
+DECLARE s1 INT DEFAULT 0;
+DECLARE s2 INT DEFAULT 0;
+lp: LOOP
+SET i = i + 1;
+IF i = 3 THEN ITERATE lp; END IF;
+IF i > 5 THEN LEAVE lp; END IF;
+SET s1 = s1 + i;
+END LOOP lp;
+SET i = 0;
+rp: REPEAT
+SET i = i + 1;
+SET s2 = s2 + i;
+UNTIL i >= 4
+END REPEAT rp;
+SELECT s1, s2;
+END//
+# --- Routine locals in ORDER BY / GROUP BY are constants, not ordinals ---
+CREATE PROCEDURE p_ord()
+BEGIN
+DECLARE a INT DEFAULT 2;
+SELECT id, v FROM sp_t ORDER BY a, id DESC;
+END//
+CREATE PROCEDURE p_grp()
+BEGIN
+DECLARE g INT DEFAULT 1;
+SELECT COUNT(*) AS cnt FROM sp_t GROUP BY g;
+END//
+# --- Subquery argument in CALL and string literals with semicolons/FETCH ---
+CREATE PROCEDURE p_sub(IN flag INT) SELECT flag AS matched//
+CREATE PROCEDURE p_str()
+BEGIN
+DECLARE s VARCHAR(64) DEFAULT 'x; FETCH c INTO a; END; y';
+SELECT s AS raw_str;
+END//
+# --- Single-statement DDL procedure body ---
+CREATE PROCEDURE p_ddl() CREATE INDEX idx_k ON sp_idx (k)//
+# --- SQL PREPARE / EXECUTE for CALL with OUT param ---
+CREATE PROCEDURE p_ps(IN x INT, OUT y INT)
+BEGIN
+SET y = x * 7;
+END//
+CALL p_dup();
+ERROR 23000: Duplicate entry '1' for key 'test.sp_t.PRIMARY'
+CALL p_prec();
+result
+errno-block,done
+SHOW WARNINGS;
+Level	Code	Message
+CALL p_exit();
+result
+inner-exit,outer-ok
+CALL p_loops();
+s1	s2
+12	10
+CALL p_ord();
+id	v
+3	300
+2	200
+1	100
+CALL p_grp();
+cnt
+3
+CALL p_sub((1) IN (SELECT id FROM sp_t));
+matched
+1
+CALL p_sub((99) IN (SELECT id FROM sp_t));
+matched
+0
+CALL p_str();
+raw_str
+x; FETCH c INTO a; END; y
+CREATE TABLE sp_idx (id INT PRIMARY KEY, k INT);
+CALL p_ddl();
+SELECT COUNT(*) AS has_idx FROM information_schema.STATISTICS
+WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'sp_idx' AND INDEX_NAME = 'idx_k';
+has_idx
+1
+PREPARE st FROM 'CALL p_ps(?, ?)';
+SET @in_x = 6, @out_y = 0;
+EXECUTE st USING @in_x, @out_y;
+SELECT @out_y AS out_y;
+out_y
+42
+DEALLOCATE PREPARE st;
+DROP PROCEDURE p_dup;
+DROP PROCEDURE p_prec;
+DROP PROCEDURE p_exit;
+DROP PROCEDURE p_loops;
+DROP PROCEDURE p_ord;
+DROP PROCEDURE p_grp;
+DROP PROCEDURE p_sub;
+DROP PROCEDURE p_str;
+DROP PROCEDURE p_ddl;
+DROP PROCEDURE p_ps;
+DROP TABLE sp_t, sp_idx;
