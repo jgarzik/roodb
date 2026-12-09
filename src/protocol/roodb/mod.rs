@@ -601,6 +601,13 @@ where
         // only its own warning count.
         self.engine.session.clear_warnings();
 
+        if let Err(e) = self.engine.check_prepare_read_only(sql) {
+            return self
+                .engine
+                .send_error(e.code, &e.sqlstate, &e.message)
+                .await;
+        }
+
         let ps = match self.engine.prepared_stmts.prepare(sql) {
             Ok(ps) => ps,
             Err(e) => {

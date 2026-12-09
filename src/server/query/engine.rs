@@ -603,6 +603,121 @@ impl QueryEngine {
         .map(|_| ())
     }
 
+    /// Evaluate `KILL [CONNECTION | QUERY] <expr>` (accepting literals, `@var`,
+    /// or arbitrary expressions like `KILL CONNECTION_ID()`).
+    pub(super) async fn execute_kill_expr(
+        &mut self,
+        query_only: bool,
+        expr_sql: &str,
+    ) -> Result<(), QueryError> {
+        let trimmed = expr_sql.trim();
+        let id_opt: Option<i64> = if let Ok(n) = trimmed.parse::<i64>() {
+            Some(n)
+        } else if let Some(uvar) = crate::sql::parser::user_variable_ref(trimmed) {
+            self.session
+                .user_variables()
+                .read()
+                .get(&uvar)
+                .and_then(|d| d.as_int())
+        } else {
+            let (_, rows) = self
+                .execute_select_buffered_typed(&format!("SELECT ({trimmed})"))
+                .await?;
+            rows.first()
+                .and_then(|r| r.get_opt(0))
+                .and_then(|d| d.as_int())
+        };
+        let Some(id) = id_opt.filter(|&v| v > 0) else {
+            let shown = id_opt.map_or_else(|| "0".to_string(), |v| v.to_string());
+            return Err(QueryError::new(
+                codes::ER_NO_SUCH_THREAD,
+                states::GENERAL_ERROR,
+                format!("Unknown thread id: {shown}"),
+            ));
+        };
+        self.kill(id as u64, query_only)
+    }
+
+    /// Refuse preparing a statement that writes permanent tables or performs DDL
+    /// when the session is inside a `READ ONLY` transaction (MySQL error 1792).
+    pub(crate) fn check_prepare_read_only(&self, sql_text: &str) -> Result<(), QueryError> {
+        if !self.statement_read_only() {
+            return Ok(());
+        }
+        let Ok(stmt) = crate::sql::Parser::parse_one(sql_text) else {
+            return Ok(());
+        };
+        if commits_implicitly(&stmt) {
+            return Err(read_only_transaction_error());
+        }
+        let is_temp = |obj: &sqlparser::ast::ObjectName| -> bool {
+            let parts: Vec<String> = obj
+                .0
+                .iter()
+                .map(|p| {
+                    p.as_ident()
+                        .map_or_else(|| p.to_string(), |i| i.value.clone())
+                })
+                .collect();
+            self.table_name_parts(&parts)
+                .ok()
+                .is_some_and(|tn| self.temp.is_temp_table(&tn))
+        };
+        let writes_perm = match &stmt {
+            sqlparser::ast::Statement::Insert(ins) => match &ins.table {
+                sqlparser::ast::TableObject::TableName(n) => !is_temp(n),
+                _ => true,
+            },
+            sqlparser::ast::Statement::Update(upd) => {
+                let mut perm = false;
+                if let sqlparser::ast::TableFactor::Table { name, .. } = &upd.table.relation {
+                    if !is_temp(name) {
+                        perm = true;
+                    }
+                }
+                for j in &upd.table.joins {
+                    if let sqlparser::ast::TableFactor::Table { name, .. } = &j.relation {
+                        if !is_temp(name) {
+                            perm = true;
+                        }
+                    }
+                }
+                perm
+            }
+            sqlparser::ast::Statement::Delete(del) => {
+                if !del.tables.is_empty() {
+                    del.tables.iter().any(|n| !is_temp(n))
+                } else {
+                    let tables = match &del.from {
+                        sqlparser::ast::FromTable::WithFromKeyword(t)
+                        | sqlparser::ast::FromTable::WithoutKeyword(t) => t,
+                    };
+                    let mut perm = false;
+                    for twj in tables {
+                        if let sqlparser::ast::TableFactor::Table { name, .. } = &twj.relation {
+                            if !is_temp(name) {
+                                perm = true;
+                            }
+                        }
+                        for j in &twj.joins {
+                            if let sqlparser::ast::TableFactor::Table { name, .. } = &j.relation {
+                                if !is_temp(name) {
+                                    perm = true;
+                                }
+                            }
+                        }
+                    }
+                    perm
+                }
+            }
+            _ => false,
+        };
+        if writes_perm {
+            return Err(read_only_transaction_error());
+        }
+        Ok(())
+    }
+
     /// `KILL [CONNECTION | QUERY] id`, also `COM_PROCESS_KILL`: interrupt
     /// another connection's statement, or end the connection. An account may
     /// kill its own connections (`user@host`); `CONNECTION_ADMIN` or `SUPER`
@@ -1298,6 +1413,17 @@ impl QueryEngine {
                     }
                 }
             }
+        }
+
+        // Handle KILL [CONNECTION | QUERY] <expr> (supporting @id and arbitrary expressions)
+        if let Some((query_only, expr_sql)) = parse_kill_statement(trimmed) {
+            return match self.execute_kill_expr(query_only, &expr_sql).await {
+                Ok(()) => self.send_ok().await,
+                Err(e) => {
+                    self.emit_error(&e);
+                    Ok(())
+                }
+            };
         }
 
         // Handle DO statement — evaluate expression(s), discard result, send OK.
@@ -6238,6 +6364,10 @@ impl QueryEngine {
                     self.send_error_from_protocol_error(&e).await?;
                     return Ok(Some(()));
                 }
+                if let Err(e) = self.check_prepare_read_only(sql_text) {
+                    self.send_error(e.code, &e.sqlstate, &e.message).await?;
+                    return Ok(Some(()));
+                }
                 self.session
                     .sql_prepared_stmts
                     .insert(stmt_name, sql_text.to_string());
@@ -8716,6 +8846,12 @@ impl QueryEngine {
         if self.try_handle_set_variables_silent(sql).await? {
             return Ok(0);
         }
+        // KILL [CONNECTION | QUERY] <expr> inside a routine body
+        if let Some((query_only, expr_sql)) = parse_kill_statement(sql) {
+            self.execute_kill_expr(query_only, &expr_sql).await?;
+            return Ok(0);
+        }
+
         // CREATE TEMPORARY TABLE: the session's own table, as from a client.
         if let Some(outcome) = self
             .create_temporary_table(sql)
@@ -10609,6 +10745,41 @@ enum SqlPsCommand {
 /// it is neither, `Some(Err(near))` when it is one but not well formed
 /// (MySQL's error 1064; `near` is the text from the first token not
 /// understood).
+/// Parse `KILL [CONNECTION | QUERY] <expr>` using the MySQL tokenizer so
+/// `KILL @id`, `KILL CONNECTION_ID()`, and arithmetic expressions work.
+fn parse_kill_statement(sql: &str) -> Option<(bool, String)> {
+    use sqlparser::tokenizer::Token;
+    let toks = crate::sql::routine::tokenize_with_byte_spans(sql).ok()?;
+    let (Token::Word(w0), _, _) = toks.first()? else {
+        return None;
+    };
+    if w0.quote_style.is_some() || !w0.value.eq_ignore_ascii_case("KILL") {
+        return None;
+    }
+    let mut pos = 1usize;
+    let mut query_only = false;
+    if let Some((Token::Word(w1), _, _)) = toks.get(pos) {
+        if w1.quote_style.is_none() {
+            if w1.value.eq_ignore_ascii_case("QUERY") {
+                query_only = true;
+                pos += 1;
+            } else if w1.value.eq_ignore_ascii_case("CONNECTION") {
+                pos += 1;
+            }
+        }
+    }
+    let end = toks
+        .iter()
+        .rposition(|(t, _, _)| !matches!(t, Token::SemiColon))
+        .map_or(pos, |i| i + 1);
+    if pos >= end {
+        return None;
+    }
+    let start_byte = toks[pos].1;
+    let end_byte = toks[end - 1].2;
+    Some((query_only, sql[start_byte..end_byte].trim().to_string()))
+}
+
 fn sql_ps_command(sql: &str) -> Option<Result<SqlPsCommand, String>> {
     use sqlparser::tokenizer::{Token, Tokenizer};
     let dialect = sqlparser::dialect::MySqlDialect {};

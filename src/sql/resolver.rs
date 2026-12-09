@@ -46,6 +46,9 @@ pub struct Resolver<'a> {
     temp_tables: Option<&'a std::collections::HashMap<TableName, crate::catalog::TableDef>>,
     /// Whether any table resolved during this statement came from `temp_tables`.
     used_temp: RefCell<Option<String>>,
+    /// Session temporary tables already opened by this statement; MySQL forbids
+    /// opening the same temporary table twice in a single statement (error 1137).
+    opened_temps: RefCell<HashSet<TableName>>,
     /// Whether any virtual `information_schema` table was resolved.
     used_info_schema: Cell<bool>,
     /// The stored tables and the views looked up so far: what the
@@ -77,6 +80,7 @@ impl<'a> Resolver<'a> {
             for_session: false,
             temp_tables: None,
             used_temp: RefCell::new(None),
+            opened_temps: RefCell::new(HashSet::new()),
             used_info_schema: Cell::new(false),
             database: None,
             used: Default::default(),
@@ -97,6 +101,7 @@ impl<'a> Resolver<'a> {
             for_session: false,
             temp_tables: None,
             used_temp: RefCell::new(None),
+            opened_temps: RefCell::new(HashSet::new()),
             used_info_schema: Cell::new(false),
             database: None,
             used: Default::default(),
@@ -249,6 +254,23 @@ impl<'a> Resolver<'a> {
     /// The stored table a FROM-clause reference stands for, if it is one.
     fn table_of(&self, table_ref: &ResolvedTableRef) -> Option<&'a crate::catalog::TableDef> {
         table_ref.table.as_ref().and_then(|name| self.table(name))
+    }
+
+    /// Check whether `name` is a session temporary table and record this open;
+    /// if the same temporary table is opened more than once in one statement,
+    /// return MySQL error 1137 (`Can't reopen table`).
+    fn record_temp_open(&self, name: &TableName, display: &str) -> SqlResult<()> {
+        if self.temp_tables.is_some_and(|t| t.contains_key(name)) {
+            let mut opened = self.opened_temps.borrow_mut();
+            if !opened.insert(name.clone()) {
+                return Err(SqlError::mysql(
+                    1137,
+                    "HY000",
+                    format!("Can't reopen table: '{display}'"),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Look a table up as this session sees it (session temporary tables
@@ -1320,6 +1342,7 @@ impl<'a> Resolver<'a> {
         let table_def = self
             .table(&table)
             .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
+        self.record_temp_open(&table, &table.table)?;
 
         let spec = resolve_index_spec(
             &table_def.columns,
@@ -1378,6 +1401,7 @@ impl<'a> Resolver<'a> {
         let table_def = self
             .table(&table)
             .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
+        self.record_temp_open(&table, &table.table)?;
 
         // Handle INSERT ... SET syntax by converting to INSERT ... VALUES
         if !insert.assignments.is_empty() {
@@ -1962,6 +1986,7 @@ impl<'a> Resolver<'a> {
                 for_session: self.for_session,
                 temp_tables: self.temp_tables,
                 used_temp: RefCell::new(None),
+                opened_temps: RefCell::new(HashSet::new()),
                 used_info_schema: Cell::new(false),
                 database: Some(view_db),
                 used: Default::default(),
@@ -2103,6 +2128,8 @@ impl<'a> Resolver<'a> {
 
         let (table_name, table_def, view_security, view_filter, view_col_map) =
             self.resolve_updatable_target(&raw_table_name, "UPDATE")?;
+        let update_display = target_alias.as_deref().unwrap_or(&table_name.table);
+        self.record_temp_open(&table_name, update_display)?;
         reject_info_schema_write(&table_name)?;
         let resolved_hints = self.resolve_index_hints(table_def, target_hints)?;
 
@@ -2823,6 +2850,8 @@ impl<'a> Resolver<'a> {
 
         let (target_table, table_def, view_security, view_filter, view_col_map) =
             self.resolve_updatable_target(&raw_target, "DELETE")?;
+        let delete_display = target_alias.as_deref().unwrap_or(&target_table.table);
+        self.record_temp_open(&target_table, delete_display)?;
         reject_info_schema_write(&target_table)?;
         let resolved_hints = if !from_hints.is_empty() && view_security.is_none() {
             self.resolve_index_hints(table_def, from_hints)?
@@ -4417,6 +4446,8 @@ impl<'a> Resolver<'a> {
 
                 // A physical table
                 if let Some(table_def) = self.table(&table_name) {
+                    let display = alias_name.as_deref().unwrap_or(&table_name.table);
+                    self.record_temp_open(&table_name, display)?;
                     let resolved_hints = self.resolve_index_hints(table_def, index_hints)?;
                     let mut unique_not_null_keys: Vec<Vec<usize>> = Vec::new();
                     for idx in &table_def.indexes {
@@ -4506,6 +4537,7 @@ impl<'a> Resolver<'a> {
                         database: Some(view_def.name.database.clone()),
                         temp_tables: None,
                         used_temp: RefCell::new(None),
+                        opened_temps: RefCell::new(HashSet::new()),
                         used_info_schema: Cell::new(false),
                         used: Default::default(),
                         connection_collation: self.connection_collation,
@@ -5103,8 +5135,10 @@ impl<'a> Resolver<'a> {
                         ..
                     })
                 );
+                let mut raw_arg_count = 0usize;
                 let args = match &func.args {
                     sp::FunctionArguments::List(list) => {
+                        raw_arg_count = list.args.len();
                         let mut result = Vec::new();
                         for arg in &list.args {
                             match arg {
@@ -5153,7 +5187,9 @@ impl<'a> Resolver<'a> {
                     sp::FunctionArguments::None => Vec::new(),
                     _ => return Err(SqlError::Unsupported("Function arguments".to_string())),
                 };
-                check_native_arity(&name, args.len())?;
+                if !name.contains('.') {
+                    check_native_arity(&name, raw_arg_count)?;
+                }
                 let result_type = infer_function_result_type(&name, &args)?;
                 // Extract SEPARATOR and ORDER BY clauses for GROUP_CONCAT
                 let separator = if let sp::FunctionArguments::List(list) = &func.args {
@@ -8827,15 +8863,248 @@ fn infer_unary_result_type(op: UnaryOp, expr: &ResolvedExpr) -> SqlResult<DataTy
     }
 }
 
-/// The number of arguments a native function takes, as MySQL's grammar
-/// fixes it: (least, most). Functions not listed are not checked yet.
+/// The number of arguments a native MySQL function takes: `(least, most)`.
+/// Covers all native built-in scalar, aggregate, and window functions so
+/// invalid calls fail upfront with MySQL error 1582 before execution.
 fn native_arity(upper: &str) -> Option<(usize, usize)> {
+    const MAX: usize = usize::MAX;
     Some(match upper {
-        "GET_LOCK" | "JSON_OBJECTAGG" | "NTH_VALUE" => (2, 2),
-        "RELEASE_LOCK" | "IS_FREE_LOCK" | "IS_USED_LOCK" | "SLEEP" | "NTILE" | "FIRST_VALUE"
-        | "LAST_VALUE" => (1, 1),
-        "RELEASE_ALL_LOCKS" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK"
+        // 0 arguments
+        "CURDATE" | "CURRENT_DATE" | "UTC_DATE" | "PI" | "DATABASE" | "SCHEMA" | "USER"
+        | "CURRENT_USER" | "SESSION_USER" | "SYSTEM_USER" | "CURRENT_ROLE" | "VERSION"
+        | "CONNECTION_ID" | "FOUND_ROWS" | "ROW_COUNT" | "UUID" | "UUID_SHORT"
+        | "RELEASE_ALL_LOCKS" | "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "PERCENT_RANK"
         | "CUME_DIST" => (0, 0),
+
+        // 0..=1 arguments
+        "NOW" | "CURRENT_TIMESTAMP" | "LOCALTIME" | "LOCALTIMESTAMP" | "SYSDATE" | "CURTIME"
+        | "CURRENT_TIME" | "UTC_TIME" | "UTC_TIMESTAMP" | "UNIX_TIMESTAMP" | "RAND"
+        | "LAST_INSERT_ID" => (0, 1),
+
+        // 1 argument
+        "ABS"
+        | "ACOS"
+        | "ASIN"
+        | "COS"
+        | "COT"
+        | "SIN"
+        | "TAN"
+        | "CEIL"
+        | "CEILING"
+        | "FLOOR"
+        | "EXP"
+        | "LN"
+        | "LOG2"
+        | "LOG10"
+        | "SQRT"
+        | "SIGN"
+        | "DEGREES"
+        | "RADIANS"
+        | "BIN"
+        | "OCT"
+        | "HEX"
+        | "UNHEX"
+        | "ASCII"
+        | "ORD"
+        | "BIT_COUNT"
+        | "BIT_LENGTH"
+        | "CHAR_LENGTH"
+        | "CHARACTER_LENGTH"
+        | "LENGTH"
+        | "LEN"
+        | "OCTET_LENGTH"
+        | "LOWER"
+        | "LCASE"
+        | "UPPER"
+        | "UCASE"
+        | "LTRIM"
+        | "RTRIM"
+        | "REVERSE"
+        | "SPACE"
+        | "QUOTE"
+        | "COMPRESS"
+        | "UNCOMPRESS"
+        | "UNCOMPRESSED_LENGTH"
+        | "CRC32"
+        | "MD5"
+        | "SHA"
+        | "SHA1"
+        | "TO_BASE64"
+        | "FROM_BASE64"
+        | "RANDOM_BYTES"
+        | "INET_ATON"
+        | "INET_NTOA"
+        | "INET6_ATON"
+        | "INET6_NTOA"
+        | "IS_IPV4"
+        | "IS_IPV6"
+        | "ISNULL"
+        | "CHARSET"
+        | "COLLATION"
+        | "COERCIBILITY"
+        | "DATE"
+        | "TIME"
+        | "YEAR"
+        | "MONTH"
+        | "DAY"
+        | "DAYOFMONTH"
+        | "DAYOFWEEK"
+        | "DAYOFYEAR"
+        | "WEEKDAY"
+        | "WEEKOFYEAR"
+        | "QUARTER"
+        | "HOUR"
+        | "MINUTE"
+        | "SECOND"
+        | "MICROSECOND"
+        | "DAYNAME"
+        | "MONTHNAME"
+        | "LAST_DAY"
+        | "TO_DAYS"
+        | "FROM_DAYS"
+        | "TO_SECONDS"
+        | "TIME_TO_SEC"
+        | "SEC_TO_TIME"
+        | "RELEASE_LOCK"
+        | "IS_FREE_LOCK"
+        | "IS_USED_LOCK"
+        | "SLEEP"
+        | "ANY_VALUE"
+        | "AVG"
+        | "SUM"
+        | "MIN"
+        | "MAX"
+        | "BIT_AND"
+        | "BIT_OR"
+        | "BIT_XOR"
+        | "STD"
+        | "STDDEV"
+        | "STDDEV_POP"
+        | "STDDEV_SAMP"
+        | "VARIANCE"
+        | "VAR_POP"
+        | "VAR_SAMP"
+        | "NTILE"
+        | "FIRST_VALUE"
+        | "LAST_VALUE"
+        | "JSON_ARRAYAGG"
+        | "JSON_DEPTH"
+        | "JSON_PRETTY"
+        | "JSON_QUOTE"
+        | "JSON_STORAGE_FREE"
+        | "JSON_STORAGE_SIZE"
+        | "JSON_TYPE"
+        | "JSON_UNQUOTE"
+        | "JSON_VALID"
+        | "ST_AREA"
+        | "ST_LENGTH"
+        | "ST_NUMPOINTS"
+        | "ST_X"
+        | "ST_Y" => (1, 1),
+
+        // 1..=2 arguments
+        "ROUND"
+        | "LOG"
+        | "ATAN"
+        | "WEEK"
+        | "YEARWEEK"
+        | "FROM_UNIXTIME"
+        | "JSON_KEYS"
+        | "JSON_LENGTH"
+        | "ST_GEOMFROMTEXT"
+        | "ST_GEOMETRYFROMTEXT"
+        | "ST_GEOMFROMWKB"
+        | "ST_GEOMETRYFROMWKB"
+        | "ST_POINTFROMWKB"
+        | "ST_LINESTRINGFROMWKB"
+        | "ST_POLYGONFROMWKB"
+        | "ST_POLYFROMWKB" => (1, 2),
+
+        // 1..=3 arguments
+        "TRIM" | "LEAD" | "LAG" => (1, 3),
+
+        // 1..=4 arguments
+        "WEIGHT_STRING" => (1, 4),
+
+        // 2 arguments
+        "ATAN2"
+        | "POW"
+        | "POWER"
+        | "MOD"
+        | "_ROODB_MOD"
+        | "TRUNCATE"
+        | "LEFT"
+        | "RIGHT"
+        | "REPEAT"
+        | "INSTR"
+        | "FIND_IN_SET"
+        | "STRCMP"
+        | "IFNULL"
+        | "NULLIF"
+        | "SHA2"
+        | "BENCHMARK"
+        | "GET_LOCK"
+        | "DATEDIFF"
+        | "TIMEDIFF"
+        | "ADDTIME"
+        | "SUBTIME"
+        | "ADDDATE"
+        | "SUBDATE"
+        | "DATE_ADD"
+        | "DATE_SUB"
+        | "DATE_FORMAT"
+        | "TIME_FORMAT"
+        | "STR_TO_DATE"
+        | "GET_FORMAT"
+        | "MAKEDATE"
+        | "PERIOD_ADD"
+        | "PERIOD_DIFF"
+        | "POSITION"
+        | "REGEXP"
+        | "JSON_OBJECTAGG"
+        | "JSON_OVERLAPS"
+        | "JSON_SCHEMA_VALID"
+        | "JSON_SCHEMA_VALIDATION_REPORT"
+        | "NTH_VALUE" => (2, 2),
+
+        // 2..=3 arguments
+        "SUBSTR" | "SUBSTRING" | "MID" | "LOCATE" | "FORMAT" | "AES_ENCRYPT" | "AES_DECRYPT"
+        | "JSON_CONTAINS" | "REGEXP_LIKE" => (2, 3),
+
+        // 2..=4 arguments
+        "JSON_VALUE" => (2, 4),
+
+        // 2..=5 / 2..=6 arguments
+        "REGEXP_SUBSTR" => (2, 5),
+        "REGEXP_INSTR" => (2, 6),
+
+        // 3 arguments
+        "IF" | "LPAD" | "RPAD" | "REPLACE" | "SUBSTRING_INDEX" | "CONV" | "CONVERT_TZ"
+        | "MAKETIME" | "TIMESTAMPADD" | "TIMESTAMPDIFF" => (3, 3),
+
+        // 3..=5 / 3..=6 arguments
+        "EXPORT_SET" => (3, 5),
+        "REGEXP_REPLACE" => (3, 6),
+
+        // 4 arguments
+        "INSERT" | "_ROODB_INSERT" => (4, 4),
+
+        // Variadic
+        "JSON_ARRAY" | "JSON_OBJECT" => (0, MAX),
+        "CHAR" | "CONCAT" | "COALESCE" | "COUNT" | "GROUP_CONCAT" => (1, MAX),
+        "CONCAT_WS"
+        | "GREATEST"
+        | "LEAST"
+        | "ELT"
+        | "FIELD"
+        | "MAKE_SET"
+        | "JSON_EXTRACT"
+        | "JSON_REMOVE"
+        | "JSON_MERGE_PATCH"
+        | "JSON_MERGE_PRESERVE" => (2, MAX),
+        "JSON_ARRAY_APPEND" | "JSON_ARRAY_INSERT" | "JSON_INSERT" | "JSON_REPLACE" | "JSON_SET"
+        | "JSON_CONTAINS_PATH" | "JSON_SEARCH" => (3, MAX),
+
         _ => return None,
     })
 }

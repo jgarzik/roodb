@@ -2342,7 +2342,7 @@ impl Catalog {
     /// Create a table
     pub fn create_table(&mut self, def: TableDef) -> CatalogResult<()> {
         self.validate_table(&def)?;
-        if self.tables.contains_key(&def.name) {
+        if self.tables.contains_key(&def.name) || self.views.contains_key(&def.name) {
             return Err(CatalogError::TableExists(def.name.to_string()));
         }
         self.put_table(def);

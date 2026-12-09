@@ -383,6 +383,23 @@ impl QueryEngine {
         }
 
         let locks = self.table_locks_of(&specs)?;
+        // MySQL rule 1428: write-locking a system table (`mysql.*`) cannot be
+        // combined with any non-system table or any READ lock.
+        let explicit_locks: Vec<&TableLock> = locks.iter().filter(|l| !l.implicit).collect();
+        let has_sys_write = explicit_locks.iter().any(|l| {
+            !l.temporary && l.write && crate::catalog::system_tables::is_system_table(&l.table)
+        });
+        if has_sys_write
+            && explicit_locks.iter().any(|l| {
+                l.temporary || !l.write || !crate::catalog::system_tables::is_system_table(&l.table)
+            })
+        {
+            return Err(QueryError::new(
+                1428,
+                states::GENERAL_ERROR,
+                "You can't combine write-locking of system tables with other tables or lock types",
+            ));
+        }
         let mut required: Vec<crate::sql::PrivilegeRequirement> = Vec::new();
         for lock in locks
             .iter()

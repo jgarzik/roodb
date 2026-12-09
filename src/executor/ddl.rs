@@ -2067,18 +2067,19 @@ impl CreateTable {
             return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
         }
 
-        // Check if table exists (catalog read)
+        // Check if table or view exists (catalog read)
         {
             let catalog = self.catalog.read();
-            if catalog.get_table(&self.name).is_some() {
+            if catalog.get_table(&self.name).is_some() || catalog.view_exists(&self.name) {
                 if self.if_not_exists {
                     self.done = true;
                     return Ok(Some(Row::new(vec![Datum::Int(0)])));
                 }
-                return Err(ExecutorError::Internal(format!(
-                    "table '{}' already exists",
-                    self.name
-                )));
+                return Err(ExecutorError::mysql(
+                    1050,
+                    "42S01",
+                    format!("Table '{}' already exists", self.name.table),
+                ));
             }
         }
 
@@ -4510,17 +4511,18 @@ impl CreateTableAs {
             return Err(ExecutorError::NoSystemTableAccess(self.name.to_string()));
         }
 
-        // Check if table exists
+        // Check if table or view exists
         {
             let catalog = self.catalog.read();
-            if catalog.get_table(&self.name).is_some() {
+            if catalog.get_table(&self.name).is_some() || catalog.view_exists(&self.name) {
                 if self.if_not_exists {
                     return Ok(None);
                 }
-                return Err(ExecutorError::Internal(format!(
-                    "table '{}' already exists",
-                    self.name
-                )));
+                return Err(ExecutorError::mysql(
+                    1050,
+                    "42S01",
+                    format!("Table '{}' already exists", self.name.table),
+                ));
             }
         }
 
