@@ -1828,6 +1828,7 @@ impl QueryEngine {
             },
             CreateViewRaft {
                 name: String,
+                columns: Vec<String>,
                 query_sql: String,
                 or_replace: bool,
             },
@@ -1861,6 +1862,7 @@ impl QueryEngine {
                 }
                 S::CreateView(cv) => Intercept::CreateViewRaft {
                     name: cv.name.to_string(),
+                    columns: cv.columns.iter().map(|c| c.name.value.clone()).collect(),
                     query_sql: cv.query.to_string(),
                     or_replace: cv.or_replace,
                 },
@@ -1901,12 +1903,14 @@ impl QueryEngine {
             }
             Intercept::CreateViewRaft {
                 name,
+                columns,
                 query_sql,
                 or_replace,
             } => {
                 return self
                     .handle_create_view_raft(
                         &name,
+                        columns,
                         &query_sql,
                         or_replace,
                         extracted_definer,
@@ -7265,8 +7269,25 @@ impl QueryEngine {
             } else if let Some(temp_def) = self.temp.get_table(&table_name) {
                 Some(temp_def)
             } else {
-                let catalog = self.catalog.read();
-                catalog.get_table(&table_name).cloned()
+                let (td_opt, vd_opt) = {
+                    let catalog = self.catalog.read();
+                    (
+                        catalog.get_table(&table_name).cloned(),
+                        catalog.get_view(&table_name).cloned(),
+                    )
+                };
+                if let Some(td) = td_opt {
+                    Some(td)
+                } else if let Some(vd) = vd_opt {
+                    match self.view_to_describe_table_def(&vd) {
+                        Ok(vtd) => Some(vtd),
+                        Err(err) => {
+                            return self.send_sql_error(&err).await.map(|_| Some(()));
+                        }
+                    }
+                } else {
+                    None
+                }
             };
 
             match table_def_opt {
@@ -8002,12 +8023,71 @@ impl QueryEngine {
 
     // ============ View Handlers (Raft-persisted) ============
 
+    /// Build a synthetic `TableDef` describing a view's output columns for
+    /// `DESCRIBE view`, `EXPLAIN view`, and `SHOW [FULL] COLUMNS FROM view`.
+    fn view_to_describe_table_def(
+        &self,
+        vd: &crate::catalog::ViewDef,
+    ) -> crate::sql::SqlResult<crate::catalog::TableDef> {
+        let view_stmt = crate::sql::Parser::parse_one(&vd.query_sql)?;
+        let catalog = self.catalog.read();
+        let resolver = crate::sql::Resolver::new(&catalog)
+            .for_session(None, Some(vd.name.database.clone()))
+            .with_connection_collation(self.session.collation_connection);
+        let resolved = resolver.resolve(view_stmt).map_err(|e| match e {
+            crate::sql::SqlError::TableNotFound(_)
+            | crate::sql::SqlError::ColumnNotFound(_)
+            | crate::sql::SqlError::Mysql { code: 1356, .. } => crate::sql::SqlError::mysql(
+                1356,
+                "HY000",
+                format!(
+                    "View '{}' references invalid table(s) or column(s) or function(s) or \
+                     definer/invoker of view lack rights to use them",
+                    vd.name
+                ),
+            ),
+            other => other,
+        })?;
+        let out_cols = match resolved {
+            crate::planner::logical::ResolvedStatement::Select(s) => {
+                crate::planner::logical::ResolvedQuery::Select(Box::new(s))
+                    .output_columns_meta(self.session.collation_connection)
+            }
+            crate::planner::logical::ResolvedStatement::Union(u) => {
+                crate::planner::logical::ResolvedQuery::Union(u)
+                    .output_columns_meta(self.session.collation_connection)
+            }
+            _ => Vec::new(),
+        };
+        if !vd.columns.is_empty() && vd.columns.len() != out_cols.len() {
+            return Err(crate::sql::SqlError::mysql(
+                1353,
+                "HY000",
+                "In definition of view, derived table or common table expression, \
+                 SELECT list and column names list have different column counts",
+            ));
+        }
+        let mut td = crate::catalog::TableDef::new(&vd.name);
+        for (i, (oc_name, data_type, nullable, collation)) in out_cols.into_iter().enumerate() {
+            let name = vd.columns.get(i).cloned().unwrap_or(oc_name);
+            let mut cdef = crate::catalog::ColumnDef::new(name, data_type.clone())
+                .nullable(nullable)
+                .collation(collation);
+            if matches!(data_type, crate::catalog::DataType::BigIntUnsigned) {
+                cdef.type_meta.unsigned = true;
+            }
+            td = td.column(cdef);
+        }
+        Ok(td)
+    }
+
     /// Handle CREATE VIEW with Raft persistence.
     /// Checks privileges BEFORE taking any metadata lock, validates the view
     /// query, then persists to `mysql.views` via Raft.
     async fn handle_create_view_raft(
         &mut self,
         view_name: &str,
+        columns: Vec<String>,
         query_sql: &str,
         or_replace: bool,
         opt_definer: Option<crate::sql::acl_stmt::AccountRef>,
@@ -8084,6 +8164,21 @@ impl QueryEngine {
         if or_replace {
             reqs.push(RequiredPrivilege::drop_table(&view_name.database, &view_name.table).into());
         }
+        // Validate explicit view column list for duplicate names (MySQL 1060).
+        if !columns.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for col_name in &columns {
+                if !seen.insert(col_name.to_ascii_lowercase()) {
+                    return self
+                        .send_error(
+                            1060,
+                            "42S21",
+                            &format!("Duplicate column name '{col_name}'"),
+                        )
+                        .await;
+                }
+            }
+        }
         let view_check = {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog = self.catalog.read();
@@ -8095,8 +8190,31 @@ impl QueryEngine {
             } else {
                 match res {
                     Ok(resolved) => {
-                        reqs.extend(self.extract_required_privileges(&resolved, &catalog));
-                        Ok(())
+                        if !columns.is_empty() {
+                            let query_col_count = match &resolved {
+                                crate::planner::logical::ResolvedStatement::Select(s) => {
+                                    s.columns.len()
+                                }
+                                crate::planner::logical::ResolvedStatement::Union(u) => {
+                                    u.left.leftmost_select().columns.len()
+                                }
+                                _ => 0,
+                            };
+                            if query_col_count != columns.len() {
+                                Err(Ok(crate::sql::SqlError::mysql(
+                                    1353,
+                                    "HY000",
+                                    "In definition of view, derived table or common table expression, \
+                                     SELECT list and column names list have different column counts",
+                                )))
+                            } else {
+                                reqs.extend(self.extract_required_privileges(&resolved, &catalog));
+                                Ok(())
+                            }
+                        } else {
+                            reqs.extend(self.extract_required_privileges(&resolved, &catalog));
+                            Ok(())
+                        }
                     }
                     Err(e) => Err(Ok(e)),
                 }
@@ -8182,6 +8300,7 @@ impl QueryEngine {
         let view_def = ViewDef {
             name: view_name.clone(),
             query_sql: query_sql.to_string(),
+            columns,
             definer,
             sql_security,
         };
@@ -10165,11 +10284,7 @@ fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::ro
                 .default
                 .as_ref()
                 .map_or(Datum::Null, |d| Datum::String(d.clone()));
-            let extra = if col.auto_increment {
-                "auto_increment"
-            } else {
-                ""
-            };
+            let extra = col.extra_sql_string();
             crate::executor::row::Row::new(vec![
                 Datum::String(col.name.clone()),
                 Datum::String(type_str),
@@ -10177,7 +10292,7 @@ fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::ro
                 Datum::String(null_str.to_string()),
                 Datum::String(key.to_string()),
                 default,
-                Datum::String(extra.to_string()),
+                Datum::String(extra),
                 Datum::String("select,insert,update,references".to_string()),
                 Datum::String(String::new()),
             ])
@@ -10284,11 +10399,7 @@ fn describe_table(td: &crate::catalog::TableDef) -> Vec<Vec<String>> {
                 ""
             };
             let default = col.default.clone().unwrap_or_else(|| "NULL".to_string());
-            let extra = if col.auto_increment {
-                "auto_increment".to_string()
-            } else {
-                String::new()
-            };
+            let extra = col.extra_sql_string();
             vec![
                 field,
                 type_str,

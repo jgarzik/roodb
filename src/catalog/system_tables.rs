@@ -259,6 +259,7 @@ pub fn views_table_def() -> TableDef {
         .column(ColumnDef::new("definer_user", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("definer_host", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("sql_security", DataType::Varchar(16)).nullable(false))
+        .column(ColumnDef::new("columns", DataType::Text).nullable(true))
         .constraint(Constraint::PrimaryKey(vec![
             "database_name".to_string(),
             "view_name".to_string(),
@@ -766,6 +767,11 @@ pub fn row_to_procedure_def(row: &Row) -> Option<ProcedureDef> {
 
 /// Convert a ViewDef to a row for system.views
 pub fn view_def_to_row(def: &ViewDef) -> Row {
+    let cols_datum = if def.columns.is_empty() {
+        Datum::Null
+    } else {
+        Datum::String(serde_json::to_string(&def.columns).unwrap_or_default())
+    };
     Row::new(vec![
         Datum::String(def.name.database.clone()),
         Datum::String(def.name.table.clone()),
@@ -773,6 +779,7 @@ pub fn view_def_to_row(def: &ViewDef) -> Row {
         Datum::String(def.definer.user.clone()),
         Datum::String(def.definer.host.clone()),
         Datum::String(def.sql_security.as_str().to_string()),
+        cols_datum,
     ])
 }
 
@@ -792,9 +799,16 @@ pub fn row_to_view_def(row: &Row) -> Option<ViewDef> {
         Some(Datum::String(s)) => crate::sql::SqlSecurity::parse_str(s).unwrap_or_default(),
         _ => crate::sql::SqlSecurity::Definer,
     };
+    let columns = match vals.get(6) {
+        Some(Datum::String(s)) if !s.is_empty() => {
+            serde_json::from_str::<Vec<String>>(s).unwrap_or_default()
+        }
+        _ => Vec::new(),
+    };
     Some(ViewDef {
         name: TableName::new(database.clone(), view.clone()),
         query_sql: query_sql.clone(),
+        columns,
         definer,
         sql_security,
     })

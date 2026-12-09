@@ -336,6 +336,9 @@ pub fn apply_alter_table_ops(
                 collation,
                 type_meta,
                 enum_set,
+                default_is_expr,
+                on_update_current_timestamp,
+                generated,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -349,6 +352,7 @@ pub fn apply_alter_table_ops(
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
                         || existing.enum_set != *enum_set
+                        || existing.generated != *generated
                     {
                         return Err(needs_rebuild(format!(
                             "changing type attributes of column '{}'",
@@ -375,6 +379,9 @@ pub fn apply_alter_table_ops(
                     let old_c = col.effective_collation();
                     col.nullable = *nullable;
                     col.default = default.clone();
+                    col.default_is_expr = *default_is_expr;
+                    col.on_update_current_timestamp = *on_update_current_timestamp;
+                    col.generated = generated.clone();
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
                     col.enum_set = enum_set.clone();
@@ -456,6 +463,9 @@ pub fn apply_alter_table_ops(
                 collation,
                 type_meta,
                 enum_set,
+                default_is_expr,
+                on_update_current_timestamp,
+                generated,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -469,6 +479,7 @@ pub fn apply_alter_table_ops(
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
                         || existing.enum_set != *enum_set
+                        || existing.generated != *generated
                     {
                         return Err(needs_rebuild(format!(
                             "changing type attributes of column '{}'",
@@ -499,6 +510,9 @@ pub fn apply_alter_table_ops(
                     let old_c = col.effective_collation();
                     col.nullable = *nullable;
                     col.default = default.clone();
+                    col.default_is_expr = *default_is_expr;
+                    col.on_update_current_timestamp = *on_update_current_timestamp;
+                    col.generated = generated.clone();
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
                     col.enum_set = enum_set.clone();
@@ -585,7 +599,11 @@ pub fn apply_alter_table_ops(
                     .map_err(|e| alter_error(e, &table_name, false))?;
             }
 
-            AlterTableOp::AlterColumnSetDefault { name, default } => {
+            AlterTableOp::AlterColumnSetDefault {
+                name,
+                default,
+                is_expr,
+            } => {
                 let table_name = def.name.clone();
                 let col = def
                     .columns
@@ -595,6 +613,7 @@ pub fn apply_alter_table_ops(
                         alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
                     })?;
                 col.default = Some(default.clone());
+                col.default_is_expr = *is_expr;
             }
 
             AlterTableOp::AlterColumnDropDefault { name } => {
@@ -607,6 +626,7 @@ pub fn apply_alter_table_ops(
                         alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
                     })?;
                 col.default = None;
+                col.default_is_expr = false;
             }
 
             AlterTableOp::AlterColumnSetNotNull { name } => {
@@ -1127,6 +1147,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 collation,
                 type_meta,
                 enum_set,
+                default_is_expr,
+                on_update_current_timestamp,
+                generated,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type_rebuild(name, data_type.clone())
@@ -1154,6 +1177,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     *nullable
                 };
                 col.default = default.clone();
+                col.default_is_expr = *default_is_expr;
+                col.on_update_current_timestamp = *on_update_current_timestamp;
+                col.generated = generated.clone();
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
                 col.enum_set = enum_set.clone();
@@ -1231,6 +1257,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 collation,
                 type_meta,
                 enum_set,
+                default_is_expr,
+                on_update_current_timestamp,
+                generated,
             } => {
                 let table_name = def.name.clone();
                 def.alter_column_type_rebuild(old_name, data_type.clone())
@@ -1261,6 +1290,9 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     *nullable
                 };
                 col.default = default.clone();
+                col.default_is_expr = *default_is_expr;
+                col.on_update_current_timestamp = *on_update_current_timestamp;
+                col.generated = generated.clone();
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
                 col.enum_set = enum_set.clone();
@@ -1343,7 +1375,11 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     .map_err(|e| alter_error(e, &table_name, false))?;
             }
 
-            AlterTableOp::AlterColumnSetDefault { name, default } => {
+            AlterTableOp::AlterColumnSetDefault {
+                name,
+                default,
+                is_expr,
+            } => {
                 let table_name = def.name.clone();
                 let col = def
                     .columns
@@ -1353,6 +1389,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
                     })?;
                 col.default = Some(default.clone());
+                col.default_is_expr = *is_expr;
             }
 
             AlterTableOp::AlterColumnDropDefault { name } => {
@@ -1365,6 +1402,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         alter_error(AlterError::NoSuchColumn(name.clone()), &table_name, false)
                     })?;
                 col.default = None;
+                col.default_is_expr = false;
             }
 
             AlterTableOp::AlterColumnSetNotNull { name } => {
@@ -3140,6 +3178,7 @@ impl RenameTable {
                 let orig_view = ViewDef {
                     name: orig_name,
                     query_sql: def.query_sql.clone(),
+                    columns: def.columns.clone(),
                     definer: def.definer.clone(),
                     sql_security: def.sql_security,
                 };
@@ -3277,11 +3316,25 @@ pub fn reconstruct_create_table(
                 col_str.push_str(&format!(" COLLATE {}", col_coll.sql_name()));
             }
         }
+        if let Some(ref gen_def) = col.generated {
+            let kind = if gen_def.stored { "STORED" } else { "VIRTUAL" };
+            col_str.push_str(&format!(
+                " GENERATED ALWAYS AS ({}) {kind}",
+                gen_def.expr_sql
+            ));
+        }
         if !col.nullable {
             col_str.push_str(" NOT NULL");
         }
         if let Some(ref default) = col.default {
-            col_str.push_str(&format!(" DEFAULT {}", default));
+            if col.default_is_expr {
+                col_str.push_str(&format!(" DEFAULT ({default})"));
+            } else {
+                col_str.push_str(&format!(" DEFAULT {default}"));
+            }
+        }
+        if col.on_update_current_timestamp {
+            col_str.push_str(" ON UPDATE CURRENT_TIMESTAMP");
         }
         if col.auto_increment {
             col_str.push_str(" AUTO_INCREMENT");
@@ -3645,9 +3698,15 @@ impl ShowCreateTable {
             let ddl = reconstruct_create_table(&td, next_auto_inc, Some(&self.catalog.read()));
             Row::new(vec![Datum::String(td.name.table), Datum::String(ddl)])
         } else if let Some(vd) = self.catalog.read().get_view(&self.table).cloned() {
+            let col_clause = if vd.columns.is_empty() {
+                String::new()
+            } else {
+                let cols: Vec<String> = vd.columns.iter().map(|c| format!("`{c}`")).collect();
+                format!(" ({})", cols.join(", "))
+            };
             let ddl = format!(
-                "CREATE ALGORITHM=UNDEFINED VIEW `{}` AS {}",
-                vd.name.table, vd.query_sql
+                "CREATE ALGORITHM=UNDEFINED VIEW `{}`{} AS {}",
+                vd.name.table, col_clause, vd.query_sql
             );
             Row::new(vec![
                 Datum::String(vd.name.table),

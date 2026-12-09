@@ -343,6 +343,7 @@ fn test_view_order_by_limit_preserved() {
         .create_view(ViewDef {
             name: "v_top_users".into(),
             query_sql: "SELECT id, name FROM users ORDER BY id DESC LIMIT 2".to_string(),
+            columns: Vec::new(),
             definer: roodb::sql::AccountId::root(),
             sql_security: roodb::sql::SqlSecurity::Definer,
         })

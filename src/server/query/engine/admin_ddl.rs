@@ -701,22 +701,27 @@ impl QueryEngine {
                 "Expected view name in ALTER VIEW",
             ));
         };
-        // Skip optional column list `(c1, c2)`
+        // Parse optional column list `(c1, c2, ...)`
+        let mut columns: Vec<String> = Vec::new();
         if matches!(toks.get(pos), Some((Token::LParen, _, _))) {
-            let mut depth = 0usize;
+            pos += 1;
             while pos < toks.len() {
-                match toks[pos].0 {
-                    Token::LParen => depth += 1,
+                match &toks[pos].0 {
                     Token::RParen => {
-                        depth = depth.saturating_sub(1);
-                        if depth == 0 {
-                            pos += 1;
-                            break;
-                        }
+                        pos += 1;
+                        break;
                     }
-                    _ => {}
+                    Token::Comma => {
+                        pos += 1;
+                    }
+                    Token::Word(w) => {
+                        columns.push(w.value.clone());
+                        pos += 1;
+                    }
+                    _ => {
+                        pos += 1;
+                    }
                 }
-                pos += 1;
             }
         }
         if !toks.get(pos).is_some_and(|(t, _, _)| is_kw(t, "AS")) {
@@ -791,6 +796,7 @@ impl QueryEngine {
         let new_def = ViewDef {
             name: view_name,
             query_sql,
+            columns,
             definer,
             sql_security: opt_security.unwrap_or(prev.sql_security),
         };

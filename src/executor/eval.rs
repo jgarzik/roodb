@@ -7288,7 +7288,8 @@ fn session_now_parts(vars: Option<&UserVariables>) -> DateTimeParts {
 }
 
 /// Evaluate a stored column DEFAULT string at runtime, resolving dynamic
-/// expressions like `CURRENT_TIMESTAMP` / `NOW()` / `CURDATE()` / `CURTIME()`.
+/// expressions like `CURRENT_TIMESTAMP` / `NOW()` / `CURDATE()` / `CURTIME()`,
+/// as well as arbitrary MySQL 8.0 expression defaults (`DEFAULT (expr)`).
 pub fn eval_default_datum(default_expr: &str, vars: Option<&UserVariables>) -> Datum {
     let trimmed = default_expr.trim();
     let upper = trimmed.to_ascii_uppercase();
@@ -7307,7 +7308,48 @@ pub fn eval_default_datum(default_expr: &str, vars: Option<&UserVariables>) -> D
     ) {
         return Datum::String(session_now_parts(vars).format_time());
     }
-    Datum::from_literal(&crate::sql::resolver::parse_default_value(trimmed))
+    let lit = crate::sql::resolver::parse_default_value(trimmed);
+    if !matches!(lit, Literal::Null) || trimmed.eq_ignore_ascii_case("NULL") {
+        return Datum::from_literal(&lit);
+    }
+    // Fall back to evaluating general SQL default expressions (e.g. `DEFAULT (1 + 2)`,
+    // `DEFAULT (CONCAT('a', 'b'))`, `DEFAULT (UUID())`).
+    eval_scalar_sql_expr(trimmed, vars).unwrap_or(Datum::Null)
+}
+
+/// Evaluate a standalone scalar SQL expression (no table/column references)
+/// such as a `DEFAULT (expr)` expression.
+pub(crate) fn eval_scalar_sql_expr(expr_sql: &str, vars: Option<&UserVariables>) -> Option<Datum> {
+    let resolved = crate::sql::resolver::resolve_scalar_default_expr(expr_sql).ok()?;
+    let compiled = crate::executor::exec_expr::ExecExpr::compile_with_collation(
+        &resolved,
+        crate::collation::CollationId::DEFAULT,
+    );
+    let empty_row = super::row::Row::empty();
+    let owned_vars;
+    let vars_ref = match vars {
+        Some(v) => v,
+        None => {
+            owned_vars =
+                std::sync::Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new()));
+            &owned_vars
+        }
+    };
+    let ctx = super::exec_expr::EvalCtx::new(&empty_row, &[], vars_ref);
+    super::exec_expr::evaluate(&compiled, &ctx).ok()
+}
+
+/// Format the current statement timestamp for an `ON UPDATE CURRENT_TIMESTAMP`
+/// column according to its declared temporal subtype.
+pub fn eval_on_update_timestamp(
+    col: &crate::catalog::ColumnDef,
+    vars: Option<&UserVariables>,
+) -> Datum {
+    let parts = session_now_parts(vars);
+    match col.type_meta.temporal_kind {
+        crate::catalog::TemporalKind::Date => Datum::String(parts.format_date()),
+        _ => Datum::String(parts.format_datetime()),
+    }
 }
 
 fn is_current_timestamp_expr(upper: &str) -> bool {

@@ -355,6 +355,18 @@ impl MultiUpdate {
             return Ok(());
         }
 
+        let mut staged = staged;
+        if !target.constraints.on_update_ts_cols.is_empty() {
+            let explicit_cols: Vec<usize> =
+                target.assignments.iter().map(|(c, _)| c.index).collect();
+            target.constraints.apply_on_update_timestamps(
+                &staged.old_row,
+                &mut staged.updated_row,
+                &explicit_cols,
+                &target.constraints.user_variables,
+            );
+        }
+
         let mutator = RowMutator::new(
             &target.table,
             &target.layout,

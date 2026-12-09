@@ -1893,11 +1893,12 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
                 .map_or(meta.data_type, |es| es.data_type_name());
             let col_type_str = crate::catalog::system_tables::column_type_to_string(col);
             let key_flag = column_key_flag(def, col);
-            let extra = if col.auto_increment {
-                "auto_increment"
-            } else {
-                ""
-            };
+            let extra = col.extra_sql_string();
+            let gen_expr = col
+                .generated
+                .as_ref()
+                .map(|g| g.expr_sql.as_str())
+                .unwrap_or("");
             rows.push(Row::new(vec![
                 s("def"),
                 s(&def.name.database),
@@ -1916,10 +1917,10 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
                 opt_str(meta.collation),
                 s(&col_type_str),
                 s(key_flag),
-                s(extra),
+                s(&extra),
                 s("select,insert,update,references"),
                 s(""),
-                s(""),
+                s(gen_expr),
                 Datum::Null,
             ]));
         }

@@ -672,6 +672,15 @@ impl<'a> RowMutator<'a> {
                 .map(|i| eval_row.get(i).cloned().unwrap_or(Datum::Null))
                 .collect(),
         );
+        if !self.constraints.on_update_ts_cols.is_empty() {
+            let explicit_cols: Vec<usize> = opts.on_duplicate.iter().map(|(i, _)| *i).collect();
+            self.constraints.apply_on_update_timestamps(
+                &old_row,
+                &mut updated_row,
+                &explicit_cols,
+                opts.user_variables,
+            );
+        }
 
         // Fire BEFORE UPDATE before comparing bytes so a BEFORE UPDATE trigger
         // can mutate NEW.col (even when the ODKU assignments were a no-op).

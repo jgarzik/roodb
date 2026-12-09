@@ -17,7 +17,10 @@ use crate::storage::{StorageEngine, StorageResult};
 /// v12: `ColumnTypeMeta` extended with `text_kind` (`TINYTEXT`/`TEXT`/`MEDIUMTEXT`/
 ///      `LONGTEXT`/`TIME`), `blob_kind` (`TINYBLOB`/`BLOB`/`MEDIUMBLOB`/`LONGBLOB`),
 ///      `temporal_kind` (`DATE`/`DATETIME`/`TIMESTAMP`), and `fixed_char` (`CHAR(n)`).
-pub const CURRENT_SCHEMA_VERSION: u32 = 12;
+/// v13: `ColumnDef` extended with `default_is_expr`, `on_update_current_timestamp`,
+///      and `generated` (`GeneratedColumnDef` VIRTUAL/STORED); `mysql.views`
+///      extended with explicit column alias list (`ViewDef::columns`).
+pub const CURRENT_SCHEMA_VERSION: u32 = 13;
 
 /// Key for schema version marker in storage
 pub const SCHEMA_VERSION_KEY: &[u8] = b"m:schema_version";

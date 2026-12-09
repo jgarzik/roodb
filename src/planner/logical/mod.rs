@@ -1147,6 +1147,9 @@ pub enum AlterTableOp {
         collation: Option<crate::collation::CollationId>,
         type_meta: crate::catalog::ColumnTypeMeta,
         enum_set: Option<crate::catalog::EnumSetDef>,
+        default_is_expr: bool,
+        on_update_current_timestamp: bool,
+        generated: Option<crate::catalog::GeneratedColumnDef>,
     },
     ChangeColumn {
         old_name: String,
@@ -1161,6 +1164,9 @@ pub enum AlterTableOp {
         collation: Option<crate::collation::CollationId>,
         type_meta: crate::catalog::ColumnTypeMeta,
         enum_set: Option<crate::catalog::EnumSetDef>,
+        default_is_expr: bool,
+        on_update_current_timestamp: bool,
+        generated: Option<crate::catalog::GeneratedColumnDef>,
     },
     RenameColumn {
         old_name: String,
@@ -1169,6 +1175,7 @@ pub enum AlterTableOp {
     AlterColumnSetDefault {
         name: String,
         default: String,
+        is_expr: bool,
     },
     AlterColumnDropDefault {
         name: String,

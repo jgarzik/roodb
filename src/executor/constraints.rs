@@ -1241,6 +1241,8 @@ pub struct TableConstraints {
     /// Current FK cascade depth (`0` for user statements; `> 0` suppresses
     /// child table triggers per MySQL 8.0 InnoDB rules).
     pub cascade_depth: u32,
+    /// Columns declared `ON UPDATE CURRENT_TIMESTAMP` (index + column metadata).
+    pub on_update_ts_cols: Vec<(usize, ColumnDef)>,
 }
 
 impl TableConstraints {
@@ -1253,6 +1255,7 @@ impl TableConstraints {
             fk_host: None,
             user_variables: UserVariables::default(),
             cascade_depth: 0,
+            on_update_ts_cols: Vec::new(),
         }
     }
 
@@ -1274,6 +1277,13 @@ impl TableConstraints {
         } else {
             None
         };
+        let on_update_ts_cols: Vec<(usize, ColumnDef)> = table_def
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.on_update_current_timestamp)
+            .map(|(i, c)| (i, c.clone()))
+            .collect();
         Ok(Self {
             checks,
             has_child_fks,
@@ -1281,12 +1291,37 @@ impl TableConstraints {
             fk_host: host,
             user_variables,
             cascade_depth,
+            on_update_ts_cols,
         })
     }
 
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.checks.is_empty() && !self.has_child_fks && !self.has_parent_fks
+        self.checks.is_empty()
+            && !self.has_child_fks
+            && !self.has_parent_fks
+            && self.on_update_ts_cols.is_empty()
+    }
+
+    /// Populate any `ON UPDATE CURRENT_TIMESTAMP` columns that were not
+    /// explicitly assigned when an `UPDATE` or `ON DUPLICATE KEY UPDATE`
+    /// actually modifies the row.
+    pub fn apply_on_update_timestamps(
+        &self,
+        old_row: &Row,
+        new_row: &mut Row,
+        explicit_col_indices: &[usize],
+        vars: &UserVariables,
+    ) {
+        if self.on_update_ts_cols.is_empty() || old_row.values() == new_row.values() {
+            return;
+        }
+        for (idx, col) in &self.on_update_ts_cols {
+            if !explicit_col_indices.contains(idx) {
+                let ts = super::eval::eval_on_update_timestamp(col, Some(vars));
+                let _ = new_row.set(*idx, ts);
+            }
+        }
     }
 }
 
