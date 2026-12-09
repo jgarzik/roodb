@@ -108,7 +108,7 @@ async fn test_select_expression() {
         .expect("INSERT failed");
 
     // Select with arithmetic expressions
-    // MySQL-style division (int/int) returns float; wire format drops ".0" for integer-valued floats
+    // MySQL 8.0 exact division (int/int) returns DECIMAL with scale div_precision_increment (4)
     let rows: Vec<(i32, i32, i32, String)> = conn
         .query("SELECT a + b, a - b, a * b, a / b FROM select_expr_tbl")
         .await
@@ -117,7 +117,7 @@ async fn test_select_expression() {
     assert_eq!(rows[0].0, 15); // 10+5
     assert_eq!(rows[0].1, 5); // 10-5
     assert_eq!(rows[0].2, 50); // 10*5
-    assert_eq!(rows[0].3, "2"); // 10/5 returns float (integer-valued)
+    assert_eq!(rows[0].3, "2.0000"); // 10/5 exact DECIMAL division
 
     conn.query_drop("DROP TABLE select_expr_tbl")
         .await

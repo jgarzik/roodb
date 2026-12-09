@@ -469,10 +469,13 @@ async fn test_metadata_show_info_schema_and_session_vars() {
         .query("SHOW COLLATION LIKE 'utf8mb4_0900%'")
         .await
         .unwrap();
-    assert_eq!(collations.len(), 3);
+    assert_eq!(collations.len(), 4);
     assert!(collations
         .iter()
         .any(|r| r.0 == "utf8mb4_0900_ai_ci" && r.2 == "255" && r.3 == "Yes" && r.6 == "NO PAD"));
+    assert!(collations
+        .iter()
+        .any(|r| r.0 == "utf8mb4_0900_bin" && r.2 == "309" && r.6 == "NO PAD"));
 
     // INFORMATION_SCHEMA.CHARACTER_SETS & COLLATIONS
     let is_col: Option<(String, i64, String)> = conn
