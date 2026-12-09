@@ -1,0 +1,349 @@
+CREATE TABLE w3_types (
+id INT PRIMARY KEY,
+c_char CHAR(8),
+c_vchar VARCHAR(16),
+c_tblob TINYBLOB,
+c_blob BLOB,
+c_mblob MEDIUMBLOB,
+c_lblob LONGBLOB,
+c_ttext TINYTEXT,
+c_text TEXT,
+c_mtext MEDIUMTEXT,
+c_ltext LONGTEXT,
+c_date DATE,
+c_dt DATETIME,
+c_time TIME,
+c_ts TIMESTAMP NULL
+);
+DESCRIBE w3_types;
+Field	Type	Null	Key	Default	Extra
+id	int	NO	PRI	NULL	
+c_char	char(8)	YES		NULL	
+c_vchar	varchar(16)	YES		NULL	
+c_tblob	tinyblob	YES		NULL	
+c_blob	blob	YES		NULL	
+c_mblob	mediumblob	YES		NULL	
+c_lblob	longblob	YES		NULL	
+c_ttext	tinytext	YES		NULL	
+c_text	text	YES		NULL	
+c_mtext	mediumtext	YES		NULL	
+c_ltext	longtext	YES		NULL	
+c_date	date	YES		NULL	
+c_dt	datetime	YES		NULL	
+c_time	time	YES		NULL	
+c_ts	timestamp	YES		NULL	
+SHOW CREATE TABLE w3_types;
+Table	Create Table
+w3_types	CREATE TABLE `w3_types` (
+  `id` int NOT NULL,
+  `c_char` char(8),
+  `c_vchar` varchar(16),
+  `c_tblob` tinyblob,
+  `c_blob` blob,
+  `c_mblob` mediumblob,
+  `c_lblob` longblob,
+  `c_ttext` tinytext,
+  `c_text` text,
+  `c_mtext` mediumtext,
+  `c_ltext` longtext,
+  `c_date` date,
+  `c_dt` datetime,
+  `c_time` time,
+  `c_ts` timestamp,
+  PRIMARY KEY (`id`)
+) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE
+FROM INFORMATION_SCHEMA.COLUMNS
+WHERE TABLE_SCHEMA = 'test' AND TABLE_NAME = 'w3_types'
+ORDER BY ORDINAL_POSITION;
+COLUMN_NAME	DATA_TYPE	COLUMN_TYPE
+id	int	int
+c_char	char	char(8)
+c_vchar	varchar	varchar(16)
+c_tblob	tinyblob	tinyblob
+c_blob	blob	blob
+c_mblob	mediumblob	mediumblob
+c_lblob	longblob	longblob
+c_ttext	tinytext	tinytext
+c_text	text	text
+c_mtext	mediumtext	mediumtext
+c_ltext	longtext	longtext
+c_date	date	date
+c_dt	datetime	datetime
+c_time	time	time
+c_ts	timestamp	timestamp
+CREATE VIEW w3_view AS SELECT id, c_char FROM w3_types;
+SHOW CREATE VIEW w3_view;
+View	Create View	character_set_client	collation_connection
+w3_view	CREATE ALGORITHM=UNDEFINED VIEW `w3_view` AS SELECT id, c_char FROM w3_types	utf8mb4	utf8mb4_0900_ai_ci
+DROP VIEW w3_view;
+SELECT schema_name FROM INFORMATION_SCHEMA.SCHEMATA WHERE schema_name = 'test';
+SCHEMA_NAME
+test
+SELECT ID, c_Char FROM w3_types;
+ID	c_Char
+SELECT NULL, 'hello';
+NULL	hello
+NULL	hello
+SET @w3_saved_mode = @@SESSION.sql_mode;
+SET SESSION sql_mode = 'ANSI';
+SELECT @@SESSION.sql_mode;
+@@session.sql_mode
+REAL_AS_FLOAT,PIPES_AS_CONCAT,ANSI_QUOTES,IGNORE_SPACE,ONLY_FULL_GROUP_BY,ANSI
+SELECT 'foo' || '-' || 'bar' AS piped;
+piped
+foo-bar
+SET SESSION sql_mode = @w3_saved_mode;
+SELECT HEX(REPEAT(X'80', 3)) AS bin_rep, HEX(REPEAT(CHAR(128), 3)) AS char_rep;
+bin_rep	char_rep
+808080	808080
+SET @w3_saved_tz = @@SESSION.time_zone;
+SET SESSION time_zone = '+00:00';
+SELECT FROM_UNIXTIME(0), FROM_UNIXTIME(-1), UNIX_TIMESTAMP('1970-01-01 00:01:00');
+FROM_UNIXTIME(0)	FROM_UNIXTIME(-1)	UNIX_TIMESTAMP('1970-01-01 00:01:00')
+1970-01-01 00:00:00	NULL	60
+SET SESSION time_zone = '+02:00';
+SELECT FROM_UNIXTIME(0), UNIX_TIMESTAMP('1970-01-01 02:01:00');
+FROM_UNIXTIME(0)	UNIX_TIMESTAMP('1970-01-01 02:01:00')
+1970-01-01 02:00:00	60
+SET SESSION time_zone = @w3_saved_tz;
+CREATE TABLE w3_g (id INT, grp INT);
+INSERT INTO w3_g VALUES (1, 1), (2, 1);
+SELECT id, grp FROM w3_g GROUP BY grp;
+ERROR 42000: Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column 'test.w3_g.id' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by
+DROP TABLE w3_g, w3_types;
+CREATE TABLE w3_s1 (v INT);
+CREATE TABLE w3_s2 (v INT);
+INSERT INTO w3_s1 VALUES (1), (2), (2), (3), (NULL), (NULL);
+INSERT INTO w3_s2 VALUES (2), (2), (2), (3), (4), (NULL);
+SELECT v FROM w3_s1 INTERSECT SELECT v FROM w3_s2 ORDER BY v;
+v
+NULL
+2
+3
+SELECT v FROM w3_s1 INTERSECT ALL SELECT v FROM w3_s2 ORDER BY v;
+v
+NULL
+2
+2
+3
+SELECT v FROM w3_s1 EXCEPT SELECT v FROM w3_s2 ORDER BY v;
+v
+1
+SELECT v FROM w3_s1 EXCEPT ALL SELECT v FROM w3_s2 ORDER BY v;
+v
+NULL
+1
+SELECT v FROM w3_s2 EXCEPT ALL SELECT v FROM w3_s1 ORDER BY v;
+v
+2
+4
+SELECT 1 AS n UNION ALL SELECT 2 INTERSECT SELECT 2 ORDER BY n;
+n
+1
+2
+SELECT * FROM (SELECT 1 AS n UNION SELECT 2 EXCEPT SELECT 2) AS d ORDER BY n;
+n
+1
+SELECT 1, 2 INTERSECT SELECT 1;
+ERROR 21000: The used SELECT statements have a different number of columns
+SELECT 1 EXCEPT SELECT 1, 2;
+ERROR 21000: The used SELECT statements have a different number of columns
+DROP TABLE w3_s1, w3_s2;
+SELECT REGEXP_LIKE('abc', 'A', 'i'),
+REGEXP_LIKE('abc', 'A', 'c'),
+REGEXP_LIKE(NULL, 'a'),
+REGEXP_INSTR('a b c d', 'b c'),
+REGEXP_INSTR('cat dog cat', 'cat', 1, 2),
+REGEXP_INSTR('cat dog cat', 'cat', 1, 2, 1),
+REGEXP_SUBSTR('abc def ghi', '[a-z]+', 1, 2),
+REGEXP_REPLACE('2026-04-15', '([0-9]+)-([0-9]+)-([0-9]+)', '\\3/\\2/\\1'),
+REGEXP_REPLACE('a1 b2 c3', '[0-9]', 'X', 1, 2);
+REGEXP_LIKE('abc', 'A', 'i')	REGEXP_LIKE('abc', 'A', 'c')	REGEXP_LIKE(NULL, 'a')	REGEXP_INSTR('a b c d', 'b c')	REGEXP_INSTR('cat dog cat', 'cat', 1, 2)	REGEXP_INSTR('cat dog cat', 'cat', 1, 2, 1)	REGEXP_SUBSTR('abc def ghi', '[a-z]+', 1, 2)	REGEXP_REPLACE('2026-04-15', '([0-9]+)-([0-9]+)-([0-9]+)', '\\3/\\2/\\1')	REGEXP_REPLACE('a1 b2 c3', '[0-9]', 'X', 1, 2)
+1	0	NULL	3	9	12	def	15/04/2026	a1 bX c3
+SELECT REGEXP_LIKE('abc', 'a', 'z');
+ERROR HY000: Incorrect arguments to regexp_like
+SELECT REGEXP_LIKE('abc', '[unclosed');
+ERROR HY000: Illegal argument to a regular expression: regex parse error:
+    [unclosed
+    ^
+error: unclosed character class
+SELECT TIMESTAMP('2026-04-15'),
+TIMESTAMP('2026-04-15', '12:30:45'),
+TIMESTAMP('2026-04-15 10:00:00', '02:30:00'),
+TIMESTAMP(NULL, '01:00:00');
+TIMESTAMP('2026-04-15')	TIMESTAMP('2026-04-15', '12:30:45')	TIMESTAMP('2026-04-15 10:00:00', '02:30:00')	TIMESTAMP(NULL, '01:00:00')
+2026-04-15 00:00:00	2026-04-15 12:30:45	2026-04-15 12:30:00	NULL
+SELECT ROW(1, 2) = ROW(1, 2),
+ROW(1, 2) < ROW(1, 3),
+ROW(1, 2) IN (ROW(1, 2), ROW(3, 4)),
+(1, 2) IN (ROW(3, 4), (1, 2));
+ROW(1, 2) = ROW(1, 2)	ROW(1, 2) < ROW(1, 3)	ROW(1, 2) IN (ROW(1, 2), ROW(3, 4))	(1, 2) IN (ROW(3, 4), (1, 2))
+1	1	1	1
+SELECT ROW(1, 2) IN (ROW(1, 2, 3));
+ERROR 21000: Operand should contain 2 column(s)
+CREATE TABLE w3_tup (a INT, b INT);
+INSERT INTO w3_tup VALUES (1, 10), (2, 20), (3, NULL);
+SELECT (1, 10) IN (SELECT a, b FROM w3_tup),
+(2, 99) IN (SELECT a, b FROM w3_tup),
+(3, 10) IN (SELECT a, b FROM w3_tup),
+(3, 10) NOT IN (SELECT a, b FROM w3_tup),
+(1, 10) NOT IN (SELECT a, b FROM w3_tup),
+(9, 99) NOT IN (SELECT a, b FROM w3_tup);
+(1, 10) IN (SELECT a, b FROM w3_tup)	(2, 99) IN (SELECT a, b FROM w3_tup)	(3, 10) IN (SELECT a, b FROM w3_tup)	(3, 10) NOT IN (SELECT a, b FROM w3_tup)	(1, 10) NOT IN (SELECT a, b FROM w3_tup)	(9, 99) NOT IN (SELECT a, b FROM w3_tup)
+1	0	NULL	NULL	0	1
+DROP TABLE w3_tup;
+CREATE TABLE w3_alt (
+id INT PRIMARY KEY,
+v INT NULL,
+CONSTRAINT ck_2$ CHECK (id > 0)
+);
+INSERT INTO w3_alt VALUES (1, NULL), (2, 42);
+ALTER TABLE w3_alt DISABLE KEYS;
+ALTER TABLE w3_alt ENABLE KEYS;
+ALTER TABLE w3_alt FORCE;
+ALTER TABLE w3_alt ROW_FORMAT=DYNAMIC, STATS_PERSISTENT=0, CHECKSUM=1;
+ALTER TABLE w3_alt DROP CHECK ck_2$;
+SET @w3_saved_mode2 = @@SESSION.sql_mode;
+SET SESSION sql_mode = '';
+ALTER TABLE w3_alt MODIFY COLUMN v INT NOT NULL;
+SELECT id, v FROM w3_alt ORDER BY id;
+id	v
+1	0
+2	42
+SET SESSION sql_mode = @w3_saved_mode2;
+DROP TABLE w3_alt;
+CREATE TABLE w3_e1 (id INT, x INT);
+CREATE TABLE w3_e2 (id INT, y INT);
+SELECT id FROM w3_e1 JOIN w3_e2 ON w3_e1.id = w3_e2.id;
+ERROR 23000: Column 'id' is ambiguous
+SELECT nonexistent_tbl.id FROM w3_e1;
+ERROR 42S22: Column 'nonexistent_tbl.id' not found
+SELECT id FROM w3_e1 UNION SELECT id FROM w3_e2 ORDER BY w3_e1.id;
+ERROR 42000: Table 'w3_e1' from one of the SELECTs cannot be used in global ORDER clause
+SELECT id FROM w3_e1 GROUP BY ROW_NUMBER() OVER ();
+ERROR 42000: Can't group on window function
+SELECT SUM(id) OVER (ORDER BY id RANGE BETWEEN INTERVAL 1 DAY PRECEDING AND CURRENT ROW) FROM w3_e1;
+ERROR HY000: Window '<unnamed>' with RANGE N PRECEDING/FOLLOWING frame requires order by expression of temporal type
+CREATE TABLE w3_c0 (c CHAR(0), KEY (c));
+ERROR 42000: The used storage engine can't index column 'c'
+CREATE TABLE t_12345678901234567890123456789012345678901234567890123456789012345 (a INT);
+ERROR 42000: Identifier name 't_12345678901234567890123456789012345678901234567890123456789012345' is too long
+CREATE VIEW w3_bad_v AS SELECT @x;
+ERROR HY000: View's SELECT contains a variable or parameter
+CREATE VIEW w3_bad_v2 AS SELECT @@version;
+ERROR HY000: View's SELECT contains a variable or parameter
+CREATE PROCEDURE w3_bad_p()
+BEGIN
+CREATE PROCEDURE w3_inner() SELECT 1;
+END//
+ERROR 2F003: Can't create a PROCEDURE from within another stored routine
+DROP TABLE w3_e1, w3_e2;
+RESET QUERY CACHE;
+RESET PERSIST;
+RESET MASTER;
+RESET REPLICA;
+SELECT CHARACTER_SET_NAME, DEFAULT_COLLATE_NAME, MAXLEN
+FROM INFORMATION_SCHEMA.CHARACTER_SETS
+WHERE CHARACTER_SET_NAME IN ('koi8r', 'latin2', 'cp1251', 'cp1250', 'latin5', 'cp866', 'filename')
+ORDER BY CHARACTER_SET_NAME;
+CHARACTER_SET_NAME	DEFAULT_COLLATE_NAME	MAXLEN
+cp1250	cp1250_general_ci	1
+cp1251	cp1251_general_ci	1
+cp866	cp866_general_ci	1
+filename	filename	5
+koi8r	koi8r_general_ci	1
+latin2	latin2_general_ci	1
+latin5	latin5_turkish_ci	1
+SELECT COLLATION_NAME, CHARACTER_SET_NAME, ID, PAD_ATTRIBUTE
+FROM INFORMATION_SCHEMA.COLLATIONS
+WHERE CHARACTER_SET_NAME IN ('koi8r', 'latin2', 'cp1251', 'cp1250', 'latin5', 'cp866', 'filename')
+ORDER BY ID;
+COLLATION_NAME	CHARACTER_SET_NAME	ID	PAD_ATTRIBUTE
+koi8r_general_ci	koi8r	7	PAD SPACE
+latin2_general_ci	latin2	9	PAD SPACE
+filename	filename	17	NO PAD
+cp1250_general_ci	cp1250	26	PAD SPACE
+latin5_turkish_ci	latin5	30	PAD SPACE
+cp866_general_ci	cp866	36	PAD SPACE
+cp1251_bin	cp1251	50	PAD SPACE
+cp1251_general_ci	cp1251	51	PAD SPACE
+cp1251_general_cs	cp1251	52	PAD SPACE
+cp1250_bin	cp1250	66	PAD SPACE
+cp866_bin	cp866	68	PAD SPACE
+koi8r_bin	koi8r	74	PAD SPACE
+latin2_bin	latin2	77	PAD SPACE
+latin5_bin	latin5	78	PAD SPACE
+CREATE TABLE w3_cs (
+c1 VARCHAR(16) CHARACTER SET koi8r COLLATE koi8r_general_ci,
+c2 VARCHAR(16) CHARACTER SET cp1251 COLLATE cp1251_general_cs,
+c3 VARCHAR(16) CHARACTER SET latin2,
+c4 VARCHAR(16) CHARACTER SET cp1250,
+c5 VARCHAR(16) CHARACTER SET latin5,
+c6 VARCHAR(16) CHARACTER SET cp866,
+c7 VARCHAR(16) CHARACTER SET filename
+);
+INSERT INTO w3_cs VALUES ('abc', 'Abc', 'def', 'ghi', 'jkl', 'mno', 'pqr');
+SELECT c1 = 'ABC', c2 = 'abc', c2 = 'Abc', c7 = 'pqr ' FROM w3_cs;
+c1 = 'ABC'	c2 = 'abc'	c2 = 'Abc'	c7 = 'pqr '
+1	0	1	0
+DROP TABLE w3_cs;
+SELECT @@sql_log_bin, @@optimizer_trace, @@tmpdir, @@tls_version,
+@@gtid_next, @@table_open_cache_instances, @@log_replica_updates,
+@@pseudo_replica_mode, @@master_info_repository, @@relay_log_info_repository;
+@@sql_log_bin	@@optimizer_trace	@@tmpdir	@@tls_version	@@gtid_next	@@table_open_cache_instances	@@log_replica_updates	@@pseudo_replica_mode	@@master_info_repository	@@relay_log_info_repository
+1	enabled=off,one_line=off	/tmp	TLSv1.2,TLSv1.3	AUTOMATIC	16	1	0	TABLE	TABLE
+SET GLOBAL super_read_only = ON;
+SELECT @@GLOBAL.read_only, @@GLOBAL.super_read_only;
+@@global.read_only	@@global.super_read_only
+1	1
+SET GLOBAL read_only = OFF;
+SELECT @@GLOBAL.read_only, @@GLOBAL.super_read_only;
+@@global.read_only	@@global.super_read_only
+0	0
+CREATE USER 'w3_u'@'localhost' IDENTIFIED BY 'pw';
+GRANT SYSTEM_USER, BACKUP_ADMIN, SHOW_ROUTINE, XA_RECOVER_ADMIN ON *.* TO 'w3_u'@'localhost';
+CREATE TABLE w3_priv_t (id INT PRIMARY KEY);
+GRANT SELECT, INSERT ON test.w3_priv_t TO 'w3_u'@'localhost';
+SHOW GRANTS FOR 'w3_u'@'localhost';
+Grants for w3_u@localhost
+GRANT USAGE ON *.* TO 'w3_u'@'localhost'
+GRANT BACKUP_ADMIN, SHOW_ROUTINE, SYSTEM_USER, XA_RECOVER_ADMIN ON *.* TO 'w3_u'@'localhost'
+GRANT SELECT, INSERT ON `test`.`w3_priv_t` TO 'w3_u'@'localhost'
+SELECT Host, Db, User, Table_name, Table_priv
+FROM mysql.tables_priv
+WHERE User = 'w3_u';
+Host	Db	User	Table_name	Table_priv
+localhost	test	w3_u	w3_priv_t	Select,Insert
+DESCRIBE mysql.tables_priv;
+Field	Type	Null	Key	Default	Extra
+Host	varchar(255)	NO		NULL	
+Db	varchar(64)	NO		NULL	
+User	varchar(32)	NO		NULL	
+Table_name	varchar(64)	NO		NULL	
+Grantor	varchar(288)	NO		NULL	
+Timestamp	varchar(32)	NO		NULL	
+Table_priv	varchar(255)	NO		NULL	
+Column_priv	varchar(255)	NO		NULL	
+SHOW CREATE TABLE mysql.tables_priv;
+Table	Create Table
+tables_priv	CREATE TABLE `tables_priv` (
+  `Host` varchar(255) NOT NULL,
+  `Db` varchar(64) NOT NULL,
+  `User` varchar(32) NOT NULL,
+  `Table_name` varchar(64) NOT NULL,
+  `Grantor` varchar(288) NOT NULL,
+  `Timestamp` varchar(32) NOT NULL,
+  `Table_priv` varchar(255) NOT NULL,
+  `Column_priv` varchar(255) NOT NULL
+) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SHOW INDEX FROM mysql.user;
+Table	Non_unique	Key_name	Seq_in_index	Column_name	Collation	Cardinality	Sub_part	Packed	Null	Index_type	Comment	Index_comment	Visible	Expression
+DELETE FROM mysql.user WHERE User = 'nobody';
+ERROR HY000: Access to system table 'mysql.user' is rejected.
+UPDATE mysql.tables_priv SET Table_priv = '' WHERE User = 'w3_u';
+ERROR HY000: Access to system table 'mysql.tables_priv' is rejected.
+TRUNCATE TABLE mysql.tables_priv;
+ERROR HY000: Access to system table 'mysql.tables_priv' is rejected.
+DROP USER 'w3_u'@'localhost';
+DROP TABLE w3_priv_t;

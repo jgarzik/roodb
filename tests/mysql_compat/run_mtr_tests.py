@@ -388,6 +388,9 @@ TIERS = {
     51: [
         "mts_official_suite_wave2",           # Official MTR wave 2: cp1252/UTF-8 wire SQL decoding, INSERT self-col defaults, UPPER/LOWER coercion, named WINDOW+inheritance+STD/VARIANCE, /*!40100 SET*/, CREATE SCHEMA, paren comma-joins & atomic NestedJoin, Tuple ops, ANY/SOME/ALL 3VL, CTE aliases & WITH RECURSIVE (3636), virtual mysql.*/I_S tables, 26 SysVars, lowercase SHOW types & ER_NO_SUCH_TABLE, latin1_danish/german1/german2 & utf16/utf32/ucs2
     ],
+    52: [
+        "mts_official_suite_wave3",           # Official MTR wave 3: schema v12 column subtypes (BLOB/TEXT/CHAR/DATE/DATETIME/TIME), 4-col SHOW CREATE VIEW, uppercase I_S headers, ANSI/PIPES_AS_CONCAT, REPEAT(BINARY), TZ UNIX_TIMESTAMP/FROM_UNIXTIME, INTERSECT/EXCEPT ALL|DISTINCT, REGEXP_*, TIMESTAMP(d,t), ROW()/tuple IN (SELECT ...), non-strict ALTER NOT NULL + no-op ALTER opts + '$' checks, 1052/1054/1056/1059/1167/1250/1303/1351/3589 + RESET, koi8r/latin2/cp1251/cp1250/latin5/cp866/filename, 21 SysVars + dynamic read_only/super_read_only + 12 dynamic privs, virtual mysql.tables_priv + SHOW CREATE/INDEX + 3554
+    ],
 }
 
 
