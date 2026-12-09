@@ -483,6 +483,120 @@ pub(crate) fn latin1_general_cs_weight(ch: char) -> u8 {
     char_to_latin1_byte(ch)
 }
 
+/// `latin1_danish_ci` single-byte weight (MySQL Danish/Norwegian collation:
+/// case-insensitive with `Æ/æ < Ø/ø < Å/å` ordered after `Z`).
+#[inline]
+pub(crate) fn latin1_danish_ci_weight(ch: char) -> u8 {
+    let b = char_to_latin1_byte(ch);
+    match b {
+        b'a'..=b'z' => b.to_ascii_uppercase(),
+        0xC6 | 0xE6 | 0xC4 | 0xE4 => 0xD0, // Æ/æ/Ä/ä after Z
+        0xD8 | 0xF8 | 0xD6 | 0xF6 => 0xD1, // Ø/ø/Ö/ö after Æ
+        0xC5 | 0xE5 => 0xD2,               // Å/å after Ø
+        0xC0..=0xC3 | 0xE0..=0xE3 => b'A',
+        0xC7 | 0xE7 => b'C',
+        0xC8..=0xCB | 0xE8..=0xEB => b'E',
+        0xCC..=0xCF | 0xEC..=0xEF => b'I',
+        0xD1 | 0xF1 => b'N',
+        0xD2..=0xD5 | 0xF2..=0xF5 => b'O',
+        0xD9..=0xDB | 0xF9..=0xFB => b'U',
+        0xDC | 0xFC | 0xDD | 0xFD | 0xFF | 0x9F => b'Y',
+        0xDF | 0x8A | 0x9A => b'S',
+        0x8E | 0x9E => b'Z',
+        _ => latin1_general_ci_weight(ch),
+    }
+}
+
+/// `latin1_german1_ci` single-byte weight (German DIN-1 dictionary order:
+/// `Ä/ä == A`, `Ö/ö == O`, `Ü/ü == U`, `ß == S`).
+#[inline]
+pub(crate) fn latin1_german1_ci_weight(ch: char) -> u8 {
+    let b = char_to_latin1_byte(ch);
+    match b {
+        b'a'..=b'z' => b.to_ascii_uppercase(),
+        0xC0..=0xC5 | 0xE0..=0xE5 => b'A',
+        0xC7 | 0xE7 => b'C',
+        0xC8..=0xCB | 0xE8..=0xEB => b'E',
+        0xCC..=0xCF | 0xEC..=0xEF => b'I',
+        0xD1 | 0xF1 => b'N',
+        0xD2..=0xD6 | 0xF2..=0xF6 => b'O',
+        0xD9..=0xDC | 0xF9..=0xFC => b'U',
+        0xDD | 0xFD | 0xFF | 0x9F => b'Y',
+        0xDF | 0x8A | 0x9A => b'S',
+        0x8E | 0x9E => b'Z',
+        _ => latin1_general_ci_weight(ch),
+    }
+}
+
+/// Expand a string into `latin1_german2_ci` (DIN-2 phonebook) weight bytes:
+/// `Ä/ä -> AE`, `Ö/ö -> OE`, `Ü/ü -> UE`, `ß -> SS`.
+pub(crate) fn latin1_german2_weights(text: &str) -> Vec<u8> {
+    let mut weights = Vec::with_capacity(text.len() + 4);
+    for ch in text.chars() {
+        let b = char_to_latin1_byte(ch);
+        match b {
+            0xC4 | 0xE4 => {
+                weights.push(b'A');
+                weights.push(b'E');
+            }
+            0xD6 | 0xF6 => {
+                weights.push(b'O');
+                weights.push(b'E');
+            }
+            0xDC | 0xFC => {
+                weights.push(b'U');
+                weights.push(b'E');
+            }
+            0xDF => {
+                weights.push(b'S');
+                weights.push(b'S');
+            }
+            _ => weights.push(latin1_german1_ci_weight(ch)),
+        }
+    }
+    weights
+}
+
+pub(crate) fn german2_pad_sort_key(text: &str, out: &mut Vec<u8>) {
+    let weights = latin1_german2_weights(text);
+    pad_space_encode_bytes(&weights, b' ', out);
+}
+
+pub(crate) fn german2_weight_string(text: &str) -> Vec<u8> {
+    let mut w = latin1_german2_weights(text);
+    while w.last() == Some(&b' ') {
+        w.pop();
+    }
+    w
+}
+
+pub(crate) fn german2_pad_cmp(a: &str, b: &str) -> Ordering {
+    let wa = latin1_german2_weights(a);
+    let wb = latin1_german2_weights(b);
+    let max_len = wa.len().max(wb.len());
+    for i in 0..max_len {
+        let ca = wa.get(i).copied().unwrap_or(b' ');
+        let cb = wb.get(i).copied().unwrap_or(b' ');
+        let ord = ca.cmp(&cb);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
+}
+
+pub(crate) fn german2_like_prefix(prefix: &str, out: &mut Vec<u8>) -> bool {
+    let mut weights = latin1_german2_weights(prefix);
+    while weights.last() == Some(&b' ') {
+        weights.pop();
+    }
+    if weights.is_empty() {
+        return false;
+    }
+    pad_space_encode_bytes_prefix(&weights, b' ', out);
+    true
+}
+
 /// `ascii_general_ci` single-byte weight (ASCII `'a'..='z'` -> `'A'..='Z'`).
 #[inline]
 pub(crate) fn ascii_general_ci_weight(ch: char) -> u8 {
