@@ -918,6 +918,7 @@ pub(crate) fn alter_ops_need_rebuild(
     algorithm: AlterAlgorithm,
     catalog: &Catalog,
     foreign_key_checks: bool,
+    strict: bool,
 ) -> bool {
     if algorithm == AlterAlgorithm::Copy {
         return true;
@@ -933,14 +934,24 @@ pub(crate) fn alter_ops_need_rebuild(
     ) {
         Err(ExecutorError::Mysql { code: 1235, .. }) => true,
         Ok(_) => {
+            // In non-strict mode, tightening a column from NULL to NOT NULL
+            // must rewrite existing NULL values to the column default/zero value.
+            let tightens_null_non_strict = !strict
+                && probe.columns.iter().any(|new_col| {
+                    !new_col.nullable
+                        && def
+                            .get_column_by_id(new_col.id)
+                            .is_some_and(|old_col| old_col.nullable)
+                });
             // Shrinking a composite secondary index via DROP COLUMN also needs
             // a rebuild so stored `[a][b][pk]` keys match `[a][pk]`.
-            def.indexes.iter().any(|old_idx| {
-                !old_idx.is_primary()
-                    && probe.indexes.iter().any(|new_idx| {
-                        new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
-                    })
-            })
+            tightens_null_non_strict
+                || def.indexes.iter().any(|old_idx| {
+                    !old_idx.is_primary()
+                        && probe.indexes.iter().any(|new_idx| {
+                            new_idx.id == old_idx.id && new_idx.parts.len() != old_idx.parts.len()
+                        })
+                })
         }
         Err(_) => false,
     }

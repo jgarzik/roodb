@@ -2277,6 +2277,7 @@ impl QueryEngine {
                                 *algorithm,
                                 &catalog,
                                 self.session.foreign_key_checks,
+                                self.session.sql_mode().is_strict(),
                             )
                         })
                     };
@@ -2804,6 +2805,11 @@ impl QueryEngine {
                 .await
                 .map_err(ProtocolError::Executor)?
         {
+            if !self.session.sql_mode().is_strict() {
+                return Err(ProtocolError::Executor(needs_rebuild(
+                    "converting NULL values to NOT NULL defaults in non-strict mode",
+                )));
+            }
             return Err(ProtocolError::Executor(ExecutorError::mysql(
                 1138,
                 "22004",
@@ -3079,6 +3085,7 @@ impl QueryEngine {
                             *algorithm,
                             &catalog,
                             self.session.foreign_key_checks,
+                            self.session.sql_mode().is_strict(),
                         )
                     })
                 };
@@ -4290,6 +4297,7 @@ impl QueryEngine {
                             algorithm,
                             &catalog,
                             self.session.foreign_key_checks,
+                            self.session.sql_mode().is_strict(),
                         ) || crate::executor::ddl::alter_ops_rebuild_secondary_indexes(
                             &old_def,
                             &ops,
@@ -5350,6 +5358,7 @@ impl QueryEngine {
                                 *algorithm,
                                 &catalog,
                                 self.session.foreign_key_checks,
+                                self.session.sql_mode().is_strict(),
                             )
                         })
                     };
