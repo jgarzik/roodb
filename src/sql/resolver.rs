@@ -18,7 +18,7 @@ use crate::planner::logical::{
     ResolvedAssignment, ResolvedColumn, ResolvedExpr, ResolvedIndexHint, ResolvedJoin,
     ResolvedMultiDeleteTarget, ResolvedMultiUpdateTarget, ResolvedOrderByItem, ResolvedQuery,
     ResolvedSelect, ResolvedSelectItem, ResolvedStatement, ResolvedTableRef, ResolvedUnion,
-    UnaryOp, ViewSecurity, WindowFrame, WindowFrameBound, WindowFrameUnits,
+    SetOpKind, UnaryOp, ViewSecurity, WindowFrame, WindowFrameBound, WindowFrameUnits,
 };
 use crate::sql::error::{SqlError, SqlResult};
 use crate::sql::privileges::{HostPattern, Privilege, PrivilegeObject};
@@ -3903,10 +3903,18 @@ impl<'a> Resolver<'a> {
             sp::SetExpr::SetOperation {
                 left,
                 right,
-                op: sp::SetOperator::Union,
+                op,
                 set_quantifier,
                 ..
             } => {
+                let set_op = match op {
+                    sp::SetOperator::Union => SetOpKind::Union,
+                    sp::SetOperator::Intersect => SetOpKind::Intersect,
+                    sp::SetOperator::Except => SetOpKind::Except,
+                    other => {
+                        return Err(SqlError::Unsupported(format!("Set operation: {:?}", other)));
+                    }
+                };
                 let left_q = self.resolve_set_expr(left, outer_scope, raw_texts)?;
                 let right_q = self.resolve_set_expr(right, outer_scope, None)?;
                 if left_q.output_column_count() != right_q.output_column_count() {
@@ -3923,14 +3931,12 @@ impl<'a> Resolver<'a> {
                 Ok(ResolvedQuery::Union(ResolvedUnion {
                     left: Box::new(left_q),
                     right: Box::new(right_q),
+                    op: set_op,
                     all,
                     order_by: Vec::new(),
                     limit: None,
                     offset: None,
                 }))
-            }
-            sp::SetExpr::SetOperation { op, .. } => {
-                Err(SqlError::Unsupported(format!("Set operation: {:?}", op)))
             }
             sp::SetExpr::Query(inner_query) => {
                 self.resolve_query_with_raw(inner_query, outer_scope, raw_texts)

@@ -1223,9 +1223,19 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
         }
 
         PhysicalPlan::Union {
-            left, right, all, ..
+            left,
+            right,
+            op,
+            all,
         } => {
-            let kind = if *all { "Union all" } else { "Union distinct" };
+            let kind = match (op, *all) {
+                (crate::planner::logical::SetOpKind::Union, true) => "Union all",
+                (crate::planner::logical::SetOpKind::Union, false) => "Union distinct",
+                (crate::planner::logical::SetOpKind::Intersect, true) => "Intersect all",
+                (crate::planner::logical::SetOpKind::Intersect, false) => "Intersect distinct",
+                (crate::planner::logical::SetOpKind::Except, true) => "Except all",
+                (crate::planner::logical::SetOpKind::Except, false) => "Except distinct",
+            };
             let _ = writeln!(
                 out,
                 "{pad}-> {kind} (cost={:.2} rows={:.0})",
@@ -1484,7 +1494,10 @@ fn format_explain_json_block(
             out: &mut Vec<&'a PhysicalPlan>,
             any_distinct: &mut bool,
         ) {
-            if let PhysicalPlan::Union { left, right, all } = p {
+            if let PhysicalPlan::Union {
+                left, right, all, ..
+            } = p
+            {
                 if !*all {
                     *any_distinct = true;
                 }

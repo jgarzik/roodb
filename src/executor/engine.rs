@@ -1489,7 +1489,12 @@ impl ExecutorEngine {
                 Ok(Box::new(HashDistinct::with_collations(input_exec, cols)))
             }
 
-            PhysicalPlan::Union { left, right, all } => {
+            PhysicalPlan::Union {
+                left,
+                right,
+                op,
+                all,
+            } => {
                 let union_cols: Vec<crate::collation::CollationId> = plan
                     .output_columns_with_collation(self.connection_collation)
                     .into_iter()
@@ -1497,8 +1502,8 @@ impl ExecutorEngine {
                     .collect();
                 let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
                 let right_exec = self.build_compiled_node(right, exprs, cursor, params)?;
-                Ok(Box::new(Union::with_collations(
-                    left_exec, right_exec, *all, union_cols,
+                Ok(Box::new(Union::with_op_and_collations(
+                    left_exec, right_exec, *op, *all, union_cols,
                 )))
             }
 

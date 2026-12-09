@@ -276,10 +276,11 @@ pub enum PhysicalPlan {
     /// Hash-based distinct
     HashDistinct { input: Box<PhysicalPlan> },
 
-    /// UNION of two query plans
+    /// Set operation (`UNION` / `INTERSECT` / `EXCEPT`) of two query plans
     Union {
         left: Box<PhysicalPlan>,
         right: Box<PhysicalPlan>,
+        op: crate::planner::logical::SetOpKind,
         all: bool,
     },
 
@@ -3692,8 +3693,17 @@ impl PhysicalPlanner {
                     window_funcs,
                 })
             }
-            LogicalPlan::Union { left, right, all } => {
-                let branch_needed = if all { needed } else { None };
+            LogicalPlan::Union {
+                left,
+                right,
+                op,
+                all,
+            } => {
+                let branch_needed = if op == crate::planner::logical::SetOpKind::Union && all {
+                    needed
+                } else {
+                    None
+                };
                 Ok(PhysicalPlan::Union {
                     left: Box::new(Self::plan_node(
                         *left,
@@ -3702,6 +3712,7 @@ impl PhysicalPlanner {
                         None,
                     )?),
                     right: Box::new(Self::plan_node(*right, catalog, branch_needed, None)?),
+                    op,
                     all,
                 })
             }
