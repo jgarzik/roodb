@@ -509,6 +509,7 @@ async fn serve(
     let server = server
         .connection_threads(settings.connection_threads)
         .secure_file_priv(settings.secure_file_priv.clone())
+        .data_dir(&settings.data_dir)
         .ddl_backfill_batch_size(settings.ddl_backfill_batch_size)
         .bind()
         .await

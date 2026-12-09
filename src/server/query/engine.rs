@@ -126,6 +126,10 @@ pub struct QueryEngine {
     registration: Registration,
     /// Allowed directory for `LOAD DATA INFILE` (`None` = disabled/1290)
     secure_file_priv: Option<String>,
+    /// Data directory path reported by `@@datadir`
+    pub(crate) data_dir: String,
+    /// Client listener TCP port reported by `@@port`
+    pub(crate) server_port: u16,
     /// Replicated primary-driven online DDL / rebuild job runner
     ddl_jobs: Arc<crate::server::ddl_jobs::DdlJobRunner>,
     /// Active stored-routine local variables/parameters for native `Resolver`
@@ -564,6 +568,8 @@ impl QueryEngine {
             catalog_version: ctx.catalog.read().version_cell(),
             out,
             secure_file_priv: ctx.secure_file_priv.clone(),
+            data_dir: ctx.data_dir.clone(),
+            server_port: ctx.port,
             ddl_jobs: ctx.ddl_jobs.clone(),
             routine_locals: None,
         }

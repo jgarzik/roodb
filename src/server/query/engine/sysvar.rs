@@ -53,6 +53,19 @@ impl QueryEngine {
             } else {
                 self.session.autocommit
             }),
+            SysVar::Basedir => {
+                let dir = std::env::current_exe()
+                    .ok()
+                    .and_then(|p| p.parent().map(|d| d.to_string_lossy().into_owned()))
+                    .map(|mut s| {
+                        if !s.ends_with(std::path::MAIN_SEPARATOR) && !s.ends_with('/') {
+                            s.push(std::path::MAIN_SEPARATOR);
+                        }
+                        s
+                    })
+                    .unwrap_or_else(|| format!(".{}", std::path::MAIN_SEPARATOR));
+                Datum::String(dir)
+            }
             SysVar::CharacterSetClient => Datum::String(
                 if global {
                     g.character_set_client
@@ -123,13 +136,21 @@ impl QueryEngine {
                 .name()
                 .to_string(),
             ),
+            SysVar::Datadir => Datum::String(self.data_dir.clone()),
             SysVar::ErrorCount => Datum::UnsignedInt(self.session.diagnostics.prev_error_count()),
             SysVar::ForeignKeyChecks => bool_datum(if global {
                 txn_defaults.foreign_key_checks
             } else {
                 self.session.foreign_key_checks
             }),
-            SysVar::HaveOpenssl | SysVar::HaveSsl => Datum::String("YES".to_string()),
+            SysVar::HaveCrypt | SysVar::HaveGeometry | SysVar::HaveOpenssl | SysVar::HaveSsl => {
+                Datum::String("YES".to_string())
+            }
+            SysVar::HaveDynamicLoading
+            | SysVar::HaveProfiling
+            | SysVar::HaveQueryCache
+            | SysVar::HaveSymlink => Datum::String("NO".to_string()),
+            SysVar::LogBin => bool_datum(false),
             SysVar::Identity | SysVar::LastInsertId | SysVar::InsertId => {
                 let val = self.session.get_user_variable("__sys_last_insert_id");
                 match val {
@@ -157,6 +178,7 @@ impl QueryEngine {
             } else {
                 self.session.diagnostics.max_error_count() as u64
             }),
+            SysVar::Port => Datum::UnsignedInt(u64::from(self.server_port)),
             SysVar::PseudoThreadId => Datum::UnsignedInt(u64::from(self.connection_id)),
             SysVar::RandSeed1 | SysVar::RandSeed2 => Datum::UnsignedInt(0),
             SysVar::ReadOnly | SysVar::SuperReadOnly => bool_datum(self.session.is_read_only),
@@ -164,6 +186,17 @@ impl QueryEngine {
                 Some(dir) => Datum::String(dir.clone()),
                 None => Datum::Null,
             },
+            SysVar::ServerId => {
+                if let Some(SysVarValue::Uint(v)) = g.compat.get(&SysVar::ServerId) {
+                    Datum::UnsignedInt(*v)
+                } else {
+                    Datum::UnsignedInt(self.raft_node.id())
+                }
+            }
+            SysVar::ServerUuid => {
+                let id = self.raft_node.id();
+                Datum::String(format!("00000000-0000-0000-0000-{id:012x}"))
+            }
             SysVar::SqlMode => Datum::String(if global {
                 g.sql_mode.to_mysql_string()
             } else {
@@ -202,6 +235,19 @@ impl QueryEngine {
             }),
             SysVar::Version => Datum::String("8.0.0-RooDB".to_string()),
             SysVar::VersionComment => Datum::String("RooDB".to_string()),
+            SysVar::VersionCompileMachine => Datum::String(std::env::consts::ARCH.to_string()),
+            SysVar::VersionCompileOs => {
+                let os = if cfg!(target_os = "linux") {
+                    "Linux"
+                } else if cfg!(target_os = "macos") {
+                    "macOS"
+                } else if cfg!(target_os = "windows") {
+                    "Win64"
+                } else {
+                    std::env::consts::OS
+                };
+                Datum::String(os.to_string())
+            }
             SysVar::WarningCount => {
                 Datum::UnsignedInt(self.session.diagnostics.prev_warning_count())
             }
