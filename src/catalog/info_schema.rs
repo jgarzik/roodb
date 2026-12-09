@@ -40,6 +40,14 @@ pub enum InfoSchemaTable {
     Collations,
     /// The open connections (from the server, not the catalog).
     Processlist,
+    /// Scheduled events (`INFORMATION_SCHEMA.EVENTS`).
+    Events,
+    /// Global user privileges (`INFORMATION_SCHEMA.USER_PRIVILEGES`).
+    UserPrivileges,
+    /// Tables referenced by views (`INFORMATION_SCHEMA.VIEW_TABLE_USAGE`).
+    ViewTableUsage,
+    /// Active InnoDB transactions (`INFORMATION_SCHEMA.INNODB_TRX`).
+    InnodbTrx,
 }
 
 impl InfoSchemaTable {
@@ -62,6 +70,10 @@ impl InfoSchemaTable {
             "CHARACTER_SETS" => Some(Self::CharacterSets),
             "COLLATIONS" => Some(Self::Collations),
             "PROCESSLIST" => Some(Self::Processlist),
+            "EVENTS" => Some(Self::Events),
+            "USER_PRIVILEGES" => Some(Self::UserPrivileges),
+            "VIEW_TABLE_USAGE" => Some(Self::ViewTableUsage),
+            "INNODB_TRX" => Some(Self::InnodbTrx),
             _ => None,
         }
     }
@@ -85,6 +97,10 @@ impl InfoSchemaTable {
             Self::CharacterSets => "CHARACTER_SETS",
             Self::Collations => "COLLATIONS",
             Self::Processlist => "PROCESSLIST",
+            Self::Events => "EVENTS",
+            Self::UserPrivileges => "USER_PRIVILEGES",
+            Self::ViewTableUsage => "VIEW_TABLE_USAGE",
+            Self::InnodbTrx => "INNODB_TRX",
         }
     }
 
@@ -107,6 +123,10 @@ impl InfoSchemaTable {
             Self::CharacterSets,
             Self::Collations,
             Self::Processlist,
+            Self::Events,
+            Self::UserPrivileges,
+            Self::ViewTableUsage,
+            Self::InnodbTrx,
         ]
     }
 
@@ -351,6 +371,72 @@ impl InfoSchemaTable {
                 i("SORTLEN", false),
                 s("PAD_ATTRIBUTE", 9, false),
             ],
+            Self::Events => vec![
+                s("EVENT_CATALOG", 64, false),
+                s("EVENT_SCHEMA", 64, false),
+                s("EVENT_NAME", 64, false),
+                s("DEFINER", 288, false),
+                s("TIME_ZONE", 64, false),
+                s("EVENT_BODY", 3, false),
+                t("EVENT_DEFINITION", false),
+                s("EVENT_TYPE", 9, false),
+                s("EXECUTE_AT", 32, true),
+                s("INTERVAL_VALUE", 256, true),
+                s("INTERVAL_FIELD", 18, true),
+                s("SQL_MODE", 512, false),
+                s("STARTS", 32, true),
+                s("ENDS", 32, true),
+                s("STATUS", 21, false),
+                s("ON_COMPLETION", 12, false),
+                s("CREATED", 32, false),
+                s("LAST_ALTERED", 32, false),
+                s("LAST_EXECUTED", 32, true),
+                s("EVENT_COMMENT", 2048, false),
+                i("ORIGINATOR", false),
+                s("CHARACTER_SET_CLIENT", 64, false),
+                s("COLLATION_CONNECTION", 64, false),
+                s("DATABASE_COLLATION", 64, false),
+            ],
+            Self::UserPrivileges => vec![
+                s("GRANTEE", 292, false),
+                s("TABLE_CATALOG", 512, false),
+                s("PRIVILEGE_TYPE", 64, false),
+                s("IS_GRANTABLE", 3, false),
+            ],
+            Self::ViewTableUsage => vec![
+                s("VIEW_CATALOG", 64, false),
+                s("VIEW_SCHEMA", 64, false),
+                s("VIEW_NAME", 64, false),
+                s("TABLE_CATALOG", 64, false),
+                s("TABLE_SCHEMA", 64, false),
+                s("TABLE_NAME", 64, false),
+            ],
+            Self::InnodbTrx => vec![
+                s("trx_id", 18, false),
+                s("trx_state", 13, false),
+                s("trx_started", 32, false),
+                s("trx_requested_lock_id", 105, true),
+                s("trx_wait_started", 32, true),
+                i("trx_weight", false),
+                i("trx_mysql_thread_id", false),
+                s("trx_query", 1024, true),
+                s("trx_operation_state", 64, true),
+                i("trx_tables_in_use", false),
+                i("trx_tables_locked", false),
+                i("trx_lock_structs", false),
+                i("trx_lock_memory_bytes", false),
+                i("trx_rows_locked", false),
+                i("trx_rows_modified", false),
+                i("trx_concurrency_tickets", false),
+                s("trx_isolation_level", 16, false),
+                i("trx_unique_checks", false),
+                i("trx_foreign_key_checks", false),
+                s("trx_last_foreign_key_error", 256, true),
+                i("trx_adaptive_hash_latched", false),
+                i("trx_adaptive_hash_timeout", false),
+                i("trx_is_read_only", false),
+                i("trx_autocommit_non_locking", false),
+            ],
         }
     }
 
@@ -394,7 +480,11 @@ impl InfoSchemaTable {
             Self::Triggers => materialize_triggers(catalog),
             Self::CharacterSets => materialize_character_sets(),
             Self::Collations => materialize_collations(),
-            Self::Plugins | Self::Processlist => Vec::new(),
+            Self::Events => materialize_events(catalog),
+            Self::ViewTableUsage => materialize_view_table_usage(catalog),
+            Self::Plugins | Self::Processlist | Self::UserPrivileges | Self::InnodbTrx => {
+                Vec::new()
+            }
         };
         let Some(eff) = privs else {
             return rows;
@@ -473,12 +563,625 @@ fn filter_info_schema_rows(
             .into_iter()
             .filter(|r| eff.has_any_on_table(str_col(r, 5), str_col(r, 6)))
             .collect(),
+        InfoSchemaTable::Events => rows
+            .into_iter()
+            .filter(|r| eff.has_any_on_database(str_col(r, 1)))
+            .collect(),
+        InfoSchemaTable::ViewTableUsage => rows
+            .into_iter()
+            .filter(|r| eff.has_any_on_table(str_col(r, 1), str_col(r, 2)))
+            .collect(),
         InfoSchemaTable::Engines
         | InfoSchemaTable::Plugins
         | InfoSchemaTable::CharacterSets
         | InfoSchemaTable::Collations
-        | InfoSchemaTable::Processlist => rows,
+        | InfoSchemaTable::Processlist
+        | InfoSchemaTable::UserPrivileges
+        | InfoSchemaTable::InnodbTrx => rows,
     }
+}
+
+/// Supported MySQL 8.0 virtual system tables under the `mysql` database backed
+/// directly by live in-memory state (`AclStore` / optimizer cost defaults) with
+/// zero on-disk schema version bump.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VirtualMysqlTable {
+    User,
+    Db,
+    ServerCost,
+    EngineCost,
+    GeneralLog,
+    SlowLog,
+    HelpCategory,
+}
+
+impl VirtualMysqlTable {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "user" => Some(Self::User),
+            "db" => Some(Self::Db),
+            "server_cost" => Some(Self::ServerCost),
+            "engine_cost" => Some(Self::EngineCost),
+            "general_log" => Some(Self::GeneralLog),
+            "slow_log" => Some(Self::SlowLog),
+            "help_category" => Some(Self::HelpCategory),
+            _ => None,
+        }
+    }
+
+    pub fn sql_name(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Db => "db",
+            Self::ServerCost => "server_cost",
+            Self::EngineCost => "engine_cost",
+            Self::GeneralLog => "general_log",
+            Self::SlowLog => "slow_log",
+            Self::HelpCategory => "help_category",
+        }
+    }
+
+    pub fn columns(self) -> Vec<(String, DataType, bool)> {
+        let s = |name: &str, len: u32, nullable: bool| {
+            (name.to_string(), DataType::Varchar(len), nullable)
+        };
+        let yn = |name: &str| (name.to_string(), DataType::Varchar(1), false);
+        let i = |name: &str, nullable: bool| (name.to_string(), DataType::BigInt, nullable);
+        match self {
+            Self::User => vec![
+                s("Host", 255, false),
+                s("User", 32, false),
+                yn("Select_priv"),
+                yn("Insert_priv"),
+                yn("Update_priv"),
+                yn("Delete_priv"),
+                yn("Create_priv"),
+                yn("Drop_priv"),
+                yn("Reload_priv"),
+                yn("Shutdown_priv"),
+                yn("Process_priv"),
+                yn("File_priv"),
+                yn("Grant_priv"),
+                yn("References_priv"),
+                yn("Index_priv"),
+                yn("Alter_priv"),
+                yn("Show_db_priv"),
+                yn("Super_priv"),
+                yn("Create_tmp_table_priv"),
+                yn("Lock_tables_priv"),
+                yn("Execute_priv"),
+                yn("Repl_slave_priv"),
+                yn("Repl_client_priv"),
+                yn("Create_view_priv"),
+                yn("Show_view_priv"),
+                yn("Create_routine_priv"),
+                yn("Alter_routine_priv"),
+                yn("Create_user_priv"),
+                yn("Event_priv"),
+                yn("Trigger_priv"),
+                yn("Create_tablespace_priv"),
+                s("ssl_type", 9, false),
+                s("ssl_cipher", 255, false),
+                s("x509_issuer", 255, false),
+                s("x509_subject", 255, false),
+                i("max_questions", false),
+                i("max_updates", false),
+                i("max_connections", false),
+                i("max_user_connections", false),
+                s("plugin", 64, false),
+                s("authentication_string", 255, true),
+                yn("password_expired"),
+                s("password_last_changed", 32, true),
+                i("password_lifetime", true),
+                yn("account_locked"),
+                yn("Create_role_priv"),
+                yn("Drop_role_priv"),
+                i("Password_reuse_history", true),
+                i("Password_reuse_time", true),
+                s("Password_require_current", 1, true),
+                s("User_attributes", 1024, true),
+            ],
+            Self::Db => vec![
+                s("Host", 255, false),
+                s("Db", 64, false),
+                s("User", 32, false),
+                yn("Select_priv"),
+                yn("Insert_priv"),
+                yn("Update_priv"),
+                yn("Delete_priv"),
+                yn("Create_priv"),
+                yn("Drop_priv"),
+                yn("Grant_priv"),
+                yn("References_priv"),
+                yn("Index_priv"),
+                yn("Alter_priv"),
+                yn("Create_tmp_table_priv"),
+                yn("Lock_tables_priv"),
+                yn("Create_view_priv"),
+                yn("Show_view_priv"),
+                yn("Create_routine_priv"),
+                yn("Alter_routine_priv"),
+                yn("Execute_priv"),
+                yn("Event_priv"),
+                yn("Trigger_priv"),
+            ],
+            Self::ServerCost => vec![
+                s("cost_name", 64, false),
+                ("cost_value".to_string(), DataType::Float, true),
+                s("last_update", 32, false),
+                s("comment", 1024, true),
+                ("default_value".to_string(), DataType::Float, true),
+            ],
+            Self::EngineCost => vec![
+                s("engine_name", 64, false),
+                i("device_type", false),
+                s("cost_name", 64, false),
+                ("cost_value".to_string(), DataType::Float, true),
+                s("last_update", 32, false),
+                s("comment", 1024, true),
+                ("default_value".to_string(), DataType::Float, true),
+            ],
+            Self::GeneralLog => vec![
+                s("event_time", 32, false),
+                s("user_host", 256, false),
+                i("thread_id", false),
+                i("server_id", false),
+                s("command_type", 64, false),
+                ("argument".to_string(), DataType::Text, false),
+            ],
+            Self::SlowLog => vec![
+                s("start_time", 32, false),
+                s("user_host", 256, false),
+                s("query_time", 32, false),
+                s("lock_time", 32, false),
+                i("rows_sent", false),
+                i("rows_examined", false),
+                s("db", 512, false),
+                i("last_insert_id", false),
+                i("insert_id", false),
+                i("server_id", false),
+                ("sql_text".to_string(), DataType::Text, false),
+                i("thread_id", false),
+            ],
+            Self::HelpCategory => vec![
+                i("help_category_id", false),
+                s("name", 64, false),
+                i("parent_category_id", true),
+                ("url".to_string(), DataType::Text, false),
+            ],
+        }
+    }
+
+    pub fn to_table_def(self) -> TableDef {
+        let mut td = TableDef::new(crate::catalog::TableName::new(
+            crate::catalog::system_tables::SYSTEM_DATABASE,
+            self.sql_name(),
+        ));
+        for (name, data_type, nullable) in self.columns() {
+            td = td.column(crate::catalog::ColumnDef::new(name, data_type).nullable(nullable));
+        }
+        td
+    }
+
+    pub fn materialize(self, acl: Option<&crate::sql::AclSnapshot>) -> Vec<Row> {
+        match self {
+            Self::User => materialize_mysql_user(acl),
+            Self::Db => materialize_mysql_db(acl),
+            Self::ServerCost => materialize_mysql_server_cost(),
+            Self::EngineCost => materialize_mysql_engine_cost(),
+            Self::GeneralLog | Self::SlowLog | Self::HelpCategory => Vec::new(),
+        }
+    }
+}
+
+/// Unified typed handle for any virtual table (`information_schema.*` or virtual `mysql.*`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum VirtualTable {
+    InfoSchema(InfoSchemaTable),
+    Mysql(VirtualMysqlTable),
+}
+
+impl VirtualTable {
+    pub fn from_table_name(name: &crate::catalog::TableName) -> Option<Self> {
+        if is_info_schema_db(&name.database) {
+            InfoSchemaTable::from_name(&name.table).map(Self::InfoSchema)
+        } else if name
+            .database
+            .eq_ignore_ascii_case(crate::catalog::system_tables::SYSTEM_DATABASE)
+        {
+            VirtualMysqlTable::from_name(&name.table).map(Self::Mysql)
+        } else {
+            None
+        }
+    }
+
+    pub fn columns(self) -> Vec<(String, DataType, bool)> {
+        match self {
+            Self::InfoSchema(t) => t.columns(),
+            Self::Mysql(t) => t.columns(),
+        }
+    }
+
+    pub fn to_table_def(self) -> TableDef {
+        match self {
+            Self::InfoSchema(t) => t.to_table_def(),
+            Self::Mysql(t) => t.to_table_def(),
+        }
+    }
+}
+
+/// Return `true` if `name` refers to a virtual `information_schema.*` or virtual `mysql.*` table.
+#[inline]
+pub fn is_virtual_table(name: &crate::catalog::TableName) -> bool {
+    VirtualTable::from_table_name(name).is_some()
+}
+
+/// Materialize `INFORMATION_SCHEMA.USER_PRIVILEGES` from a live [`crate::sql::AclSnapshot`].
+pub fn materialize_user_privileges(
+    acl: Option<&crate::sql::AclSnapshot>,
+    privs: Option<&crate::sql::EffectivePrivileges>,
+) -> Vec<Row> {
+    use crate::sql::{Privilege, PrivilegeObject};
+    let Some(snap) = acl else {
+        return Vec::new();
+    };
+    let caller_is_admin = privs.is_none_or(|p| {
+        p.has_privilege(&crate::sql::RequiredPrivilege::global(Privilege::Super))
+            || p.has_privilege(&crate::sql::RequiredPrivilege::select("mysql", "user"))
+    });
+    let mut rows = Vec::new();
+    for user in &snap.users {
+        if !caller_is_admin && privs.is_some_and(|p| p.account != user.account) {
+            continue;
+        }
+        let grantee = format!("'{}'@'{}'", user.account.user, user.account.host);
+        let grants = snap
+            .grants_by_grantee
+            .get(&user.account)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut emitted_any = false;
+        let mut seen = std::collections::BTreeMap::<String, bool>::new();
+        for g in grants {
+            if !matches!(g.object, PrivilegeObject::Global) {
+                continue;
+            }
+            let expanded = if g.privilege == Privilege::All {
+                Privilege::expand_all_for(&PrivilegeObject::Global)
+            } else {
+                vec![g.privilege]
+            };
+            for p in expanded {
+                let name = p.to_str().to_string();
+                let entry = seen.entry(name).or_insert(false);
+                *entry = *entry || g.with_grant_option;
+            }
+        }
+        for (priv_name, grantable) in seen {
+            emitted_any = true;
+            rows.push(Row::new(vec![
+                s(grantee.clone()),
+                s("def"),
+                s(priv_name),
+                s(if grantable { "YES" } else { "NO" }),
+            ]));
+        }
+        if !emitted_any {
+            rows.push(Row::new(vec![s(grantee), s("def"), s("USAGE"), s("NO")]));
+        }
+    }
+    rows
+}
+
+fn materialize_events(catalog: &Catalog) -> Vec<Row> {
+    let mut dbs = catalog.list_databases();
+    dbs.sort();
+    let mut rows = Vec::new();
+    for db in dbs {
+        let mut events = catalog.get_events_in_database(&db);
+        events.sort_by(|a, b| a.name.cmp(&b.name));
+        for ev in events {
+            let ev_type = if ev.schedule_sql.to_ascii_uppercase().contains("EVERY") {
+                "RECURRING"
+            } else {
+                "ONE TIME"
+            };
+            rows.push(Row::new(vec![
+                s("def"),
+                s(&ev.database),
+                s(&ev.name),
+                s(ev.definer.to_string()),
+                s("SYSTEM"),
+                s("SQL"),
+                s(&ev.body_sql),
+                s(ev_type),
+                Datum::Null,
+                Datum::Null,
+                Datum::Null,
+                s("ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION"),
+                Datum::Null,
+                Datum::Null,
+                s(&ev.status),
+                s("NOT PRESERVE"),
+                s("2026-01-01 00:00:00"),
+                s("2026-01-01 00:00:00"),
+                Datum::Null,
+                s(&ev.comment),
+                Datum::Int(1),
+                s("utf8mb4"),
+                s("utf8mb4_0900_ai_ci"),
+                s("utf8mb4_0900_ai_ci"),
+            ]));
+        }
+    }
+    rows
+}
+
+fn materialize_view_table_usage(catalog: &Catalog) -> Vec<Row> {
+    let mut view_names = catalog.get_view_names();
+    view_names.sort_by(|a, b| {
+        a.database
+            .cmp(&b.database)
+            .then_with(|| a.table.cmp(&b.table))
+    });
+    let mut rows = Vec::new();
+    for vname in view_names {
+        let Some(view) = catalog.get_view(&vname) else {
+            continue;
+        };
+        let Ok(stmt) = crate::sql::Parser::parse_one(&view.query_sql) else {
+            continue;
+        };
+        let mut refs = Vec::new();
+        collect_stmt_table_names(&stmt, &view.name.database, &mut refs);
+        refs.sort();
+        refs.dedup();
+        for (tdb, tname) in refs {
+            rows.push(Row::new(vec![
+                s("def"),
+                s(&view.name.database),
+                s(&view.name.table),
+                s("def"),
+                s(tdb),
+                s(tname),
+            ]));
+        }
+    }
+    rows
+}
+
+fn collect_stmt_table_names(
+    stmt: &sqlparser::ast::Statement,
+    default_db: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    use sqlparser::ast::{SetExpr, Statement, TableFactor};
+    fn walk_factor(f: &TableFactor, default_db: &str, out: &mut Vec<(String, String)>) {
+        match f {
+            TableFactor::Table { name, .. } => {
+                let parts: Vec<String> = name
+                    .0
+                    .iter()
+                    .filter_map(|p| p.as_ident().map(|i| i.value.clone()))
+                    .collect();
+                match parts.as_slice() {
+                    [t] => out.push((default_db.to_string(), t.clone())),
+                    [d, t] => out.push((d.clone(), t.clone())),
+                    _ => {}
+                }
+            }
+            TableFactor::Derived { subquery, .. } => walk_set_expr(&subquery.body, default_db, out),
+            TableFactor::NestedJoin {
+                table_with_joins, ..
+            } => {
+                walk_factor(&table_with_joins.relation, default_db, out);
+                for j in &table_with_joins.joins {
+                    walk_factor(&j.relation, default_db, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn walk_set_expr(se: &SetExpr, default_db: &str, out: &mut Vec<(String, String)>) {
+        match se {
+            SetExpr::Select(sel) => {
+                for twj in &sel.from {
+                    walk_factor(&twj.relation, default_db, out);
+                    for j in &twj.joins {
+                        walk_factor(&j.relation, default_db, out);
+                    }
+                }
+            }
+            SetExpr::Query(q) => walk_set_expr(&q.body, default_db, out),
+            SetExpr::SetOperation { left, right, .. } => {
+                walk_set_expr(left, default_db, out);
+                walk_set_expr(right, default_db, out);
+            }
+            _ => {}
+        }
+    }
+    if let Statement::Query(q) = stmt {
+        walk_set_expr(&q.body, default_db, out);
+    }
+}
+
+fn materialize_mysql_user(acl: Option<&crate::sql::AclSnapshot>) -> Vec<Row> {
+    use crate::sql::{Privilege, PrivilegeObject};
+    let Some(snap) = acl else {
+        return Vec::new();
+    };
+    let mut rows = Vec::with_capacity(snap.users.len());
+    for user in &snap.users {
+        let grants = snap
+            .grants_by_grantee
+            .get(&user.account)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let has_global = |p: Privilege| -> Datum {
+            let ok = grants.iter().any(|g| {
+                matches!(g.object, PrivilegeObject::Global)
+                    && (g.privilege == Privilege::All || g.privilege == p)
+            });
+            s(if ok { "Y" } else { "N" })
+        };
+        let has_grant_opt = grants
+            .iter()
+            .any(|g| matches!(g.object, PrivilegeObject::Global) && g.with_grant_option);
+        rows.push(Row::new(vec![
+            s(&user.account.host),
+            s(&user.account.user),
+            has_global(Privilege::Select),
+            has_global(Privilege::Insert),
+            has_global(Privilege::Update),
+            has_global(Privilege::Delete),
+            has_global(Privilege::Create),
+            has_global(Privilege::Drop),
+            has_global(Privilege::Reload),
+            has_global(Privilege::Shutdown),
+            has_global(Privilege::Process),
+            has_global(Privilege::File),
+            s(if has_grant_opt { "Y" } else { "N" }),
+            has_global(Privilege::References),
+            has_global(Privilege::Index),
+            has_global(Privilege::Alter),
+            has_global(Privilege::ShowDatabases),
+            has_global(Privilege::Super),
+            has_global(Privilege::CreateTemporaryTables),
+            has_global(Privilege::LockTables),
+            has_global(Privilege::Execute),
+            has_global(Privilege::ReplicationSlave),
+            has_global(Privilege::ReplicationClient),
+            has_global(Privilege::CreateView),
+            has_global(Privilege::ShowView),
+            has_global(Privilege::CreateRoutine),
+            has_global(Privilege::AlterRoutine),
+            has_global(Privilege::CreateUser),
+            has_global(Privilege::Event),
+            has_global(Privilege::Trigger),
+            has_global(Privilege::CreateTablespace),
+            s(""),
+            s(""),
+            s(""),
+            s(""),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            s(&user.auth_plugin),
+            s(&user.password_hash),
+            s(if user.password_expired { "Y" } else { "N" }),
+            s("2026-01-01 00:00:00"),
+            Datum::Null,
+            s(if user.account_locked { "Y" } else { "N" }),
+            has_global(Privilege::RoleAdmin),
+            has_global(Privilege::RoleAdmin),
+            Datum::Null,
+            Datum::Null,
+            Datum::Null,
+            Datum::Null,
+        ]));
+    }
+    rows
+}
+
+fn materialize_mysql_db(acl: Option<&crate::sql::AclSnapshot>) -> Vec<Row> {
+    use crate::sql::{Privilege, PrivilegeObject};
+    let Some(snap) = acl else {
+        return Vec::new();
+    };
+    let mut grouped: std::collections::BTreeMap<
+        (String, String, String),
+        Vec<&crate::sql::GrantEntry>,
+    > = std::collections::BTreeMap::new();
+    for (acct, grants) in &snap.grants_by_grantee {
+        for g in grants {
+            if let PrivilegeObject::Database(ref db) = g.object {
+                grouped
+                    .entry((acct.host.clone(), db.clone(), acct.user.clone()))
+                    .or_default()
+                    .push(g);
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(grouped.len());
+    for ((host, db, user), grants) in grouped {
+        let has = |p: Privilege| -> Datum {
+            let ok = grants
+                .iter()
+                .any(|g| g.privilege == Privilege::All || g.privilege == p);
+            s(if ok { "Y" } else { "N" })
+        };
+        let has_grant_opt = grants.iter().any(|g| g.with_grant_option);
+        rows.push(Row::new(vec![
+            s(host),
+            s(db),
+            s(user),
+            has(Privilege::Select),
+            has(Privilege::Insert),
+            has(Privilege::Update),
+            has(Privilege::Delete),
+            has(Privilege::Create),
+            has(Privilege::Drop),
+            s(if has_grant_opt { "Y" } else { "N" }),
+            has(Privilege::References),
+            has(Privilege::Index),
+            has(Privilege::Alter),
+            has(Privilege::CreateTemporaryTables),
+            has(Privilege::LockTables),
+            has(Privilege::CreateView),
+            has(Privilege::ShowView),
+            has(Privilege::CreateRoutine),
+            has(Privilege::AlterRoutine),
+            has(Privilege::Execute),
+            has(Privilege::Event),
+            has(Privilege::Trigger),
+        ]));
+    }
+    rows
+}
+
+fn materialize_mysql_server_cost() -> Vec<Row> {
+    const DEFAULTS: &[(&str, f64)] = &[
+        ("disk_temptable_create_cost", 20.0),
+        ("disk_temptable_row_cost", 0.5),
+        ("key_compare_cost", 0.05),
+        ("memory_temptable_create_cost", 1.0),
+        ("memory_temptable_row_cost", 0.1),
+        ("row_evaluate_cost", 0.1),
+    ];
+    DEFAULTS
+        .iter()
+        .map(|&(name, def)| {
+            Row::new(vec![
+                s(name),
+                Datum::Null,
+                s("2026-01-01 00:00:00"),
+                Datum::Null,
+                Datum::Float(def),
+            ])
+        })
+        .collect()
+}
+
+fn materialize_mysql_engine_cost() -> Vec<Row> {
+    const DEFAULTS: &[(&str, f64)] = &[
+        ("io_block_read_cost", 1.0),
+        ("memory_block_read_cost", 0.25),
+    ];
+    DEFAULTS
+        .iter()
+        .map(|&(name, def)| {
+            Row::new(vec![
+                s("default"),
+                Datum::Int(0),
+                s(name),
+                Datum::Null,
+                s("2026-01-01 00:00:00"),
+                Datum::Null,
+                Datum::Float(def),
+            ])
+        })
+        .collect()
 }
 
 fn s(val: impl Into<String>) -> Datum {

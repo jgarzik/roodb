@@ -2373,6 +2373,7 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
+            .with_acl_store(Some(Arc::clone(&self.acl_store)))
             .with_collation(self.session.collation_connection)
             .with_trigger_host(host.clone())
             .with_stored_fn_host(host);
@@ -2410,6 +2411,7 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
+            .with_acl_store(Some(Arc::clone(&self.acl_store)))
             .with_collation(self.session.collation_connection)
             .with_trigger_host(trigger_host.clone())
             .with_stored_fn_host(trigger_host)
@@ -6426,6 +6428,7 @@ impl QueryEngine {
             .with_temp_storage(self.temp.clone())
             .with_processes(self.process_list_for(&plan_use))
             .with_privileges(self.info_schema_privileges(&plan_use))
+            .with_acl_store(Some(Arc::clone(&self.acl_store)))
             .with_collation(self.session.collation_connection)
             .with_trigger_host(host.clone())
             .with_stored_fn_host(host);
@@ -7185,16 +7188,16 @@ impl QueryEngine {
                 }
             }
 
-            let table_def_opt =
-                if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
-                    crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
-                        .map(|vt| vt.to_table_def())
-                } else if let Some(temp_def) = self.temp.get_table(&table_name) {
-                    Some(temp_def)
-                } else {
-                    let catalog = self.catalog.read();
-                    catalog.get_table(&table_name).cloned()
-                };
+            let table_def_opt = if let Some(vt) =
+                crate::catalog::info_schema::VirtualTable::from_table_name(&table_name)
+            {
+                Some(vt.to_table_def())
+            } else if let Some(temp_def) = self.temp.get_table(&table_name) {
+                Some(temp_def)
+            } else {
+                let catalog = self.catalog.read();
+                catalog.get_table(&table_name).cloned()
+            };
 
             match table_def_opt {
                 Some(td) if full => {
@@ -9295,6 +9298,7 @@ impl QueryEngine {
         .with_temp_storage(self.temp.clone())
         .with_processes(procs)
         .with_privileges(privs)
+        .with_acl_store(Some(Arc::clone(&self.acl_store)))
         .with_collation(self.session.collation_connection)
         .with_trigger_host(host.clone())
         .with_stored_fn_host(host);

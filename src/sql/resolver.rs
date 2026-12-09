@@ -2891,9 +2891,10 @@ impl<'a> Resolver<'a> {
                     meta.resolved_ref.clone()
                 };
                 if tr.inner_query.is_some()
-                    || tr.table.as_ref().is_some_and(|t| {
-                        crate::catalog::info_schema::is_info_schema_db(&t.database)
-                    })
+                    || tr
+                        .table
+                        .as_ref()
+                        .is_some_and(crate::catalog::info_schema::is_virtual_table)
                 {
                     scope.add_derived_table(&meta.effective_alias, &tr.columns);
                 } else if let Some(tdef) = self.table_of(&tr) {
@@ -3488,9 +3489,10 @@ impl<'a> Resolver<'a> {
                     meta.resolved_ref.clone()
                 };
                 if tr.inner_query.is_some()
-                    || tr.table.as_ref().is_some_and(|t| {
-                        crate::catalog::info_schema::is_info_schema_db(&t.database)
-                    })
+                    || tr
+                        .table
+                        .as_ref()
+                        .is_some_and(crate::catalog::info_schema::is_virtual_table)
                 {
                     scope.add_derived_table(&meta.effective_alias, &tr.columns);
                 } else if let Some(tdef) = self.table_of(&tr) {
@@ -4092,9 +4094,10 @@ impl<'a> Resolver<'a> {
                     .clone()
                     .unwrap_or_else(|| table_ref.name.clone());
                 if table_ref.inner_query.is_some()
-                    || table_ref.table.as_ref().is_some_and(|t| {
-                        crate::catalog::info_schema::is_info_schema_db(&t.database)
-                    })
+                    || table_ref
+                        .table
+                        .as_ref()
+                        .is_some_and(crate::catalog::info_schema::is_virtual_table)
                 {
                     let db = table_ref
                         .table
@@ -4113,9 +4116,11 @@ impl<'a> Resolver<'a> {
                     .clone()
                     .unwrap_or_else(|| join.table.name.clone());
                 if join.table.inner_query.is_some()
-                    || join.table.table.as_ref().is_some_and(|t| {
-                        crate::catalog::info_schema::is_info_schema_db(&t.database)
-                    })
+                    || join
+                        .table
+                        .table
+                        .as_ref()
+                        .is_some_and(crate::catalog::info_schema::is_virtual_table)
                 {
                     let db = join
                         .table
@@ -4656,9 +4661,10 @@ impl<'a> Resolver<'a> {
                     }
 
                     if table_ref.inner_query.is_some()
-                        || table_ref.table.as_ref().is_some_and(|t| {
-                            crate::catalog::info_schema::is_info_schema_db(&t.database)
-                        })
+                        || table_ref
+                            .table
+                            .as_ref()
+                            .is_some_and(crate::catalog::info_schema::is_virtual_table)
                     {
                         // Derived table, view, or virtual information_schema table
                         let db = table_ref
@@ -4748,9 +4754,10 @@ impl<'a> Resolver<'a> {
 
                         // For views (inner_query set) or virtual information_schema tables, use columns directly
                         if table_ref.inner_query.is_some()
-                            || table_ref.table.as_ref().is_some_and(|t| {
-                                crate::catalog::info_schema::is_info_schema_db(&t.database)
-                            })
+                            || table_ref
+                                .table
+                                .as_ref()
+                                .is_some_and(crate::catalog::info_schema::is_virtual_table)
                         {
                             let db = table_ref
                                 .table
@@ -5178,32 +5185,32 @@ impl<'a> Resolver<'a> {
 
                 let table_name = self.canonical(name)?;
 
-                // Virtual `information_schema` tables backed by the live catalog.
+                // Virtual `information_schema.*` and virtual `mysql.*` tables.
+                if let Some(vt) =
+                    crate::catalog::info_schema::VirtualTable::from_table_name(&table_name)
+                {
+                    self.reject_index_hints_on_non_table(&table_name.table, index_hints)?;
+                    self.used_info_schema.set(true);
+                    return Ok(ResolvedTableRef {
+                        name: table_name.table.clone(),
+                        table: Some(table_name),
+                        alias: alias_name,
+                        columns: vt
+                            .columns()
+                            .into_iter()
+                            .map(|(n, dt, nul)| {
+                                (n, dt, nul, crate::collation::CollationId::Utf8mb3GeneralCi)
+                            })
+                            .collect(),
+                        inner_query: None,
+                        index_hints: Vec::new(),
+                        view_security: None,
+                        include_storage_key: false,
+                        unique_not_null_keys: Vec::new(),
+                        scan_lock: None,
+                    });
+                }
                 if crate::catalog::info_schema::is_info_schema_db(&table_name.database) {
-                    if let Some(info_tbl) =
-                        crate::catalog::info_schema::InfoSchemaTable::from_name(&table_name.table)
-                    {
-                        self.reject_index_hints_on_non_table(&table_name.table, index_hints)?;
-                        self.used_info_schema.set(true);
-                        return Ok(ResolvedTableRef {
-                            name: table_name.table.clone(),
-                            table: Some(table_name),
-                            alias: alias_name,
-                            columns: info_tbl
-                                .columns()
-                                .into_iter()
-                                .map(|(n, dt, nul)| {
-                                    (n, dt, nul, crate::collation::CollationId::Utf8mb3GeneralCi)
-                                })
-                                .collect(),
-                            inner_query: None,
-                            index_hints: Vec::new(),
-                            view_security: None,
-                            include_storage_key: false,
-                            unique_not_null_keys: Vec::new(),
-                            scan_lock: None,
-                        });
-                    }
                     return Err(SqlError::TableNotFound(table_name.to_string()));
                 }
 
@@ -7382,7 +7389,7 @@ impl<'a> Resolver<'a> {
             || base_ref
                 .table
                 .as_ref()
-                .is_some_and(|t| crate::catalog::info_schema::is_info_schema_db(&t.database))
+                .is_some_and(crate::catalog::info_schema::is_virtual_table)
         {
             let db = base_ref
                 .table
@@ -7440,9 +7447,10 @@ impl<'a> Resolver<'a> {
                 let tr = self.resolve_table_factor(rel)?;
                 let alias = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
                 if tr.inner_query.is_some()
-                    || tr.table.as_ref().is_some_and(|t| {
-                        crate::catalog::info_schema::is_info_schema_db(&t.database)
-                    })
+                    || tr
+                        .table
+                        .as_ref()
+                        .is_some_and(crate::catalog::info_schema::is_virtual_table)
                 {
                     let db = tr
                         .table
