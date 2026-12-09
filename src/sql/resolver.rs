@@ -5586,11 +5586,12 @@ impl<'a> Resolver<'a> {
             // Prefixed: _charset 'string' (charset introducer)
             sp::Expr::Prefixed { prefix, value } => {
                 let cs_name = prefix.value.trim_start_matches('_');
-                let cs = crate::collation::CharsetId::from_name(cs_name).ok_or_else(|| {
-                    SqlError::from(crate::collation::CollationError::UnknownCharset(
-                        cs_name.to_string(),
-                    ))
-                })?;
+                let cs =
+                    crate::collation::CharsetId::from_compat_name(cs_name).ok_or_else(|| {
+                        SqlError::from(crate::collation::CollationError::UnknownCharset(
+                            cs_name.to_string(),
+                        ))
+                    })?;
                 let inner = self.resolve_expr(value, scope)?;
                 Ok(ResolvedExpr::Collate {
                     expr: Box::new(inner),
@@ -5788,9 +5789,13 @@ impl<'a> Resolver<'a> {
                         .last()
                         .map(|p| p.to_string().trim_matches('`').to_string())
                         .unwrap_or_default();
-                    let cs = crate::collation::CharsetId::from_name(&cs_name).ok_or_else(|| {
-                        SqlError::from(crate::collation::CollationError::UnknownCharset(cs_name))
-                    })?;
+                    let cs = crate::collation::CharsetId::from_compat_name(&cs_name).ok_or_else(
+                        || {
+                            SqlError::from(crate::collation::CollationError::UnknownCharset(
+                                cs_name,
+                            ))
+                        },
+                    )?;
                     Ok(ResolvedExpr::Collate {
                         expr: Box::new(resolved_expr),
                         collation: cs.default_collation(),

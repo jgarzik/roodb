@@ -767,15 +767,45 @@ fn coerce_decimal(
         _ => Ok((0, 0)),
     };
 
-    let rescaled: Result<i128, bool> = match parsed {
+    let rescaled: Result<(i128, u8), bool> = match parsed {
         Err(neg) => Err(neg),
         Ok((val, src_scale)) => {
             if src_scale == scale {
-                Ok(val)
+                Ok((val, scale))
             } else if src_scale < scale {
                 let diff = u32::from(scale - src_scale);
                 match 10i128.checked_pow(diff).and_then(|f| val.checked_mul(f)) {
-                    Some(v) => Ok(v),
+                    Some(v) => Ok((v, scale)),
+                    None if precision > 38 => {
+                        // High-precision DECIMAL(p, s) (p > 38, e.g. DECIMAL(60,30)):
+                        // `val` may genuinely fit within `p - s` integer digits while
+                        // padding all `scale - src_scale` trailing zeros overflows i128.
+                        let int_digits = precision.saturating_sub(scale);
+                        let int_part = round_decimal_to_i128(val, src_scale).0;
+                        let fits_int = if meta.unsigned && val < 0 {
+                            false
+                        } else if int_digits >= 38 {
+                            true
+                        } else {
+                            int_part.unsigned_abs() < 10u128.pow(u32::from(int_digits))
+                        };
+                        if !fits_int {
+                            Err(val < 0)
+                        } else {
+                            // Scale up as far as fits in i128 without overflowing.
+                            let mut cur_val = val;
+                            let mut cur_scale = src_scale;
+                            while cur_scale < scale {
+                                if let Some(next) = cur_val.checked_mul(10) {
+                                    cur_val = next;
+                                    cur_scale += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            Ok((cur_val, cur_scale))
+                        }
+                    }
                     None => Err(val < 0),
                 }
             } else {
@@ -794,17 +824,25 @@ fn coerce_decimal(
                         ),
                     });
                 }
-                Ok(rounded)
+                Ok((rounded, scale))
             }
         }
     };
 
     match rescaled {
-        Ok(v) if v >= min_unscaled && v <= max_unscaled => Ok(CoercionOutcome {
-            value: Datum::Decimal { value: v, scale },
-            diagnostics: diags,
-        }),
-        Ok(v) => {
+        Ok((v, eff_scale))
+            if (eff_scale == scale && v >= min_unscaled && v <= max_unscaled)
+                || (eff_scale < scale && (!meta.unsigned || v >= 0)) =>
+        {
+            Ok(CoercionOutcome {
+                value: Datum::Decimal {
+                    value: v,
+                    scale: eff_scale,
+                },
+                diagnostics: diags,
+            })
+        }
+        Ok((v, _)) => {
             let msg = format!(
                 "Out of range value for column '{}' at row {}",
                 ctx.col_name, ctx.row_num

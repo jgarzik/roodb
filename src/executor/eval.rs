@@ -468,6 +468,50 @@ fn bytes_to_u64(b: &[u8]) -> u64 {
         .fold(0u64, |acc, &byte| (acc << 8) | byte as u64)
 }
 
+/// Parse a canonical ISO DATE (`YYYY-MM-DD`) or DATETIME (`YYYY-MM-DD HH:MM:SS[.frac]`)
+/// string into MySQL's numeric representation (`YYYYMMDD`, `YYYYMMDDHHMMSS`, or
+/// `Decimal(YYYYMMDDHHMMSS.frac)`).
+fn parse_iso_temporal_to_numeric(s: &str) -> Option<Datum> {
+    let bytes = s.as_bytes();
+    if bytes.len() < 10 || bytes[4] != b'-' || bytes[7] != b'-' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let mo: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    if bytes.len() == 10 {
+        return Some(Datum::Int(y * 10_000 + mo * 100 + d));
+    }
+    if bytes.len() < 19
+        || !matches!(bytes[10], b' ' | b'T')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let h: i64 = s[11..13].parse().ok()?;
+    let mi: i64 = s[14..16].parse().ok()?;
+    let sec: i64 = s[17..19].parse().ok()?;
+    let whole = y * 10_000_000_000 + mo * 100_000_000 + d * 1_000_000 + h * 10_000 + mi * 100 + sec;
+    if bytes.len() == 19 {
+        return Some(Datum::Int(whole));
+    }
+    if bytes[19] != b'.' {
+        return None;
+    }
+    let frac = &s[20..];
+    if frac.is_empty() || frac.len() > 6 || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let frac_val: i128 = frac.parse().ok()?;
+    let scale = frac.len() as u8;
+    let mult = 10i128.pow(u32::from(scale));
+    Some(Datum::Decimal {
+        value: i128::from(whole) * mult + frac_val,
+        scale,
+    })
+}
+
 fn promote_to_numeric(d: &Datum) -> std::borrow::Cow<'_, Datum> {
     match d {
         // MySQL: TRUE=1, FALSE=0 in numeric context
@@ -476,6 +520,43 @@ fn promote_to_numeric(d: &Datum) -> std::borrow::Cow<'_, Datum> {
         Datum::Decimal { .. } => std::borrow::Cow::Borrowed(d),
         // MySQL: hex literals (Bytes) become unsigned integers in numeric context
         Datum::Bytes(b) => std::borrow::Cow::Owned(Datum::UnsignedInt(bytes_to_u64(b))),
+        // MySQL: DATE/DATETIME/TIMESTAMP in numeric context becomes YYYYMMDD
+        // (for midnight dates) or YYYYMMDDHHMMSS[.mmm].
+        Datum::Timestamp(ms) => {
+            let total_secs = ms.div_euclid(1000);
+            let sub_ms = ms.rem_euclid(1000);
+            let days = total_secs.div_euclid(86_400);
+            let day_secs = total_secs.rem_euclid(86_400);
+            let (y, mo, d) = days_from_epoch_to_ymd(days);
+            let h = day_secs / 3600;
+            let mi = (day_secs % 3600) / 60;
+            let s = day_secs % 60;
+            if h == 0 && mi == 0 && s == 0 && sub_ms == 0 {
+                std::borrow::Cow::Owned(Datum::Int(y * 10_000 + i64::from(mo) * 100 + i64::from(d)))
+            } else if sub_ms == 0 {
+                std::borrow::Cow::Owned(Datum::Int(
+                    y * 10_000_000_000
+                        + i64::from(mo) * 100_000_000
+                        + i64::from(d) * 1_000_000
+                        + h * 10_000
+                        + mi * 100
+                        + s,
+                ))
+            } else {
+                let whole = i128::from(
+                    y * 10_000_000_000
+                        + i64::from(mo) * 100_000_000
+                        + i64::from(d) * 1_000_000
+                        + h * 10_000
+                        + mi * 100
+                        + s,
+                );
+                std::borrow::Cow::Owned(Datum::Decimal {
+                    value: whole * 1000 + i128::from(sub_ms),
+                    scale: 3,
+                })
+            }
+        }
         Datum::String(s) => {
             // MySQL coerces strings to numbers in arithmetic: "123.5" → 123.5, "abc" → 0
             let trimmed = s.trim();
@@ -1500,12 +1581,10 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
             Datum::Bool(b) => Ok(Datum::Int(if *b { 1 } else { 0 })),
             Datum::Decimal { value, scale } => {
                 let rounded = super::coerce::round_decimal_to_i128(*value, *scale).0;
-                if rounded < i128::from(i64::MIN) || rounded > i128::from(i64::MAX) {
-                    return Err(ExecutorError::DataOutOfRange(
-                        "BIGINT value is out of range".to_string(),
-                    ));
-                }
-                Ok(Datum::Int(rounded as i64))
+                // MySQL 8.0: CAST(decimal AS SIGNED) clamps out-of-range
+                // decimals to i64::MIN / i64::MAX rather than erroring.
+                let clamped = rounded.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64;
+                Ok(Datum::Int(clamped))
             }
             Datum::String(s) => {
                 let trimmed = s.trim();
@@ -2530,40 +2609,51 @@ pub(crate) fn eval_function_upper(
             eval_mod(&args[0], &args[1])
         }
 
-        "GREATEST" => {
+        "GREATEST" | "LEAST" => {
             if args.is_empty() {
-                return Err(ExecutorError::InvalidOperation(
-                    "GREATEST requires arguments".to_string(),
-                ));
+                return Err(ExecutorError::InvalidOperation(format!(
+                    "{} requires arguments",
+                    name_upper
+                )));
             }
-            let mut best = &args[0];
-            for arg in &args[1..] {
-                if arg.is_null() {
-                    return Ok(Datum::Null);
-                }
-                if arg.sql_cmp(best, collation).is_gt() {
-                    best = arg;
-                }
+            if args.iter().any(|a| a.is_null()) {
+                return Ok(Datum::Null);
             }
-            Ok(best.clone())
-        }
-
-        "LEAST" => {
-            if args.is_empty() {
-                return Err(ExecutorError::InvalidOperation(
-                    "LEAST requires arguments".to_string(),
-                ));
-            }
-            let mut best = &args[0];
-            for arg in &args[1..] {
-                if arg.is_null() {
-                    return Ok(Datum::Null);
+            let is_greatest = name_upper == "GREATEST";
+            let is_numeric = |d: &Datum| {
+                matches!(
+                    d,
+                    Datum::Bool(_)
+                        | Datum::Int(_)
+                        | Datum::UnsignedInt(_)
+                        | Datum::Float(_)
+                        | Datum::Decimal { .. }
+                        | Datum::Bit { .. }
+                )
+            };
+            let all_numeric = args.iter().all(is_numeric);
+            let all_timestamp = args.iter().all(|d| matches!(d, Datum::Timestamp(_)));
+            if all_numeric || all_timestamp {
+                let mut best = &args[0];
+                for arg in &args[1..] {
+                    let ord = arg.sql_cmp(best, collation);
+                    if (is_greatest && ord.is_gt()) || (!is_greatest && ord.is_lt()) {
+                        best = arg;
+                    }
                 }
-                if arg.sql_cmp(best, collation).is_lt() {
-                    best = arg;
+                Ok(best.clone())
+            } else {
+                // Mixed string/numeric or temporal/numeric: MySQL compares as strings.
+                let mut best_str = args[0].to_display_string();
+                for arg in &args[1..] {
+                    let s = arg.to_display_string();
+                    let ord = collation.cmp_str(&s, &best_str);
+                    if (is_greatest && ord.is_gt()) || (!is_greatest && ord.is_lt()) {
+                        best_str = s;
+                    }
                 }
+                Ok(Datum::String(best_str))
             }
-            Ok(best.clone())
         }
 
         "SIGN" => {
@@ -3142,16 +3232,53 @@ pub(crate) fn eval_function_upper(
             Ok(Datum::Int(s.bytes().next().unwrap_or(0) as i64))
         }
 
-        "CHAR" => {
-            let mut result = String::new();
-            for arg in args {
-                if let Some(code) = arg.as_int() {
-                    if let Some(c) = char::from_u32(code as u32) {
-                        result.push(c);
+        "__TEMPORAL_TO_NUM" => {
+            if args.is_empty() || args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            match &args[0] {
+                Datum::Timestamp(_) => Ok(promote_to_numeric(&args[0]).into_owned()),
+                Datum::String(s) => {
+                    if let Some(num) = parse_iso_temporal_to_numeric(s.trim()) {
+                        Ok(num)
+                    } else {
+                        Ok(args[0].clone())
                     }
                 }
+                other => Ok(other.clone()),
             }
-            Ok(Datum::String(result))
+        }
+
+        "CHAR" => {
+            // MySQL 8.0: CHAR(N, ...) without USING returns a binary string
+            // (Datum::Bytes), so control characters compare byte-for-byte.
+            let mut bytes = Vec::new();
+            for arg in args {
+                if arg.is_null() {
+                    continue;
+                }
+                let code = match arg {
+                    Datum::Int(i) => *i,
+                    Datum::UnsignedInt(u) => *u as i64,
+                    Datum::Float(f) => f.round() as i64,
+                    Datum::Decimal { value, scale } => {
+                        super::coerce::round_decimal_to_i128(*value, *scale).0 as i64
+                    }
+                    other => other.as_int().unwrap_or(0),
+                };
+                if code < 0 {
+                    continue;
+                }
+                let u = code as u64;
+                if u == 0 {
+                    bytes.push(0);
+                } else {
+                    let raw = u.to_be_bytes();
+                    let first_nz = raw.iter().position(|&b| b != 0).unwrap_or(7);
+                    bytes.extend_from_slice(&raw[first_nz..]);
+                }
+            }
+            Ok(Datum::Bytes(bytes))
         }
 
         "FORMAT" => {
@@ -3160,12 +3287,49 @@ pub(crate) fn eval_function_upper(
                     "FORMAT requires 2 arguments".to_string(),
                 ));
             }
-            if args[0].is_null() {
+            if args[0].is_null() || args[1].is_null() {
                 return Ok(Datum::Null);
             }
-            let val = args[0].as_float().unwrap_or(0.0);
-            let decimals = args[1].as_int().unwrap_or(0).max(0) as usize;
-            let formatted = format!("{:.prec$}", val, prec = decimals);
+            let decimals = args[1].as_int().unwrap_or(0).clamp(0, 30) as usize;
+            let formatted = match &args[0] {
+                Datum::Decimal { value, scale } => {
+                    let sc = usize::from(*scale);
+                    let (scaled_val, eff_scale) = if decimals < sc {
+                        let diff = (sc - decimals) as u8;
+                        (
+                            super::coerce::round_decimal_to_i128(*value, diff).0,
+                            decimals,
+                        )
+                    } else {
+                        (*value, sc)
+                    };
+                    let negative = scaled_val < 0;
+                    let abs_str = scaled_val.unsigned_abs().to_string();
+                    let mut s = if eff_scale == 0 {
+                        abs_str
+                    } else if abs_str.len() <= eff_scale {
+                        format!("0.{}{}", "0".repeat(eff_scale - abs_str.len()), abs_str)
+                    } else {
+                        let split = abs_str.len() - eff_scale;
+                        format!("{}.{}", &abs_str[..split], &abs_str[split..])
+                    };
+                    if decimals > eff_scale {
+                        if eff_scale == 0 {
+                            s.push('.');
+                        }
+                        s.push_str(&"0".repeat(decimals - eff_scale));
+                    }
+                    if negative && scaled_val != 0 {
+                        format!("-{s}")
+                    } else {
+                        s
+                    }
+                }
+                _ => {
+                    let val = args[0].as_float().unwrap_or(0.0);
+                    format!("{:.prec$}", val, prec = decimals)
+                }
+            };
             // Add thousand separators
             let parts: Vec<&str> = formatted.splitn(2, '.').collect();
             let int_part = parts[0];

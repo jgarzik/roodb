@@ -9727,10 +9727,10 @@ fn executor_error_code_and_state(
             Cow::Borrowed(states::GENERAL_ERROR),
             exec_err.to_string(),
         ),
-        ExecutorError::NullValue(_) => (
+        ExecutorError::NullValue(msg) => (
             codes::ER_BAD_NULL_ERROR,
             Cow::Borrowed("23000"),
-            exec_err.to_string(),
+            msg.clone(),
         ),
         ExecutorError::DataOutOfRange(msg) => {
             let code = if msg.starts_with("Out of range value for column") {

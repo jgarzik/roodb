@@ -663,10 +663,43 @@ impl ExecExpr {
             } => {
                 let collation = ResolvedExpr::comparison_collation(left, right, "=", conn_col)
                     .unwrap_or(conn_col);
+                let is_arith = matches!(
+                    op,
+                    BinaryOp::Add
+                        | BinaryOp::Sub
+                        | BinaryOp::Mul
+                        | BinaryOp::Div
+                        | BinaryOp::Mod
+                        | BinaryOp::IntDiv
+                );
+                let mut l = Self::compile_with_collation(left, conn_col);
+                let mut r = Self::compile_with_collation(right, conn_col);
+                if is_arith
+                    && left.data_type() == DataType::Timestamp
+                    && right.data_type().is_numeric()
+                {
+                    l = ExecExpr::Function {
+                        name: "__TEMPORAL_TO_NUM".to_string(),
+                        name_upper: "__TEMPORAL_TO_NUM".to_string(),
+                        args: vec![l],
+                        collation,
+                    };
+                }
+                if is_arith
+                    && right.data_type() == DataType::Timestamp
+                    && left.data_type().is_numeric()
+                {
+                    r = ExecExpr::Function {
+                        name: "__TEMPORAL_TO_NUM".to_string(),
+                        name_upper: "__TEMPORAL_TO_NUM".to_string(),
+                        args: vec![r],
+                        collation,
+                    };
+                }
                 ExecExpr::BinaryOp {
-                    left: Box::new(Self::compile_with_collation(left, conn_col)),
+                    left: Box::new(l),
                     op: *op,
-                    right: Box::new(Self::compile_with_collation(right, conn_col)),
+                    right: Box::new(r),
                     collation,
                 }
             }
