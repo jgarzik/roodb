@@ -438,8 +438,12 @@ no `--join`, and the option is ignored if given.
   advertises: its `--bind` address, or `--advertise-host` when it binds to
   `0.0.0.0` or sits behind another name. A node that would advertise
   `0.0.0.0` is not allowed to join, and a first node that does is told to be
-  restarted with `--advertise-host` before it admits anyone (while it is
-  alone, restarting it with the option is all it takes).
+  restarted with `--advertise-host` before it admits anyone. Any member
+  (whether alone or in a multi-node cluster) can change its advertised host
+  or Raft port by restarting with the new `--advertise-host` or `--raft-port`:
+  it updates its recorded address with the cluster automatically before
+  serving (refusing unspecified addresses or addresses already owned by
+  another member).
 
 **Primary and secondaries:**
 - The node that leads the cluster is the **primary**: it takes all writes.
