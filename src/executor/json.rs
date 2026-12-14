@@ -699,9 +699,60 @@ pub fn parse_json_arg_strict(
     }
 }
 
+/// Strictly parse a JSON path argument per MySQL 8.0:
+/// - `Datum::Null` -> `Ok(None)`
+/// - `Datum::Bytes(_) | Datum::Geometry(_)` -> error `3144` (`ER_INVALID_JSON_CHARSET`)
+/// - Invalid path syntax -> error `3143` (`ER_INVALID_JSON_PATH`)
+pub fn parse_json_path_arg(
+    datum: &super::datum::Datum,
+) -> crate::executor::error::ExecutorResult<Option<Vec<PathLeg>>> {
+    use super::datum::Datum;
+    use crate::executor::error::ExecutorError;
+    match datum {
+        Datum::Null => Ok(None),
+        Datum::Bytes(_) | Datum::Geometry(_) => Err(ExecutorError::mysql(
+            3144,
+            "22032",
+            "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
+        )),
+        other => {
+            let path_str = other.to_display_string();
+            match parse_json_path(&path_str) {
+                Some(p) => Ok(Some(p)),
+                None => Err(ExecutorError::mysql(
+                    3143,
+                    "42000",
+                    "Invalid JSON path expression. The error is around character position 1.",
+                )),
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_parse_json_path_arg_rejects_binary_charset() {
+        let err =
+            parse_json_path_arg(&crate::executor::datum::Datum::Bytes(b"$".to_vec())).unwrap_err();
+        match err {
+            crate::executor::error::ExecutorError::Mysql { code, state, .. } => {
+                assert_eq!(code, 3144);
+                assert_eq!(state, "22032");
+            }
+            other => panic!("expected MySQL 3144, got {other:?}"),
+        }
+        assert!(parse_json_path_arg(&crate::executor::datum::Datum::Null)
+            .unwrap()
+            .is_none());
+        assert!(
+            parse_json_path_arg(&crate::executor::datum::Datum::String("$.a".to_string()))
+                .unwrap()
+                .is_some()
+        );
+    }
 
     #[test]
     fn test_parse_path_basic() {

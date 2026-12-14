@@ -6524,6 +6524,19 @@ impl<'a> Resolver<'a> {
                     });
                 }
 
+                // MySQL 8.0 grammar requires the path argument of JSON_VALUE to be
+                // a string literal (e.g. `JSON_VALUE('{}', NULL)` is error 1064).
+                if name == "JSON_VALUE"
+                    && args
+                        .get(1)
+                        .is_some_and(|a| !matches!(a, ResolvedExpr::Literal(Literal::String(_))))
+                {
+                    return Err(SqlError::Parse(
+                        "You have an error in your SQL syntax; JSON_VALUE path must be a string literal"
+                            .to_string(),
+                    ));
+                }
+
                 // Validate collation compatibility across string-combining/comparing functions
                 if matches!(
                     name.as_str(),

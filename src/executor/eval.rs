@@ -5810,19 +5810,8 @@ pub(crate) fn eval_function_upper(
             };
             // Multiple paths: return array if >1 path, single value if 1 path
             if args.len() == 2 {
-                if args[1].is_null() {
+                let Some(path) = crate::executor::json::parse_json_path_arg(&args[1])? else {
                     return Ok(Datum::Null);
-                }
-                let path_str = args[1].to_display_string();
-                let path = match crate::executor::json::parse_json_path(&path_str) {
-                    Some(p) => p,
-                    None => {
-                        return Err(ExecutorError::mysql(
-                            3143,
-                            "42000",
-                            "Invalid JSON path expression. The error is around character position 1.",
-                        ));
-                    }
                 };
                 let results = crate::executor::json::json_extract_all(&doc, &path);
                 match results.len() {
@@ -5836,19 +5825,8 @@ pub(crate) fn eval_function_upper(
                 // Multiple paths: return array of all results (NULL if any path is NULL)
                 let mut all_results = Vec::new();
                 for arg in &args[1..] {
-                    if arg.is_null() {
+                    let Some(path) = crate::executor::json::parse_json_path_arg(arg)? else {
                         return Ok(Datum::Null);
-                    }
-                    let path_str = arg.to_display_string();
-                    let path = match crate::executor::json::parse_json_path(&path_str) {
-                        Some(p) => p,
-                        None => {
-                            return Err(ExecutorError::mysql(
-                                3143,
-                                "42000",
-                                "Invalid JSON path expression. The error is around character position 1.",
-                            ));
-                        }
                     };
                     if let Some(v) = crate::executor::json::json_extract(&doc, &path) {
                         all_results.push(v.clone());
@@ -5877,16 +5855,8 @@ pub(crate) fn eval_function_upper(
             else {
                 return Ok(Datum::Null);
             };
-            let path_str = args[1].to_display_string();
-            let path = match crate::executor::json::parse_json_path(&path_str) {
-                Some(p) => p,
-                None => {
-                    return Err(ExecutorError::mysql(
-                        3143,
-                        "42000",
-                        "Invalid JSON path expression. The error is around character position 1.",
-                    ));
-                }
+            let Some(path) = crate::executor::json::parse_json_path_arg(&args[1])? else {
+                return Ok(Datum::Null);
             };
             match crate::executor::json::json_extract(&doc, &path) {
                 Some(serde_json::Value::String(s)) => Ok(Datum::String(s.clone())),
@@ -5935,19 +5905,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             };
             let target = if args.len() == 2 {
-                if args[1].is_null() {
+                let Some(path) = crate::executor::json::parse_json_path_arg(&args[1])? else {
                     return Ok(Datum::Null);
-                }
-                let path_str = args[1].to_display_string();
-                let path = match crate::executor::json::parse_json_path(&path_str) {
-                    Some(p) => p,
-                    None => {
-                        return Err(ExecutorError::mysql(
-                            3143,
-                            "42000",
-                            "Invalid JSON path expression. The error is around character position 1.",
-                        ));
-                    }
                 };
                 match crate::executor::json::json_extract(&doc, &path) {
                     Some(v) => v.clone(),
@@ -6016,19 +5975,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             };
             let target = if args.len() == 2 {
-                if args[1].is_null() {
+                let Some(path) = crate::executor::json::parse_json_path_arg(&args[1])? else {
                     return Ok(Datum::Null);
-                }
-                let path_str = args[1].to_display_string();
-                let path = match crate::executor::json::parse_json_path(&path_str) {
-                    Some(p) => p,
-                    None => {
-                        return Err(ExecutorError::mysql(
-                            3143,
-                            "42000",
-                            "Invalid JSON path expression. The error is around character position 1.",
-                        ));
-                    }
                 };
                 match crate::executor::json::json_extract(&doc, &path) {
                     Some(v) => v.clone(),
@@ -6106,19 +6054,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             };
             for pair in args[1..].chunks(2) {
-                if pair[0].is_null() {
+                let Some(path) = crate::executor::json::parse_json_path_arg(&pair[0])? else {
                     return Ok(Datum::Null);
-                }
-                let path_str = pair[0].to_display_string();
-                let path = match crate::executor::json::parse_json_path(&path_str) {
-                    Some(p) => p,
-                    None => {
-                        return Err(ExecutorError::mysql(
-                            3143,
-                            "42000",
-                            "Invalid JSON path expression. The error is around character position 1.",
-                        ));
-                    }
                 };
                 let value = crate::executor::json::datum_to_json(&pair[1]);
                 match name_upper {
@@ -6143,19 +6080,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             };
             for arg in &args[1..] {
-                if arg.is_null() {
+                let Some(path) = crate::executor::json::parse_json_path_arg(arg)? else {
                     return Ok(Datum::Null);
-                }
-                let path_str = arg.to_display_string();
-                let path = match crate::executor::json::parse_json_path(&path_str) {
-                    Some(p) => p,
-                    None => {
-                        return Err(ExecutorError::mysql(
-                            3143,
-                            "42000",
-                            "Invalid JSON path expression. The error is around character position 1.",
-                        ));
-                    }
                 };
                 crate::executor::json::json_remove(&mut doc, &path);
             }
@@ -6174,19 +6100,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             };
             for pair in args[1..].chunks(2) {
-                if pair[0].is_null() {
+                let Some(path) = crate::executor::json::parse_json_path_arg(&pair[0])? else {
                     return Ok(Datum::Null);
-                }
-                let path_str = pair[0].to_display_string();
-                let path = match crate::executor::json::parse_json_path(&path_str) {
-                    Some(p) => p,
-                    None => {
-                        return Err(ExecutorError::mysql(
-                            3143,
-                            "42000",
-                            "Invalid JSON path expression. The error is around character position 1.",
-                        ));
-                    }
                 };
                 let value = crate::executor::json::datum_to_json(&pair[1]);
                 crate::executor::json::json_array_append(&mut doc, &path, value);
@@ -6206,19 +6121,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             };
             for pair in args[1..].chunks(2) {
-                if pair[0].is_null() {
+                let Some(path) = crate::executor::json::parse_json_path_arg(&pair[0])? else {
                     return Ok(Datum::Null);
-                }
-                let path_str = pair[0].to_display_string();
-                let path = match crate::executor::json::parse_json_path(&path_str) {
-                    Some(p) => p,
-                    None => {
-                        return Err(ExecutorError::mysql(
-                            3143,
-                            "42000",
-                            "Invalid JSON path expression. The error is around character position 1.",
-                        ));
-                    }
                 };
                 let value = crate::executor::json::datum_to_json(&pair[1]);
                 // The last leg must be an array index
@@ -6305,19 +6209,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             };
             let search_target = if args.len() == 3 {
-                if args[2].is_null() {
+                let Some(path) = crate::executor::json::parse_json_path_arg(&args[2])? else {
                     return Ok(Datum::Null);
-                }
-                let path_str = args[2].to_display_string();
-                let path = match crate::executor::json::parse_json_path(&path_str) {
-                    Some(p) => p,
-                    None => {
-                        return Err(ExecutorError::mysql(
-                            3143,
-                            "42000",
-                            "Invalid JSON path expression. The error is around character position 1.",
-                        ));
-                    }
                 };
                 match crate::executor::json::json_extract(&target, &path) {
                     Some(v) => v.clone(),
@@ -6364,19 +6257,8 @@ pub(crate) fn eval_function_upper(
             let mut found_count = 0;
             let total = args.len() - 2;
             for arg in &args[2..] {
-                if arg.is_null() {
+                let Some(path) = crate::executor::json::parse_json_path_arg(arg)? else {
                     return Ok(Datum::Null);
-                }
-                let path_str = arg.to_display_string();
-                let path = match crate::executor::json::parse_json_path(&path_str) {
-                    Some(p) => p,
-                    None => {
-                        return Err(ExecutorError::mysql(
-                            3143,
-                            "42000",
-                            "Invalid JSON path expression. The error is around character position 1.",
-                        ));
-                    }
                 };
                 if !crate::executor::json::json_extract_all(&doc, &path).is_empty() {
                     found_count += 1;
