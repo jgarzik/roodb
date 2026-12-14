@@ -1,0 +1,190 @@
+# Tier 56: Official mysql-testsuite-8.0 Conformance Wave 7 regressions
+# Covers:
+#   1. Multi-column COUNT(DISTINCT e1, e2, ...) with NULL skipping & GROUP BY
+#   2. Unknown function error 1305 (ER_SP_DOES_NOT_EXIST)
+#   3. Bare ALTER TABLE ... RENAME new_tbl (without optional TO/AS) & I_S 1044
+#   4. Virtual performance_schema.{global,session}_{variables,status} tables
+#   5. Aggregates over @@sysvars / @vars (COUNT(@@GLOBAL.version_compile_os))
+#   6. SysVar & SQL error semantics: 1109 tableless qualifier, canonical 1054,
+#      1064 dotted SET without @@, 1231 digit-prefixed bare idents (0FF) &
+#      untrimmed bool error text, typed RHS errors (1054), 1621/1232/1292/1708
+#      on max_allowed_packet, sql_mode numeric bitmask & TRUE/FALSE, time_zone
+#      validation & canonicalization (1298/1232), honest read-only SysVars
+#   7. MDL upgrade beside LOCK TABLES WRITE (BEFORE INSERT trigger writing FK
+#      parent without self-deadlock), FK ON UPDATE/DELETE CASCADE detail,
+#      DROP TRIGGER 1360
+#   8. Column DDL shorthands: CHAR ASCII / VARCHAR UNICODE / NUMERIC UNSIGNED
+#   9. CONVERT(... USING utf8) Warning 3719 & 4 virtual I_S tables
+#  10. JSON binary path charset 3144 across JSON functions & JSON_VALUE 1064
+
+--echo # === 1. Multi-column COUNT(DISTINCT) ===
+CREATE TABLE w7_cd (n1 INT, n2 INT, s VARCHAR(20));
+INSERT INTO w7_cd VALUES
+  (1, 11, 'one'),
+  (1, 11, 'one'),
+  (2, 11, 'two'),
+  (2, 12, 'two'),
+  (2, 13, 'two'),
+  (2, 13, 'two'),
+  (NULL, 13, 'two'),
+  (2, NULL, 'two'),
+  (2, 13, NULL);
+SELECT COUNT(DISTINCT n1, n2) AS cd2,
+       COUNT(DISTINCT n1, n2, s) AS cd3,
+       COUNT(DISTINCT 1, NULL) AS cd_null
+  FROM w7_cd;
+SELECT n1, COUNT(DISTINCT n2, s) AS cd_grp FROM w7_cd GROUP BY n1 ORDER BY n1;
+DROP TABLE w7_cd;
+
+--echo # === 2. Unknown function error 1305 ===
+--error 1305
+SELECT no_such_wave7_fn(1);
+
+--echo # === 3. Bare ALTER TABLE RENAME without TO/AS ===
+CREATE TABLE w7_ren1 (id INT PRIMARY KEY);
+INSERT INTO w7_ren1 VALUES (7);
+ALTER TABLE w7_ren1 RENAME w7_ren2;
+SELECT * FROM w7_ren2;
+DROP TABLE w7_ren2;
+--error 1044
+ALTER TABLE information_schema.character_sets RENAME test.w7_cs_copy;
+
+--echo # === 4. Virtual performance_schema tables & SHOW SESSION VARIABLES ===
+SELECT * FROM performance_schema.global_variables WHERE variable_name = 'protocol_version';
+SELECT * FROM performance_schema.session_variables WHERE variable_name = 'last_insert_id';
+SELECT @@global.lower_case_table_names = VARIABLE_VALUE AS lctn_match
+  FROM performance_schema.global_variables
+  WHERE VARIABLE_NAME = 'lower_case_table_names';
+SELECT VARIABLE_NAME, VARIABLE_VALUE
+  FROM performance_schema.global_status
+  WHERE VARIABLE_NAME = 'Innodb_page_size';
+SHOW SESSION VARIABLES LIKE 'last_insert_id';
+
+--echo # === 5. Aggregates over system and user variables ===
+SELECT COUNT(@@GLOBAL.version_compile_os) AS cnt_os,
+       COUNT(@@GLOBAL.bind_address) AS cnt_bind;
+SET @w7_u = 42;
+SELECT COUNT(@w7_u) AS cnt_u;
+
+--echo # === 6. SysVar & SQL error semantics ===
+--error 1109
+SELECT local.auto_increment_offset;
+--error 1109
+SELECT session.auto_increment_offset;
+--error 1054
+SELECT no_such_col_w7;
+--error 1064
+SET global.character_set_client = utf8mb4;
+--error 1064
+SET session.sql_mode = '';
+--error 1231
+SET @@global.local_infile = 0FF;
+--error 1231
+SET @@global.local_infile = ' ';
+--error 1054
+SET @@character_set_client = utf8 + latin2;
+
+--error 1232
+SET @@session.max_allowed_packet = test;
+--error 1232
+SET @@session.max_allowed_packet = 65530.34;
+--error 1621
+SET @@session.max_allowed_packet = 20000;
+--error 1621
+SET @@session.max_allowed_packet = DEFAULT;
+SET @w7_map_orig = @@global.max_allowed_packet;
+SET @@global.max_allowed_packet = 1025;
+SELECT @@global.max_allowed_packet;
+SET @@global.max_allowed_packet = @w7_map_orig;
+
+SET @w7_sm_orig = @@session.sql_mode;
+SET @@session.sql_mode = 0;
+SELECT @@session.sql_mode;
+SET @@session.sql_mode = 3;
+SELECT @@session.sql_mode;
+SET @@session.sql_mode = TRUE;
+SELECT @@session.sql_mode;
+SET @@session.sql_mode = FALSE;
+SELECT @@session.sql_mode;
+--error 1231
+SET @@session.sql_mode = 8589934592;
+--error 1232
+SET @@session.sql_mode = 0.4;
+SET @@session.sql_mode = @w7_sm_orig;
+
+SET @w7_tz_orig = @@session.time_zone;
+SET @@session.time_zone = '-00:00';
+SELECT @@session.time_zone;
+SET @@session.time_zone = '+2:00';
+SELECT @@session.time_zone;
+--error 1298
+SET @@session.time_zone = '+24:00';
+--error 1298
+SET @@session.time_zone = '+14:01';
+--error 1298
+SET @@session.time_zone = OFF;
+--error 1232
+SET @@session.time_zone = TRUE;
+SET @@session.time_zone = @w7_tz_orig;
+
+SELECT @@global.back_log, @@SESSION.EXTERNAL_USER, @@SESSION.PROXY_USER, @@ssl_crl, @@ssl_crlpath;
+SELECT @@global.bind_address IS NOT NULL AS has_bind_addr;
+SET @w7_uv_orig = @@session.updatable_views_with_limit;
+SET @@session.updatable_views_with_limit = NO;
+SELECT @@session.updatable_views_with_limit;
+SET @@session.updatable_views_with_limit = 1;
+SELECT @@session.updatable_views_with_limit;
+--error 1231
+SET @@session.updatable_views_with_limit = INVALID_OPT;
+SET @@session.updatable_views_with_limit = @w7_uv_orig;
+
+--echo # === 7. MDL upgrade beside LOCK TABLES WRITE, FK detail, DROP TRIGGER 1360 ===
+CREATE TABLE w7_p (id INT PRIMARY KEY, name VARCHAR(40));
+CREATE TABLE w7_c (
+  id INT PRIMARY KEY,
+  pid INT,
+  INDEX idx_pid (pid),
+  FOREIGN KEY (pid) REFERENCES w7_p (id) ON UPDATE CASCADE
+);
+INSERT INTO w7_p VALUES (1, 'one');
+--error 1452
+INSERT INTO w7_c VALUES (10, 99);
+CREATE TRIGGER w7_bi_c BEFORE INSERT ON w7_c FOR EACH ROW
+  INSERT INTO w7_p VALUES (NEW.pid, CONCAT('auto_', NEW.pid));
+LOCK TABLES w7_p WRITE, w7_c WRITE;
+INSERT INTO w7_c VALUES (10, 99);
+UNLOCK TABLES;
+SELECT * FROM w7_p ORDER BY id;
+SELECT * FROM w7_c ORDER BY id;
+DROP TRIGGER w7_bi_c;
+--error 1360
+DROP TRIGGER w7_bi_c;
+DROP TABLE w7_c, w7_p;
+
+--echo # === 8. Column DDL shorthands (CHAR ASCII, VARCHAR UNICODE, NUMERIC UNSIGNED) ===
+CREATE TABLE w7_ddl (
+  c1 CHAR ASCII NOT NULL DEFAULT 'a',
+  c2 VARCHAR(10) UNICODE BINARY,
+  n1 NUMERIC UNSIGNED,
+  n2 NUMERIC(10, 2) UNSIGNED
+);
+INSERT INTO w7_ddl VALUES ('x', 'y', 42, 12.34);
+SELECT * FROM w7_ddl;
+DROP TABLE w7_ddl;
+
+--echo # === 9. CONVERT(... USING utf8) Warning 3719 & virtual I_S tables ===
+SELECT CONVERT('hello' USING utf8) AS s;
+SELECT COUNT(*) > 0 AS has_ccsa
+  FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY
+  WHERE CHARACTER_SET_NAME = 'utf8mb4';
+SELECT COUNT(*) >= 0 AS sp_ok FROM information_schema.SCHEMA_PRIVILEGES;
+SELECT COUNT(*) >= 0 AS tp_ok FROM information_schema.TABLE_PRIVILEGES;
+SELECT COUNT(*) >= 0 AS cp_ok FROM information_schema.COLUMN_PRIVILEGES;
+
+--echo # === 10. JSON binary path charset 3144 & JSON_VALUE literal path 1064 ===
+--error 3144
+SELECT JSON_CONTAINS_PATH('{}', 'all', CAST('$' AS BINARY));
+--error 3144
+SELECT JSON_EXTRACT('{"a": 1}', CAST('$.a' AS BINARY));
+--error 1064
+SELECT JSON_VALUE('{}', NULL);

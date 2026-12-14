@@ -303,7 +303,7 @@ SELECT COUNT(test.w1_v_reord.n) FROM test.w1_v_reord;
 COUNT(test.w1_v_reord.n)
 4
 SELECT wrong_db.w1_base.name FROM test.w1_base;
-ERROR 42S22: Column 'wrong_db.w1_base.name' not found
+ERROR 42S22: Unknown column 'wrong_db.w1_base.name' in 'field list'
 SELECT ST_X(POINT(3.5, 4.5)), ST_Y(POINT(3.5, 4.5));
 ST_X(POINT(3.5, 4.5))	ST_Y(POINT(3.5, 4.5))
 3.5	4.5

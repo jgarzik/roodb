@@ -51,6 +51,8 @@ pub struct Resolver<'a> {
     opened_temps: RefCell<HashSet<TableName>>,
     /// Whether any virtual `information_schema` table was resolved.
     used_info_schema: Cell<bool>,
+    /// Whether any virtual `performance_schema` table was resolved.
+    used_perf_schema: Cell<bool>,
     /// The stored tables and the views looked up so far: what the
     /// statement being resolved uses, in whatever part of it. (A session's
     /// temporary tables are its own and are not listed.)
@@ -86,6 +88,7 @@ impl<'a> Resolver<'a> {
             used_temp: RefCell::new(None),
             opened_temps: RefCell::new(HashSet::new()),
             used_info_schema: Cell::new(false),
+            used_perf_schema: Cell::new(false),
             database: None,
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
@@ -109,6 +112,7 @@ impl<'a> Resolver<'a> {
             used_temp: RefCell::new(None),
             opened_temps: RefCell::new(HashSet::new()),
             used_info_schema: Cell::new(false),
+            used_perf_schema: Cell::new(false),
             database: None,
             used: Default::default(),
             connection_collation: crate::collation::CollationId::DEFAULT,
@@ -186,6 +190,11 @@ impl<'a> Resolver<'a> {
         self.used_info_schema.get()
     }
 
+    /// Whether any table resolved so far was a virtual `performance_schema` table.
+    pub fn used_perf_schema(&self) -> bool {
+        self.used_perf_schema.get()
+    }
+
     /// The name of the first session temporary table resolved, if any.
     pub fn first_temp_table(&self) -> Option<String> {
         self.used_temp.borrow().clone()
@@ -232,6 +241,12 @@ impl<'a> Resolver<'a> {
         if crate::catalog::info_schema::is_info_schema_db(database) {
             return Ok(TableName::new(
                 crate::catalog::info_schema::INFO_SCHEMA_DB,
+                table,
+            ));
+        }
+        if crate::catalog::info_schema::is_perf_schema_db(database) {
+            return Ok(TableName::new(
+                crate::catalog::info_schema::PERF_SCHEMA_DB,
                 table,
             ));
         }
@@ -2326,6 +2341,7 @@ impl<'a> Resolver<'a> {
                 used_temp: RefCell::new(None),
                 opened_temps: RefCell::new(HashSet::new()),
                 used_info_schema: Cell::new(false),
+                used_perf_schema: Cell::new(false),
                 database: Some(view_db),
                 used: Default::default(),
                 connection_collation: self.connection_collation,
@@ -5399,12 +5415,15 @@ impl<'a> Resolver<'a> {
 
                 let table_name = self.canonical(name)?;
 
-                // Virtual `information_schema.*` and virtual `mysql.*` tables.
+                // Virtual `information_schema.*`, `mysql.*`, and `performance_schema.*` tables.
                 if let Some(vt) =
                     crate::catalog::info_schema::VirtualTable::from_table_name(&table_name)
                 {
                     self.reject_index_hints_on_non_table(&table_name.table, index_hints)?;
                     self.used_info_schema.set(true);
+                    if matches!(vt, crate::catalog::info_schema::VirtualTable::PerfSchema(_)) {
+                        self.used_perf_schema.set(true);
+                    }
                     return Ok(ResolvedTableRef {
                         name: table_name.table.clone(),
                         table: Some(table_name),
@@ -5523,6 +5542,7 @@ impl<'a> Resolver<'a> {
                         used_temp: RefCell::new(None),
                         opened_temps: RefCell::new(HashSet::new()),
                         used_info_schema: Cell::new(false),
+                        used_perf_schema: Cell::new(false),
                         used: Default::default(),
                         connection_collation: self.connection_collation,
                         routine_locals: None,
@@ -5561,6 +5581,9 @@ impl<'a> Resolver<'a> {
                         self.used.borrow_mut().append(&mut within.used.borrow_mut());
                         if within.used_info_schema() {
                             self.used_info_schema.set(true);
+                        }
+                        if within.used_perf_schema() {
+                            self.used_perf_schema.set(true);
                         }
                         let mut columns =
                             inner_query.output_columns_meta(within.connection_collation);
@@ -6018,7 +6041,7 @@ impl<'a> Resolver<'a> {
         Ok(ResolvedExpr::SystemVariable {
             var,
             scope,
-            display_name: display_name.to_ascii_lowercase(),
+            display_name: display_name.to_string(),
         })
     }
 
@@ -6071,11 +6094,7 @@ impl<'a> Resolver<'a> {
                             format!("Unknown system variable '{}'", idents[1].value),
                         ));
                     };
-                    let display = format!(
-                        "@@{}.{}",
-                        raw_scope.to_ascii_lowercase(),
-                        idents[1].value.to_ascii_lowercase()
-                    );
+                    let display = format!("@@{}.{}", raw_scope, idents[1].value);
                     Self::resolve_system_variable(Some(explicit_scope), &idents[1].value, &display)
                 } else if idents.len() == 2 {
                     self.resolve_column(Some(&idents[0].value), &idents[1].value, scope)
@@ -6503,6 +6522,19 @@ impl<'a> Resolver<'a> {
                         result_type: wf_result_type,
                         frame: frame.map(Box::new),
                     });
+                }
+
+                // MySQL 8.0 grammar requires the path argument of JSON_VALUE to be
+                // a string literal (e.g. `JSON_VALUE('{}', NULL)` is error 1064).
+                if name == "JSON_VALUE"
+                    && args
+                        .get(1)
+                        .is_some_and(|a| !matches!(a, ResolvedExpr::Literal(Literal::String(_))))
+                {
+                    return Err(SqlError::Parse(
+                        "You have an error in your SQL syntax; JSON_VALUE path must be a string literal"
+                            .to_string(),
+                    ));
                 }
 
                 // Validate collation compatibility across string-combining/comparing functions
@@ -7147,10 +7179,17 @@ impl<'a> Resolver<'a> {
                     let cs = crate::collation::CharsetId::from_compat_name(&cs_name).ok_or_else(
                         || {
                             SqlError::from(crate::collation::CollationError::UnknownCharset(
-                                cs_name,
+                                cs_name.clone(),
                             ))
                         },
                     )?;
+                    if cs_name.eq_ignore_ascii_case("utf8") {
+                        self.push_warning(
+                            3719,
+                            "HY000",
+                            "'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.",
+                        );
+                    }
                     Ok(ResolvedExpr::Collate {
                         expr: Box::new(resolved_expr),
                         collation: cs.default_collation(),
@@ -7252,10 +7291,17 @@ impl<'a> Resolver<'a> {
                     }));
                 }
             }
-            let table_info = scope
-                .tables
-                .get(&table_key)
-                .ok_or_else(|| SqlError::ColumnNotFound(format!("{table_name}.{name}")))?;
+            let table_info = scope.tables.get(&table_key).ok_or_else(|| {
+                if scope.tables.is_empty() && scope.outer.is_none() {
+                    SqlError::mysql(
+                        1109,
+                        "42S02",
+                        format!("Unknown table '{table_name}' in field list"),
+                    )
+                } else {
+                    SqlError::ColumnNotFound(format!("{table_name}.{name}"))
+                }
+            })?;
             if let Some((local_idx, col_info)) = table_info
                 .columns
                 .iter()

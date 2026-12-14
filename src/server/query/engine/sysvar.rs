@@ -179,6 +179,7 @@ impl QueryEngine {
                 self.session.diagnostics.max_error_count() as u64
             }),
             SysVar::Port => Datum::UnsignedInt(u64::from(self.server_port)),
+            SysVar::BindAddress => Datum::String(self.bind_address.clone()),
             SysVar::PseudoThreadId => Datum::UnsignedInt(u64::from(self.connection_id)),
             SysVar::RandSeed1 | SysVar::RandSeed2 => Datum::UnsignedInt(0),
             SysVar::ReadOnly => bool_datum(
@@ -711,10 +712,43 @@ impl QueryEngine {
                 let new_mode = match rhs {
                     RhsValue::Default => default_mode,
                     RhsValue::Ident(s) => {
-                        SqlMode::parse(&s, default_mode).map_err(|m| (1231, "42000", m))?
+                        if s.eq_ignore_ascii_case("TRUE") {
+                            SqlMode::from_numeric_mask(1).map_err(|m| (1231, "42000", m))?
+                        } else if s.eq_ignore_ascii_case("FALSE") {
+                            SqlMode::EMPTY
+                        } else {
+                            SqlMode::parse(&s, default_mode).map_err(|m| (1231, "42000", m))?
+                        }
                     }
                     RhsValue::Datum(Datum::String(s)) => {
                         SqlMode::parse(&s, default_mode).map_err(|m| (1231, "42000", m))?
+                    }
+                    RhsValue::Datum(Datum::Bool(b)) => {
+                        if b {
+                            SqlMode::from_numeric_mask(1).map_err(|m| (1231, "42000", m))?
+                        } else {
+                            SqlMode::EMPTY
+                        }
+                    }
+                    RhsValue::Datum(Datum::Int(i)) => {
+                        if i < 0 {
+                            return Err((
+                                1231,
+                                "42000",
+                                format!("Variable 'sql_mode' can't be set to the value of '{i}'"),
+                            ));
+                        }
+                        SqlMode::from_numeric_mask(i as u64).map_err(|m| (1231, "42000", m))?
+                    }
+                    RhsValue::Datum(Datum::UnsignedInt(u)) => {
+                        SqlMode::from_numeric_mask(u).map_err(|m| (1231, "42000", m))?
+                    }
+                    RhsValue::Datum(Datum::Float(_) | Datum::Decimal { .. }) => {
+                        return Err((
+                            1232,
+                            "42000",
+                            "Incorrect argument type to variable 'sql_mode'".to_string(),
+                        ));
                     }
                     RhsValue::Datum(Datum::Null) => {
                         return Err((
@@ -993,7 +1027,38 @@ impl QueryEngine {
                             self.global_sysvars.read().time_zone.clone()
                         }
                     }
-                    other => rhs_to_string(var.sql_name(), other)?,
+                    RhsValue::Ident(s)
+                        if s.eq_ignore_ascii_case("TRUE") || s.eq_ignore_ascii_case("FALSE") =>
+                    {
+                        return Err((
+                            1232,
+                            "42000",
+                            "Incorrect argument type to variable 'time_zone'".to_string(),
+                        ));
+                    }
+                    RhsValue::Datum(
+                        Datum::Int(_)
+                        | Datum::UnsignedInt(_)
+                        | Datum::Float(_)
+                        | Datum::Decimal { .. }
+                        | Datum::Bool(_),
+                    ) => {
+                        return Err((
+                            1232,
+                            "42000",
+                            "Incorrect argument type to variable 'time_zone'".to_string(),
+                        ));
+                    }
+                    other => {
+                        let s = rhs_to_string(var.sql_name(), other)?;
+                        canonicalize_time_zone_spec(&s).ok_or_else(|| {
+                            (
+                                1298,
+                                "HY000",
+                                format!("Unknown or incorrect time zone: '{s}'"),
+                            )
+                        })?
+                    }
                 };
                 if global {
                     self.global_sysvars.write().time_zone = tz;
@@ -1114,7 +1179,7 @@ impl QueryEngine {
                                 Some(SysVarValue::Uint(u)) => u,
                                 _ => min,
                             };
-                            let v = parse_uint_rhs(
+                            let mut v = parse_uint_rhs(
                                 spec.name,
                                 other,
                                 default_u,
@@ -1122,7 +1187,41 @@ impl QueryEngine {
                                 max,
                                 &mut self.session,
                             )?;
+                            if matches!(compat, SysVar::MaxAllowedPacket | SysVar::NetBufferLength)
+                                && global
+                            {
+                                let aligned = v - (v % 1024);
+                                if aligned != v {
+                                    self.session.add_warning(
+                                        "Warning",
+                                        1292,
+                                        format!("Truncated incorrect {} value: '{v}'", spec.name),
+                                    );
+                                    v = aligned;
+                                }
+                                if compat == SysVar::MaxAllowedPacket {
+                                    let net_buf = match self
+                                        .global_sysvars
+                                        .read()
+                                        .get_compat(SysVar::NetBufferLength)
+                                    {
+                                        SysVarValue::Uint(n) => n,
+                                        _ => 16_384,
+                                    };
+                                    if v < net_buf {
+                                        self.session.add_warning(
+                                            "Warning",
+                                            1708,
+                                            "The value of 'max_allowed_packet' should be no less than the value of 'net_buffer_length'".to_string(),
+                                        );
+                                    }
+                                }
+                            }
                             SysVarValue::Uint(v)
+                        }
+                        SysVarKind::Enum(variants) => {
+                            let canonical = parse_enum_rhs(spec.name, other, variants)?;
+                            SysVarValue::String(canonical.to_string())
                         }
                         SysVarKind::Collation => {
                             let s = rhs_to_string(spec.name, other)?;
@@ -1145,6 +1244,16 @@ impl QueryEngine {
                         }
                     },
                 };
+                if !global && spec.mutability == crate::sql::VarMutability::SessionReadOnly {
+                    return Err((
+                        1621,
+                        "HY000",
+                        format!(
+                            "SESSION variable '{}' is read-only. Use SET GLOBAL to assign the value",
+                            spec.name
+                        ),
+                    ));
+                }
                 if global {
                     self.global_sysvars.write().compat.insert(compat, new_val);
                 } else {
@@ -1192,21 +1301,34 @@ impl QueryEngine {
         if let Some(unquoted) = parse_simple_quoted_literal(trimmed) {
             return Ok(RhsValue::Datum(Datum::String(unquoted)));
         }
-        // Bare SQL identifier (e.g. ON, OFF, TRUE, FALSE, utf8mb4, InnoDB, TRADITIONAL)
+        // Bare SQL identifier (e.g. ON, OFF, TRUE, FALSE, utf8mb4, InnoDB, TRADITIONAL,
+        // or MySQL digit-prefixed unquoted identifiers like `0FF` that are neither
+        // integers, floats/scientific notation, nor `0x`/`0b` literals).
         if !trimmed.is_empty()
             && trimmed
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-            && !trimmed.as_bytes()[0].is_ascii_digit()
+            && (!trimmed.as_bytes()[0].is_ascii_digit() || is_non_numeric_digit_ident(trimmed))
         {
             return Ok(RhsValue::Ident(trimmed.to_string()));
         }
         // General SQL expression (e.g. `@old`, `@@sql_mode`, `UNIX_TIMESTAMP(...)`, `1 + 2`)
         let select_sql = format!("SELECT {trimmed}");
-        let rows = self
-            .execute_select_buffered(&select_sql)
+        let (_cols, rows) = self
+            .execute_select_buffered_typed(&select_sql)
             .await
-            .map_err(|msg| (codes::ER_UNKNOWN_ERROR, states::GENERAL_ERROR, msg))?;
+            .map_err(|e| {
+                let state: &'static str = match e.sqlstate.as_ref() {
+                    "42S22" => "42S22",
+                    "42S02" => "42S02",
+                    "42000" => "42000",
+                    "22003" => "22003",
+                    "22007" => "22007",
+                    "21000" => "21000",
+                    _ => states::GENERAL_ERROR,
+                };
+                (e.code, state, e.message)
+            })?;
         let datum = rows
             .first()
             .and_then(|r| r.get_opt(0))
@@ -1328,6 +1450,175 @@ fn rhs_to_string(var_name: &str, rhs: RhsValue) -> Result<String, (u16, &'static
             format!("Variable '{var_name}' can't be set to the value of 'NULL'"),
         )),
         RhsValue::Datum(d) => Ok(d.to_display_string()),
+        RhsValue::Default => unreachable!(),
+    }
+}
+
+/// Returns `true` when an alphanumeric/`_` token starting with a digit is NOT a
+/// numeric literal (`0x...`, `0b...`, or scientific-notation float like `1e1`),
+/// so MySQL treats it as an unquoted identifier (e.g. `0FF`, `1ON`).
+fn is_non_numeric_digit_ident(s: &str) -> bool {
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        if !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return false;
+        }
+    }
+    if let Some(bin) = s.strip_prefix("0b").or_else(|| s.strip_prefix("0B")) {
+        if !bin.is_empty() && bin.bytes().all(|b| b == b'0' || b == b'1') {
+            return false;
+        }
+    }
+    s.parse::<f64>().is_err()
+}
+
+/// Validate and canonicalize a MySQL `time_zone` specification (`SYSTEM`, `UTC`,
+/// `GMT`, `MET`, numeric offsets `-13:59`..=`+14:00` formatted as `[+-]HH:MM`
+/// with `-00:00` normalized to `+00:00`, or `Area/Location` IANA names).
+fn canonicalize_time_zone_spec(tz: &str) -> Option<String> {
+    if tz.eq_ignore_ascii_case("SYSTEM")
+        || tz.eq_ignore_ascii_case("UTC")
+        || tz.eq_ignore_ascii_case("GMT")
+        || tz.eq_ignore_ascii_case("MET")
+    {
+        return Some(tz.to_string());
+    }
+    if let Some(rest) = tz.strip_prefix('+').or_else(|| tz.strip_prefix('-')) {
+        let sign: i32 = if tz.starts_with('-') { -1 } else { 1 };
+        let (hh, mm) = rest.split_once(':')?;
+        if !(1..=2).contains(&hh.len())
+            || !(1..=2).contains(&mm.len())
+            || !hh.bytes().all(|b| b.is_ascii_digit())
+            || !mm.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let h = hh.parse::<i32>().ok()?;
+        let m = mm.parse::<i32>().ok()?;
+        if !(0..60).contains(&m) {
+            return None;
+        }
+        let total_mins = sign * (h * 60 + m);
+        if !(-13 * 60 - 59..=14 * 60).contains(&total_mins) {
+            return None;
+        }
+        if total_mins == 0 {
+            return Some("+00:00".to_string());
+        }
+        let sign_ch = if total_mins < 0 { '-' } else { '+' };
+        return Some(format!("{sign_ch}{h:02}:{m:02}"));
+    }
+    if tz.contains('/')
+        && tz.split('/').all(|seg| {
+            !seg.is_empty()
+                && seg
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'+'))
+        })
+    {
+        return Some(tz.to_string());
+    }
+    None
+}
+
+/// Validate and canonicalize an enum system variable assignment.
+fn parse_enum_rhs(
+    var_name: &str,
+    rhs: RhsValue,
+    variants: &'static [&'static str],
+) -> Result<&'static str, (u16, &'static str, String)> {
+    match rhs {
+        RhsValue::Ident(s) => {
+            if s.eq_ignore_ascii_case("TRUE") {
+                return variants.get(1).copied().ok_or_else(|| {
+                    (
+                        1231,
+                        "42000",
+                        format!("Variable '{var_name}' can't be set to the value of '1'"),
+                    )
+                });
+            }
+            if s.eq_ignore_ascii_case("FALSE") {
+                return variants.first().copied().ok_or_else(|| {
+                    (
+                        1231,
+                        "42000",
+                        format!("Variable '{var_name}' can't be set to the value of '0'"),
+                    )
+                });
+            }
+            variants
+                .iter()
+                .copied()
+                .find(|v| v.eq_ignore_ascii_case(&s))
+                .ok_or_else(|| {
+                    (
+                        1231,
+                        "42000",
+                        format!("Variable '{var_name}' can't be set to the value of '{s}'"),
+                    )
+                })
+        }
+        RhsValue::Datum(Datum::String(s)) => variants
+            .iter()
+            .copied()
+            .find(|v| v.eq_ignore_ascii_case(&s))
+            .ok_or_else(|| {
+                (
+                    1231,
+                    "42000",
+                    format!("Variable '{var_name}' can't be set to the value of '{s}'"),
+                )
+            }),
+        RhsValue::Datum(Datum::Bool(b)) => {
+            let idx = usize::from(b);
+            variants.get(idx).copied().ok_or_else(|| {
+                (
+                    1231,
+                    "42000",
+                    format!("Variable '{var_name}' can't be set to the value of '{idx}'"),
+                )
+            })
+        }
+        RhsValue::Datum(Datum::Int(i)) => {
+            if i >= 0 {
+                if let Some(&v) = variants.get(i as usize) {
+                    return Ok(v);
+                }
+            }
+            Err((
+                1231,
+                "42000",
+                format!("Variable '{var_name}' can't be set to the value of '{i}'"),
+            ))
+        }
+        RhsValue::Datum(Datum::UnsignedInt(u)) => {
+            if let Some(&v) = variants.get(u as usize) {
+                return Ok(v);
+            }
+            Err((
+                1231,
+                "42000",
+                format!("Variable '{var_name}' can't be set to the value of '{u}'"),
+            ))
+        }
+        RhsValue::Datum(Datum::Float(_) | Datum::Decimal { .. }) => Err((
+            1232,
+            "42000",
+            format!("Incorrect argument type to variable '{var_name}'"),
+        )),
+        RhsValue::Datum(Datum::Null) => Err((
+            1231,
+            "42000",
+            format!("Variable '{var_name}' can't be set to the value of 'NULL'"),
+        )),
+        RhsValue::Datum(d) => Err((
+            1231,
+            "42000",
+            format!(
+                "Variable '{var_name}' can't be set to the value of '{}'",
+                d.to_display_string()
+            ),
+        )),
         RhsValue::Default => unreachable!(),
     }
 }

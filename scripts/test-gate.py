@@ -465,7 +465,7 @@ def build_heavy_or_release_stages(args, profile: str) -> List[Stage]:
         stages.append(make_external_stage("mysql-custom", profile, mtr_jobs, quiet=True))
         stages.append(make_external_stage("mtr-curated", profile, mtr_jobs, quiet=True))
         if not include_ci:
-            for suite_key in ("main", "gcol", "json"):
+            for suite_key in ("main", "gcol", "json", "sys_vars", "funcs_1"):
                 stage_name = f"mtr-official:{suite_key}"
                 if stage_name not in args.extra_suites:
                     baseline_path = os.path.join(

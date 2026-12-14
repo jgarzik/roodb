@@ -14,10 +14,19 @@ use crate::executor::row::Row;
 /// Canonical lowercase name of the virtual metadata schema.
 pub const INFO_SCHEMA_DB: &str = "information_schema";
 
+/// Canonical lowercase name of the virtual `performance_schema` database.
+pub const PERF_SCHEMA_DB: &str = "performance_schema";
+
 /// Return `true` if `db` names `information_schema` (ASCII case-insensitive).
 #[inline]
 pub fn is_info_schema_db(db: &str) -> bool {
     db.eq_ignore_ascii_case(INFO_SCHEMA_DB)
+}
+
+/// Return `true` if `db` names `performance_schema` (ASCII case-insensitive).
+#[inline]
+pub fn is_perf_schema_db(db: &str) -> bool {
+    db.eq_ignore_ascii_case(PERF_SCHEMA_DB)
 }
 
 /// Supported virtual tables under `information_schema`.
@@ -38,12 +47,19 @@ pub enum InfoSchemaTable {
     Plugins,
     CharacterSets,
     Collations,
+    CollationCharacterSetApplicability,
     /// The open connections (from the server, not the catalog).
     Processlist,
     /// Scheduled events (`INFORMATION_SCHEMA.EVENTS`).
     Events,
     /// Global user privileges (`INFORMATION_SCHEMA.USER_PRIVILEGES`).
     UserPrivileges,
+    /// Schema-level privileges (`INFORMATION_SCHEMA.SCHEMA_PRIVILEGES`).
+    SchemaPrivileges,
+    /// Table-level privileges (`INFORMATION_SCHEMA.TABLE_PRIVILEGES`).
+    TablePrivileges,
+    /// Column-level privileges (`INFORMATION_SCHEMA.COLUMN_PRIVILEGES`).
+    ColumnPrivileges,
     /// Tables referenced by views (`INFORMATION_SCHEMA.VIEW_TABLE_USAGE`).
     ViewTableUsage,
     /// Active InnoDB transactions (`INFORMATION_SCHEMA.INNODB_TRX`).
@@ -69,9 +85,15 @@ impl InfoSchemaTable {
             "PLUGINS" => Some(Self::Plugins),
             "CHARACTER_SETS" => Some(Self::CharacterSets),
             "COLLATIONS" => Some(Self::Collations),
+            "COLLATION_CHARACTER_SET_APPLICABILITY" => {
+                Some(Self::CollationCharacterSetApplicability)
+            }
             "PROCESSLIST" => Some(Self::Processlist),
             "EVENTS" => Some(Self::Events),
             "USER_PRIVILEGES" => Some(Self::UserPrivileges),
+            "SCHEMA_PRIVILEGES" => Some(Self::SchemaPrivileges),
+            "TABLE_PRIVILEGES" => Some(Self::TablePrivileges),
+            "COLUMN_PRIVILEGES" => Some(Self::ColumnPrivileges),
             "VIEW_TABLE_USAGE" => Some(Self::ViewTableUsage),
             "INNODB_TRX" => Some(Self::InnodbTrx),
             _ => None,
@@ -96,9 +118,13 @@ impl InfoSchemaTable {
             Self::Plugins => "PLUGINS",
             Self::CharacterSets => "CHARACTER_SETS",
             Self::Collations => "COLLATIONS",
+            Self::CollationCharacterSetApplicability => "COLLATION_CHARACTER_SET_APPLICABILITY",
             Self::Processlist => "PROCESSLIST",
             Self::Events => "EVENTS",
             Self::UserPrivileges => "USER_PRIVILEGES",
+            Self::SchemaPrivileges => "SCHEMA_PRIVILEGES",
+            Self::TablePrivileges => "TABLE_PRIVILEGES",
+            Self::ColumnPrivileges => "COLUMN_PRIVILEGES",
             Self::ViewTableUsage => "VIEW_TABLE_USAGE",
             Self::InnodbTrx => "INNODB_TRX",
         }
@@ -122,9 +148,13 @@ impl InfoSchemaTable {
             Self::Plugins,
             Self::CharacterSets,
             Self::Collations,
+            Self::CollationCharacterSetApplicability,
             Self::Processlist,
             Self::Events,
             Self::UserPrivileges,
+            Self::SchemaPrivileges,
+            Self::TablePrivileges,
+            Self::ColumnPrivileges,
             Self::ViewTableUsage,
             Self::InnodbTrx,
         ]
@@ -371,6 +401,10 @@ impl InfoSchemaTable {
                 i("SORTLEN", false),
                 s("PAD_ATTRIBUTE", 9, false),
             ],
+            Self::CollationCharacterSetApplicability => vec![
+                s("COLLATION_NAME", 64, false),
+                s("CHARACTER_SET_NAME", 64, false),
+            ],
             Self::Events => vec![
                 s("EVENT_CATALOG", 64, false),
                 s("EVENT_SCHEMA", 64, false),
@@ -400,6 +434,30 @@ impl InfoSchemaTable {
             Self::UserPrivileges => vec![
                 s("GRANTEE", 292, false),
                 s("TABLE_CATALOG", 512, false),
+                s("PRIVILEGE_TYPE", 64, false),
+                s("IS_GRANTABLE", 3, false),
+            ],
+            Self::SchemaPrivileges => vec![
+                s("GRANTEE", 292, false),
+                s("TABLE_CATALOG", 512, false),
+                s("TABLE_SCHEMA", 64, false),
+                s("PRIVILEGE_TYPE", 64, false),
+                s("IS_GRANTABLE", 3, false),
+            ],
+            Self::TablePrivileges => vec![
+                s("GRANTEE", 292, false),
+                s("TABLE_CATALOG", 512, false),
+                s("TABLE_SCHEMA", 64, false),
+                s("TABLE_NAME", 64, false),
+                s("PRIVILEGE_TYPE", 64, false),
+                s("IS_GRANTABLE", 3, false),
+            ],
+            Self::ColumnPrivileges => vec![
+                s("GRANTEE", 292, false),
+                s("TABLE_CATALOG", 512, false),
+                s("TABLE_SCHEMA", 64, false),
+                s("TABLE_NAME", 64, false),
+                s("COLUMN_NAME", 64, false),
                 s("PRIVILEGE_TYPE", 64, false),
                 s("IS_GRANTABLE", 3, false),
             ],
@@ -491,11 +549,18 @@ impl InfoSchemaTable {
             Self::Triggers => materialize_triggers(catalog),
             Self::CharacterSets => materialize_character_sets(),
             Self::Collations => materialize_collations(),
+            Self::CollationCharacterSetApplicability => {
+                materialize_collation_character_set_applicability()
+            }
             Self::Events => materialize_events(catalog),
             Self::ViewTableUsage => materialize_view_table_usage(catalog),
-            Self::Plugins | Self::Processlist | Self::UserPrivileges | Self::InnodbTrx => {
-                Vec::new()
-            }
+            Self::Plugins
+            | Self::Processlist
+            | Self::UserPrivileges
+            | Self::SchemaPrivileges
+            | Self::TablePrivileges
+            | Self::ColumnPrivileges
+            | Self::InnodbTrx => Vec::new(),
         };
         let Some(eff) = privs else {
             return rows;
@@ -586,8 +651,12 @@ fn filter_info_schema_rows(
         | InfoSchemaTable::Plugins
         | InfoSchemaTable::CharacterSets
         | InfoSchemaTable::Collations
+        | InfoSchemaTable::CollationCharacterSetApplicability
         | InfoSchemaTable::Processlist
         | InfoSchemaTable::UserPrivileges
+        | InfoSchemaTable::SchemaPrivileges
+        | InfoSchemaTable::TablePrivileges
+        | InfoSchemaTable::ColumnPrivileges
         | InfoSchemaTable::InnodbTrx => rows,
     }
 }
@@ -813,11 +882,72 @@ impl VirtualMysqlTable {
     }
 }
 
-/// Unified typed handle for any virtual table (`information_schema.*` or virtual `mysql.*`).
+/// Virtual `performance_schema` tables backed by live server/session system
+/// variables and status metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PerfSchemaTable {
+    GlobalVariables,
+    SessionVariables,
+    GlobalStatus,
+    SessionStatus,
+}
+
+impl PerfSchemaTable {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "global_variables" => Some(Self::GlobalVariables),
+            "session_variables" => Some(Self::SessionVariables),
+            "global_status" => Some(Self::GlobalStatus),
+            "session_status" => Some(Self::SessionStatus),
+            _ => None,
+        }
+    }
+
+    pub fn table_name(self) -> &'static str {
+        match self {
+            Self::GlobalVariables => "global_variables",
+            Self::SessionVariables => "session_variables",
+            Self::GlobalStatus => "global_status",
+            Self::SessionStatus => "session_status",
+        }
+    }
+
+    pub fn columns(self) -> Vec<(String, DataType, bool)> {
+        vec![
+            ("VARIABLE_NAME".to_string(), DataType::Varchar(64), false),
+            ("VARIABLE_VALUE".to_string(), DataType::Varchar(1024), true),
+        ]
+    }
+
+    pub fn to_table_def(self) -> TableDef {
+        let mut def = TableDef::new(crate::catalog::TableName::new(
+            "performance_schema",
+            self.table_name(),
+        ));
+        for (name, data_type, nullable) in self.columns() {
+            def = def.column(ColumnDef::new(name, data_type).nullable(nullable));
+        }
+        def
+    }
+}
+
+/// On-demand snapshot of `performance_schema.{global,session}_{variables,status}`
+/// rows populated only for queries that actually read a virtual `performance_schema` table.
+#[derive(Debug, Clone, Default)]
+pub struct PerfSchemaSnapshot {
+    pub global_variables: Vec<Row>,
+    pub session_variables: Vec<Row>,
+    pub global_status: Vec<Row>,
+    pub session_status: Vec<Row>,
+}
+
+/// Unified typed handle for any virtual table (`information_schema.*`, virtual
+/// `mysql.*`, or virtual `performance_schema.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VirtualTable {
     InfoSchema(InfoSchemaTable),
     Mysql(VirtualMysqlTable),
+    PerfSchema(PerfSchemaTable),
 }
 
 impl VirtualTable {
@@ -829,6 +959,8 @@ impl VirtualTable {
             .eq_ignore_ascii_case(crate::catalog::system_tables::SYSTEM_DATABASE)
         {
             VirtualMysqlTable::from_name(&name.table).map(Self::Mysql)
+        } else if is_perf_schema_db(&name.database) {
+            PerfSchemaTable::from_name(&name.table).map(Self::PerfSchema)
         } else {
             None
         }
@@ -838,6 +970,7 @@ impl VirtualTable {
         match self {
             Self::InfoSchema(t) => t.columns(),
             Self::Mysql(t) => t.columns(),
+            Self::PerfSchema(t) => t.columns(),
         }
     }
 
@@ -845,6 +978,7 @@ impl VirtualTable {
         match self {
             Self::InfoSchema(t) => t.to_table_def(),
             Self::Mysql(t) => t.to_table_def(),
+            Self::PerfSchema(t) => t.to_table_def(),
         }
     }
 }
@@ -1379,6 +1513,129 @@ fn materialize_collations() -> Vec<Row> {
             ])
         })
         .collect()
+}
+
+fn materialize_collation_character_set_applicability() -> Vec<Row> {
+    crate::collation::CollationId::ALL
+        .iter()
+        .map(|&col| Row::new(vec![s(col.sql_name()), s(col.charset().sql_name())]))
+        .collect()
+}
+
+/// Materialize `INFORMATION_SCHEMA.SCHEMA_PRIVILEGES` from a live [`crate::sql::AclSnapshot`].
+pub fn materialize_schema_privileges(
+    acl: Option<&crate::sql::AclSnapshot>,
+    privs: Option<&crate::sql::EffectivePrivileges>,
+) -> Vec<Row> {
+    use crate::sql::{Privilege, PrivilegeObject};
+    let Some(snap) = acl else {
+        return Vec::new();
+    };
+    let caller_is_admin = privs.is_none_or(|p| {
+        p.has_privilege(&crate::sql::RequiredPrivilege::global(Privilege::Super))
+            || p.has_privilege(&crate::sql::RequiredPrivilege::select("mysql", "db"))
+    });
+    let mut rows = Vec::new();
+    for user in &snap.users {
+        if !caller_is_admin && privs.is_some_and(|p| p.account != user.account) {
+            continue;
+        }
+        let grantee = format!("'{}'@'{}'", user.account.user, user.account.host);
+        let grants = snap
+            .grants_by_grantee
+            .get(&user.account)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut seen = std::collections::BTreeMap::<(String, String), bool>::new();
+        for g in grants {
+            let PrivilegeObject::Database(ref db) = g.object else {
+                continue;
+            };
+            let expanded = if g.privilege == Privilege::All {
+                Privilege::expand_all_for(&g.object)
+            } else {
+                vec![g.privilege]
+            };
+            for p in expanded {
+                let entry = seen
+                    .entry((db.clone(), p.to_str().to_string()))
+                    .or_insert(false);
+                *entry = *entry || g.with_grant_option;
+            }
+        }
+        for ((db, priv_name), grantable) in seen {
+            rows.push(Row::new(vec![
+                s(&grantee),
+                s("def"),
+                s(&db),
+                s(&priv_name),
+                s(if grantable { "YES" } else { "NO" }),
+            ]));
+        }
+    }
+    rows
+}
+
+/// Materialize `INFORMATION_SCHEMA.TABLE_PRIVILEGES` from a live [`crate::sql::AclSnapshot`].
+pub fn materialize_table_privileges(
+    acl: Option<&crate::sql::AclSnapshot>,
+    privs: Option<&crate::sql::EffectivePrivileges>,
+) -> Vec<Row> {
+    use crate::sql::{Privilege, PrivilegeObject};
+    let Some(snap) = acl else {
+        return Vec::new();
+    };
+    let caller_is_admin = privs.is_none_or(|p| {
+        p.has_privilege(&crate::sql::RequiredPrivilege::global(Privilege::Super))
+            || p.has_privilege(&crate::sql::RequiredPrivilege::select(
+                "mysql",
+                "tables_priv",
+            ))
+    });
+    let mut rows = Vec::new();
+    for user in &snap.users {
+        if !caller_is_admin && privs.is_some_and(|p| p.account != user.account) {
+            continue;
+        }
+        let grantee = format!("'{}'@'{}'", user.account.user, user.account.host);
+        let grants = snap
+            .grants_by_grantee
+            .get(&user.account)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let mut seen = std::collections::BTreeMap::<(String, String, String), bool>::new();
+        for g in grants {
+            let PrivilegeObject::Table {
+                ref database,
+                ref table,
+            } = g.object
+            else {
+                continue;
+            };
+            let expanded = if g.privilege == Privilege::All {
+                Privilege::expand_all_for(&g.object)
+            } else {
+                vec![g.privilege]
+            };
+            for p in expanded {
+                let entry = seen
+                    .entry((database.clone(), table.clone(), p.to_str().to_string()))
+                    .or_insert(false);
+                *entry = *entry || g.with_grant_option;
+            }
+        }
+        for ((db, tbl, priv_name), grantable) in seen {
+            rows.push(Row::new(vec![
+                s(&grantee),
+                s("def"),
+                s(&db),
+                s(&tbl),
+                s(&priv_name),
+                s(if grantable { "YES" } else { "NO" }),
+            ]));
+        }
+    }
+    rows
 }
 
 fn materialize_schemata(catalog: &Catalog) -> Vec<Row> {

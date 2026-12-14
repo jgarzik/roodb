@@ -976,11 +976,18 @@ impl MetadataLocks {
     ) -> Result<(), MdlError> {
         {
             let mut state = self.state.lock();
+            if state
+                .tables
+                .get(name)
+                .and_then(|table| table.held_by(owner))
+                .is_some_and(|held| held.covers(mode))
+            {
+                return Ok(());
+            }
             let beside_one = state.tables.get(name).is_some_and(|table| {
-                table.held_by(owner).is_none()
-                    && table.holders.iter().any(|(holder, held_mode)| {
-                        *holder != owner && beside.contains(holder) && held_mode.covers(mode)
-                    })
+                table.holders.iter().any(|(holder, held_mode)| {
+                    *holder != owner && beside.contains(holder) && held_mode.covers(mode)
+                })
             });
             if beside_one {
                 state.grant(owner, name, mode);
@@ -2342,6 +2349,32 @@ mod tests {
             Err(MdlError::Timeout)
         );
         one.release(owner::table_locks(41));
+        assert_eq!(m.counts(), (0, 0));
+    }
+
+    #[tokio::test]
+    async fn txn_upgrade_beside_lock_tables_write_does_not_self_deadlock() {
+        use crate::txn::owner;
+        let (row_locks, m) = locks();
+        let sess = m.session(51);
+        let t1 = name("t1");
+        // Connection 51 holds LOCK TABLES t1 WRITE (SNRW).
+        sess.lock_all(
+            owner::table_locks(51),
+            &[(t1.clone(), MdlMode::SharedNoReadWrite)],
+            LONG,
+        )
+        .await
+        .unwrap();
+        // A transaction on the same connection first takes Shared (e.g. FK parent check)
+        // and then upgrades to SharedWrite (e.g. BEFORE INSERT trigger writing parent).
+        let txn_id = 1001;
+        row_locks.bind_session(txn_id, 51);
+        sess.lock_shared(txn_id, &t1, SHORT).await.unwrap();
+        sess.lock_shared_write(txn_id, &t1, SHORT).await.unwrap();
+        sess.release(txn_id);
+        row_locks.unbind_session(txn_id);
+        sess.release(owner::table_locks(51));
         assert_eq!(m.counts(), (0, 0));
     }
 }

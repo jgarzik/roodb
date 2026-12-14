@@ -31,6 +31,9 @@ pub enum VarScopeSpec {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VarMutability {
     ReadOnly,
+    /// Readable at both GLOBAL and SESSION scope, writable only at GLOBAL scope
+    /// (`SET SESSION` fails with MySQL 1621 `ER_VARIABLE_IS_READONLY`).
+    SessionReadOnly,
     Dynamic,
 }
 
@@ -40,6 +43,7 @@ pub enum SysVarKind {
     Bool,
     Uint { min: u64, max: u64 },
     String,
+    Enum(&'static [&'static str]),
     SqlMode,
     Charset,
     NullableCharset,
@@ -87,8 +91,11 @@ pub enum SysVar {
     AutoIncrementIncrement,
     AutoIncrementOffset,
     Autocommit,
+    AutomaticSpPrivileges,
+    BackLog,
     Basedir,
     BigTables,
+    BindAddress,
     BinlogFormat,
     BlockEncryptionMode,
     CharacterSetClient,
@@ -118,6 +125,7 @@ pub enum SysVar {
     EventScheduler,
     ExpireLogsDays,
     ExplainFormat,
+    ExternalUser,
     ExplicitDefaultsForTimestamp,
     ForeignKeyChecks,
     FtStopwordFile,
@@ -208,6 +216,7 @@ pub enum SysVar {
     Port,
     ProtocolCompressionAlgorithms,
     ProtocolVersion,
+    ProxyUser,
     PseudoReplicaMode,
     PseudoThreadId,
     RandSeed1,
@@ -271,6 +280,7 @@ pub enum SysVar {
     TransactionIsolation,
     TransactionReadOnly,
     UniqueChecks,
+    UpdatableViewsWithLimit,
     Version,
     VersionComment,
     VersionCompileMachine,
@@ -288,8 +298,11 @@ impl SysVar {
         Self::AutoIncrementIncrement,
         Self::AutoIncrementOffset,
         Self::Autocommit,
+        Self::AutomaticSpPrivileges,
+        Self::BackLog,
         Self::Basedir,
         Self::BigTables,
+        Self::BindAddress,
         Self::BinlogFormat,
         Self::BlockEncryptionMode,
         Self::CharacterSetClient,
@@ -320,6 +333,7 @@ impl SysVar {
         Self::ExpireLogsDays,
         Self::ExplainFormat,
         Self::ExplicitDefaultsForTimestamp,
+        Self::ExternalUser,
         Self::ForeignKeyChecks,
         Self::FtStopwordFile,
         Self::GeneralLog,
@@ -409,6 +423,7 @@ impl SysVar {
         Self::Port,
         Self::ProtocolCompressionAlgorithms,
         Self::ProtocolVersion,
+        Self::ProxyUser,
         Self::PseudoReplicaMode,
         Self::PseudoThreadId,
         Self::RandSeed1,
@@ -472,6 +487,7 @@ impl SysVar {
         Self::TransactionIsolation,
         Self::TransactionReadOnly,
         Self::UniqueChecks,
+        Self::UpdatableViewsWithLimit,
         Self::Version,
         Self::VersionComment,
         Self::VersionCompileMachine,
@@ -493,8 +509,11 @@ impl SysVar {
             "auto_increment_increment" => Some(Self::AutoIncrementIncrement),
             "auto_increment_offset" => Some(Self::AutoIncrementOffset),
             "autocommit" => Some(Self::Autocommit),
+            "automatic_sp_privileges" => Some(Self::AutomaticSpPrivileges),
+            "back_log" => Some(Self::BackLog),
             "basedir" => Some(Self::Basedir),
             "big_tables" => Some(Self::BigTables),
+            "bind_address" => Some(Self::BindAddress),
             "binlog_format" => Some(Self::BinlogFormat),
             "block_encryption_mode" => Some(Self::BlockEncryptionMode),
             "character_set_client" => Some(Self::CharacterSetClient),
@@ -520,6 +539,7 @@ impl SysVar {
             "error_count" => Some(Self::ErrorCount),
             "event_scheduler" => Some(Self::EventScheduler),
             "explain_format" => Some(Self::ExplainFormat),
+            "external_user" => Some(Self::ExternalUser),
             "explicit_defaults_for_timestamp" => Some(Self::ExplicitDefaultsForTimestamp),
             "foreign_key_checks" => Some(Self::ForeignKeyChecks),
             "generated_random_password_length" => Some(Self::GeneratedRandomPasswordLength),
@@ -577,6 +597,7 @@ impl SysVar {
             "partial_revokes" => Some(Self::PartialRevokes),
             "port" => Some(Self::Port),
             "protocol_version" => Some(Self::ProtocolVersion),
+            "proxy_user" => Some(Self::ProxyUser),
             "pseudo_thread_id" => Some(Self::PseudoThreadId),
             "rand_seed1" => Some(Self::RandSeed1),
             "rand_seed2" => Some(Self::RandSeed2),
@@ -616,6 +637,7 @@ impl SysVar {
             "transaction_isolation" => Some(Self::TransactionIsolation),
             "transaction_read_only" => Some(Self::TransactionReadOnly),
             "unique_checks" => Some(Self::UniqueChecks),
+            "updatable_views_with_limit" => Some(Self::UpdatableViewsWithLimit),
             "version" => Some(Self::Version),
             "version_comment" => Some(Self::VersionComment),
             "version_compile_machine" => Some(Self::VersionCompileMachine),
@@ -718,6 +740,42 @@ impl SysVar {
                 scope: Both,
                 mutability: Dynamic,
                 kind: Bool,
+            },
+            Self::AutomaticSpPrivileges => SysVarSpec {
+                name: "automatic_sp_privileges",
+                scope: GlobalOnly,
+                mutability: Dynamic,
+                kind: Bool,
+            },
+            Self::BackLog => SysVarSpec {
+                name: "back_log",
+                scope: GlobalOnly,
+                mutability: ReadOnly,
+                kind: Uint { min: 1, max: 65535 },
+            },
+            Self::BindAddress => SysVarSpec {
+                name: "bind_address",
+                scope: GlobalOnly,
+                mutability: ReadOnly,
+                kind: String,
+            },
+            Self::ExternalUser => SysVarSpec {
+                name: "external_user",
+                scope: SessionOnly,
+                mutability: ReadOnly,
+                kind: String,
+            },
+            Self::ProxyUser => SysVarSpec {
+                name: "proxy_user",
+                scope: SessionOnly,
+                mutability: ReadOnly,
+                kind: String,
+            },
+            Self::UpdatableViewsWithLimit => SysVarSpec {
+                name: "updatable_views_with_limit",
+                scope: Both,
+                mutability: Dynamic,
+                kind: SysVarKind::Enum(&["NO", "YES"]),
             },
             Self::Basedir => SysVarSpec {
                 name: "basedir",
@@ -1172,7 +1230,7 @@ impl SysVar {
             Self::MaxAllowedPacket => SysVarSpec {
                 name: "max_allowed_packet",
                 scope: Both,
-                mutability: Dynamic,
+                mutability: VarMutability::SessionReadOnly,
                 kind: Uint {
                     min: 1024,
                     max: 1_073_741_824,
@@ -1229,7 +1287,7 @@ impl SysVar {
             Self::NetBufferLength => SysVarSpec {
                 name: "net_buffer_length",
                 scope: Both,
-                mutability: Dynamic,
+                mutability: VarMutability::SessionReadOnly,
                 kind: Uint {
                     min: 1024,
                     max: 1_048_576,
@@ -2034,6 +2092,7 @@ impl SysVar {
             SysVarKind::Uint { .. } => DataType::BigIntUnsigned,
             SysVarKind::Timestamp => DataType::Double,
             SysVarKind::String
+            | SysVarKind::Enum(_)
             | SysVarKind::SqlMode
             | SysVarKind::Charset
             | SysVarKind::NullableCharset
@@ -2045,7 +2104,15 @@ impl SysVar {
 
     /// Whether this variable can legally evaluate to `NULL`.
     pub const fn is_nullable(self) -> bool {
-        matches!(self, Self::SecureFilePriv | Self::CharacterSetResults)
+        matches!(
+            self,
+            Self::SecureFilePriv
+                | Self::CharacterSetResults
+                | Self::SslCrl
+                | Self::SslCrlpath
+                | Self::ExternalUser
+                | Self::ProxyUser
+        )
     }
 
     /// Whether this variable should appear in `SHOW GLOBAL VARIABLES` or
@@ -2055,10 +2122,7 @@ impl SysVar {
         if global {
             !matches!(self.spec().scope, VarScopeSpec::SessionOnly)
         } else {
-            // Session-only internal pseudo-vars (`identity`, `insert_id`, `last_insert_id`,
-            // `pseudo_thread_id`, `rand_seed1`, `rand_seed2`, `timestamp`, `warning_count`,
-            // `error_count`) are omitted from `SHOW VARIABLES` in MySQL 8.0.
-            !matches!(self.spec().scope, VarScopeSpec::SessionOnly)
+            true
         }
     }
 
@@ -2123,6 +2187,8 @@ impl SysVar {
     /// Default value for compatibility variables stored in the compat map.
     pub fn compat_default(self) -> Option<SysVarValue> {
         Some(match self {
+            Self::AutomaticSpPrivileges => SysVarValue::Bool(true),
+            Self::BackLog => SysVarValue::Uint(151),
             Self::BigTables => SysVarValue::Bool(false),
             Self::BinlogFormat => SysVarValue::String("ROW".to_string()),
             Self::BlockEncryptionMode => SysVarValue::String("aes-128-ecb".to_string()),
@@ -2205,9 +2271,11 @@ impl SysVar {
             Self::SqlSafeUpdates => SysVarValue::Bool(false),
             Self::SqlSelectLimit => SysVarValue::Uint(u64::MAX),
             Self::SqlWarnings => SysVarValue::Bool(false),
-            Self::SslCa | Self::SslCert | Self::SslCrl | Self::SslKey => {
-                SysVarValue::String(String::new())
+            Self::SslCa | Self::SslCert | Self::SslKey => SysVarValue::String(String::new()),
+            Self::SslCrl | Self::SslCrlpath | Self::ExternalUser | Self::ProxyUser => {
+                SysVarValue::Null
             }
+            Self::UpdatableViewsWithLimit => SysVarValue::String("YES".to_string()),
             Self::TemptableMaxRam => SysVarValue::Uint(1_073_741_824),
             Self::ThreadHandling => SysVarValue::String("one-thread-per-connection".to_string()),
             Self::TmpTableSize => SysVarValue::Uint(16_777_216),
@@ -2231,7 +2299,7 @@ impl SysVar {
             Self::OpenFilesLimit => SysVarValue::Uint(5000),
             Self::OptimizerMaxSubgraphPairs => SysVarValue::Uint(100_000),
             Self::OptimizerTraceMaxMemSize => SysVarValue::Uint(1_048_576),
-            Self::PidFile | Self::PluginDir | Self::SslCipher | Self::SslCrlpath => {
+            Self::PidFile | Self::PluginDir | Self::SslCipher => {
                 SysVarValue::String(String::new())
             }
             Self::ProtocolCompressionAlgorithms => {
@@ -2467,7 +2535,15 @@ pub fn parse_set_assignments(sql: &str) -> Result<Option<Vec<ParsedSetItem>>, St
             } else {
                 (sticky_scope, lhs)
             };
-            let var_name = strip_backticks(var_name.trim());
+            let var_name_raw = var_name.trim();
+            if !var_name_raw.starts_with('`')
+                && (var_name_raw.contains('.') || var_name_raw.starts_with('@'))
+            {
+                return Err(format!(
+                    "You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '{part}' at line 1"
+                ));
+            }
+            let var_name = strip_backticks(var_name_raw);
             if var_name.is_empty() {
                 return Err(format!("You have an error in your SQL syntax near '{lhs}'"));
             }
@@ -2586,7 +2662,7 @@ pub fn parse_bool_sysvar(var_name: &str, raw: &str) -> Result<bool, (u16, &'stat
         _ => Err((
             1231,
             "42000",
-            format!("Variable '{var_name}' can't be set to the value of '{trimmed}'"),
+            format!("Variable '{var_name}' can't be set to the value of '{raw}'"),
         )),
     }
 }

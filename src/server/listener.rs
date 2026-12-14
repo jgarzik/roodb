@@ -58,6 +58,7 @@ impl RooDbServer {
         ));
         let mut ctx = ServerContext::new(storage, catalog, txn_manager, raft_node);
         ctx.port = addr.port();
+        ctx.bind_address = addr.ip().to_string();
         Self {
             addr,
             tls_acceptor: TlsAcceptor::from(tls_config.server_config()),
@@ -143,6 +144,7 @@ impl RooDbServer {
     ) -> Result<BoundServer, ServerError> {
         if let Ok(local) = listener.local_addr() {
             self.ctx.port = local.port();
+            self.ctx.bind_address = local.ip().to_string();
         }
         let tds_listener = match self.tds_addr {
             Some(addr) => Some(TcpListener::bind(addr).await?),

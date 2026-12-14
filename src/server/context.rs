@@ -44,6 +44,8 @@ pub struct ServerContext {
     pub data_dir: String,
     /// Client listener TCP port reported by `@@port`.
     pub port: u16,
+    /// Client listener bind address reported by `@@bind_address`.
+    pub bind_address: String,
     /// Primary-driven online DDL and table-rebuild job runner.
     pub ddl_jobs: Arc<DdlJobRunner>,
     /// Make `SYSDATE()` behave identically to `NOW()` (`--sysdate-is-now`).
@@ -79,6 +81,7 @@ impl ServerContext {
             secure_file_priv: None,
             data_dir: format!("./data{}", std::path::MAIN_SEPARATOR),
             port: 3307,
+            bind_address: "0.0.0.0".to_string(),
             ddl_jobs,
             sysdate_is_now: false,
         }

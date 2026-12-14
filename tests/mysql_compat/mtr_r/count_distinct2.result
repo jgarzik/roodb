@@ -66,7 +66,7 @@ n1	n2
 NULL	13
 select count(distinct n1,n2) from t1;
 count(distinct n1,n2)
-2
+4
 select distinct n1,s from t1;
 n1	s
 1	one
@@ -87,7 +87,7 @@ two	2	twevle
 two	NULL	thirteen
 select count(distinct s,n1,vs) from t1;
 count(distinct s,n1,vs)
-2
+4
 select distinct s,t from t1;
 s	t
 NULL	bar
@@ -99,7 +99,7 @@ two	foo
 two	twelve
 select count(distinct s,t) from t1;
 count(distinct s,t)
-2
+5
 select count(distinct n1), count(distinct n2) from t1;
 count(distinct n1)	count(distinct n2)
 2	3

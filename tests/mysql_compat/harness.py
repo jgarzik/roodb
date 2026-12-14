@@ -319,8 +319,21 @@ class RooDbWorker:
         std_data_src = os.path.join(MYSQL_TEST_DIR, "std_data")
         std_data_dst = os.path.join(self.vardir, "std_data")
         if os.path.isdir(std_data_src) and not os.path.exists(std_data_dst):
+            # Materialize small std_data fixtures (and std_data/funcs_1) physically
+            # inside self.vardir so --secure-file-priv=<vardir> remains strict
+            # without symlink-escape failures on LOAD DATA INFILE tests.
+            os.makedirs(std_data_dst, exist_ok=True)
             try:
-                os.symlink(std_data_src, std_data_dst)
+                for entry in os.scandir(std_data_src):
+                    dst_path = os.path.join(std_data_dst, entry.name)
+                    if entry.is_file(follow_symlinks=False):
+                        if entry.stat().st_size <= 2 * 1024 * 1024:
+                            try:
+                                os.link(entry.path, dst_path)
+                            except OSError:
+                                shutil.copy2(entry.path, dst_path)
+                    elif entry.is_dir(follow_symlinks=False) and entry.name == "funcs_1":
+                        shutil.copytree(entry.path, dst_path)
             except OSError:
                 pass
         self.certs = certs

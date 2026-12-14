@@ -2048,6 +2048,17 @@ impl LogicalPlanBuilder {
                         .zip(ob.iter())
                         .all(|((xe, xa), (ye, ya))| xa == ya && Self::exprs_equal(xe, ye))
             }
+            (
+                ResolvedExpr::SystemVariable {
+                    var: va, scope: sa, ..
+                },
+                ResolvedExpr::SystemVariable {
+                    var: vb, scope: sb, ..
+                },
+            ) => va == vb && sa == sb,
+            (ResolvedExpr::UserVariable { name: na }, ResolvedExpr::UserVariable { name: nb }) => {
+                na == nb
+            }
             _ => false,
         }
     }

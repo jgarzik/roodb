@@ -1327,15 +1327,20 @@ information_schema`, `SHOW [FULL] TABLES FROM information_schema`, and
 `DESCRIBE information_schema.<table>`). Available virtual tables:
 
 - `SCHEMATA`, `TABLES`, `COLUMNS`, `STATISTICS`
-- `CHARACTER_SETS`, `COLLATIONS`
+- `CHARACTER_SETS`, `COLLATIONS`, `COLLATION_CHARACTER_SET_APPLICABILITY`
 - `TABLE_CONSTRAINTS`, `KEY_COLUMN_USAGE`, `REFERENTIAL_CONSTRAINTS`, `CHECK_CONSTRAINTS`
 - `ENGINES`, `VIEWS`, `VIEW_TABLE_USAGE`, `ROUTINES`, `TRIGGERS`, `EVENTS`, `PLUGINS`
-- `USER_PRIVILEGES`, `INNODB_TRX`
+- `USER_PRIVILEGES`, `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`, `INNODB_TRX`
 - `PROCESSLIST` (the open connections, as `SHOW FULL PROCESSLIST` lists them)
 
-Creating tables in `information_schema` is refused (error 1044). Queries
-targeting `performance_schema.*` return an empty result set for client
-compatibility.
+Creating tables in `information_schema` is refused (error 1044).
+
+`performance_schema` serves `global_variables`, `session_variables`,
+`global_status`, and `session_status` through the real SQL planner and executor
+from live system-variable and status-counter snapshots (supporting `SELECT`,
+`WHERE`, `JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, and `DESCRIBE
+performance_schema.<table>`). Other `performance_schema.*` tables return an
+empty result set for client compatibility.
 
 ## Variables
 
