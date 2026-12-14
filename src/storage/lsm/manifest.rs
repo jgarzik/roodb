@@ -11,13 +11,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::io::{AlignedBuffer, IoEngine, OpenOptions, Urgency};
 use crate::storage::error::{StorageError, StorageResult};
+use crate::storage::schema_version::DATA_FORMAT_VERSION;
 
 /// Manifest file name
 pub const MANIFEST_FILE: &str = "MANIFEST";
 
-/// Version of the on-disk layout this build reads and writes: the manifest
-/// itself and the table format it points at. A directory written by a
-/// different version is refused rather than misread.
+/// Single-file format version of `MANIFEST` itself. Stays as a check of the
+/// manifest file's layout alongside [`DATA_FORMAT_VERSION`], which versions
+/// the whole data directory.
 pub const MANIFEST_VERSION: u32 = 4;
 
 /// SSTable file info
@@ -130,7 +131,12 @@ pub struct LevelInfo {
 /// Manifest data
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ManifestData {
-    /// On-disk layout version; see [`MANIFEST_VERSION`].
+    /// Unified data-directory format version; see [`DATA_FORMAT_VERSION`].
+    /// Defaults to 0 when absent from a pre-versioned manifest so that it is
+    /// refused cleanly by version rather than as a JSON parse error.
+    #[serde(default)]
+    pub format_version: u32,
+    /// Per-file manifest layout version; see [`MANIFEST_VERSION`].
     #[serde(default)]
     pub version: u32,
     /// Sequence number for generating SSTable names
@@ -152,6 +158,7 @@ pub struct ManifestData {
 impl Default for ManifestData {
     fn default() -> Self {
         Self {
+            format_version: DATA_FORMAT_VERSION,
             version: MANIFEST_VERSION,
             sequence: 0,
             levels: vec![
@@ -185,42 +192,102 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Create or load manifest
-    pub fn open(dir: &Path) -> StorageResult<Self> {
+    /// Read `MANIFEST` from `dir` without creating, locking, or modifying any
+    /// files. Returns `Ok(None)` when no `MANIFEST` exists (and no orphaned
+    /// `.sst` files are present).
+    pub fn inspect(dir: &Path) -> StorageResult<Option<ManifestData>> {
         let manifest_path = dir.join(MANIFEST_FILE);
-
-        let data: ManifestData = if manifest_path.try_exists()? {
+        if manifest_path.try_exists()? {
             let content = std::fs::read_to_string(&manifest_path)?;
-            serde_json::from_str(&content)
-                .map_err(|e| StorageError::Manifest(format!("failed to parse manifest: {}", e)))?
-        } else {
-            // No manifest means a new directory. If tables are lying here
-            // anyway, the manifest was lost: treating the directory as new
-            // would delete them as leftovers.
-            let has_tables = match std::fs::read_dir(dir) {
-                Ok(entries) => entries
-                    .filter_map(Result::ok)
-                    .any(|e| e.file_name().to_string_lossy().ends_with(".sst")),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-                Err(e) => return Err(e.into()),
-            };
-            if has_tables {
-                return Err(StorageError::Manifest(format!(
-                    "{} holds table files but no {MANIFEST_FILE}; refusing to treat it as empty",
-                    dir.display()
-                )));
-            }
-            ManifestData::default()
+            let data: ManifestData = serde_json::from_str(&content)
+                .map_err(|e| StorageError::Manifest(format!("failed to parse manifest: {}", e)))?;
+            return Ok(Some(data));
+        }
+
+        // No manifest means a new directory. If tables are lying here anyway,
+        // the manifest was lost: treating the directory as new would delete
+        // them as leftovers.
+        let has_tables = match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .filter_map(Result::ok)
+                .any(|e| e.file_name().to_string_lossy().ends_with(".sst")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e.into()),
         };
-        if data.version != MANIFEST_VERSION {
+        if has_tables {
             return Err(StorageError::Manifest(format!(
-                "data directory {} uses on-disk format {}, this build uses format {}; \
-                 remove the directory and run roodb_init again",
+                "{} holds table files but no {MANIFEST_FILE}; refusing to treat it as empty",
+                dir.display()
+            )));
+        }
+        Ok(None)
+    }
+
+    /// Validate that `data` matches the current data-directory format version
+    /// (`target_format`) and per-file manifest version (`MANIFEST_VERSION`).
+    pub fn validate_current(
+        dir: &Path,
+        data: &ManifestData,
+        target_format: u32,
+    ) -> StorageResult<()> {
+        if data.format_version > target_format {
+            return Err(StorageError::Manifest(format!(
+                "data directory {} uses format version {}, which is newer than format version {} \
+                 supported by this build; upgrade to a newer RooDB build that supports format {}",
+                dir.display(),
+                data.format_version,
+                target_format,
+                data.format_version
+            )));
+        }
+        if data.format_version < target_format {
+            return Err(StorageError::Manifest(format!(
+                "data directory {} uses format version {}, which is older than format version {} \
+                 supported by this build; migrate it before opening (start roodb without \
+                 --no-migrate or run roodb_init --migrate)",
+                dir.display(),
+                data.format_version,
+                target_format
+            )));
+        }
+        if data.version > MANIFEST_VERSION {
+            return Err(StorageError::Manifest(format!(
+                "data directory {} uses manifest file version {}, which is newer than manifest \
+                 version {} supported by this build; upgrade to a newer RooDB build",
                 dir.display(),
                 data.version,
                 MANIFEST_VERSION
             )));
         }
+        if data.version < MANIFEST_VERSION {
+            return Err(StorageError::Manifest(format!(
+                "data directory {} uses manifest file version {}, which is older than manifest \
+                 version {} supported by this build; migrate the data directory before opening",
+                dir.display(),
+                data.version,
+                MANIFEST_VERSION
+            )));
+        }
+        Ok(())
+    }
+
+    /// Create or load manifest expecting `DATA_FORMAT_VERSION`.
+    pub fn open(dir: &Path) -> StorageResult<Self> {
+        Self::open_at_format(dir, DATA_FORMAT_VERSION)
+    }
+
+    /// Create or load manifest expecting `expected_format`.
+    pub fn open_at_format(dir: &Path, expected_format: u32) -> StorageResult<Self> {
+        let data = match Self::inspect(dir)? {
+            Some(data) => {
+                Self::validate_current(dir, &data, expected_format)?;
+                data
+            }
+            None => ManifestData {
+                format_version: expected_format,
+                ..ManifestData::default()
+            },
+        };
 
         let manifest = Self {
             dir: dir.to_path_buf(),
@@ -230,18 +297,14 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// Delete what an interrupted run left behind: a half-written manifest,
-    /// and table files the manifest does not list (a flush or compaction that
-    /// wrote its output but did not get as far as recording it). Without this
-    /// a later table given the same name would land on top of the old file.
-    fn remove_leftovers(&self) -> StorageResult<()> {
-        let listed: std::collections::HashSet<&str> = self
-            .data
+    /// Remove `MANIFEST.tmp` and any `.sst` files in `dir` not listed in `data`.
+    pub fn remove_leftovers_for(dir: &Path, data: &ManifestData) -> StorageResult<()> {
+        let listed: std::collections::HashSet<&str> = data
             .levels
             .iter()
             .flat_map(|level| level.files.iter().map(|f| f.name.as_str()))
             .collect();
-        let entries = match std::fs::read_dir(&self.dir) {
+        let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
@@ -260,6 +323,14 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// Delete what an interrupted run left behind: a half-written manifest,
+    /// and table files the manifest does not list (a flush or compaction that
+    /// wrote its output but did not get as far as recording it). Without this
+    /// a later table given the same name would land on top of the old file.
+    fn remove_leftovers(&self) -> StorageResult<()> {
+        Self::remove_leftovers_for(&self.dir, &self.data)
     }
 
     /// The table lists and the forgotten ranges, to put back with
@@ -616,13 +687,46 @@ mod tests {
     #[test]
     fn a_manifest_of_the_previous_layout_is_refused_by_its_version() {
         let dir = tempfile::tempdir().unwrap();
-        let old = r#"{"version": 2, "sequence": 1, "levels": [{"level": 0, "files": [
-            {"name": "000001.sst", "min_key": [97], "max_key": [122], "size": 4096}]}]}"#;
+        let old = format!(
+            r#"{{"format_version": {}, "version": 2, "sequence": 1, "levels": [{{"level": 0, "files": [
+            {{"name": "000001.sst", "min_key": [97], "max_key": [122], "size": 4096}}]}}]}}"#,
+            DATA_FORMAT_VERSION
+        );
         fs::write(dir.path().join(MANIFEST_FILE), old).unwrap();
         let Err(error) = Manifest::open(dir.path()) else {
             panic!("a version 2 manifest was accepted");
         };
-        assert!(error.to_string().contains("on-disk format 2"), "{error}");
+        let msg = error.to_string();
+        assert!(msg.contains("manifest file version 2"), "{msg}");
+        assert!(msg.contains(&MANIFEST_VERSION.to_string()), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("remove"), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("delete"), "{msg}");
+    }
+
+    #[test]
+    fn a_manifest_of_a_newer_format_is_refused_without_touching_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let newer_format = DATA_FORMAT_VERSION + 5;
+        let newer = format!(
+            r#"{{"format_version": {newer_format}, "version": {MANIFEST_VERSION}, "sequence": 1, "levels": []}}"#
+        );
+        let manifest_path = dir.path().join(MANIFEST_FILE);
+        let stray_path = dir.path().join("000001.sst");
+        fs::write(&manifest_path, &newer).unwrap();
+        fs::write(&stray_path, b"untouched").unwrap();
+
+        let Err(error) = Manifest::open(dir.path()) else {
+            panic!("a newer format manifest was accepted");
+        };
+        let msg = error.to_string();
+        assert!(msg.contains(&newer_format.to_string()), "{msg}");
+        assert!(msg.contains(&DATA_FORMAT_VERSION.to_string()), "{msg}");
+        assert!(msg.contains("newer RooDB build"), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("remove"), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("delete"), "{msg}");
+        // Leftover cleanup must not have run on a refused directory.
+        assert_eq!(fs::read(&stray_path).unwrap(), b"untouched");
+        assert_eq!(fs::read_to_string(&manifest_path).unwrap(), newer);
     }
 
     #[test]

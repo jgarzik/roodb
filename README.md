@@ -84,7 +84,7 @@ cargo test --release
 | File | Contents |
 |------|----------|
 | [SQL.md](SQL.md) | Supported SQL |
-| [admin.md](admin.md) | Configuration, deployment, users and privileges, backup, troubleshooting |
+| [admin.md](admin.md) | Configuration, deployment, upgrading, users and privileges, backup, troubleshooting |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | Building, testing, debugging, source layout, where to start reading |
 | [design.md](design.md) | Architecture and per-module reference |
 | [LOCKING.md](LOCKING.md) | Locks and lock ordering |

@@ -458,9 +458,16 @@ impl SstableReader {
             return Err(invalid(format!("bad magic {magic:#x}")));
         }
         let version = u32_at(buf, FOOTER_SIZE - 4);
-        if version != SSTABLE_VERSION {
+        if version > SSTABLE_VERSION {
             return Err(invalid(format!(
-                "format version {version} is not supported (this build reads version {SSTABLE_VERSION})"
+                "table file format version {version} is newer than version {SSTABLE_VERSION} \
+                 supported by this build; upgrade to a newer RooDB build"
+            )));
+        }
+        if version < SSTABLE_VERSION {
+            return Err(invalid(format!(
+                "table file format version {version} is older than version {SSTABLE_VERSION} \
+                 supported by this build; migrate the data directory before opening"
             )));
         }
         let stored = u32_at(buf, FOOTER_CRC_AT);

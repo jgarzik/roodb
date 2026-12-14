@@ -39,6 +39,7 @@ fn settings(data_dir: &Path, certs: &RaftCertFiles, port: u16) -> ServerSettings
         cache_mb: 16,
         secure_file_priv: None,
         ddl_backfill_batch_size: roodb::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
+        no_migrate: false,
     }
 }
 
@@ -191,4 +192,88 @@ async fn startup_errors_say_what_kind_they_are() {
     drop(holder);
     assert_eq!(kind, RunErrorKind::Network);
     assert_eq!(seen, vec![Lifecycle::Starting]);
+}
+
+#[tokio::test]
+async fn roodb_init_migrate_and_server_newer_format_refusal() {
+    let bin = env!("CARGO_BIN_EXE_roodb_init");
+
+    // 1. `roodb_init --migrate` refuses an empty/uninitialized directory without
+    // creating any files inside it.
+    let empty_dir = TempDir::new().expect("empty dir");
+    let out = Command::new(bin)
+        .arg("--data-dir")
+        .arg(empty_dir.path())
+        .arg("--migrate")
+        .output()
+        .expect("run roodb_init --migrate on empty dir");
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not initialized"), "{stderr}");
+    assert_eq!(
+        std::fs::read_dir(empty_dir.path()).unwrap().count(),
+        0,
+        "roodb_init --migrate must not create files in an empty dir"
+    );
+
+    // 2. `roodb_init --migrate` on an initialized current-format directory is
+    // idempotent (exit 0) and does not require ROODB_ROOT_PASSWORD.
+    let current_dir = TempDir::new().expect("current dir");
+    roodb_init(current_dir.path());
+    let out = Command::new(bin)
+        .arg("--data-dir")
+        .arg(current_dir.path())
+        .arg("--migrate")
+        .env_remove("ROODB_ROOT_PASSWORD")
+        .env_remove("ROODB_ROOT_PASSWORD_FILE")
+        .output()
+        .expect("run roodb_init --migrate on current dir");
+    assert!(
+        out.status.success(),
+        "roodb_init --migrate should succeed on current format: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("already at format version"), "{stderr}");
+
+    // 3. A newer-format MANIFEST is refused untouched by both `roodb_init --migrate`
+    // and `roodb` startup (even with `--no-migrate` false or true).
+    let newer_dir = TempDir::new().expect("newer dir");
+    let newer_ver = roodb::storage::DATA_FORMAT_VERSION + 7;
+    let manifest_json = format!(
+        r#"{{"format_version": {newer_ver}, "version": {}, "sequence": 1, "levels": []}}"#,
+        roodb::storage::lsm::manifest::MANIFEST_VERSION
+    );
+    let manifest_path = newer_dir.path().join("MANIFEST");
+    let sentinel_path = newer_dir.path().join("000001.sst");
+    std::fs::write(&manifest_path, &manifest_json).unwrap();
+    std::fs::write(&sentinel_path, b"newer-data").unwrap();
+
+    let out = Command::new(bin)
+        .arg("--data-dir")
+        .arg(newer_dir.path())
+        .arg("--migrate")
+        .output()
+        .expect("run roodb_init --migrate on newer dir");
+    assert_eq!(out.status.code(), Some(3));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains(&newer_ver.to_string()), "{stderr}");
+    assert!(stderr.contains("newer RooDB build"), "{stderr}");
+    assert!(!stderr.to_ascii_lowercase().contains("delete"), "{stderr}");
+    assert!(!stderr.to_ascii_lowercase().contains("remove"), "{stderr}");
+    assert!(!newer_dir.path().join("LOCK").exists());
+    assert_eq!(std::fs::read(&sentinel_path).unwrap(), b"newer-data");
+
+    let certs = write_raft_cluster_certs();
+    let mut cfg = settings(newer_dir.path(), &certs, free_port());
+    cfg.no_migrate = true;
+    let (kind, seen) = failed_start(cfg).await;
+    assert_eq!(kind, RunErrorKind::Storage);
+    assert_eq!(seen, vec![Lifecycle::Starting]);
+    assert!(!newer_dir.path().join("LOCK").exists());
+    assert_eq!(std::fs::read(&sentinel_path).unwrap(), b"newer-data");
+    assert_eq!(
+        std::fs::read_to_string(&manifest_path).unwrap(),
+        manifest_json
+    );
 }

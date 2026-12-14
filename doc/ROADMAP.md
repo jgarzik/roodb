@@ -10,64 +10,28 @@ multi-core machines.
 
 | Code | Phase |
 |------|-------|
-| MIG | Data directory format versions and migration |
+| REL | Release packaging, CI upgrade verification & signing |
 | OPT | Deep CPU and adaptive performance |
 
 ---
 
-## MIG — Data directory format versions and migration
+## REL — Release packaging, CI upgrade verification & signing
 
-A data directory written by an earlier build cannot be opened. `MANIFEST`
-(version 4), table files (version 4) and log segments (version 1) carry a
-version and are refused on a mismatch, with a message that says to delete
-the directory. The schema version marker (`m:schema_version`) is written
-by `roodb_init` and compared at startup (refusing mismatches). Row values, row
-keys, system-table rows and the bincode records in the Raft log carry no
-version at all.
+Follow-ups unblocked now that core data-directory format versioning and
+migration (`DATA_FORMAT_VERSION`, sequential `N -> N + 1` atomic migrations,
+`--no-migrate`, `roodb_init --migrate`, and `tests/fixtures/`) are in place
+(see issue #19):
 
-Must be finished before the first Windows installer release, so that no
-upgrade ever needs a dump and reload.
-
-- One data-directory format number, recorded in `MANIFEST` and bumped by
-  any change to what is stored: file formats, key layout, row and row-header
-  encoding, system-table rows, log records. The per-file versions stay as
-  checks of the single files. A written rule in CONTRIBUTING.md: a commit
-  that changes stored bytes bumps the number and adds the migration step.
-- Check at start, in `LsmEngine::open` and `LogStore::open`, before
-  anything is written: equal runs; older is migrated; newer is refused with
-  a message that names both versions and the build needed. The schema
-  version marker is compared the same way. No message tells the operator to
-  delete data.
-- Migration steps: one function per format number, from N to N+1, run in
-  sequence. A step writes new files beside the old ones and switches with
-  one atomic `MANIFEST` replacement, so that a crash during migration
-  leaves the old directory or the new one, never a mixture. The log is
-  replayed into table files by the old reader before its format changes.
-- Readers for old formats: each step keeps the decoder for the format it
-  migrates from (table file, log segment, row, system-table row), apart
-  from the current one.
-- Where it runs: the server migrates at start by default and logs each
-  step; `--no-migrate` (config key of the same name) makes it refuse
-  instead, for operators who take a backup first. `roodb_init --migrate`
-  does the same without starting the server.
-- Tests: data directories written by each released format, kept in
-  `tests/fixtures/` as archives with the script that made them; each is
-  opened, migrated and read back, on both I/O backends. A crash at every
-  step of a migration, then a restart. A directory from a newer format is
+- CI: a job that builds the latest post-MIG release tag, writes data with it,
+  and opens/migrates that data with the current build (once the first post-MIG
+  `v*` release tag exists).
+- Installed Windows service scenario proving a newer-format data directory is
   refused and left untouched.
-- CI: a job that builds the latest release tag, writes data with it, and
-  opens that data with the current build.
-- admin.md (Data Directory Layout, a new Upgrading section,
-  Troubleshooting), design.md (storage format), CONTRIBUTING.md.
-- Windows installer release follow-ups (unblocked once MIG lands; see issue
-  #19):
-  - Installed Windows service refuses a newer-format data directory and
-    leaves it untouched.
-  - First `v*` tag drafting the first release with the MSI, and CI upgrade
-    test from the latest released MSI once a release exists.
-  - Authenticode signing (Azure Artifact Signing) on tags: both programs
-    and the MSI, verified with `signtool verify /pa` (needs owner setup of
-    the Azure side and repository secrets).
+- First `v*` tag drafting the first release with the MSI, and CI upgrade test
+  from the latest released MSI once a release exists.
+- Authenticode signing (Azure Artifact Signing) on tags: both programs and the
+  MSI, verified with `signtool verify /pa` (needs owner setup of the Azure side
+  and repository secrets).
 
 ## OPT — Deep CPU and adaptive performance
 

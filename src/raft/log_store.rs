@@ -66,7 +66,9 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 const MAGIC: &[u8; 8] = b"ROOLOG01";
-const FORMAT_VERSION: u32 = 1;
+/// Single-file format version of Raft log segment files.
+pub const LOG_FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = LOG_FORMAT_VERSION;
 const HEADER_SIZE: usize = PAGE_SIZE;
 const HEADER_CRC_AT: usize = HEADER_SIZE - 4;
 /// Record header: payload length, CRC, kind.
@@ -240,6 +242,40 @@ fn encode_header(seq: u64, size: u64, base: &Base) -> io::Result<Vec<u8>> {
     Ok(page)
 }
 
+/// Read-only version check on a raw segment header page. Returns `Ok(Some(ver))`
+/// when the page has valid magic and CRC (regardless of whether `ver` matches
+/// [`FORMAT_VERSION`]), or `Ok(None)` when the page is empty/uninitialized or
+/// otherwise not a valid signed header (leaving full corruption reporting to
+/// [`decode_header`]).
+fn peek_header_version(page: &[u8]) -> Option<u32> {
+    if page.len() < HEADER_SIZE || &page[0..8] != MAGIC {
+        return None;
+    }
+    let stored = u32::from_le_bytes(page[HEADER_CRC_AT..HEADER_SIZE].try_into().expect("4"));
+    if stored != crc32fast::hash(&page[..HEADER_CRC_AT]) {
+        return None;
+    }
+    Some(u32::from_le_bytes(page[8..12].try_into().expect("4")))
+}
+
+fn check_log_segment_version(dir: &Path, version: u32) -> io::Result<()> {
+    if version > FORMAT_VERSION {
+        return Err(corrupt(format!(
+            "Raft log in {} uses segment format version {version}, which is newer than version \
+             {FORMAT_VERSION} supported by this build; upgrade to a newer RooDB build",
+            dir.display()
+        )));
+    }
+    if version < FORMAT_VERSION {
+        return Err(corrupt(format!(
+            "Raft log in {} uses segment format version {version}, which is older than version \
+             {FORMAT_VERSION} supported by this build; migrate the data directory before opening",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Parse a segment header. Returns the segment's sequence number and base.
 fn decode_header(page: &[u8]) -> io::Result<(u64, Base)> {
     if page.len() < HEADER_SIZE || &page[0..8] != MAGIC {
@@ -250,9 +286,16 @@ fn decode_header(page: &[u8]) -> io::Result<(u64, Base)> {
         return Err(corrupt("log segment header checksum mismatch"));
     }
     let version = u32::from_le_bytes(page[8..12].try_into().expect("4"));
-    if version != FORMAT_VERSION {
+    if version > FORMAT_VERSION {
         return Err(corrupt(format!(
-            "log segment format {version} is not supported (this build uses {FORMAT_VERSION})"
+            "log segment format version {version} is newer than version {FORMAT_VERSION} \
+             supported by this build; upgrade to a newer RooDB build"
+        )));
+    }
+    if version < FORMAT_VERSION {
+        return Err(corrupt(format!(
+            "log segment format version {version} is older than version {FORMAT_VERSION} \
+             supported by this build; migrate the data directory before opening"
         )));
     }
     let seq = u64::from_le_bytes(page[12..20].try_into().expect("8"));
@@ -715,6 +758,27 @@ impl LogStore {
                 "log segment size must be a multiple of the page size and at least four pages",
             ));
         }
+        // Inspect existing segment headers read-only BEFORE creating the
+        // directory, removing spare.tmp, or discarding unstarted segments so
+        // that a newer (or unmigrated older) log directory is left untouched.
+        if config.dir.try_exists()? {
+            let mut existing_seqs: Vec<u64> = std::fs::read_dir(&config.dir)?
+                .filter_map(Result::ok)
+                .filter_map(|e| segment_seq(&e.file_name().to_string_lossy()))
+                .collect();
+            existing_seqs.sort_unstable();
+            for seq in existing_seqs {
+                let path = config.dir.join(segment_name(seq));
+                let file = io.open(&path, OpenOptions::read_only()).await?;
+                if file.size()? >= HEADER_SIZE as u64 {
+                    let page = read_exact(&file, 0, HEADER_SIZE).await?;
+                    if let Some(version) = peek_header_version(&page) {
+                        check_log_segment_version(&config.dir, version)?;
+                    }
+                }
+            }
+        }
+
         std::fs::create_dir_all(&config.dir)?;
         let _ = std::fs::remove_file(config.dir.join(SPARE_TMP));
 
@@ -1137,6 +1201,25 @@ impl LogStore {
 
     /// Finish every write that has been queued and stop the writer.
     pub async fn close(&self) {
+        {
+            let mut mem = self.shared.mem.lock();
+            if mem.committed_dirty {
+                if let Ok(payload) = encode(&mem.committed) {
+                    if self
+                        .enqueue(
+                            &mut mem,
+                            &[(KIND_COMMITTED, payload)],
+                            Done::None,
+                            false,
+                            None,
+                        )
+                        .is_ok()
+                    {
+                        mem.committed_dirty = false;
+                    }
+                }
+            }
+        }
         let (tx, rx) = oneshot::channel();
         if self.send(Cmd::Close(tx)).is_ok() {
             let _ = rx.await;
@@ -1410,4 +1493,204 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         }
         Ok(())
     }
+}
+
+/// Consensus metadata and entries read from an existing Raft log directory
+/// during pre-migration replay.
+#[derive(Debug, Clone)]
+pub struct LogReplaySnapshot {
+    pub vote: Option<Vote>,
+    pub committed: Option<LogId>,
+    pub purged: Option<LogId>,
+    /// Committed entries (`after_index < idx <= committed`) to replay into
+    /// SSTables before transforming storage format.
+    pub entries: Vec<Entry>,
+    /// Any trailing entries beyond `committed` (e.g. after an abrupt crash
+    /// before `KIND_COMMITTED` was piggybacked) preserved into the new log
+    /// segment when migrating across a log format change.
+    pub tail_entries: Vec<Entry>,
+    pub segment_bytes: u64,
+}
+
+/// Read committed Raft log entries newer than `after_index` without mutating
+/// any file in `log_dir`. Returns `Ok(None)` when `log_dir` does not exist or
+/// contains no started log segments.
+pub async fn read_committed_for_migration(
+    io: &IoEngine,
+    log_dir: &Path,
+    after_index: Option<u64>,
+) -> io::Result<Option<LogReplaySnapshot>> {
+    if !log_dir.try_exists()? {
+        return Ok(None);
+    }
+
+    let mut seqs: Vec<u64> = std::fs::read_dir(log_dir)?
+        .filter_map(Result::ok)
+        .filter_map(|e| segment_seq(&e.file_name().to_string_lossy()))
+        .collect();
+    seqs.sort_unstable();
+    if seqs.is_empty() {
+        return Ok(None);
+    }
+
+    // Ignore an unstarted newest segment read-only (never delete it here).
+    if let Some(&newest) = seqs.last() {
+        let path = log_dir.join(segment_name(newest));
+        let file = io.open(&path, OpenOptions::read_only()).await?;
+        let page = if file.size()? >= HEADER_SIZE as u64 {
+            read_exact(&file, 0, HEADER_SIZE).await?
+        } else {
+            Vec::new()
+        };
+        let never_started = page.is_empty()
+            || page.iter().all(|b| *b == 0)
+            || decode_header(&page).is_ok_and(|(seq, _)| seq != newest);
+        if never_started {
+            seqs.pop();
+        }
+    }
+    if seqs.is_empty() {
+        return Ok(None);
+    }
+
+    let mut mem = Mem {
+        slots: VecDeque::new(),
+        vote: None,
+        committed: None,
+        committed_dirty: false,
+        purged: None,
+        last_log_id: None,
+        cached_bytes: 0,
+        evicted_upto: 0,
+        seq: 0,
+        offset: HEADER_SIZE as u64,
+        size: DEFAULT_SEGMENT_BYTES,
+        segment_last_index: BTreeMap::new(),
+        segment_sizes: BTreeMap::new(),
+    };
+
+    let count = seqs.len();
+    let mut segment_bytes = DEFAULT_SEGMENT_BYTES;
+    for (position, seq) in seqs.iter().copied().enumerate() {
+        let last = position + 1 == count;
+        let path = log_dir.join(segment_name(seq));
+        let file = io
+            .open(&path, OpenOptions::read_only())
+            .await
+            .map_err(io::Error::other)?;
+        let size = file.size().map_err(io::Error::other)?;
+        if position == 0 && size >= 4 * PAGE_SIZE as u64 && size.is_multiple_of(PAGE_SIZE as u64) {
+            segment_bytes = size;
+        }
+        let contents = if size >= HEADER_SIZE as u64 {
+            read_exact(&file, 0, size as usize).await?
+        } else {
+            Vec::new()
+        };
+        let (found, base) = decode_header(&contents)?;
+        if found != seq {
+            return Err(corrupt("log segment header names a different segment"));
+        }
+        if position == 0 {
+            mem.vote = base.vote;
+            mem.committed = base.committed;
+            mem.purged = base.purged;
+            if base.prev_log_id.map(|id| id.index()) > mem.purged.map(|id| id.index()) {
+                mem.purged = base.prev_log_id;
+            }
+            mem.last_log_id = mem.purged;
+        }
+        mem.segment_last_index.insert(seq, None);
+        mem.segment_sizes.insert(seq, size);
+        let scan = LogStore::replay_segment(&mut mem, seq, &contents)?;
+        if !last && !scan.ended {
+            return Err(corrupt(format!(
+                "Raft log segment {seq} is damaged at offset {}",
+                scan.end
+            )));
+        }
+    }
+
+    let committed_index = mem.committed.map(|id| id.index());
+    let mut entries = Vec::new();
+    let mut tail_entries = Vec::new();
+    for slot in mem.slots {
+        let idx = slot.log_id.index();
+        let Some(entry) = slot.entry else {
+            continue;
+        };
+        if let Some(upto) = committed_index {
+            if idx <= upto {
+                if !after_index.is_some_and(|after| idx <= after) {
+                    entries.push(entry);
+                }
+            } else {
+                tail_entries.push(entry);
+            }
+        } else if !after_index.is_some_and(|after| idx <= after) {
+            tail_entries.push(entry);
+        }
+    }
+
+    Ok(Some(LogReplaySnapshot {
+        vote: mem.vote,
+        committed: mem.committed,
+        purged: mem.purged,
+        entries,
+        tail_entries,
+        segment_bytes,
+    }))
+}
+
+/// Write a single fresh current-format log segment into `target_dir` carrying
+/// the consensus baseline (`vote`, `committed`, `purged = committed`) and any
+/// uncommitted tail entries after all committed entries have been durably
+/// flushed to SSTables during a migration that changes the log format.
+pub async fn write_checkpointed_log_dir(
+    io: &IoEngine,
+    target_dir: &Path,
+    snapshot: &LogReplaySnapshot,
+) -> io::Result<()> {
+    std::fs::create_dir_all(target_dir)?;
+    let checkpoint = snapshot.committed.or(snapshot.purged);
+    let base = Base {
+        vote: snapshot.vote,
+        committed: snapshot.committed,
+        purged: checkpoint,
+        prev_log_id: checkpoint,
+    };
+    let seq = 1u64;
+    let mut tail_bytes = Vec::new();
+    for entry in &snapshot.tail_entries {
+        let payload = encode(entry)?;
+        let len = u32::try_from(payload.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "entry too large"))?;
+        let crc = record_crc(seq, KIND_ENTRY, &payload);
+        tail_bytes.extend_from_slice(&len.to_le_bytes());
+        tail_bytes.extend_from_slice(&crc.to_le_bytes());
+        tail_bytes.push(KIND_ENTRY);
+        tail_bytes.extend_from_slice(&payload);
+    }
+    let min_size = (HEADER_SIZE as u64 + tail_bytes.len() as u64)
+        .max(4 * PAGE_SIZE as u64)
+        .next_multiple_of(PAGE_SIZE as u64);
+    let size = snapshot
+        .segment_bytes
+        .max(min_size)
+        .next_multiple_of(PAGE_SIZE as u64);
+    let header = encode_header(seq, size, &base)?;
+    let path = target_dir.join(segment_name(seq));
+    let file = create_segment(io, &path, size).await?;
+    let total_write = (HEADER_SIZE + tail_bytes.len()).next_multiple_of(PAGE_SIZE);
+    let mut buf = AlignedBuffer::new(total_write)?;
+    buf.zero();
+    buf.as_mut_slice()[..HEADER_SIZE].copy_from_slice(&header);
+    buf.as_mut_slice()[HEADER_SIZE..HEADER_SIZE + tail_bytes.len()].copy_from_slice(&tail_bytes);
+    buf.set_len(total_write);
+    file.write_at_sync(buf, 0, Urgency::Critical)
+        .await
+        .map_err(io::Error::other)?;
+    drop(file);
+    sync_dir(io, target_dir).await?;
+    Ok(())
 }

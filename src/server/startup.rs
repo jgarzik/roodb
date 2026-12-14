@@ -58,6 +58,9 @@ pub struct ServerSettings {
     pub secure_file_priv: Option<String>,
     /// Rows processed per online DDL backfill batch.
     pub ddl_backfill_batch_size: usize,
+    /// Refuse to start if the data directory uses an older on-disk format
+    /// instead of migrating it automatically.
+    pub no_migrate: bool,
 }
 
 /// Where a running server has got to. Reported in this order, each once;
@@ -267,6 +270,7 @@ pub async fn run(
     let storage_config = LsmConfig {
         dir: settings.data_dir.clone(),
         total_cache_bytes: settings.cache_mb.max(8).saturating_mul(1024 * 1024),
+        migrate: !settings.no_migrate,
         ..Default::default()
     };
     let storage: Arc<dyn StorageEngine> = Arc::new(
@@ -353,12 +357,24 @@ async fn run_node(
     ))? {
         SchemaVersionStatus::Uninitialized => false,
         SchemaVersionStatus::Current => true,
-        SchemaVersionStatus::Mismatch { stored, expected } => {
+        SchemaVersionStatus::Newer { stored, expected } => {
             return Err(RunError::new(
                 RunErrorKind::Storage,
                 format!(
-                    "data directory {} has schema version {stored}, \
-                     but this build requires schema version {expected}",
+                    "data directory {} has format version {stored}, which is newer than format \
+                     version {expected} supported by this build; upgrade to a newer RooDB build \
+                     that supports format {stored}",
+                    data_dir.display()
+                ),
+            ));
+        }
+        SchemaVersionStatus::Older { stored, expected } => {
+            return Err(RunError::new(
+                RunErrorKind::Storage,
+                format!(
+                    "data directory {} has format version {stored}, which is older than format \
+                     version {expected} supported by this build; migrate it with roodb_init \
+                     --migrate or start roodb without --no-migrate",
                     data_dir.display()
                 ),
             ));
@@ -367,7 +383,7 @@ async fn run_node(
             return Err(RunError::new(
                 RunErrorKind::Storage,
                 format!(
-                    "data directory {} has a malformed schema version marker \
+                    "data directory {} has a malformed format version marker \
                      ({len} bytes, expected 4)",
                     data_dir.display()
                 ),
@@ -595,6 +611,7 @@ mod tests {
             cache_mb: 16,
             secure_file_priv: None,
             ddl_backfill_batch_size: crate::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
+            no_migrate: false,
         };
 
         let err = run(settings, std::future::pending(), |_| {})

@@ -87,8 +87,8 @@ On a `v*` tag (pushed by the owner), the same workflow runs, and once every
 scenario has passed, a last job checks the tag is `v` plus the `Cargo.toml`
 version and uploads `roodb-<version>-x64.msi` and its `.sha256` to a
 **draft** GitHub release marked as an unsigned prerelease, for the owner to
-review and publish. The first such tag waits for the MIG phase (see
-`doc/ROADMAP.md`).
+review and publish. The first such tag and release-upgrade follow-ups are
+tracked under `REL` in `doc/ROADMAP.md`.
 
 On Linux, before pushing Windows changes, run
 `cargo clippy --target x86_64-pc-windows-gnu --all-targets -- -D warnings`
@@ -105,7 +105,7 @@ goes stale.
 ```
 src/
 ├── main.rs        # roodb server binary: flags, signals; runs server::startup
-├── bin/roodb_init.rs  # roodb_init: first-time initialisation of a data directory
+├── bin/roodb_init.rs  # roodb_init: first-time initialisation and offline migration (--migrate)
 ├── catalog/       # Schema catalog (tables, columns, system tables)
 ├── collation/     # Character sets, UCA 9.0.0 & simple collations, sort keys, coercibility
 ├── config.rs      # Settings from flags, environment and the TOML config file
@@ -173,6 +173,16 @@ protocol front-end (RooDbConnection / TdsConnection)
   falls back to the posix worker pool when io_uring is unavailable. Code must
   work on both backends.
 - `#[allow(dead_code)]` is not used in this code base.
+- **On-disk format changes:** any commit that changes stored bytes — file
+  layouts (`MANIFEST`, SSTables, Raft log segments), key encoding, row or
+  row-header encoding, system-table rows, or Raft log records — **must** bump
+  `DATA_FORMAT_VERSION` in `src/storage/schema_version.rs`, append a sequential
+  `N -> N + 1` `MigrationStep` to `MIGRATION_STEPS` in
+  `src/storage/migration.rs` (keeping format `N`'s readers in
+  `OldFormatReaders` apart from the current engine), and add a committed
+  fixture archive and generator update under `tests/fixtures/` with round-trip
+  and crash-recovery tests. Never add an error message that tells an operator
+  to delete a data directory.
 
 ## Tests
 
@@ -187,7 +197,9 @@ Each file directly under `tests/` is one test binary.
 | `raft_log_store` | The on-disk Raft log, including recovery |
 
 Unit tests live beside the code in `src/`. `tests/test_utils/` holds shared
-helpers (certificates, server processes).
+helpers (certificates, server processes), and `tests/fixtures/` holds committed
+on-disk format archives (with their generator scripts) opened and verified by
+`roodb_suite::migration`.
 
 ### The `suite` binary
 
@@ -215,6 +227,10 @@ cargo test --profile fast --test suite roodb_suite::ddl  # same, quick rebuilds
 - `crash.rs`: starts its own server process on its own data directory, kills
   it without warning and checks that acknowledged work is still there.
 - `restart.rs`: data written before a restart is usable after it.
+- `migration.rs`: opens committed data-directory fixtures from `tests/fixtures/`
+  on both I/O backends, verifies full SQL readback and offline
+  `roodb_init --migrate`, and verifies newer-format refusal leaves directories
+  untouched.
 - `cluster_binary.rs`: clusters of real server processes, formed by nodes
   joining a running server: replication, read-only secondaries, failover,
   catching up by log and by snapshot, removing a node.

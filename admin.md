@@ -49,6 +49,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--log-level` | `RUST_LOG` | error | What to log: `error`, `warn`, `info`, `debug`, `trace`, or per-module directives such as `roodb=debug,info` |
 | `--secure-file-priv` | `ROODB_SECURE_FILE_PRIV` | (unset / `NULL`) | Directory `LOAD DATA INFILE` is restricted to. Unset (`NULL`) disables `LOAD DATA INFILE` (error 1290); `""` allows any readable path |
 | `--ddl-backfill-batch-size` | `ROODB_DDL_BACKFILL_BATCH_SIZE` | 256 | Number of clustered rows processed per online DDL backfill batch |
+| `--no-migrate` | `ROODB_NO_MIGRATE` | false | Refuse to start if the data directory uses an older on-disk format instead of migrating it automatically (`no_migrate` in TOML) |
 
 ### Config File
 
@@ -154,6 +155,7 @@ A node with a certificate signed by a different CA will be rejected by the clust
 | `ROODB_IO_BACKEND` | File I/O backend: `auto` (default), `uring` or `posix` (same as `--io-backend`) |
 | `ROODB_DURABILITY` | When a commit is acknowledged: `os` (default) or `fsync` (same as `--durability`) |
 | `ROODB_CONFIG` | Config file (same as `--config`) |
+| `ROODB_NO_MIGRATE` | Refuse automatic format migration on startup (same as `--no-migrate`) |
 
 Priority: `ROODB_ROOT_PASSWORD` takes precedence over `ROODB_ROOT_PASSWORD_FILE`.
 
@@ -302,16 +304,91 @@ listed here.
 
 ```
 data/
-├── *.sst              # LSM table files
-├── MANIFEST           # Which table files exist, by level
-├── LOCK               # Held while a server has the directory open
+├── *.sst              # LSM table files (per-file format version in footer)
+├── MANIFEST           # Unified format_version, per-file version, live tables by level, forgotten ranges
+├── LOCK               # Held while a server or offline migration has the directory open
 ├── NODE_ID            # This node's ID in its cluster
 └── raft/
     ├── log-*.seg      # The Raft log (the write-ahead log), in fixed-size segments
     └── spare.seg      # A prepared segment waiting to be used
 ```
 
-**Important:** Back up the entire data directory as a unit. `MANIFEST` says which table files are live; the server refuses to start if it is missing while table files are present, or if a file it lists is missing or damaged. The log in `raft/` holds every commit that has not yet been flushed into a table file.
+**Important:** Back up the entire data directory as a unit. `MANIFEST` records the unified on-disk `format_version` (mirrored in storage under `m:schema_version`) and lists which table files are live; the server refuses to start if `MANIFEST` is missing while table files are present, or if a file it lists is missing or damaged. The log in `raft/` holds every commit that has not yet been flushed into a table file.
+
+## Upgrading
+
+RooDB versions the entire data directory with a single format number (`DATA_FORMAT_VERSION`, currently `1`), recorded as `format_version` in `MANIFEST` and mirrored in storage under `m:schema_version`. Individual file headers (`MANIFEST`, `*.sst`, and `raft/log-*.seg`) also retain their own per-file layout versions as integrity guards. Upgrading to a newer RooDB release never requires a dump and reload.
+
+### How Format Versioning Works
+
+When `roodb` or `roodb_init` opens a data directory, it inspects `MANIFEST` (and `raft/log-*.seg` headers when opening the Raft log) **read-only** before creating `LOCK` or modifying any file:
+
+| Stored format vs. binary | `roodb` (default) | `roodb --no-migrate` | `roodb_init` | `roodb_init --migrate` |
+|--------------------------|-------------------|----------------------|--------------|------------------------|
+| Equal | Runs normally | Runs normally | Idempotent exit `0` | Idempotent exit `0` |
+| Older | Migrates sequentially `N -> N + 1` at startup, logging each step at `info` level, then starts | Refuses (exit `5`), directory untouched | Refuses (exit `3`), directory untouched | Migrates sequentially `N -> N + 1` offline (exit `0`), does not start server |
+| Newer | Refuses (exit `5`), directory untouched | Refuses (exit `5`), directory untouched | Refuses (exit `3`), directory untouched | Refuses (exit `3`), directory untouched |
+| Empty / uninitialized | Refuses (exit `3`, not initialized) | Refuses (exit `3`, not initialized) | Initializes new DB (requires root password) | Refuses (exit `3`, not initialized), directory untouched |
+
+No error message ever instructs an operator to delete a data directory.
+
+### Single-Node Upgrade
+
+**Automatic migration at startup (default):** stop the old server cleanly, back up the data directory, replace the binaries, and start the new `roodb` (use `--log-level info` to see each migration step logged):
+
+```bash
+# 1. Stop cleanly and take a consistent backup
+pkill -TERM roodb
+cp -r ./data ./backup/data-pre-upgrade
+
+# 2. Start the new binary (migrates automatically if format_version changed)
+./roodb --data-dir ./data --log-level info
+```
+
+**Guarded / offline migration (recommended for production):** set `no_migrate = true` in `roodb.toml` (or pass `--no-migrate` / `ROODB_NO_MIGRATE=true`) so an upgraded binary never mutates a data directory until you explicitly migrate it after taking a backup:
+
+```bash
+# 1. Stop cleanly and back up
+pkill -TERM roodb
+cp -r ./data ./backup/data-pre-upgrade
+
+# 2. Migrate offline without starting the server (no ROODB_ROOT_PASSWORD required)
+./roodb_init --data-dir ./data --migrate
+
+# 3. Start the upgraded server (still protected by --no-migrate)
+./roodb --data-dir ./data --no-migrate
+```
+
+**Containers:** run `roodb_init --data-dir /data --migrate` as a pre-upgrade job (or let `roodb` migrate automatically on startup):
+
+```bash
+docker run --rm -v ./data:/data roodb roodb_init --data-dir /data --migrate
+```
+
+### Multi-Node Cluster Upgrade
+
+Raft seed and snapshot installation validate that `m:schema_version` matches the receiving node's `DATA_FORMAT_VERSION`, preventing mixed-format snapshots from corrupting a cluster. When upgrading across a release that bumps `DATA_FORMAT_VERSION`:
+
+1. Take a backup of the cluster (at least one stopped member's full data directory).
+2. Stop the cluster members cleanly (`SIGTERM`), upgrade the `roodb` and `roodb_init` binaries on every node, and migrate each node (either via `roodb_init --migrate` offline or automatically on startup).
+3. Start all nodes back up and verify cluster health with `SHOW CLUSTER MEMBERS`.
+
+For releases that keep the same `DATA_FORMAT_VERSION`, nodes can be upgraded one at a time (secondaries first, then primary) with no migration step required.
+
+### Crash Safety and Recovery
+
+Each migration step `N -> N + 1` is designed so a crash or power failure at any point leaves either the old format or the new format whole on disk, never a mixture:
+
+1. **Pre-migration Raft log replay:** while holding `LOCK`, any committed Raft log entries not yet flushed to table files are replayed using format `N`'s log reader and flushed into SSTables before any format transform runs.
+2. **Write beside old files:** new SSTables are allocated fresh sequence numbers and written and fsynced beside the existing `.sst` files (old files are never overwritten in place). If the step changes the Raft log format, a checkpointed new-format log directory is staged in `raft.next/`.
+3. **Single atomic commit:** `MANIFEST` is replaced atomically (`MANIFEST.tmp` → fsync → `rename` → directory fsync) with the new `format_version` and table list.
+4. **Post-switch cleanup:** retired `.sst` files and any `raft.old/` directory are removed only after `MANIFEST` is durable.
+
+If the process stops before the `MANIFEST` rename, restarting cleans up unreferenced new files and re-runs step `N -> N + 1`. If it stops after the `MANIFEST` rename, restarting finishes any pending `raft.next/` swap and leftover cleanup and continues from `N + 1`.
+
+### Downgrades and Newer-Format Refusal
+
+RooDB does not downgrade a migrated data directory in place. If you start an older binary against a directory already written or migrated by a newer `DATA_FORMAT_VERSION`, both `roodb` (exit `5`) and `roodb_init` (exit `3`) fail immediately before acquiring `LOCK` or modifying any file, reporting both the stored version and the version the binary supports. To roll back to an older RooDB release after a format bump, restore the backup taken before upgrading.
 
 ## Deployment Modes
 
@@ -513,7 +590,14 @@ and stop it with Ctrl-C.
 
 ### Upgrade
 
-Install the newer MSI as above. The service is stopped, the programs replaced, and the service started again if it starts automatically; the configuration, database, certificates and logs are not touched. Installing an older version over a newer one is refused: uninstall first (your data stays). Back up `%ProgramData%\RooDB\data` before upgrading (see Backup and Recovery).
+Back up `%ProgramData%\RooDB\data` before upgrading (see [Backup and Recovery](#backup-and-recovery) and [Upgrading](#upgrading)), then install the newer MSI as above. The service is stopped, the programs replaced, and the service started again if it starts automatically; the configuration, database, certificates and logs are kept. When the upgraded service starts on an older on-disk format, it migrates the data directory automatically unless `no_migrate = true` is set in `roodb.toml` — in which case run an offline migration from an elevated PowerShell before starting the service:
+
+```powershell
+roodb_init --config "$env:ProgramData\RooDB\roodb.toml" --migrate
+Start-Service RooDB
+```
+
+Installing an older MSI over a newer one is refused: uninstall first (your data stays), and note that an older binary will refuse a data directory migrated to a newer format version without modifying it.
 
 ### Uninstall
 
@@ -530,7 +614,7 @@ Database initialization is handled by the separate `roodb_init` binary. The serv
 ### roodb_init Usage
 
 ```
-roodb_init [--config FILE] [--data-dir PATH] [--generate-tls [--tls-san NAME]...]
+roodb_init [--config FILE] [--data-dir PATH] [--generate-tls [--tls-san NAME]...] [--migrate]
 ```
 
 | Argument | Environment | Default | Description |
@@ -540,11 +624,12 @@ roodb_init [--config FILE] [--data-dir PATH] [--generate-tls [--tls-san NAME]...
 | `--config` | `ROODB_CONFIG` | (none) | Config file shared with `roodb` (see Config File) |
 | `--generate-tls` | | off | Also write the TLS files at the configured `--cert-path`, `--key-path` and `--raft-ca-cert-path`, unless they exist (see TLS Requirements) |
 | `--tls-san` | | (none) | A further host name or address for the generated server certificate |
+| `--migrate` | | off | Migrate an existing data directory to the current on-disk format offline without starting `roodb` (conflicts with `--generate-tls`; does not require `ROODB_ROOT_PASSWORD`; idempotent if already current; refuses uninitialized or newer-format directories untouched) |
 
 **Exit codes:**
-- `0` - Success (initialized or already initialized - idempotent)
-- `2` - No password configured
-- `3` - Storage error
+- `0` - Success (initialized, already initialized, or migrated — idempotent)
+- `2` - No password configured (initialization mode only)
+- `3` - Storage or migration error (including uninitialized directory with `--migrate`, or newer/unmigrated format)
 - `4` - Configuration error (the config file cannot be read, or has an unknown key or a bad value)
 - `5` - TLS files could not be generated (some exist and some do not, a bad `--tls-san`, or a file cannot be written)
 
@@ -588,8 +673,10 @@ docker run -e ROODB_ROOT_PASSWORD_FILE=/run/secrets/db_password \
 When `roodb_init` runs on an empty data directory:
 
 1. Creates root user (`root@%`) with the configured password
-2. Grants `ALL PRIVILEGES ON *.*` with `GRANT OPTION` to root
-3. Writes schema version marker
+2. Grants `ALL PRIVILEGES ON *.*` with `GRANT OPTION` (including all dynamic administrative privileges) to root
+3. Writes the unified on-disk format version (`DATA_FORMAT_VERSION`) in `MANIFEST` (`format_version`) and storage (`m:schema_version`)
+
+Running plain `roodb_init` (without `--migrate`) on an already-initialized current-format directory exits `0` without changes; on an older or newer format directory it exits `3` without modifying the directory.
 
 System tables (`mysql.tables`, `mysql.users`, etc.) are created by the catalog at server startup, not by initialization.
 
@@ -714,7 +801,7 @@ system tables are refused with error 3554 even for `SUPER` accounts.
 ### Privilege Types
 
 - **Object privileges:** `ALL [PRIVILEGES]`, `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `CREATE`, `DROP`, `ALTER`, `INDEX`, `CREATE VIEW`, `SHOW VIEW`, `CREATE ROUTINE`, `ALTER ROUTINE`, `EXECUTE`, `TRIGGER`, `CREATE TEMPORARY TABLES`, `LOCK TABLES`, `GRANT OPTION`
-- **Global / administrative privileges:** `CREATE USER`, `SHOW DATABASES`, `PROCESS`, `RELOAD`, `FILE`, `SUPER`, `CONNECTION_ADMIN`, `ROLE_ADMIN`, `SYSTEM_VARIABLES_ADMIN`, `SET_USER_ID`, `SHOW_ROUTINE`
+- **Global / administrative privileges:** `CREATE USER`, `SHOW DATABASES`, `PROCESS`, `RELOAD`, `FILE`, `SUPER`, and all 21 MySQL 8.0 dynamic privileges (`BACKUP_ADMIN`, `BINLOG_ADMIN`, `CONNECTION_ADMIN`, `ENCRYPTION_KEY_ADMIN`, `FLUSH_OPTIMIZER_COSTS`, `FLUSH_STATUS`, `FLUSH_TABLES`, `FLUSH_USER_RESOURCES`, `GROUP_REPLICATION_ADMIN`, `PERSIST_RO_VARIABLES_ADMIN`, `REPLICATION_SLAVE_ADMIN`, `RESOURCE_GROUP_ADMIN`, `RESOURCE_GROUP_USER`, `ROLE_ADMIN`, `SERVICE_CONNECTION_ADMIN`, `SESSION_VARIABLES_ADMIN`, `SET_USER_ID`, `SHOW_ROUTINE`, `SYSTEM_USER`, `SYSTEM_VARIABLES_ADMIN`, `XA_RECOVER_ADMIN`)
 
 Key enforcement rules:
 - **Locking reads** (`SELECT ... FOR UPDATE` / `FOR SHARE`) require `SELECT` plus at least one of `UPDATE`, `DELETE`, or `LOCK TABLES`.
@@ -791,15 +878,17 @@ MySQL clients can use `COM_PING` for health checks. The server responds with OK 
 mysqladmin -h 127.0.0.1 -P 3307 -u root -p ping
 ```
 
-### System Variables
+### System Variables and Status Counters
 
-Query system variables for configuration and version info:
+Query system variables and live status counters (reset session counters with `FLUSH STATUS`):
 
 ```sql
 SELECT @@version;                    -- 8.0.0-RooDB
 SELECT @@max_allowed_packet;         -- 16777216
 SELECT @@transaction_isolation;      -- REPEATABLE-READ
 SELECT @@autocommit;                 -- 1
+SHOW STATUS LIKE 'Roodb_%';          -- lock, snapshot, history, and tombstone counters
+SHOW SESSION STATUS LIKE 'Sort_%';   -- per-session sort counters (plus Questions)
 ```
 
 ### System Tables
@@ -813,6 +902,8 @@ Query system tables for metadata (read-only, managed by SQL commands):
 | `mysql.views` | View definitions |
 | `mysql.procedures` | Stored procedures and functions |
 | `mysql.triggers` | Trigger definitions |
+| `mysql.events` | Scheduled event definitions |
+| `mysql.tablespaces` | Tablespace definitions |
 | `mysql.table_statistics` | Optimizer statistics |
 | `mysql.users` | User accounts |
 | `mysql.grants` | Privileges |
@@ -952,6 +1043,8 @@ mysql -h 127.0.0.1 -P 3307 -u root -p -e "SELECT COUNT(*) FROM mydb.mytable"
 
 | Symptom | Cause | Solution |
 |---------|-------|----------|
+| Server refuses to start: format version is newer than supported by this build | A newer RooDB release wrote or migrated this data directory | Upgrade to a RooDB build that supports the reported format version (the data directory was left untouched) |
+| Server refuses to start: format version is older and migration is disabled (`--no-migrate`) | `--no-migrate` / `no_migrate = true` prevented automatic migration | Back up the data directory, then run `roodb_init --migrate` or start `roodb` without `--no-migrate` |
 | Server refuses to start: table file or `MANIFEST` missing or damaged | Files removed or corrupted outside the server | Restore the whole data directory from backup |
 | Server refuses to start: data directory in use | Another server holds `LOCK` | Stop the other server |
 | Slow queries | Pending compaction | Wait for background compaction |

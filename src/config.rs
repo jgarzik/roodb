@@ -118,6 +118,15 @@ pub struct ServerArgs {
     /// Rows processed per online DDL index backfill batch [default: 256]
     #[arg(long, env = "ROODB_DDL_BACKFILL_BATCH_SIZE")]
     pub ddl_backfill_batch_size: Option<usize>,
+    /// Refuse to start if the data directory uses an older on-disk format
+    /// instead of migrating it automatically [default: false]
+    #[arg(
+        long,
+        env = "ROODB_NO_MIGRATE",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub no_migrate: Option<bool>,
 }
 
 /// Everything the server program resolves.
@@ -155,6 +164,7 @@ pub struct ConfigFile {
     pub log_level: Option<String>,
     pub secure_file_priv: Option<String>,
     pub ddl_backfill_batch_size: Option<usize>,
+    pub no_migrate: Option<bool>,
 }
 
 /// Deserialize a value through its `FromStr`, as its flag is parsed.
@@ -334,6 +344,7 @@ impl ServerArgs {
                 .or(file.ddl_backfill_batch_size)
                 .unwrap_or(crate::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE)
                 .max(1),
+            no_migrate: self.no_migrate.or(file.no_migrate).unwrap_or(false),
         };
         Settings { server, log }
     }
@@ -359,7 +370,29 @@ mod tests {
         assert_eq!(settings.durability, Durability::Os);
         assert_eq!(settings.worker_threads, 0);
         assert_eq!(settings.cache_mb, 128);
+        assert!(!settings.no_migrate);
         assert!(settings.join.is_empty());
+    }
+
+    #[test]
+    fn no_migrate_resolves_from_flag_and_config_file() {
+        let file = ConfigFile::parse("no_migrate = true\n").unwrap();
+        let settings = ServerArgs::default().resolve_with(&file).server;
+        assert!(settings.no_migrate);
+
+        let args = ServerArgs {
+            no_migrate: Some(false),
+            ..Default::default()
+        };
+        let settings = args.resolve_with(&file).server;
+        assert!(!settings.no_migrate);
+
+        let flag_only = ServerArgs {
+            no_migrate: Some(true),
+            ..Default::default()
+        };
+        let settings = flag_only.resolve_with(&ConfigFile::default()).server;
+        assert!(settings.no_migrate);
     }
 
     #[test]
