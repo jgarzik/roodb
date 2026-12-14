@@ -825,8 +825,15 @@ pub(crate) fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> Ordering
 /// values; exact numeric comparison is used when both sides are numeric).
 fn cmp_json_with_datum(j: &serde_json::Value, d: &Datum) -> Ordering {
     if let serde_json::Value::Number(n) = j {
-        if let Some(d_exact) = ExactNum::from_datum(d) {
-            return json_number_exact(n).cmp(&d_exact);
+        if (n.as_i64().is_some() || n.as_u64().is_some()) && !matches!(d, Datum::Float(_)) {
+            if let Some(d_exact) = ExactNum::from_datum(d) {
+                return json_number_exact(n).cmp(&d_exact);
+            }
+        }
+        if let (Some(jf), Some(df)) = (n.as_f64(), d.numeric_as_f64()) {
+            let jf = if jf == 0.0 { 0.0 } else { jf };
+            let df = if df == 0.0 { 0.0 } else { df };
+            return jf.total_cmp(&df);
         }
     }
     let rhs = match d {

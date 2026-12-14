@@ -1,0 +1,39 @@
+{
+  "suite": "official:gcol",
+  "summary": {
+    "total": 28,
+    "pass": 5,
+    "xfail": 23,
+    "pass_pct": 17.86
+  },
+  "tests": {
+    "gcol/gcol_blocked_sql_funcs_innodb": "xfail",
+    "gcol/gcol_blocked_sql_funcs_myisam": "xfail",
+    "gcol/gcol_bug20746926": "xfail",
+    "gcol/gcol_bugfixes": "xfail",
+    "gcol/gcol_bugfixes_latin1": "xfail",
+    "gcol/gcol_column_def_options_innodb": "xfail",
+    "gcol/gcol_column_def_options_myisam": "xfail",
+    "gcol/gcol_handler_innodb": "xfail",
+    "gcol/gcol_handler_myisam": "xfail",
+    "gcol/gcol_ins_upd_innodb": "xfail",
+    "gcol/gcol_ins_upd_myisam": "xfail",
+    "gcol/gcol_keys_innodb": "xfail",
+    "gcol/gcol_keys_myisam": "xfail",
+    "gcol/gcol_memory": "xfail",
+    "gcol/gcol_merge": "xfail",
+    "gcol/gcol_non_stored_columns_innodb": "pass",
+    "gcol/gcol_non_stored_columns_myisam": "pass",
+    "gcol/gcol_partition_innodb": "xfail",
+    "gcol/gcol_rejected_innodb": "pass",
+    "gcol/gcol_rejected_myisam": "xfail",
+    "gcol/gcol_select_innodb": "xfail",
+    "gcol/gcol_select_myisam": "xfail",
+    "gcol/gcol_supported_sql_funcs_innodb": "xfail",
+    "gcol/gcol_supported_sql_funcs_myisam": "xfail",
+    "gcol/gcol_trigger_sp_innodb": "pass",
+    "gcol/gcol_trigger_sp_myisam": "pass",
+    "gcol/gcol_view_innodb": "xfail",
+    "gcol/gcol_view_myisam": "xfail"
+  }
+}

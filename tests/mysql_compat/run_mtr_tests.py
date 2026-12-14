@@ -397,6 +397,9 @@ TIERS = {
     54: [
         "mts_official_suite_wave5",           # Official MTR wave 5: SHOW STATUS Questions/Sort_* + FLUSH STATUS, HIGH_NOT_PRECEDENCE, Warning 1287 on expression :=, DROP VIEW 1051 + SHOW CREATE VIEW DEFINER/SQL SECURITY, gcol 3763/3765/3102/1111/1221/3106/3108 + unquoted DEFAULT in DML + SERIAL DEFAULT VALUE + column CHARSET, JSON 3140/3144 coercion + CAST temporal/binary AS JSON + JSON_SCHEMA_* 3853 + JSON_VALUE 3141/3143/RETURNING, quoted charsets, paren JOIN (t3), SHOW PROCEDURE|FUNCTION CODE 1289
     ],
+    55: [
+        "mts_official_suite_wave6",           # Official MTR wave 6: @@default_storage_engine reflection, SHOW CREATE TABLE fidelity (DEFAULT NULL/JSON/compact keys/canonical gcol), CHARSET=binary promotion, virtual mysql.* in I_S, canonical MySQL 8.0 JSON formatting/key order/scalar cmp/arrow precedence/3140/3141/3143/3144/3146/3151/3152/3154/3156/[0] auto-wrap, gcol BEFORE trigger lifecycle & FK 3104/3733 & 3106 STORED wording, ALTER ADD COLUMN KEY, INSERT...SELECT...ODKU, computed view columns in UPDATE/DELETE
+    ],
 }
 
 
