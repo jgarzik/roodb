@@ -127,6 +127,15 @@ pub struct ServerArgs {
         default_missing_value = "true"
     )]
     pub no_migrate: Option<bool>,
+    /// Make `SYSDATE()` behave identically to `NOW()` (using statement/session
+    /// timestamp instead of wall-clock time at function invocation) [default: false]
+    #[arg(
+        long,
+        env = "ROODB_SYSDATE_IS_NOW",
+        num_args = 0..=1,
+        default_missing_value = "true"
+    )]
+    pub sysdate_is_now: Option<bool>,
 }
 
 /// Everything the server program resolves.
@@ -165,6 +174,7 @@ pub struct ConfigFile {
     pub secure_file_priv: Option<String>,
     pub ddl_backfill_batch_size: Option<usize>,
     pub no_migrate: Option<bool>,
+    pub sysdate_is_now: Option<bool>,
 }
 
 /// Deserialize a value through its `FromStr`, as its flag is parsed.
@@ -345,6 +355,7 @@ impl ServerArgs {
                 .unwrap_or(crate::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE)
                 .max(1),
             no_migrate: self.no_migrate.or(file.no_migrate).unwrap_or(false),
+            sysdate_is_now: self.sysdate_is_now.or(file.sysdate_is_now).unwrap_or(false),
         };
         Settings { server, log }
     }

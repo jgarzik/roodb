@@ -3375,11 +3375,10 @@ fn format_default_literal(raw: &str) -> String {
 }
 
 /// Whether MySQL 8.0 omits implicit `DEFAULT NULL` in `SHOW CREATE TABLE` for
-/// this nullable column (`TEXT`/`BLOB`/`JSON` columns have no implicit default;
-/// `BINARY(n)`/`VARBINARY(n)`, `ENUM`/`SET`, `TIME`, and `GEOMETRY` do).
+/// this nullable column (`TEXT`/`BLOB` columns have no implicit default;
+/// `JSON`, `BINARY(n)`/`VARBINARY(n)`, `ENUM`/`SET`, `TIME`, and `GEOMETRY` do).
 fn omits_implicit_default_null(col: &crate::catalog::ColumnDef) -> bool {
     match col.data_type {
-        crate::catalog::DataType::Json => true,
         crate::catalog::DataType::Blob => col.type_meta.binary_len.is_none(),
         crate::catalog::DataType::Text => {
             col.enum_set.is_none() && col.type_meta.text_kind != crate::catalog::TextKind::Time

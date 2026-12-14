@@ -635,6 +635,20 @@ impl VirtualMysqlTable {
         }
     }
 
+    /// All virtual `mysql.*` tables in deterministic order.
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::User,
+            Self::Db,
+            Self::TablesPriv,
+            Self::ServerCost,
+            Self::EngineCost,
+            Self::GeneralLog,
+            Self::SlowLog,
+            Self::HelpCategory,
+        ]
+    }
+
     pub fn columns(self) -> Vec<(String, DataType, bool)> {
         let s = |name: &str, len: u32, nullable: bool| {
             (name.to_string(), DataType::Varchar(len), nullable)
@@ -1423,8 +1437,43 @@ fn materialize_tables(catalog: &Catalog, storage_engine: &str) -> Vec<Row> {
         ]));
     }
 
+    // Virtual mysql.* system tables (skip any already present as physical catalog tables)
+    let perm_tables = sorted_tables(catalog);
+    for &vt in VirtualMysqlTable::all() {
+        let vname = vt.sql_name();
+        if perm_tables.iter().any(|t| {
+            t.name.database.eq_ignore_ascii_case("mysql")
+                && t.name.table.eq_ignore_ascii_case(vname)
+        }) {
+            continue;
+        }
+        rows.push(Row::new(vec![
+            s("def"),
+            s("mysql"),
+            s(vname),
+            s("BASE TABLE"),
+            s(storage_engine),
+            Datum::Int(10),
+            s("Dynamic"),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Null,
+            Datum::Null,
+            Datum::Null,
+            Datum::Null,
+            s("utf8mb3_bin"),
+            Datum::Null,
+            s(""),
+            s(""),
+        ]));
+    }
+
     // Permanent base tables with live committed stats
-    for def in sorted_tables(catalog) {
+    for def in perm_tables {
         let stats = catalog.table_stats(def.id);
         let avg_len = stats.avg_row_length();
         rows.push(Row::new(vec![
@@ -1893,8 +1942,51 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
         }
     }
 
+    // Columns of virtual mysql.* system tables (skip any already present as physical catalog tables)
+    let perm_tables = sorted_tables(catalog);
+    for &vt in VirtualMysqlTable::all() {
+        let vname = vt.sql_name();
+        if perm_tables.iter().any(|t| {
+            t.name.database.eq_ignore_ascii_case("mysql")
+                && t.name.table.eq_ignore_ascii_case(vname)
+        }) {
+            continue;
+        }
+        for (pos, (cname, dt, nullable)) in vt.columns().into_iter().enumerate() {
+            let meta = column_type_metadata(
+                &dt,
+                crate::collation::CollationId::Utf8mb3Bin,
+                &crate::catalog::ColumnTypeMeta::default(),
+            );
+            rows.push(Row::new(vec![
+                s("def"),
+                s("mysql"),
+                s(vname),
+                s(cname),
+                Datum::Int((pos + 1) as i64),
+                Datum::Null,
+                s(if nullable { "YES" } else { "NO" }),
+                s(meta.data_type),
+                opt_int(meta.char_max_len),
+                opt_int(meta.char_octet_len),
+                opt_int(meta.num_prec),
+                opt_int(meta.num_scale),
+                Datum::Null,
+                opt_str(meta.charset),
+                opt_str(meta.collation),
+                s(meta.column_type),
+                s(""),
+                s(""),
+                s("select,insert,update,references"),
+                s(""),
+                s(""),
+                Datum::Null,
+            ]));
+        }
+    }
+
     // Columns of all permanent tables
-    for def in sorted_tables(catalog) {
+    for def in perm_tables {
         for (pos, col) in def.columns.iter().enumerate() {
             let meta =
                 column_type_metadata(&col.data_type, col.effective_collation(), &col.type_meta);

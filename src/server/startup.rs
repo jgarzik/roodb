@@ -61,6 +61,8 @@ pub struct ServerSettings {
     /// Refuse to start if the data directory uses an older on-disk format
     /// instead of migrating it automatically.
     pub no_migrate: bool,
+    /// Make `SYSDATE()` behave identically to `NOW()`.
+    pub sysdate_is_now: bool,
 }
 
 /// Where a running server has got to. Reported in this order, each once;
@@ -527,6 +529,7 @@ async fn serve(
         .secure_file_priv(settings.secure_file_priv.clone())
         .data_dir(&settings.data_dir)
         .ddl_backfill_batch_size(settings.ddl_backfill_batch_size)
+        .sysdate_is_now(settings.sysdate_is_now)
         .bind()
         .await
         .map_err(fail(RunErrorKind::Network, "cannot listen for clients"))?;
@@ -612,6 +615,7 @@ mod tests {
             secure_file_priv: None,
             ddl_backfill_batch_size: crate::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
             no_migrate: false,
+            sysdate_is_now: false,
         };
 
         let err = run(settings, std::future::pending(), |_| {})

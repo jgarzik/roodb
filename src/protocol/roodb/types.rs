@@ -189,7 +189,7 @@ pub fn datum_to_text_bytes(datum: &Datum) -> Vec<u8> {
             encode_length_encoded_string(&s)
         }
         Datum::Json(v) => {
-            let s = serde_json::to_string(v).unwrap_or_default();
+            let s = crate::executor::json::format_mysql_json(v);
             encode_length_encoded_string(&s)
         }
     }

@@ -550,6 +550,64 @@ pub fn datum_to_json(datum: &super::datum::Datum) -> Value {
     }
 }
 
+/// Format a `serde_json::Value` using MySQL 8.0 canonical JSON text formatting:
+/// - `", "` after commas and `": "` after colons
+/// - Object keys sorted by `(key.len(), key.as_bytes())` (shorter keys first,
+///   then lexicographically), matching MySQL's canonical JSON key order.
+pub fn format_mysql_json(val: &Value) -> String {
+    let mut out = String::new();
+    write_mysql_json(val, &mut out);
+    out
+}
+
+fn write_mysql_json(val: &Value, out: &mut String) {
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            if let Ok(escaped) = serde_json::to_string(s) {
+                out.push_str(&escaped);
+            } else {
+                out.push_str("\"\"");
+            }
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_mysql_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(ka, _), (kb, _)| {
+                ka.len()
+                    .cmp(&kb.len())
+                    .then_with(|| ka.as_bytes().cmp(kb.as_bytes()))
+            });
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if let Ok(escaped) = serde_json::to_string(k) {
+                    out.push_str(&escaped);
+                } else {
+                    out.push_str("\"\"");
+                }
+                out.push_str(": ");
+                write_mysql_json(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
 /// Convert a serde_json::Value to a Datum::Json
 pub fn json_to_datum(val: Value) -> super::datum::Datum {
     super::datum::Datum::Json(val)

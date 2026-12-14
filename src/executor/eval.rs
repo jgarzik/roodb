@@ -315,6 +315,17 @@ pub const DIV_PRECISION_INCREMENT_VAR: &str = "__sys_div_precision_increment";
 /// Internal variable name for the session's `default_storage_engine` (default `"RooDB"`).
 pub const DEFAULT_STORAGE_ENGINE_VAR: &str = "__sys_default_storage_engine";
 
+/// Internal variable name for `--sysdate-is-now` (when `true`, `SYSDATE()` aliases `NOW()`).
+pub const SYSDATE_IS_NOW_VAR: &str = "__sys_sysdate_is_now";
+
+fn is_sysdate_is_now(vars: Option<&UserVariables>) -> bool {
+    let Some(vars) = vars else {
+        return false;
+    };
+    let r = vars.read();
+    matches!(r.get(SYSDATE_IS_NOW_VAR), Some(Datum::Bool(true)))
+}
+
 /// Normalize well-known MySQL storage engine names to their canonical casing.
 pub fn canonical_storage_engine_name(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -4203,7 +4214,11 @@ pub(crate) fn eval_function_upper(
         }
         "SYSDATE" => {
             let fsp = parse_fsp_arg(args, name)?;
-            let p = system_now_parts();
+            let p = if is_sysdate_is_now(vars) {
+                session_now_parts(vars)
+            } else {
+                system_now_parts()
+            };
             Ok(Datum::String(p.format_datetime_fsp(fsp)))
         }
         "CURTIME" | "CURRENT_TIME" => {

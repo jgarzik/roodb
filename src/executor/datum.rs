@@ -217,7 +217,7 @@ impl Datum {
             Datum::Timestamp(t) => t.to_string(),
             Datum::Decimal { value, scale } => format_decimal(*value, *scale),
             Datum::Json(v) => {
-                let j = serde_json::to_string(v).unwrap_or_else(|_| "null".to_string());
+                let j = crate::executor::json::format_mysql_json(v);
                 format!(
                     "CAST({} AS JSON)",
                     crate::executor::procedure::mysql_string_literal(&j)
@@ -252,7 +252,7 @@ impl Datum {
             Datum::Bit { value, .. } => value.to_string(),
             Datum::Timestamp(t) => t.to_string(),
             Datum::Decimal { value, scale } => format_decimal(*value, *scale),
-            Datum::Json(v) => serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()),
+            Datum::Json(v) => crate::executor::json::format_mysql_json(v),
         }
     }
 

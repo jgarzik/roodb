@@ -157,6 +157,7 @@ async fn format_v1_fixture_opens_and_reads_back_intact() {
         secure_file_priv: None,
         ddl_backfill_batch_size: roodb::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
         no_migrate: false,
+        sysdate_is_now: false,
     };
 
     let (ready_tx, ready_rx) = oneshot::channel();
@@ -377,6 +378,7 @@ async fn newer_format_fixture_is_refused_untouched_by_server_and_roodb_init() {
         secure_file_priv: None,
         ddl_backfill_batch_size: roodb::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
         no_migrate: false,
+        sysdate_is_now: false,
     };
     let err = startup::run(settings, std::future::pending(), |_| {})
         .await

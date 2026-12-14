@@ -523,6 +523,9 @@ impl QueryEngine {
         session.metadata_lock_wait = ctx.txn_manager.metadata_locks().default_wait();
         session.apply_defaults(ctx.txn_manager.defaults());
         session.apply_global_sysvars(&ctx.global_sysvars.read());
+        if ctx.sysdate_is_now {
+            session.set_user_variable(crate::executor::eval::SYSDATE_IS_NOW_VAR, Datum::Bool(true));
+        }
         session.init_eval_flags();
         let interrupt = Interrupt::new();
         // As MySQL shows a TCP client's host: `ip:port`.

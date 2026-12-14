@@ -22,8 +22,8 @@ NULL
 INSERT INTO jo VALUES (1, 'a', 10), (1, 'b', NULL), (2, 'x', 42);
 SELECT grp, JSON_OBJECTAGG(k, v) AS obj FROM jo GROUP BY grp ORDER BY grp;
 grp	obj
-1	{"a":10,"b":null}
-2	{"x":42}
+1	{"a": 10, "b": null}
+2	{"x": 42}
 INSERT INTO jo VALUES (3, NULL, 1);
 SELECT JSON_OBJECTAGG(k, v) FROM jo WHERE grp = 3;
 ERROR 22032: JSON documents may not contain NULL member names.

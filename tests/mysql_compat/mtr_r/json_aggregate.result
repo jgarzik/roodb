@@ -4,7 +4,7 @@ INSERT INTO t1 VALUES (1, 'alice'), (1, 'bob'), (2, 'carol');
 # --- JSON_ARRAYAGG ---
 SELECT grp, JSON_ARRAYAGG(val) FROM t1 GROUP BY grp ORDER BY grp;
 grp	JSON_ARRAYAGG(val)
-1	["alice","bob"]
+1	["alice", "bob"]
 2	["carol"]
 DROP TABLE t1;
 # --- JSON_ARRAYAGG with integers ---
@@ -12,7 +12,7 @@ CREATE TABLE t2 (grp INT, val INT);
 INSERT INTO t2 VALUES (1, 10), (1, 20), (2, 30);
 SELECT grp, JSON_ARRAYAGG(val) FROM t2 GROUP BY grp ORDER BY grp;
 grp	JSON_ARRAYAGG(val)
-1	[10,20]
+1	[10, 20]
 2	[30]
 DROP TABLE t2;
 # --- JSON functions combined ---

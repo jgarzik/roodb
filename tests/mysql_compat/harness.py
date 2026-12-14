@@ -334,6 +334,7 @@ class RooDbWorker:
         self._generation = 0
         self.data_dir = ""
         self._needs_external_reset = False
+        self._extra_args: List[str] = []
 
     def start(self) -> None:
         self._generation += 1
@@ -366,6 +367,8 @@ class RooDbWorker:
         ]
         if self.init_mtr_db:
             cmd.extend(["--secure-file-priv", self.vardir])
+        if self._extra_args:
+            cmd.extend(self._extra_args)
         self.process = subprocess.Popen(
             cmd, stdout=self._log_fh, stderr=self._log_fh, env=srv_env,
         )
@@ -538,8 +541,13 @@ class RooDbWorker:
     def is_alive(self) -> bool:
         return self.process is not None and self.process.poll() is None
 
-    def ensure_healthy(self) -> None:
-        """Restart the worker if it died or if an external reset fails."""
+    def ensure_healthy(self, extra_args: Optional[List[str]] = None) -> None:
+        """Restart the worker if it died, its startup flags changed, or reset fails."""
+        desired = list(extra_args) if extra_args else []
+        if desired != self._extra_args:
+            self._extra_args = desired
+            self._restart()
+            return
         if not self.is_alive():
             self._restart()
         elif self._needs_external_reset:
@@ -608,6 +616,60 @@ _MASTER_OPT_DYNAMIC_STR_VARS = {
 }
 
 
+def _posix_tz_to_mysql_offset(tz: str) -> Optional[str]:
+    """Translate POSIX `TZ` strings used by MySQL `--timezone=...` (such as
+    `GMT+10`, `GMT-5:30`, `UTC`, `+02:00`) to a MySQL `time_zone` offset.
+    Note POSIX signs are inverted relative to UTC offsets: `GMT+10` = `-10:00`."""
+    raw = tz.strip()
+    if raw.upper() in ("UTC", "GMT", "GMT0", "UTC0", "UCT"):
+        return "+00:00"
+    m = re.match(r"^(?:GMT|UTC)([+-])(\d{1,2})(?::(\d{2}))?$", raw, re.IGNORECASE)
+    if m:
+        sign = "-" if m.group(1) == "+" else "+"
+        hh = int(m.group(2))
+        mm = int(m.group(3) or "0")
+        if 0 <= hh <= 14 and 0 <= mm < 60:
+            return f"{sign}{hh:02d}:{mm:02d}"
+        return None
+    m2 = re.match(r"^([+-])(\d{1,2}):(\d{2})$", raw)
+    if m2:
+        hh = int(m2.group(2))
+        mm = int(m2.group(3))
+        if 0 <= hh <= 14 and 0 <= mm < 60:
+            return f"{m2.group(1)}{hh:02d}:{mm:02d}"
+    return None
+
+
+def _parse_master_opt_server_flags(test_file: str) -> List[str]:
+    """Return supported RooDB CLI startup flags declared in `<stem>-master.opt`."""
+    if not test_file.endswith(".test"):
+        return []
+    opt_file = test_file[:-5] + "-master.opt"
+    if not os.path.exists(opt_file):
+        return []
+    try:
+        with open(opt_file, "r", encoding="latin-1") as f:
+            raw = f.read()
+    except OSError:
+        return []
+
+    flags: List[str] = []
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        for tok in line.split():
+            if not tok.startswith("--"):
+                continue
+            body = tok[2:]
+            if body.startswith("loose-"):
+                body = body[6:]
+            if body == "sysdate-is-now" or body == "sysdate_is_now":
+                if "--sysdate-is-now" not in flags:
+                    flags.append("--sysdate-is-now")
+    return flags
+
+
 def _parse_master_opt_sql(test_file: str) -> str:
     """Return silent `SET GLOBAL`/`SET SESSION` preamble lines for any
     supported dynamic sysvars declared in `<stem>-master.opt`."""
@@ -640,6 +702,12 @@ def _parse_master_opt_sql(test_file: str) -> str:
             key_norm = key.lower().replace("-", "_")
             val = val.strip().strip('"').strip("'")
             if not val or "$" in val:
+                continue
+            if key_norm == "timezone":
+                offset = _posix_tz_to_mysql_offset(val)
+                if offset is not None:
+                    stmts.append(f"SET GLOBAL time_zone = '{offset}';")
+                    stmts.append(f"SET SESSION time_zone = '{offset}';")
                 continue
             if key_norm in _MASTER_OPT_DYNAMIC_INT_VARS:
                 var_name, set_session = _MASTER_OPT_DYNAMIC_INT_VARS[key_norm]
@@ -711,7 +779,8 @@ def run_test_on_worker(
     if not record and not os.path.exists(case.result_file):
         return TestOutcome(case, "skip", f"result file not found: {case.result_file}", 0.0)
 
-    worker.ensure_healthy()
+    extra_flags = _parse_master_opt_server_flags(case.test_file) if worker.init_mtr_db else []
+    worker.ensure_healthy(extra_args=extra_flags)
     worker.reset_tmp_dir()
 
     # Build temp test file inside this worker's private log_dir so concurrent

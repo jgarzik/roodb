@@ -661,7 +661,7 @@ pub fn datum_to_sp_value(datum: &Datum) -> sp::Value {
             sp::Value::SingleQuotedString(crate::protocol::roodb::types::format_timestamp(*ts))
         }
         Datum::Json(v) => {
-            sp::Value::SingleQuotedString(serde_json::to_string(v).unwrap_or_default())
+            sp::Value::SingleQuotedString(crate::executor::json::format_mysql_json(v))
         }
     }
 }
