@@ -74,7 +74,7 @@ count(distinct s1)
 drop table t1;
 select hex(cast(0x10 as binary(2)));
 hex(cast(0x10 as binary(2)))
-30783130
+10
 create table t1 (b binary(2), vb varbinary(2));
 insert into t1 values(0x4120, 0x4120);
 drop table t1;

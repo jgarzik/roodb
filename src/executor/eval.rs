@@ -1632,6 +1632,36 @@ fn eval_spaceship(left: &Datum, right: &Datum, collation: crate::collation::Coll
     }
 }
 
+fn datum_raw_bytes(d: &Datum) -> std::borrow::Cow<'_, [u8]> {
+    match d {
+        Datum::Bytes(b) => std::borrow::Cow::Borrowed(b.as_slice()),
+        Datum::String(s) => std::borrow::Cow::Borrowed(s.as_bytes()),
+        other => std::borrow::Cow::Owned(other.to_display_string().into_bytes()),
+    }
+}
+
+fn find_subslice_bytes(haystack: &[u8], needle: &[u8], start_byte: usize) -> usize {
+    if needle.is_empty() {
+        return if start_byte <= haystack.len() {
+            start_byte + 1
+        } else {
+            0
+        };
+    }
+    let Some(max_start) = haystack.len().checked_sub(needle.len()) else {
+        return 0;
+    };
+    if start_byte > max_start {
+        return 0;
+    }
+    for i in start_byte..=max_start {
+        if &haystack[i..i + needle.len()] == needle {
+            return i + 1;
+        }
+    }
+    0
+}
+
 /// Find the 1-based character position of `needle` inside `haystack`, starting at
 /// 0-based character index `start_char`, comparing characters under `collation`.
 fn find_substring_collated(
@@ -2033,6 +2063,10 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
                 _ => Ok(Datum::Decimal { value: 0, scale: s }),
             }
         }
+        DataType::Blob => match val {
+            Datum::Bytes(b) => Ok(Datum::Bytes(b.clone())),
+            _ => Ok(Datum::Bytes(val.to_display_string().into_bytes())),
+        },
         DataType::Geometry => {
             // Geometry values pass through — Bytes/Geometry are both valid WKB
             match val {
@@ -3573,8 +3607,6 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() || args[1].is_null() {
                 return Ok(Datum::Null);
             }
-            let substr = args[0].to_display_string();
-            let s = args[1].to_display_string();
             let start = if args.len() >= 3 {
                 if args[2].is_null() {
                     return Ok(Datum::Null);
@@ -3583,6 +3615,15 @@ pub(crate) fn eval_function_upper(
             } else {
                 0
             };
+            if matches!(args[0], Datum::Bytes(_)) || matches!(args[1], Datum::Bytes(_)) {
+                let needle = datum_raw_bytes(&args[0]);
+                let haystack = datum_raw_bytes(&args[1]);
+                return Ok(Datum::Int(
+                    find_subslice_bytes(&haystack, &needle, start) as i64
+                ));
+            }
+            let substr = args[0].to_display_string();
+            let s = args[1].to_display_string();
             Ok(Datum::Int(
                 find_substring_collated(&s, &substr, start, collation) as i64,
             ))
@@ -3596,6 +3637,11 @@ pub(crate) fn eval_function_upper(
             }
             if args[0].is_null() || args[1].is_null() {
                 return Ok(Datum::Null);
+            }
+            if matches!(args[0], Datum::Bytes(_)) || matches!(args[1], Datum::Bytes(_)) {
+                let haystack = datum_raw_bytes(&args[0]);
+                let needle = datum_raw_bytes(&args[1]);
+                return Ok(Datum::Int(find_subslice_bytes(&haystack, &needle, 0) as i64));
             }
             let s = args[0].to_display_string();
             let substr = args[1].to_display_string();
@@ -10324,5 +10370,26 @@ mod tests {
         // 0xFF << 8 = 65280
         let result = eval_shift_left(&Datum::Bytes(vec![0xFF]), &Datum::Int(8)).unwrap();
         assert_eq!(result, Datum::UnsignedInt(65280));
+    }
+
+    #[test]
+    fn test_cast_to_blob_and_binary_locate() {
+        assert_eq!(
+            eval_cast(
+                &Datum::String("$".to_string()),
+                &crate::catalog::DataType::Blob
+            )
+            .unwrap(),
+            Datum::Bytes(b"$".to_vec())
+        );
+        assert_eq!(
+            eval_cast(&Datum::Bytes(vec![0x10]), &crate::catalog::DataType::Blob).unwrap(),
+            Datum::Bytes(vec![0x10])
+        );
+        assert_eq!(find_subslice_bytes(b"hello", b"ll", 0), 3);
+        assert_eq!(find_subslice_bytes(b"hello", b"LL", 0), 0);
+        assert_eq!(find_subslice_bytes(b"hello", b"ll", usize::MAX), 0);
+        assert_eq!(find_subslice_bytes(b"hello", b"", 5), 6);
+        assert_eq!(find_subslice_bytes(b"hello", b"", 6), 0);
     }
 }
