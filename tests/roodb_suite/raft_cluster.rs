@@ -1324,3 +1324,208 @@ async fn rpc_rejects_wrong_target_node_id() {
 
     node3.shutdown().await.unwrap();
 }
+
+/// A first node starts alone, then admits secondaries. Once others have
+/// joined, a checkpoint on node 1 must retain OpenRaft's log tail behind
+/// the snapshot rather than purging everything, so a secondary that was
+/// briefly offline catches up from the log instead of a full snapshot.
+#[tokio::test]
+async fn first_node_retains_log_tail_after_follower_joins() {
+    use openraft::async_runtime::WatchReceiver;
+    use openraft::storage::RaftLogStorage;
+    use roodb::io::PAGE_SIZE;
+
+    let (tls1, tls2, tls3, _cert_files) = generate_cluster_tls_configs();
+    let base_port = test_port(15480);
+    let addr1: SocketAddr = format!("127.0.0.1:{base_port}").parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", base_port + 1).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", base_port + 2).parse().unwrap();
+
+    let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+    let segment_bytes = 64 * PAGE_SIZE as u64; // 256 KiB
+    let budget = segment_bytes; // trigger checkpoint after ~256 KiB of commits
+
+    let path1 = crate::test_utils::cleanup::scratch_dir("tail_n1");
+    let path2 = crate::test_utils::cleanup::scratch_dir("tail_n2");
+    let path3 = crate::test_utils::cleanup::scratch_dir("tail_n3");
+
+    let open_node_stores = |io: IoEngine, path: &std::path::PathBuf| {
+        let path = path.clone();
+        async move {
+            let log = LogStore::open(
+                io.clone(),
+                LogStoreConfig {
+                    segment_bytes,
+                    ..LogStoreConfig::for_data_dir(&path, Durability::Os)
+                },
+            )
+            .await
+            .unwrap();
+            let storage: Arc<dyn StorageEngine> = Arc::new(
+                LsmEngine::open(
+                    io,
+                    LsmConfig {
+                        dir: path,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            (storage, log)
+        }
+    };
+
+    // Node 1 starts alone (single_node = true), exactly like a real first node.
+    let (storage1, mut log1) = open_node_stores(io.clone(), &path1).await;
+    let mut node1 = RaftNode::new(1, addr1, tls1, storage1, test_catalog(), log1.clone(), true)
+        .await
+        .unwrap();
+    node1.set_log_budget(budget);
+    node1.start_rpc_server().await.unwrap();
+    node1.bootstrap_single_node().await.unwrap();
+
+    // Admit nodes 2 and 3 via request_membership (flipping node 1 out of solo mode).
+    let id2 = RaftNode::request_membership(&tls2, &[addr1.to_string()], &addr2.to_string())
+        .await
+        .unwrap();
+    let (storage2, log2) = open_node_stores(io.clone(), &path2).await;
+    let mut node2 = RaftNode::new(
+        id2,
+        addr2,
+        tls2.clone(),
+        storage2,
+        test_catalog(),
+        log2,
+        false,
+    )
+    .await
+    .unwrap();
+    node2.start_rpc_server().await.unwrap();
+    node2.wait_until_ready().await.unwrap();
+
+    let id3 = RaftNode::request_membership(&tls3, &[addr1.to_string()], &addr3.to_string())
+        .await
+        .unwrap();
+    let (storage3, log3) = open_node_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        id3,
+        addr3,
+        tls3.clone(),
+        storage3,
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+    node3.start_rpc_server().await.unwrap();
+    node3.wait_until_ready().await.unwrap();
+
+    // Wait until all 3 nodes are voting members (PRIMARY + 2 SECONDARY).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let members = node1.members();
+        if members.len() == 3 && members.iter().all(|(_, _, r)| *r != "LEARNER") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cluster did not promote joiners to voters: {members:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Take node 3 offline briefly while nodes 1 & 2 commit enough data to
+    // trigger a checkpoint on node 1.
+    node3.shutdown().await.unwrap();
+    drop(node3);
+
+    let before_burst_idx = node1
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map_or(0, |id| id.index);
+
+    let payload = vec![0xABu8; 3000];
+    for i in 0..150u64 {
+        let key = format!("tail_row_{i:04}").into_bytes();
+        node1
+            .propose_changes(insert_change(&key, &payload))
+            .await
+            .unwrap();
+    }
+
+    // Wait for node 1's checkpointer to build a snapshot covering the burst.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let snap_idx = loop {
+        let snap = node1
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map_or(0, |id| id.index);
+        if snap > before_burst_idx {
+            break snap;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 1 never checkpointed after exceeding log budget (disk_bytes={})",
+            log1.disk_bytes()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // Give any scheduled purge a moment to settle.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Node 1 must NOT have purged past `before_burst_idx` (total burst is
+    // ~150 entries, well within the 1000-entry retained tail).
+    let log_state = log1.get_log_state().await.unwrap();
+    let purged_idx = log_state.last_purged_log_id.map_or(0, |id| id.index);
+    assert!(
+        purged_idx < before_burst_idx.max(1) && purged_idx < snap_idx,
+        "node 1 purged its log tail up to {purged_idx} (snapshot={snap_idx}, before_burst={before_burst_idx}) after secondaries joined"
+    );
+
+    // Bring node 3 back: it must catch up via log replication, with no
+    // snapshot transfer from node 1.
+    let (storage3, log3) = open_node_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        id3,
+        addr3,
+        tls3,
+        storage3.clone(),
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+    node3.start_rpc_server().await.unwrap();
+    node3.wait_until_ready().await.unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while stored_row(&storage3, b"tail_row_0149").await.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 3 did not catch up on tail_row_0149"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let node3_snap = node3
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .snapshot
+        .map_or(0, |id| id.index);
+    assert!(
+        node3_snap <= before_burst_idx,
+        "node 3 should have caught up via log entries, not a snapshot at {node3_snap}"
+    );
+
+    node3.shutdown().await.unwrap();
+    node2.shutdown().await.unwrap();
+    node1.shutdown().await.unwrap();
+}

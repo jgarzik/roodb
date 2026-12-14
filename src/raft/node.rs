@@ -139,6 +139,11 @@ const CHECKPOINT_POLL: Duration = Duration::from_millis(250);
 /// asking again.
 const CHECKPOINT_RETRY: Duration = Duration::from_secs(5);
 
+/// How many applied log entries to retain behind a snapshot once other
+/// nodes have joined the cluster, so a secondary that is briefly offline
+/// catches up via incremental log replication instead of a full snapshot.
+const CLUSTER_LOG_TAIL_ENTRIES: u64 = 1000;
+
 /// Smallest range of row IDs reserved at a time.
 const ROW_ID_MIN_BLOCK: u64 = 1 << 16;
 
@@ -199,19 +204,74 @@ async fn row_id_task(raft: Raft) {
 /// Ask for a checkpoint whenever the log outgrows its budget.
 ///
 /// A checkpoint flushes the state machine and tells openraft the position
-/// that is now on disk; openraft then purges the log up to it. Checkpointing
-/// on log size rather than on a count of entries keeps flushes large: each
-/// one writes a table, and many small tables mean much compaction.
-async fn checkpoint_task(raft: Raft, log: LogStore, budget: Arc<AtomicU64>) {
+/// that is now on disk; openraft then purges the log according to
+/// `CLUSTER_LOG_TAIL_ENTRIES`. While this node is alone (`alone == true`)
+/// there are no followers to catch up, so the task also purges all the way
+/// to the snapshot to keep single-node disk usage within the budget. Once
+/// other nodes join (`alone == false`), only the snapshot is triggered so
+/// openraft retains up to `CLUSTER_LOG_TAIL_ENTRIES` behind it.
+async fn checkpoint_task(
+    raft: Raft,
+    log: LogStore,
+    budget: Arc<AtomicU64>,
+    alone: Arc<AtomicBool>,
+) {
+    use openraft::async_runtime::WatchReceiver;
+
     loop {
         tokio::time::sleep(CHECKPOINT_POLL).await;
         if log.disk_bytes() <= budget.load(Ordering::Relaxed) {
             continue;
         }
-        if raft.trigger().snapshot().await.is_err() {
-            // Raft has shut down.
-            return;
+        let (applied_idx, snap_idx, purged_idx) = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            (
+                m.last_applied.map_or(0, |id| id.index),
+                m.snapshot.map_or(0, |id| id.index),
+                m.purged.map_or(0, |id| id.index),
+            )
+        };
+        let is_alone = alone.load(Ordering::SeqCst);
+        let need_snapshot = applied_idx > snap_idx;
+        let need_solo_purge = is_alone && applied_idx.max(snap_idx) > purged_idx;
+        if !need_snapshot && !need_solo_purge {
+            continue;
         }
+
+        if need_snapshot {
+            if raft.trigger().snapshot().await.is_err() {
+                // Raft has shut down.
+                return;
+            }
+            let deadline = tokio::time::Instant::now() + CHECKPOINT_RETRY;
+            while tokio::time::Instant::now() < deadline {
+                let cur_snap = raft
+                    .metrics()
+                    .borrow_watched()
+                    .snapshot
+                    .map_or(0, |id| id.index);
+                if cur_snap >= applied_idx {
+                    break;
+                }
+                tokio::time::sleep(CHECKPOINT_POLL).await;
+            }
+        }
+
+        if alone.load(Ordering::SeqCst) {
+            let (cur_snap, cur_purged) = {
+                let m = raft.metrics();
+                let m = m.borrow_watched();
+                (
+                    m.snapshot.map_or(0, |id| id.index),
+                    m.purged.map_or(0, |id| id.index),
+                )
+            };
+            if cur_snap > cur_purged && raft.trigger().purge_log(cur_snap).await.is_err() {
+                return;
+            }
+        }
+
         // Give the checkpoint and the purge that follows time to take effect.
         let deadline = tokio::time::Instant::now() + CHECKPOINT_RETRY;
         while log.disk_bytes() > budget.load(Ordering::Relaxed)
@@ -253,11 +313,13 @@ impl RaftNode {
                 // leave the log over its budget whenever entries are large:
                 // few of them fill the budget, and too few to purge.
                 purge_batch_size: 1,
-                // Checkpoints are requested by log size (see
-                // `checkpoint_task`), not by entry count, and with no
-                // followers to catch up nothing is kept behind one.
+                // Checkpoints are requested by log size (see `checkpoint_task`),
+                // not by entry count. Retain `CLUSTER_LOG_TAIL_ENTRIES` by
+                // default so that once secondaries join, node 1 does not keep
+                // purging its entire log on every checkpoint; while alone,
+                // `checkpoint_task` explicitly purges up to the snapshot.
                 snapshot_policy: SnapshotPolicy::Never,
-                max_in_snapshot_log_to_keep: 0,
+                max_in_snapshot_log_to_keep: CLUSTER_LOG_TAIL_ENTRIES,
                 ..Default::default()
             }
         } else {
@@ -266,7 +328,9 @@ impl RaftNode {
                 election_timeout_min: 150,
                 election_timeout_max: 300,
                 heartbeat_interval: 50,
+                purge_batch_size: 1,
                 snapshot_policy: SnapshotPolicy::Never,
+                max_in_snapshot_log_to_keep: CLUSTER_LOG_TAIL_ENTRIES,
                 ..Default::default()
             }
         };
@@ -336,6 +400,7 @@ impl RaftNode {
             raft.clone(),
             log_store.clone(),
             log_budget.clone(),
+            alone.clone(),
         ));
 
         // Runs on every node: only a leader's reservations succeed, and a
