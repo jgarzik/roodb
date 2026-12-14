@@ -593,12 +593,6 @@ impl RaftNode {
                         );
                         return Ok(());
                     }
-                    Err(e)
-                        if membership_change_in_progress(&e)
-                            && tokio::time::Instant::now() < deadline =>
-                    {
-                        last_error = e.to_string();
-                    }
                     Err(e) => {
                         last_error = e.to_string();
                     }
@@ -615,7 +609,8 @@ impl RaftNode {
                         Ok(UpdateAddressReply::NotLeader {
                             leader: Some(leader),
                         }) => {
-                            if !candidates.contains(&leader) {
+                            if candidates.first() != Some(&leader) {
+                                candidates.retain(|c| c != &leader);
                                 candidates.insert(0, leader);
                             }
                             last_error = format!("{peer} is not the leader");
@@ -1283,7 +1278,7 @@ async fn handle_rpc_connection(
     stream.set_nodelay(true)?;
     let mut tls_stream = tokio::select! {
         res = acceptor.accept(stream) => res?,
-        _ = shutdown_rx.changed() => return Ok(()),
+        _ = shutdown_rx.wait_for(|&stopped| stopped) => return Ok(()),
     };
 
     // A peer keeps its connection and sends one request after another.
@@ -1297,7 +1292,7 @@ async fn handle_rpc_connection(
                 // or not: either way there is no request to answer.
                 Err(_) => return Ok(()),
             },
-            _ = shutdown_rx.changed() => return Ok(()),
+            _ = shutdown_rx.wait_for(|&stopped| stopped) => return Ok(()),
         };
         let expected_target = tls_stream.read_u64().await?;
         let len = tls_stream.read_u32().await? as usize;
@@ -1367,10 +1362,12 @@ async fn write_rpc_reply<S>(
 where
     S: tokio::io::AsyncWrite + Unpin,
 {
+    let len = u32::try_from(body.len())
+        .map_err(|_| std::io::Error::other("RPC reply larger than 4 GiB"))?;
     let mut framed = Vec::with_capacity(13 + body.len());
     framed.extend_from_slice(&responder_id.to_be_bytes());
     framed.push(status);
-    framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    framed.extend_from_slice(&len.to_be_bytes());
     framed.extend_from_slice(body);
     stream.write_all(&framed).await?;
     stream.flush().await
