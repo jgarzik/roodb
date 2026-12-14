@@ -1451,8 +1451,7 @@ async fn first_node_retains_log_tail_after_follower_joins() {
     let payload = vec![0xABu8; 3000];
     for i in 0..150u64 {
         let key = format!("tail_row_{i:04}").into_bytes();
-        node1
-            .propose_changes(insert_change(&key, &payload))
+        propose_on_leader(&[&node1, &node2], insert_change(&key, &payload), 30_000)
             .await
             .unwrap();
     }
@@ -1655,19 +1654,33 @@ async fn member_can_change_advertised_address_in_cluster() {
     node3.start_rpc_server().await.unwrap();
     node3.wait_until_ready().await.unwrap();
 
-    // Membership on node 1 must reflect node 3's new address, and replication
+    // Membership on node 1 must reflect node 3's new address (wait briefly in
+    // case another node led when node 3 committed the update), and replication
     // to node 3 over `addr3_new` must work immediately.
-    let n3_addr = node1
-        .members()
-        .into_iter()
-        .find(|(id, _, _)| *id == id3)
-        .map(|(_, a, _)| a);
-    assert_eq!(n3_addr, Some(addr3_new.to_string()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let n3_addr = node1
+            .members()
+            .into_iter()
+            .find(|(id, _, _)| *id == id3)
+            .map(|(_, a, _)| a);
+        if n3_addr == Some(addr3_new.to_string()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 1 did not observe node 3's new address {addr3_new}: {n3_addr:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
-    node1
-        .propose_changes(insert_change(b"after_n3_move", b"val3"))
-        .await
-        .unwrap();
+    propose_on_leader(
+        &[&node1, &node2, &node3],
+        insert_change(b"after_n3_move", b"val3"),
+        30_000,
+    )
+    .await
+    .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while stored_row(&storage3, b"after_n3_move").await != Some(b"val3".to_vec()) {
         assert!(
@@ -1710,21 +1723,34 @@ async fn member_can_change_advertised_address_in_cluster() {
     node1.start_rpc_server().await.unwrap();
     node1.wait_until_ready().await.unwrap();
 
-    // Current leader must record node 1's new address and replicate writes to it.
-    let leader = wait_for_leader(&[&node1, &node2, &node3], 20_000)
-        .await
-        .expect("no leader after node 1 moved");
-    let n1_addr = leader
-        .members()
-        .into_iter()
-        .find(|(id, _, _)| *id == 1)
-        .map(|(_, a, _)| a);
-    assert_eq!(n1_addr, Some(addr1_new.to_string()));
+    // Cluster must record node 1's new address and replicate writes to it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let leader = wait_for_leader(&[&node1, &node2, &node3], 20_000)
+            .await
+            .expect("no leader after node 1 moved");
+        let n1_addr = leader
+            .members()
+            .into_iter()
+            .find(|(id, _, _)| *id == 1)
+            .map(|(_, a, _)| a);
+        if n1_addr == Some(addr1_new.to_string()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "leader did not observe node 1's new address {addr1_new}: {n1_addr:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 
-    leader
-        .propose_changes(insert_change(b"after_n1_move", b"val1"))
-        .await
-        .unwrap();
+    propose_on_leader(
+        &[&node1, &node2, &node3],
+        insert_change(b"after_n1_move", b"val1"),
+        30_000,
+    )
+    .await
+    .unwrap();
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while stored_row(&storage1, b"after_n1_move").await != Some(b"val1".to_vec()) {
         assert!(
