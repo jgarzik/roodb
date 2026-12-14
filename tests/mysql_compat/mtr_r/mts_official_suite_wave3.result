@@ -218,7 +218,7 @@ CREATE TABLE w3_e2 (id INT, y INT);
 SELECT id FROM w3_e1 JOIN w3_e2 ON w3_e1.id = w3_e2.id;
 ERROR 23000: Column 'id' is ambiguous
 SELECT nonexistent_tbl.id FROM w3_e1;
-ERROR 42S22: Column 'nonexistent_tbl.id' not found
+ERROR 42S22: Unknown column 'nonexistent_tbl.id' in 'field list'
 SELECT id FROM w3_e1 UNION SELECT id FROM w3_e2 ORDER BY w3_e1.id;
 ERROR 42000: Table 'w3_e1' from one of the SELECTs cannot be used in global ORDER clause
 SELECT id FROM w3_e1 GROUP BY ROW_NUMBER() OVER ();

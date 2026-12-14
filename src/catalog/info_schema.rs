@@ -14,10 +14,19 @@ use crate::executor::row::Row;
 /// Canonical lowercase name of the virtual metadata schema.
 pub const INFO_SCHEMA_DB: &str = "information_schema";
 
+/// Canonical lowercase name of the virtual `performance_schema` database.
+pub const PERF_SCHEMA_DB: &str = "performance_schema";
+
 /// Return `true` if `db` names `information_schema` (ASCII case-insensitive).
 #[inline]
 pub fn is_info_schema_db(db: &str) -> bool {
     db.eq_ignore_ascii_case(INFO_SCHEMA_DB)
+}
+
+/// Return `true` if `db` names `performance_schema` (ASCII case-insensitive).
+#[inline]
+pub fn is_perf_schema_db(db: &str) -> bool {
+    db.eq_ignore_ascii_case(PERF_SCHEMA_DB)
 }
 
 /// Supported virtual tables under `information_schema`.
@@ -813,11 +822,72 @@ impl VirtualMysqlTable {
     }
 }
 
-/// Unified typed handle for any virtual table (`information_schema.*` or virtual `mysql.*`).
+/// Virtual `performance_schema` tables backed by live server/session system
+/// variables and status metrics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PerfSchemaTable {
+    GlobalVariables,
+    SessionVariables,
+    GlobalStatus,
+    SessionStatus,
+}
+
+impl PerfSchemaTable {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "global_variables" => Some(Self::GlobalVariables),
+            "session_variables" => Some(Self::SessionVariables),
+            "global_status" => Some(Self::GlobalStatus),
+            "session_status" => Some(Self::SessionStatus),
+            _ => None,
+        }
+    }
+
+    pub fn table_name(self) -> &'static str {
+        match self {
+            Self::GlobalVariables => "global_variables",
+            Self::SessionVariables => "session_variables",
+            Self::GlobalStatus => "global_status",
+            Self::SessionStatus => "session_status",
+        }
+    }
+
+    pub fn columns(self) -> Vec<(String, DataType, bool)> {
+        vec![
+            ("VARIABLE_NAME".to_string(), DataType::Varchar(64), false),
+            ("VARIABLE_VALUE".to_string(), DataType::Varchar(1024), true),
+        ]
+    }
+
+    pub fn to_table_def(self) -> TableDef {
+        let mut def = TableDef::new(crate::catalog::TableName::new(
+            "performance_schema",
+            self.table_name(),
+        ));
+        for (name, data_type, nullable) in self.columns() {
+            def = def.column(ColumnDef::new(name, data_type).nullable(nullable));
+        }
+        def
+    }
+}
+
+/// On-demand snapshot of `performance_schema.{global,session}_{variables,status}`
+/// rows populated only for queries that actually read a virtual `performance_schema` table.
+#[derive(Debug, Clone, Default)]
+pub struct PerfSchemaSnapshot {
+    pub global_variables: Vec<Row>,
+    pub session_variables: Vec<Row>,
+    pub global_status: Vec<Row>,
+    pub session_status: Vec<Row>,
+}
+
+/// Unified typed handle for any virtual table (`information_schema.*`, virtual
+/// `mysql.*`, or virtual `performance_schema.*`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum VirtualTable {
     InfoSchema(InfoSchemaTable),
     Mysql(VirtualMysqlTable),
+    PerfSchema(PerfSchemaTable),
 }
 
 impl VirtualTable {
@@ -829,6 +899,8 @@ impl VirtualTable {
             .eq_ignore_ascii_case(crate::catalog::system_tables::SYSTEM_DATABASE)
         {
             VirtualMysqlTable::from_name(&name.table).map(Self::Mysql)
+        } else if name.database.eq_ignore_ascii_case("performance_schema") {
+            PerfSchemaTable::from_name(&name.table).map(Self::PerfSchema)
         } else {
             None
         }
@@ -838,6 +910,7 @@ impl VirtualTable {
         match self {
             Self::InfoSchema(t) => t.columns(),
             Self::Mysql(t) => t.columns(),
+            Self::PerfSchema(t) => t.columns(),
         }
     }
 
@@ -845,6 +918,7 @@ impl VirtualTable {
         match self {
             Self::InfoSchema(t) => t.to_table_def(),
             Self::Mysql(t) => t.to_table_def(),
+            Self::PerfSchema(t) => t.to_table_def(),
         }
     }
 }

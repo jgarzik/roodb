@@ -37,6 +37,8 @@ pub struct CachedPlan {
     pub uses_temp: bool,
     /// Whether the statement reads any virtual `information_schema` table.
     pub uses_info_schema: bool,
+    /// Whether the statement reads any virtual `performance_schema` table.
+    pub uses_perf_schema: bool,
     /// Connection collation when this plan was cached (invalidate if session changes it).
     pub collation_connection: crate::collation::CollationId,
     /// Session `sql_mode` when this plan was cached (invalidate if session changes it).

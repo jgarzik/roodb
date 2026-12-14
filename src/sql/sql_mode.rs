@@ -195,6 +195,22 @@ impl SqlMode {
         Ok(mode)
     }
 
+    /// Parse a MySQL numeric bitmask for `SET sql_mode = <integer>`.
+    ///
+    /// Bit 0 = `REAL_AS_FLOAT`, bit 1 = `PIPES_AS_CONCAT`, etc. (matching
+    /// MySQL 8.0's low 32-bit `sql_mode` flag encoding; values outside 32 bits
+    /// fail with MySQL 1231).
+    pub fn from_numeric_mask(mask: u64) -> Result<Self, String> {
+        if mask > u64::from(u32::MAX) {
+            return Err(format!(
+                "Variable 'sql_mode' can't be set to the value of '{mask}'"
+            ));
+        }
+        let bits = mask as u32;
+        let known_mask = Self::NAMED_FLAGS.iter().fold(0u32, |acc, (f, _)| acc | f.0);
+        Ok(Self(bits & known_mask))
+    }
+
     /// Format as MySQL's canonical comma-separated string.
     pub fn to_mysql_string(self) -> String {
         let mut out = String::new();

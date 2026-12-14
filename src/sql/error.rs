@@ -62,7 +62,9 @@ impl fmt::Display for SqlError {
             SqlError::TableNotFound(name) => write!(f, "Table '{}' doesn't exist", name),
             SqlError::NoDatabaseSelected => write!(f, "No database selected"),
             SqlError::UnknownDatabase(name) => write!(f, "Unknown database '{}'", name),
-            SqlError::ColumnNotFound(name) => write!(f, "Column '{}' not found", name),
+            SqlError::ColumnNotFound(name) => {
+                write!(f, "Unknown column '{}' in 'field list'", name)
+            }
             SqlError::AmbiguousColumn(name) => {
                 write!(f, "Column '{}' is ambiguous", name)
             }

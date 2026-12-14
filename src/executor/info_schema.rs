@@ -5,7 +5,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use parking_lot::RwLock;
 
-use crate::catalog::info_schema::{InfoSchemaTable, VirtualTable};
+use crate::catalog::info_schema::{
+    InfoSchemaTable, PerfSchemaSnapshot, PerfSchemaTable, VirtualTable,
+};
 use crate::catalog::Catalog;
 use crate::server::connections::ProcessList;
 use crate::server::session::UserVariables;
@@ -33,6 +35,8 @@ pub struct InfoSchemaScan {
     privileges: Option<Arc<EffectivePrivileges>>,
     /// Live ACL store for `mysql.user`, `mysql.db`, and `information_schema.USER_PRIVILEGES`.
     acl_store: Option<Arc<AclStore>>,
+    /// On-demand snapshot for `performance_schema.{global,session}_{variables,status}`.
+    perf_schema: Option<Arc<PerfSchemaSnapshot>>,
     rows: Vec<Row>,
     cursor: usize,
 }
@@ -48,6 +52,7 @@ impl InfoSchemaScan {
         processes: Option<ProcessList>,
         privileges: Option<Arc<EffectivePrivileges>>,
         acl_store: Option<Arc<AclStore>>,
+        perf_schema: Option<Arc<PerfSchemaSnapshot>>,
     ) -> Self {
         Self {
             table,
@@ -58,6 +63,7 @@ impl InfoSchemaScan {
             processes,
             privileges,
             acl_store,
+            perf_schema,
             rows: Vec::new(),
             cursor: 0,
         }
@@ -90,6 +96,16 @@ impl Executor for InfoSchemaScan {
                 let snap = self.acl_store.as_ref().map(|a| a.snapshot());
                 mt.materialize(snap.as_deref())
             }
+            VirtualTable::PerfSchema(pt) => self
+                .perf_schema
+                .as_ref()
+                .map(|snap| match pt {
+                    PerfSchemaTable::GlobalVariables => snap.global_variables.clone(),
+                    PerfSchemaTable::SessionVariables => snap.session_variables.clone(),
+                    PerfSchemaTable::GlobalStatus => snap.global_status.clone(),
+                    PerfSchemaTable::SessionStatus => snap.session_status.clone(),
+                })
+                .unwrap_or_default(),
         };
         if let Some(ref filter) = self.filter {
             let strict = StrictFlags::from_vars(&self.user_variables);

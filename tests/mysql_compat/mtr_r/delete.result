@@ -103,7 +103,7 @@ CREATE TABLE t1(a INTEGER);
 SET sql_mode='';
 CREATE TABLE t2(a INT);
 INSERT INTO t1 SET z=1;
-ERROR 42S22: Column 'z' not found
+ERROR 42S22: Unknown column 'z' in 'field list'
 INSERT INTO t2 VALUES('a');
 Warnings:
 Warning	1366	Incorrect integer value: 'a' for column 'a' at row 1

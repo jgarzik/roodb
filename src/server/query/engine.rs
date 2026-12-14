@@ -130,6 +130,8 @@ pub struct QueryEngine {
     pub(crate) data_dir: String,
     /// Client listener TCP port reported by `@@port`
     pub(crate) server_port: u16,
+    /// Client listener bind address reported by `@@bind_address`
+    pub(crate) bind_address: String,
     /// Replicated primary-driven online DDL / rebuild job runner
     ddl_jobs: Arc<crate::server::ddl_jobs::DdlJobRunner>,
     /// Active stored-routine local variables/parameters for native `Resolver`
@@ -177,6 +179,8 @@ struct PlanUse {
     uses_temp: bool,
     /// Whether it reads any virtual `information_schema` table.
     uses_info_schema: bool,
+    /// Whether it reads any virtual `performance_schema` table.
+    uses_perf_schema: bool,
     /// The catalog's version when the plan was made. While it has not
     /// moved, nothing has changed at all.
     planned_at: u64,
@@ -198,6 +202,7 @@ impl PlanUse {
             used,
             uses_temp: resolver.used_temp_table(),
             uses_info_schema: resolver.used_info_schema(),
+            uses_perf_schema: resolver.used_perf_schema(),
             planned_at: catalog.schema_version(),
         }
     }
@@ -571,6 +576,7 @@ impl QueryEngine {
             secure_file_priv: ctx.secure_file_priv.clone(),
             data_dir: ctx.data_dir.clone(),
             server_port: ctx.port,
+            bind_address: ctx.bind_address.clone(),
             ddl_jobs: ctx.ddl_jobs.clone(),
             routine_locals: None,
         }
@@ -1009,6 +1015,7 @@ impl QueryEngine {
                         used: Arc::clone(&cp.used),
                         uses_temp: cp.uses_temp,
                         uses_info_schema: cp.uses_info_schema,
+                        uses_perf_schema: cp.uses_perf_schema,
                         planned_at: cp.schema_version,
                     },
                 ))
@@ -1209,6 +1216,7 @@ impl QueryEngine {
                 used: Arc::clone(&plan_use.used),
                 uses_temp: plan_use.uses_temp,
                 uses_info_schema: plan_use.uses_info_schema,
+                uses_perf_schema: plan_use.uses_perf_schema,
                 collation_connection: self.session.collation_connection,
                 sql_mode: self.session.sql_mode(),
             });
@@ -2438,6 +2446,7 @@ impl QueryEngine {
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
             .with_acl_store(Some(Arc::clone(&self.acl_store)))
+            .with_perf_schema(self.perf_schema_for(plan_use))
             .with_collation(self.session.collation_connection)
             .with_trigger_host(host.clone())
             .with_stored_fn_host(host);
@@ -2482,6 +2491,7 @@ impl QueryEngine {
             .with_processes(self.process_list_for(plan_use))
             .with_privileges(self.info_schema_privileges(plan_use))
             .with_acl_store(Some(Arc::clone(&self.acl_store)))
+            .with_perf_schema(self.perf_schema_for(plan_use))
             .with_collation(self.session.collation_connection)
             .with_trigger_host(trigger_host.clone())
             .with_stored_fn_host(trigger_host)
@@ -6543,6 +6553,7 @@ impl QueryEngine {
             .with_processes(self.process_list_for(&plan_use))
             .with_privileges(self.info_schema_privileges(&plan_use))
             .with_acl_store(Some(Arc::clone(&self.acl_store)))
+            .with_perf_schema(self.perf_schema_for(&plan_use))
             .with_collation(self.session.collation_connection)
             .with_trigger_host(host.clone())
             .with_stored_fn_host(host);
@@ -6999,6 +7010,96 @@ impl QueryEngine {
             self.session.account.clone(),
             can_see_all,
         ))
+    }
+
+    /// Snapshot live `performance_schema.{global,session}_{variables,status}` rows
+    /// only when the plan actually scans a virtual `performance_schema` table.
+    fn perf_schema_for(
+        &self,
+        plan_use: &PlanUse,
+    ) -> Option<Arc<crate::catalog::info_schema::PerfSchemaSnapshot>> {
+        if !plan_use.uses_perf_schema {
+            return None;
+        }
+        use crate::executor::row::Row;
+        use crate::sql::{SysVar, SysVarScope};
+
+        let mut global_variables = Vec::with_capacity(SysVar::ALL.len());
+        let mut session_variables = Vec::with_capacity(SysVar::ALL.len());
+        for &var in SysVar::ALL {
+            let name = var.sql_name().to_string();
+            if var.visible_in_show(true) {
+                let val = self.read_sysvar_show(SysVarScope::Global, var);
+                global_variables.push(Row::new(vec![
+                    Datum::String(name.clone()),
+                    Datum::String(val),
+                ]));
+            }
+            if var.visible_in_show(false) {
+                let effective_scope = match var.resolve_read_scope(Some(SysVarScope::Session)) {
+                    Ok(s) => s,
+                    Err(_) => SysVarScope::Global,
+                };
+                let val = self.read_sysvar_show(effective_scope, var);
+                session_variables.push(Row::new(vec![Datum::String(name), Datum::String(val)]));
+            }
+        }
+        let status_rows: Vec<Row> = self
+            .collect_status_metrics()
+            .into_iter()
+            .map(|(k, v)| {
+                Row::new(vec![
+                    Datum::String(k.to_string()),
+                    Datum::String(v.to_string()),
+                ])
+            })
+            .collect();
+        Some(Arc::new(crate::catalog::info_schema::PerfSchemaSnapshot {
+            global_variables,
+            session_variables,
+            global_status: status_rows.clone(),
+            session_status: status_rows,
+        }))
+    }
+
+    /// Live server/session status counters shared by `SHOW STATUS` and
+    /// `performance_schema.{global,session}_status`.
+    fn collect_status_metrics(&self) -> [(&'static str, u64); 16] {
+        let (record_locks, gap_locks, waiting) = self.txn_manager.locks().counts();
+        let (metadata_locks, metadata_waiting) = self.txn_manager.metadata_locks().counts();
+        let storage = self.mvcc.inner().status();
+        let (sort_scan, sort_rows, sort_range, sort_merge_passes) = {
+            let vars = self.session.user_variables();
+            let r = vars.read();
+            let get_u64 = |k: &str| match r.get(k) {
+                Some(Datum::Int(n)) if *n >= 0 => *n as u64,
+                _ => 0,
+            };
+            (
+                get_u64("__sys_sort_scan"),
+                get_u64("__sys_sort_rows"),
+                get_u64("__sys_sort_range"),
+                get_u64("__sys_sort_merge_passes"),
+            )
+        };
+        [
+            ("Innodb_page_size", 16384),
+            ("Innodb_row_lock_current_waits", waiting as u64),
+            ("Questions", self.session.questions),
+            ("Roodb_row_locks", record_locks as u64),
+            ("Roodb_gap_locks", gap_locks as u64),
+            ("Roodb_metadata_locks", metadata_locks as u64),
+            ("Roodb_metadata_lock_waits", metadata_waiting as u64),
+            ("Roodb_snapshots", storage.snapshots),
+            ("Roodb_history_length", storage.history),
+            ("Roodb_tombstones", storage.tombstones),
+            ("Roodb_tombstone_compactions", storage.tombstone_compactions),
+            ("Sort_merge_passes", sort_merge_passes),
+            ("Sort_range", sort_range),
+            ("Sort_rows", sort_rows),
+            ("Sort_scan", sort_scan),
+            ("Threads_connected", self.connections.count() as u64),
+        ]
     }
 
     /// Send a result set of `rows` under columns of the given names and types.
@@ -7641,44 +7742,7 @@ impl QueryEngine {
             || sql_upper.starts_with("SHOW SESSION STATUS")
             || sql_upper.starts_with("SHOW GLOBAL STATUS")
         {
-            let (record_locks, gap_locks, waiting) = self.txn_manager.locks().counts();
-            // Metadata locks in the lock table: those of schema changes,
-            // and of the statements and transactions a schema change found
-            // using its table. (A shared lock on a table nobody is changing
-            // is not there, and not counted.)
-            let (metadata_locks, metadata_waiting) = self.txn_manager.metadata_locks().counts();
-            let storage = self.mvcc.inner().status();
-            let (sort_scan, sort_rows, sort_range, sort_merge_passes) = {
-                let vars = self.session.user_variables();
-                let r = vars.read();
-                let get_u64 = |k: &str| match r.get(k) {
-                    Some(Datum::Int(n)) if *n >= 0 => *n as u64,
-                    _ => 0,
-                };
-                (
-                    get_u64("__sys_sort_scan"),
-                    get_u64("__sys_sort_rows"),
-                    get_u64("__sys_sort_range"),
-                    get_u64("__sys_sort_merge_passes"),
-                )
-            };
-            let status: [(&str, u64); 15] = [
-                ("Innodb_row_lock_current_waits", waiting as u64),
-                ("Questions", self.session.questions),
-                ("Roodb_row_locks", record_locks as u64),
-                ("Roodb_gap_locks", gap_locks as u64),
-                ("Roodb_metadata_locks", metadata_locks as u64),
-                ("Roodb_metadata_lock_waits", metadata_waiting as u64),
-                ("Roodb_snapshots", storage.snapshots),
-                ("Roodb_history_length", storage.history),
-                ("Roodb_tombstones", storage.tombstones),
-                ("Roodb_tombstone_compactions", storage.tombstone_compactions),
-                ("Sort_merge_passes", sort_merge_passes),
-                ("Sort_range", sort_range),
-                ("Sort_rows", sort_rows),
-                ("Sort_scan", sort_scan),
-                ("Threads_connected", self.connections.count() as u64),
-            ];
+            let status = self.collect_status_metrics();
             // The pattern, if any, is the quoted text after LIKE.
             let pattern = sql_upper.split_once(" LIKE ").map(|(_, p)| {
                 p.trim()
@@ -7977,8 +8041,10 @@ impl QueryEngine {
     ///
     /// Returns Some(()) if handled, None if not a system variable query.
     /// Try to handle SELECT DATABASE() query
-    /// Handle `performance_schema.*` driver compatibility probes with empty result sets.
-    /// (`information_schema.*` is served by the real SQL planner via `InfoSchemaScan`.)
+    /// Handle unimplemented `performance_schema.*` driver compatibility probes
+    /// with empty result sets. Real virtual tables (`global_variables`,
+    /// `session_variables`, `global_status`, `session_status`) return `Ok(None)`
+    /// so they flow through the full SQL planner via `InfoSchemaScan`.
     async fn try_handle_performance_schema(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
         let has_perf = sql
             .as_bytes()
@@ -7988,13 +8054,39 @@ impl QueryEngine {
             return Ok(None);
         }
         let upper = sql.trim().to_uppercase();
-        if upper.contains("PERFORMANCE_SCHEMA.") {
-            return self
-                .send_custom_result_set(&["VARIABLE_NAME", "VARIABLE_VALUE"], &[])
-                .await
-                .map(Some);
+        if !upper.contains("PERFORMANCE_SCHEMA.") {
+            return Ok(None);
         }
-        Ok(None)
+        // Check every `PERFORMANCE_SCHEMA.<ident>` occurrence: if all referenced
+        // tables are implemented virtual PerfSchemaTables, let the real SQL
+        // planner/executor handle the query.
+        let mut rest = upper.as_str();
+        let mut saw_any = false;
+        let mut all_virtual = true;
+        while let Some(pos) = rest.find("PERFORMANCE_SCHEMA.") {
+            saw_any = true;
+            let after = &rest[pos + "PERFORMANCE_SCHEMA.".len()..];
+            let trimmed = after.trim_start();
+            let tbl = if let Some(quoted) = trimmed.strip_prefix('`') {
+                quoted.split('`').next().unwrap_or("")
+            } else {
+                trimmed
+                    .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .next()
+                    .unwrap_or("")
+            };
+            if crate::catalog::info_schema::PerfSchemaTable::from_name(tbl).is_none() {
+                all_virtual = false;
+                break;
+            }
+            rest = after;
+        }
+        if saw_any && all_virtual {
+            return Ok(None);
+        }
+        self.send_custom_result_set(&["VARIABLE_NAME", "VARIABLE_VALUE"], &[])
+            .await
+            .map(Some)
     }
 
     // DATABASE() is handled by the eval pipeline via __sys_database user variable.
@@ -9598,10 +9690,11 @@ impl QueryEngine {
         }
         let privs = self.info_schema_privileges(&plan_use);
         let procs = self.process_list_for(&plan_use);
+        let perf = self.perf_schema_for(&plan_use);
         let active_tables: std::collections::HashSet<TableName> =
             plan_use.used.iter().map(|(n, _)| n.clone()).collect();
         let result = self
-            .run_select_buffered_typed(compiled, txn_context, privs, procs, active_tables)
+            .run_select_buffered_typed(compiled, txn_context, privs, procs, perf, active_tables)
             .await;
         match (&result, implicit_txn_id) {
             (Ok(_), Some(txn_id)) => self
@@ -9625,6 +9718,7 @@ impl QueryEngine {
         txn_context: TransactionContext,
         privs: Option<Arc<crate::sql::EffectivePrivileges>>,
         procs: Option<crate::server::connections::ProcessList>,
+        perf: Option<Arc<crate::catalog::info_schema::PerfSchemaSnapshot>>,
         active_tables: std::collections::HashSet<TableName>,
     ) -> Result<Vec<crate::executor::row::Row>, QueryError> {
         let mvcc = self.mvcc.clone();
@@ -9640,6 +9734,7 @@ impl QueryEngine {
         .with_processes(procs)
         .with_privileges(privs)
         .with_acl_store(Some(Arc::clone(&self.acl_store)))
+        .with_perf_schema(perf)
         .with_collation(self.session.collation_connection)
         .with_trigger_host(host.clone())
         .with_stored_fn_host(host);
@@ -10815,6 +10910,7 @@ pub(super) fn required_privileges_for_stmt(
                     if !target_tables.contains(tbl)
                         && !temp.is_temp_table(tbl)
                         && !crate::catalog::info_schema::is_info_schema_db(&tbl.database)
+                        && !crate::catalog::info_schema::is_perf_schema_db(&tbl.database)
                     {
                         privs.push(RequiredPrivilege::select(&tbl.database, &tbl.table).into());
                     }
@@ -10885,6 +10981,7 @@ pub(super) fn required_privileges_for_stmt(
                     if !target_tables.contains(tbl)
                         && !temp.is_temp_table(tbl)
                         && !crate::catalog::info_schema::is_info_schema_db(&tbl.database)
+                        && !crate::catalog::info_schema::is_perf_schema_db(&tbl.database)
                     {
                         privs.push(RequiredPrivilege::select(&tbl.database, &tbl.table).into());
                     }
@@ -11187,6 +11284,7 @@ fn select_privileges(
         match (&table_ref.table, &table_ref.inner_query) {
             (Some(table), _) => {
                 if !crate::catalog::info_schema::is_info_schema_db(&table.database)
+                    && !crate::catalog::info_schema::is_perf_schema_db(&table.database)
                     && !temp.is_temp_table(table)
                 {
                     required.push(RequiredPrivilege::select(&table.database, &table.table).into());

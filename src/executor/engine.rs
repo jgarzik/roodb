@@ -159,6 +159,8 @@ pub struct ExecutorEngine {
     privileges: Option<Arc<crate::sql::EffectivePrivileges>>,
     /// Live ACL store for virtual `mysql.user`, `mysql.db`, and `I_S.USER_PRIVILEGES`.
     acl_store: Option<Arc<crate::sql::AclStore>>,
+    /// On-demand snapshot for `performance_schema.{global,session}_{variables,status}`.
+    perf_schema: Option<Arc<crate::catalog::info_schema::PerfSchemaSnapshot>>,
     /// Transaction context (None for DDL-only or read-only without txn)
     txn_context: Option<TransactionContext>,
     /// Optional Raft node for replication (DDL goes through Raft)
@@ -192,6 +194,7 @@ impl ExecutorEngine {
             processes: None,
             privileges: None,
             acl_store: None,
+            perf_schema: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -218,6 +221,7 @@ impl ExecutorEngine {
             processes: None,
             privileges: None,
             acl_store: None,
+            perf_schema: None,
             txn_context,
             raft_node: Some(raft_node),
             user_variables,
@@ -243,6 +247,7 @@ impl ExecutorEngine {
             processes: None,
             privileges: None,
             acl_store: None,
+            perf_schema: None,
             txn_context,
             raft_node: None,
             user_variables,
@@ -319,6 +324,16 @@ impl ExecutorEngine {
     #[must_use]
     pub fn with_acl_store(mut self, acl_store: Option<Arc<crate::sql::AclStore>>) -> Self {
         self.acl_store = acl_store;
+        self
+    }
+
+    /// Attach an on-demand `performance_schema` variables/status snapshot.
+    #[must_use]
+    pub fn with_perf_schema(
+        mut self,
+        perf_schema: Option<Arc<crate::catalog::info_schema::PerfSchemaSnapshot>>,
+    ) -> Self {
+        self.perf_schema = perf_schema;
         self
     }
 
@@ -1131,6 +1146,7 @@ impl ExecutorEngine {
                         self.processes.clone(),
                         self.privileges.clone(),
                         self.acl_store.clone(),
+                        self.perf_schema.clone(),
                     )));
                 }
                 let real_cols = if *include_storage_key {
@@ -1642,6 +1658,7 @@ impl ExecutorEngine {
                 .with_processes(self.processes.clone())
                 .with_privileges(self.privileges.clone())
                 .with_acl_store(self.acl_store.clone())
+                .with_perf_schema(self.perf_schema.clone())
                 .with_foreign_key_checks(self.foreign_key_checks);
                 if let Some(ref temp) = self.temp {
                     sub_engine = sub_engine.with_temp_storage(Arc::clone(temp));
