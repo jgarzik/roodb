@@ -717,6 +717,18 @@ async fn lock_dir(dir: &std::path::Path) -> StorageResult<std::fs::File> {
 
 impl Inner {
     async fn open(io: IoEngine, config: LsmConfig) -> StorageResult<Self> {
+        // Check format and manifest versions read-only BEFORE creating the
+        // directory, creating LOCK, or cleaning leftovers so that an
+        // incompatible directory (especially from a newer build) is left
+        // completely untouched on disk.
+        if let Some(existing) = Manifest::inspect(&config.dir)? {
+            Manifest::validate_current(
+                &config.dir,
+                &existing,
+                crate::storage::schema_version::DATA_FORMAT_VERSION,
+            )?;
+        }
+
         std::fs::create_dir_all(&config.dir)?;
         // Before anything is read or cleaned up: two engines on one directory
         // would overwrite each other's manifest and delete each other's files.
@@ -3708,5 +3720,50 @@ mod tests {
         let actual_mr = drain(engine.open_reverse_multi_range(ranges).await.unwrap(), 40).await;
         assert_eq!(actual_mr, expected_mr);
         assert!(actual_mr.windows(2).all(|w| w[0].0 > w[1].0));
+    }
+
+    #[tokio::test]
+    async fn open_refuses_newer_format_without_touching_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let newer_format = crate::storage::schema_version::DATA_FORMAT_VERSION + 3;
+        let manifest_json = format!(
+            r#"{{"format_version": {newer_format}, "version": {}, "sequence": 1, "levels": []}}"#,
+            crate::storage::lsm::manifest::MANIFEST_VERSION
+        );
+        let manifest_path = dir
+            .path()
+            .join(crate::storage::lsm::manifest::MANIFEST_FILE);
+        let stray_path = dir.path().join("000001.sst");
+        std::fs::write(&manifest_path, &manifest_json).unwrap();
+        std::fs::write(&stray_path, b"do-not-delete").unwrap();
+
+        let io = IoEngine::new(crate::io::IoBackend::from_env().unwrap()).unwrap();
+        let err = LsmEngine::open(
+            io,
+            LsmConfig {
+                dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .err()
+        .expect("newer format directory must be refused");
+        let msg = err.to_string();
+        assert!(msg.contains(&newer_format.to_string()), "{msg}");
+        assert!(
+            msg.contains(&crate::storage::schema_version::DATA_FORMAT_VERSION.to_string()),
+            "{msg}"
+        );
+        assert!(msg.contains("newer RooDB build"), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("remove"), "{msg}");
+        assert!(!msg.to_ascii_lowercase().contains("delete"), "{msg}");
+
+        // Not even LOCK may be created, and stray files must remain intact.
+        assert!(!dir.path().join(LOCK_FILE).exists());
+        assert_eq!(std::fs::read(&stray_path).unwrap(), b"do-not-delete");
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            manifest_json
+        );
     }
 }

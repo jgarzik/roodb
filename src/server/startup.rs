@@ -353,12 +353,24 @@ async fn run_node(
     ))? {
         SchemaVersionStatus::Uninitialized => false,
         SchemaVersionStatus::Current => true,
-        SchemaVersionStatus::Mismatch { stored, expected } => {
+        SchemaVersionStatus::Newer { stored, expected } => {
             return Err(RunError::new(
                 RunErrorKind::Storage,
                 format!(
-                    "data directory {} has schema version {stored}, \
-                     but this build requires schema version {expected}",
+                    "data directory {} has format version {stored}, which is newer than format \
+                     version {expected} supported by this build; upgrade to a newer RooDB build \
+                     that supports format {stored}",
+                    data_dir.display()
+                ),
+            ));
+        }
+        SchemaVersionStatus::Older { stored, expected } => {
+            return Err(RunError::new(
+                RunErrorKind::Storage,
+                format!(
+                    "data directory {} has format version {stored}, which is older than format \
+                     version {expected} supported by this build; migrate it with roodb_init \
+                     --migrate or start roodb without --no-migrate",
                     data_dir.display()
                 ),
             ));
@@ -367,7 +379,7 @@ async fn run_node(
             return Err(RunError::new(
                 RunErrorKind::Storage,
                 format!(
-                    "data directory {} has a malformed schema version marker \
+                    "data directory {} has a malformed format version marker \
                      ({len} bytes, expected 4)",
                     data_dir.display()
                 ),

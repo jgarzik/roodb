@@ -1,39 +1,50 @@
-//! Schema version tracking for database initialization
+//! Unified data-directory format version and schema marker tracking
 //!
-//! The schema version marker indicates whether the database has been properly
-//! initialized and what schema version it's running.
+//! [`DATA_FORMAT_VERSION`] is the single authoritative on-disk format number
+//! for a RooDB data directory. Every change to stored bytes — SSTable/MANIFEST
+//! layout, Raft log records, key layout, row/row-header encoding, or
+//! system-table row schemas — bumps [`DATA_FORMAT_VERSION`] and adds a
+//! sequential `N -> N + 1` migration step.
+//!
+//! The `m:schema_version` key mirrors [`DATA_FORMAT_VERSION`] inside storage so
+//! initialization checks (`roodb_init`) and Raft seed/snapshot installs detect
+//! format mismatches across nodes.
 
 use std::sync::Arc;
 
 use crate::storage::{StorageEngine, StorageResult};
 
-/// Current schema version. 10: typed [`crate::catalog::ColumnTypeMeta`] on
-/// `ColumnDef` (unsigned bounds, MEDIUMINT 24-bit bounds, YEAR, BINARY/VARBINARY
-/// byte lengths, integer display widths, and ZEROFILL).
-/// Current on-disk schema version.
+/// Unified on-disk data-directory format version.
 ///
-/// v11: `ColumnDef::enum_set` (`EnumSetDef`) persisted for typed `ENUM(...)` and
-///      `SET(...)` member lists, index/bitmask coercion, and `I_S.COLUMNS` metadata.
-/// v12: `ColumnTypeMeta` extended with `text_kind` (`TINYTEXT`/`TEXT`/`MEDIUMTEXT`/
-///      `LONGTEXT`/`TIME`), `blob_kind` (`TINYBLOB`/`BLOB`/`MEDIUMBLOB`/`LONGBLOB`),
-///      `temporal_kind` (`DATE`/`DATETIME`/`TIMESTAMP`), and `fixed_char` (`CHAR(n)`).
-/// v13: `ColumnDef` extended with `default_is_expr`, `on_update_current_timestamp`,
-///      and `generated` (`GeneratedColumnDef` VIRTUAL/STORED); `mysql.views`
-///      extended with explicit column alias list (`ViewDef::columns`).
-pub const CURRENT_SCHEMA_VERSION: u32 = 13;
+/// Stored in `MANIFEST` (`format_version`) and mirrored in storage under
+/// [`SCHEMA_VERSION_KEY`]. Bumped by any change to stored bytes together with
+/// a sequential migration step in [`crate::storage::migration`].
+///
+/// v1: Initial unified format (MANIFEST v4, SSTable v4, Raft log v1,
+///     schema metadata with `ColumnTypeMeta`, `EnumSetDef`, subtypes,
+///     `DEFAULT (expr)`, `ON UPDATE CURRENT_TIMESTAMP`, generated columns,
+///     and `ViewDef::columns`).
+pub const DATA_FORMAT_VERSION: u32 = 1;
 
-/// Key for schema version marker in storage
+/// Alias for [`DATA_FORMAT_VERSION`] used by initialization and Raft snapshot
+/// compatibility checks.
+pub const CURRENT_SCHEMA_VERSION: u32 = DATA_FORMAT_VERSION;
+
+/// Key for the format/schema version marker in storage
 pub const SCHEMA_VERSION_KEY: &[u8] = b"m:schema_version";
 
-/// Result of checking the stored schema version marker against [`CURRENT_SCHEMA_VERSION`].
+/// Result of checking the stored format/schema version marker against
+/// [`DATA_FORMAT_VERSION`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaVersionStatus {
-    /// No schema version marker is present (data directory is uninitialized).
+    /// No version marker is present (data directory is uninitialized).
     Uninitialized,
-    /// The stored schema version matches [`CURRENT_SCHEMA_VERSION`].
+    /// The stored version matches [`DATA_FORMAT_VERSION`].
     Current,
-    /// The stored schema version differs from [`CURRENT_SCHEMA_VERSION`].
-    Mismatch { stored: u32, expected: u32 },
+    /// The stored version is older than [`DATA_FORMAT_VERSION`].
+    Older { stored: u32, expected: u32 },
+    /// The stored version is newer than [`DATA_FORMAT_VERSION`].
+    Newer { stored: u32, expected: u32 },
     /// The stored marker has an unexpected byte length.
     Malformed { len: usize },
 }
@@ -44,23 +55,28 @@ pub async fn is_initialized(storage: &Arc<dyn StorageEngine>) -> StorageResult<b
     Ok(value.is_some())
 }
 
-/// Inspect the stored schema version marker and compare it against
-/// [`CURRENT_SCHEMA_VERSION`].
+/// Inspect the stored version marker and compare it against
+/// [`DATA_FORMAT_VERSION`].
 pub async fn check_schema_version(
     storage: &Arc<dyn StorageEngine>,
+) -> StorageResult<SchemaVersionStatus> {
+    check_schema_version_against(storage, DATA_FORMAT_VERSION).await
+}
+
+/// Inspect the stored version marker and compare it against `expected`.
+pub async fn check_schema_version_against(
+    storage: &Arc<dyn StorageEngine>,
+    expected: u32,
 ) -> StorageResult<SchemaVersionStatus> {
     let value = storage.get(SCHEMA_VERSION_KEY).await?;
     match value {
         None => Ok(SchemaVersionStatus::Uninitialized),
         Some(bytes) if bytes.len() == 4 => {
             let stored = u32::from_le_bytes(bytes.try_into().expect("checked len == 4"));
-            if stored == CURRENT_SCHEMA_VERSION {
-                Ok(SchemaVersionStatus::Current)
-            } else {
-                Ok(SchemaVersionStatus::Mismatch {
-                    stored,
-                    expected: CURRENT_SCHEMA_VERSION,
-                })
+            match stored.cmp(&expected) {
+                std::cmp::Ordering::Equal => Ok(SchemaVersionStatus::Current),
+                std::cmp::Ordering::Less => Ok(SchemaVersionStatus::Older { stored, expected }),
+                std::cmp::Ordering::Greater => Ok(SchemaVersionStatus::Newer { stored, expected }),
             }
         }
         Some(bytes) => Ok(SchemaVersionStatus::Malformed { len: bytes.len() }),
@@ -98,6 +114,7 @@ mod tests {
     fn test_schema_version_key() {
         // Ensure key is stable
         assert_eq!(SCHEMA_VERSION_KEY, b"m:schema_version");
+        assert_eq!(CURRENT_SCHEMA_VERSION, DATA_FORMAT_VERSION);
     }
 
     #[tokio::test]
@@ -121,7 +138,7 @@ mod tests {
             SchemaVersionStatus::Uninitialized
         );
 
-        write_schema_version(&storage, CURRENT_SCHEMA_VERSION)
+        write_schema_version(&storage, DATA_FORMAT_VERSION)
             .await
             .unwrap();
         assert_eq!(
@@ -129,13 +146,23 @@ mod tests {
             SchemaVersionStatus::Current
         );
 
-        let newer = CURRENT_SCHEMA_VERSION + 1;
+        let newer = DATA_FORMAT_VERSION + 1;
         write_schema_version(&storage, newer).await.unwrap();
         assert_eq!(
             check_schema_version(&storage).await.unwrap(),
-            SchemaVersionStatus::Mismatch {
+            SchemaVersionStatus::Newer {
                 stored: newer,
-                expected: CURRENT_SCHEMA_VERSION,
+                expected: DATA_FORMAT_VERSION,
+            }
+        );
+
+        assert_eq!(
+            check_schema_version_against(&storage, newer + 1)
+                .await
+                .unwrap(),
+            SchemaVersionStatus::Older {
+                stored: newer,
+                expected: newer + 1,
             }
         );
 

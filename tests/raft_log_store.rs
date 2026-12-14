@@ -837,3 +837,53 @@ async fn disk_usage_counts_oversized_segments_in_full() {
         store.disk_bytes()
     );
 }
+
+/// A log segment written by a newer format version is refused before anything
+/// in the log directory is modified (including leaving spare.tmp intact).
+#[tokio::test]
+async fn newer_segment_format_version_is_refused_without_touching_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Durability::Os);
+    {
+        let mut store = LogStore::open(io(), cfg.clone()).await.unwrap();
+        append(&mut store, vec![entry(0)]).await;
+        store.close().await;
+    }
+
+    // Patch the segment header's version field (bytes 8..12) to a newer version
+    // and recompute the header CRC32 (last 4 bytes of page 0), then place it in
+    // a fresh directory so no background spare-preparation task from the first
+    // store can race with it.
+    let seg_name = segment_files(dir.path()).pop().unwrap();
+    let mut seg_bytes = std::fs::read(dir.path().join(&seg_name)).unwrap();
+    let newer_ver = roodb::raft::log_store::LOG_FORMAT_VERSION + 4;
+    seg_bytes[8..12].copy_from_slice(&newer_ver.to_le_bytes());
+    let crc_at = PAGE_SIZE - 4;
+    let crc = crc32fast::hash(&seg_bytes[..crc_at]);
+    seg_bytes[crc_at..PAGE_SIZE].copy_from_slice(&crc.to_le_bytes());
+
+    let newer_dir = tempfile::tempdir().unwrap();
+    let seg_path = newer_dir.path().join(&seg_name);
+    std::fs::write(&seg_path, &seg_bytes).unwrap();
+
+    // Plant a spare.tmp marker to prove LogStore::open did not mutate the directory.
+    let spare_tmp = newer_dir.path().join("spare.tmp");
+    std::fs::write(&spare_tmp, b"untouched").unwrap();
+
+    let err = LogStore::open(io(), config(newer_dir.path(), Durability::Os))
+        .await
+        .err()
+        .expect("newer segment format must be refused");
+    let msg = err.to_string();
+    assert!(msg.contains(&newer_ver.to_string()), "{msg}");
+    assert!(
+        msg.contains(&roodb::raft::log_store::LOG_FORMAT_VERSION.to_string()),
+        "{msg}"
+    );
+    assert!(msg.contains("newer RooDB build"), "{msg}");
+    assert!(!msg.to_ascii_lowercase().contains("delete"), "{msg}");
+    assert!(!msg.to_ascii_lowercase().contains("remove"), "{msg}");
+
+    assert_eq!(std::fs::read(&spare_tmp).unwrap(), b"untouched");
+    assert_eq!(std::fs::read(&seg_path).unwrap(), seg_bytes);
+}

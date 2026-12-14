@@ -1631,9 +1631,16 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                                         value.len()
                                     ))
                                 })?;
-                            if stored != expected {
+                            if stored > expected {
                                 return Err(read_err(format!(
-                                    "Seed schema_version {stored} does not match this server's CURRENT_SCHEMA_VERSION {expected}"
+                                    "Seed format version {stored} is newer than version {expected} \
+                                     supported by this build; upgrade this node to a newer RooDB build"
+                                )));
+                            }
+                            if stored < expected {
+                                return Err(read_err(format!(
+                                    "Seed format version {stored} is older than version {expected} \
+                                     supported by this build; upgrade the cluster leader before joining"
                                 )));
                             }
                         }
@@ -1839,12 +1846,22 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 {
                     crate::storage::schema_version::SchemaVersionStatus::Current
                     | crate::storage::schema_version::SchemaVersionStatus::Uninitialized => {}
-                    crate::storage::schema_version::SchemaVersionStatus::Mismatch {
+                    crate::storage::schema_version::SchemaVersionStatus::Newer {
                         stored,
                         expected,
                     } => {
                         return Err(read_err(format!(
-                            "Installed snapshot schema_version {stored} does not match this server's CURRENT_SCHEMA_VERSION {expected}"
+                            "Installed snapshot format version {stored} is newer than version \
+                             {expected} supported by this build; upgrade this node to a newer RooDB build"
+                        )));
+                    }
+                    crate::storage::schema_version::SchemaVersionStatus::Older {
+                        stored,
+                        expected,
+                    } => {
+                        return Err(read_err(format!(
+                            "Installed snapshot format version {stored} is older than version \
+                             {expected} supported by this build; upgrade the cluster leader first"
                         )));
                     }
                     crate::storage::schema_version::SchemaVersionStatus::Malformed { len } => {

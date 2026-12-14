@@ -66,7 +66,9 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
 const MAGIC: &[u8; 8] = b"ROOLOG01";
-const FORMAT_VERSION: u32 = 1;
+/// Single-file format version of Raft log segment files.
+pub const LOG_FORMAT_VERSION: u32 = 1;
+const FORMAT_VERSION: u32 = LOG_FORMAT_VERSION;
 const HEADER_SIZE: usize = PAGE_SIZE;
 const HEADER_CRC_AT: usize = HEADER_SIZE - 4;
 /// Record header: payload length, CRC, kind.
@@ -240,6 +242,40 @@ fn encode_header(seq: u64, size: u64, base: &Base) -> io::Result<Vec<u8>> {
     Ok(page)
 }
 
+/// Read-only version check on a raw segment header page. Returns `Ok(Some(ver))`
+/// when the page has valid magic and CRC (regardless of whether `ver` matches
+/// [`FORMAT_VERSION`]), or `Ok(None)` when the page is empty/uninitialized or
+/// otherwise not a valid signed header (leaving full corruption reporting to
+/// [`decode_header`]).
+fn peek_header_version(page: &[u8]) -> Option<u32> {
+    if page.len() < HEADER_SIZE || &page[0..8] != MAGIC {
+        return None;
+    }
+    let stored = u32::from_le_bytes(page[HEADER_CRC_AT..HEADER_SIZE].try_into().expect("4"));
+    if stored != crc32fast::hash(&page[..HEADER_CRC_AT]) {
+        return None;
+    }
+    Some(u32::from_le_bytes(page[8..12].try_into().expect("4")))
+}
+
+fn check_log_segment_version(dir: &Path, version: u32) -> io::Result<()> {
+    if version > FORMAT_VERSION {
+        return Err(corrupt(format!(
+            "Raft log in {} uses segment format version {version}, which is newer than version \
+             {FORMAT_VERSION} supported by this build; upgrade to a newer RooDB build",
+            dir.display()
+        )));
+    }
+    if version < FORMAT_VERSION {
+        return Err(corrupt(format!(
+            "Raft log in {} uses segment format version {version}, which is older than version \
+             {FORMAT_VERSION} supported by this build; migrate the data directory before opening",
+            dir.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Parse a segment header. Returns the segment's sequence number and base.
 fn decode_header(page: &[u8]) -> io::Result<(u64, Base)> {
     if page.len() < HEADER_SIZE || &page[0..8] != MAGIC {
@@ -250,9 +286,16 @@ fn decode_header(page: &[u8]) -> io::Result<(u64, Base)> {
         return Err(corrupt("log segment header checksum mismatch"));
     }
     let version = u32::from_le_bytes(page[8..12].try_into().expect("4"));
-    if version != FORMAT_VERSION {
+    if version > FORMAT_VERSION {
         return Err(corrupt(format!(
-            "log segment format {version} is not supported (this build uses {FORMAT_VERSION})"
+            "log segment format version {version} is newer than version {FORMAT_VERSION} \
+             supported by this build; upgrade to a newer RooDB build"
+        )));
+    }
+    if version < FORMAT_VERSION {
+        return Err(corrupt(format!(
+            "log segment format version {version} is older than version {FORMAT_VERSION} \
+             supported by this build; migrate the data directory before opening"
         )));
     }
     let seq = u64::from_le_bytes(page[12..20].try_into().expect("8"));
@@ -715,6 +758,27 @@ impl LogStore {
                 "log segment size must be a multiple of the page size and at least four pages",
             ));
         }
+        // Inspect existing segment headers read-only BEFORE creating the
+        // directory, removing spare.tmp, or discarding unstarted segments so
+        // that a newer (or unmigrated older) log directory is left untouched.
+        if config.dir.try_exists()? {
+            let mut existing_seqs: Vec<u64> = std::fs::read_dir(&config.dir)?
+                .filter_map(Result::ok)
+                .filter_map(|e| segment_seq(&e.file_name().to_string_lossy()))
+                .collect();
+            existing_seqs.sort_unstable();
+            for seq in existing_seqs {
+                let path = config.dir.join(segment_name(seq));
+                let file = io.open(&path, OpenOptions::read_only()).await?;
+                if file.size()? >= HEADER_SIZE as u64 {
+                    let page = read_exact(&file, 0, HEADER_SIZE).await?;
+                    if let Some(version) = peek_header_version(&page) {
+                        check_log_segment_version(&config.dir, version)?;
+                    }
+                }
+            }
+        }
+
         std::fs::create_dir_all(&config.dir)?;
         let _ = std::fs::remove_file(config.dir.join(SPARE_TMP));
 
