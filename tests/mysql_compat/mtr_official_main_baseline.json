@@ -1,10 +1,10 @@
 {
   "suite": "official:main",
   "summary": {
-    "total": 811,
+    "total": 816,
     "pass": 59,
-    "xfail": 752,
-    "pass_pct": 7.27
+    "xfail": 757,
+    "pass_pct": 7.23
   },
   "tests": {
     "1st": "xfail",
@@ -155,6 +155,7 @@
     "deprecated_features": "xfail",
     "deprecated_features_oldnew": "xfail",
     "derived_condition_pushdown": "xfail",
+    "derived_correlated": "xfail",
     "derived_correlated_hypergraph": "xfail",
     "derived_limit": "xfail",
     "desc_index_innodb": "xfail",
@@ -264,6 +265,7 @@
     "grant_user_lock_qa": "xfail",
     "greedy_search": "xfail",
     "group_by": "xfail",
+    "group_by_fd_no_prot": "xfail",
     "group_by_hypergraph": "xfail",
     "group_min_max_ext": "xfail",
     "group_min_max_innodb": "xfail",
@@ -285,6 +287,7 @@
     "histogram_update_using_data": "xfail",
     "histograms": "xfail",
     "host_cache_size_functionality": "xfail",
+    "hypergraph_bugs": "xfail",
     "hypergraph_oom": "pass",
     "ignore_strict": "xfail",
     "implicit_char_to_num_conversion": "xfail",
@@ -538,6 +541,7 @@
     "ps_4heap": "xfail",
     "ps_ddl": "xfail",
     "ps_ddl1": "xfail",
+    "ps_type_deduction": "xfail",
     "ps_w_max_indexes_64": "xfail",
     "query_attributes": "xfail",
     "query_expression": "xfail",
@@ -658,7 +662,7 @@
     "ssl_verify_identity": "xfail",
     "status": "xfail",
     "status2": "pass",
-    "status_bug17954": "xfail",
+    "status_bug17954": "pass",
     "strict_autoinc_2innodb": "xfail",
     "subquery_all": "xfail",
     "subquery_all_bka": "xfail",
@@ -780,6 +784,7 @@
     "user_lock": "xfail",
     "user_password_history": "xfail",
     "user_var": "xfail",
+    "using_hypergraph_optimizer": "xfail",
     "varbinary": "xfail",
     "variables_dynamic_privs": "xfail",
     "view": "xfail",

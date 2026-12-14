@@ -1,0 +1,224 @@
+# === 1. Multi-column COUNT(DISTINCT) ===
+CREATE TABLE w7_cd (n1 INT, n2 INT, s VARCHAR(20));
+INSERT INTO w7_cd VALUES
+(1, 11, 'one'),
+(1, 11, 'one'),
+(2, 11, 'two'),
+(2, 12, 'two'),
+(2, 13, 'two'),
+(2, 13, 'two'),
+(NULL, 13, 'two'),
+(2, NULL, 'two'),
+(2, 13, NULL);
+SELECT COUNT(DISTINCT n1, n2) AS cd2,
+COUNT(DISTINCT n1, n2, s) AS cd3,
+COUNT(DISTINCT 1, NULL) AS cd_null
+FROM w7_cd;
+cd2	cd3	cd_null
+4	4	0
+SELECT n1, COUNT(DISTINCT n2, s) AS cd_grp FROM w7_cd GROUP BY n1 ORDER BY n1;
+n1	cd_grp
+NULL	1
+1	1
+2	3
+DROP TABLE w7_cd;
+# === 2. Unknown function error 1305 ===
+SELECT no_such_wave7_fn(1);
+ERROR 42000: FUNCTION test.NO_SUCH_WAVE7_FN does not exist
+# === 3. Bare ALTER TABLE RENAME without TO/AS ===
+CREATE TABLE w7_ren1 (id INT PRIMARY KEY);
+INSERT INTO w7_ren1 VALUES (7);
+ALTER TABLE w7_ren1 RENAME w7_ren2;
+SELECT * FROM w7_ren2;
+id
+7
+DROP TABLE w7_ren2;
+ALTER TABLE information_schema.character_sets RENAME test.w7_cs_copy;
+ERROR 42000: Access denied for user to database 'information_schema'
+# === 4. Virtual performance_schema tables & SHOW SESSION VARIABLES ===
+SELECT * FROM performance_schema.global_variables WHERE variable_name = 'protocol_version';
+VARIABLE_NAME	VARIABLE_VALUE
+protocol_version	10
+SELECT * FROM performance_schema.session_variables WHERE variable_name = 'last_insert_id';
+VARIABLE_NAME	VARIABLE_VALUE
+last_insert_id	0
+SELECT @@global.lower_case_table_names = VARIABLE_VALUE AS lctn_match
+FROM performance_schema.global_variables
+WHERE VARIABLE_NAME = 'lower_case_table_names';
+lctn_match
+1
+SELECT VARIABLE_NAME, VARIABLE_VALUE
+FROM performance_schema.global_status
+WHERE VARIABLE_NAME = 'Innodb_page_size';
+VARIABLE_NAME	VARIABLE_VALUE
+Innodb_page_size	16384
+SHOW SESSION VARIABLES LIKE 'last_insert_id';
+Variable_name	Value
+last_insert_id	0
+# === 5. Aggregates over system and user variables ===
+SELECT COUNT(@@GLOBAL.version_compile_os) AS cnt_os,
+COUNT(@@GLOBAL.bind_address) AS cnt_bind;
+cnt_os	cnt_bind
+1	1
+SET @w7_u = 42;
+SELECT COUNT(@w7_u) AS cnt_u;
+cnt_u
+1
+# === 6. SysVar & SQL error semantics ===
+SELECT local.auto_increment_offset;
+ERROR 42S02: Unknown table 'local' in field list
+SELECT session.auto_increment_offset;
+ERROR 42S02: Unknown table 'session' in field list
+SELECT no_such_col_w7;
+ERROR 42S22: Unknown column 'no_such_col_w7' in 'field list'
+SET global.character_set_client = utf8mb4;
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'global.character_set_client = utf8mb4' at line 1
+SET session.sql_mode = '';
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'session.sql_mode = ''' at line 1
+SET @@global.local_infile = 0FF;
+ERROR 42000: Variable 'local_infile' can't be set to the value of '0FF'
+SET @@global.local_infile = ' ';
+ERROR 42000: Variable 'local_infile' can't be set to the value of ' '
+SET @@character_set_client = utf8 + latin2;
+ERROR 42S22: Unknown column 'utf8' in 'field list'
+SET @@session.max_allowed_packet = test;
+ERROR 42000: Incorrect argument type to variable 'max_allowed_packet'
+SET @@session.max_allowed_packet = 65530.34;
+ERROR 42000: Incorrect argument type to variable 'max_allowed_packet'
+SET @@session.max_allowed_packet = 20000;
+ERROR HY000: SESSION variable 'max_allowed_packet' is read-only. Use SET GLOBAL to assign the value
+SET @@session.max_allowed_packet = DEFAULT;
+ERROR HY000: SESSION variable 'max_allowed_packet' is read-only. Use SET GLOBAL to assign the value
+SET @w7_map_orig = @@global.max_allowed_packet;
+SET @@global.max_allowed_packet = 1025;
+Warnings:
+Warning	1292	Truncated incorrect max_allowed_packet value: '1025'
+Warning	1708	The value of 'max_allowed_packet' should be no less than the value of 'net_buffer_length'
+SELECT @@global.max_allowed_packet;
+@@global.max_allowed_packet
+1024
+SET @@global.max_allowed_packet = @w7_map_orig;
+SET @w7_sm_orig = @@session.sql_mode;
+SET @@session.sql_mode = 0;
+SELECT @@session.sql_mode;
+@@session.sql_mode
+
+SET @@session.sql_mode = 3;
+SELECT @@session.sql_mode;
+@@session.sql_mode
+REAL_AS_FLOAT,PIPES_AS_CONCAT
+SET @@session.sql_mode = TRUE;
+SELECT @@session.sql_mode;
+@@session.sql_mode
+REAL_AS_FLOAT
+SET @@session.sql_mode = FALSE;
+SELECT @@session.sql_mode;
+@@session.sql_mode
+
+SET @@session.sql_mode = 8589934592;
+ERROR 42000: Variable 'sql_mode' can't be set to the value of '8589934592'
+SET @@session.sql_mode = 0.4;
+ERROR 42000: Incorrect argument type to variable 'sql_mode'
+SET @@session.sql_mode = @w7_sm_orig;
+SET @w7_tz_orig = @@session.time_zone;
+SET @@session.time_zone = '-00:00';
+SELECT @@session.time_zone;
+@@session.time_zone
++00:00
+SET @@session.time_zone = '+2:00';
+SELECT @@session.time_zone;
+@@session.time_zone
++02:00
+SET @@session.time_zone = '+24:00';
+ERROR HY000: Unknown or incorrect time zone: '+24:00'
+SET @@session.time_zone = '+14:01';
+ERROR HY000: Unknown or incorrect time zone: '+14:01'
+SET @@session.time_zone = OFF;
+ERROR HY000: Unknown or incorrect time zone: 'OFF'
+SET @@session.time_zone = TRUE;
+ERROR 42000: Incorrect argument type to variable 'time_zone'
+SET @@session.time_zone = @w7_tz_orig;
+SELECT @@global.back_log, @@SESSION.EXTERNAL_USER, @@SESSION.PROXY_USER, @@ssl_crl, @@ssl_crlpath;
+@@global.back_log	@@SESSION.EXTERNAL_USER	@@SESSION.PROXY_USER	@@ssl_crl	@@ssl_crlpath
+151	NULL	NULL	NULL	NULL
+SELECT @@global.bind_address IS NOT NULL AS has_bind_addr;
+has_bind_addr
+1
+SET @w7_uv_orig = @@session.updatable_views_with_limit;
+SET @@session.updatable_views_with_limit = NO;
+SELECT @@session.updatable_views_with_limit;
+@@session.updatable_views_with_limit
+NO
+SET @@session.updatable_views_with_limit = 1;
+SELECT @@session.updatable_views_with_limit;
+@@session.updatable_views_with_limit
+YES
+SET @@session.updatable_views_with_limit = INVALID_OPT;
+ERROR 42000: Variable 'updatable_views_with_limit' can't be set to the value of 'INVALID_OPT'
+SET @@session.updatable_views_with_limit = @w7_uv_orig;
+# === 7. MDL upgrade beside LOCK TABLES WRITE, FK detail, DROP TRIGGER 1360 ===
+CREATE TABLE w7_p (id INT PRIMARY KEY, name VARCHAR(40));
+CREATE TABLE w7_c (
+id INT PRIMARY KEY,
+pid INT,
+INDEX idx_pid (pid),
+FOREIGN KEY (pid) REFERENCES w7_p (id) ON UPDATE CASCADE
+);
+INSERT INTO w7_p VALUES (1, 'one');
+INSERT INTO w7_c VALUES (10, 99);
+ERROR 23000: Cannot add or update a child row: a foreign key constraint fails (`test`.`w7_c`, CONSTRAINT `w7_c_ibfk_1` FOREIGN KEY (`pid`) REFERENCES `w7_p` (`id`) ON UPDATE CASCADE)
+CREATE TRIGGER w7_bi_c BEFORE INSERT ON w7_c FOR EACH ROW
+INSERT INTO w7_p VALUES (NEW.pid, CONCAT('auto_', NEW.pid));
+LOCK TABLES w7_p WRITE, w7_c WRITE;
+INSERT INTO w7_c VALUES (10, 99);
+UNLOCK TABLES;
+SELECT * FROM w7_p ORDER BY id;
+id	name
+1	one
+99	auto_99
+SELECT * FROM w7_c ORDER BY id;
+id	pid
+10	99
+DROP TRIGGER w7_bi_c;
+DROP TRIGGER w7_bi_c;
+ERROR HY000: Trigger does not exist
+DROP TABLE w7_c, w7_p;
+# === 8. Column DDL shorthands (CHAR ASCII, VARCHAR UNICODE, NUMERIC UNSIGNED) ===
+CREATE TABLE w7_ddl (
+c1 CHAR ASCII NOT NULL DEFAULT 'a',
+c2 VARCHAR(10) UNICODE BINARY,
+n1 NUMERIC UNSIGNED,
+n2 NUMERIC(10, 2) UNSIGNED
+);
+INSERT INTO w7_ddl VALUES ('x', 'y', 42, 12.34);
+SELECT * FROM w7_ddl;
+c1	c2	n1	n2
+x	y	42	12.34
+DROP TABLE w7_ddl;
+# === 9. CONVERT(... USING utf8) Warning 3719 & virtual I_S tables ===
+SELECT CONVERT('hello' USING utf8) AS s;
+s
+hello
+Warnings:
+Warning	3719	'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
+SELECT COUNT(*) > 0 AS has_ccsa
+FROM information_schema.COLLATION_CHARACTER_SET_APPLICABILITY
+WHERE CHARACTER_SET_NAME = 'utf8mb4';
+has_ccsa
+1
+SELECT COUNT(*) >= 0 AS sp_ok FROM information_schema.SCHEMA_PRIVILEGES;
+sp_ok
+1
+SELECT COUNT(*) >= 0 AS tp_ok FROM information_schema.TABLE_PRIVILEGES;
+tp_ok
+1
+SELECT COUNT(*) >= 0 AS cp_ok FROM information_schema.COLUMN_PRIVILEGES;
+cp_ok
+1
+# === 10. JSON binary path charset 3144 & JSON_VALUE literal path 1064 ===
+SELECT JSON_CONTAINS_PATH('{}', 'all', CAST('$' AS BINARY));
+ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+SELECT JSON_EXTRACT('{"a": 1}', CAST('$.a' AS BINARY));
+ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+SELECT JSON_VALUE('{}', NULL);
+ERROR 42000: Parse error: You have an error in your SQL syntax; JSON_VALUE path must be a string literal

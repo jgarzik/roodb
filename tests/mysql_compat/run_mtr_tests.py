@@ -400,6 +400,9 @@ TIERS = {
     55: [
         "mts_official_suite_wave6",           # Official MTR wave 6: @@default_storage_engine reflection, SHOW CREATE TABLE fidelity (DEFAULT NULL/JSON/compact keys/canonical gcol), CHARSET=binary promotion, virtual mysql.* in I_S, canonical MySQL 8.0 JSON formatting/key order/scalar cmp/arrow precedence/3140/3141/3143/3144/3146/3151/3152/3154/3156/[0] auto-wrap, gcol BEFORE trigger lifecycle & FK 3104/3733 & 3106 STORED wording, ALTER ADD COLUMN KEY, INSERT...SELECT...ODKU, computed view columns in UPDATE/DELETE
     ],
+    56: [
+        "mts_official_suite_wave7",           # Official MTR wave 7: multi-col COUNT(DISTINCT), unknown function 1305, bare ALTER TABLE RENAME, virtual performance_schema.{global,session}_{variables,status}, COUNT(@@var)/@var, 1109/1054/1064/1231/1232/1298/1621/1708 SysVar & SQL semantics + honest SysVars, MDL upgrade beside LOCK TABLES WRITE, FK ON UPDATE/DELETE detail, DROP TRIGGER 1360, CHAR ASCII/UNICODE & NUMERIC UNSIGNED, CONVERT USING utf8 Warning 3719, 4 I_S tables, JSON binary path 3144 & JSON_VALUE 1064
+    ],
 }
 
 
