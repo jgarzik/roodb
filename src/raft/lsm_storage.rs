@@ -35,7 +35,7 @@ use crate::storage::StorageEngine;
 pub const EXPECT_FAILED: &str = "Conditional expectation failed";
 
 // Key prefixes for Raft state in LSM
-const LAST_APPLIED_KEY: &[u8] = b"_raft:sm:last_applied";
+pub(crate) const LAST_APPLIED_KEY: &[u8] = b"_raft:sm:last_applied";
 const MEMBERSHIP_KEY: &[u8] = b"_raft:sm:membership";
 
 /// Present once the seed entry has been applied.
@@ -113,6 +113,10 @@ pub struct LsmRaftStorage {
     /// temporary tables under the same names), so that every node judges
     /// a changeset's tables alike.
     table_versions: Arc<parking_lot::Mutex<std::collections::HashMap<TableId, u64>>>,
+    /// Expected data-directory format version when validating `Command::Seed`.
+    /// Defaults to `DATA_FORMAT_VERSION`; overridden only when replaying an
+    /// older format's Raft log prior to migration.
+    expected_format: u32,
 }
 
 /// A change to a system table, noted so the catalog can follow once the
@@ -205,6 +209,7 @@ impl LsmRaftStorage {
             acl_store: Arc::new(crate::sql::AclStore::new()),
             xa_registry: Arc::new(crate::txn::XaRegistry::new()),
             table_versions: Default::default(),
+            expected_format: crate::storage::schema_version::DATA_FORMAT_VERSION,
         };
 
         // Load existing state from LSM into caches
@@ -325,6 +330,32 @@ impl LsmRaftStorage {
         self.rebuild_catalog_from_system_tables().await?;
 
         Ok(())
+    }
+
+    /// Create an `LsmRaftStorage` configured to validate `Command::Seed`
+    /// against `expected_format` while replaying an older format's Raft log
+    /// into SSTables prior to running a format migration step.
+    pub(crate) async fn new_for_migration(
+        storage: Arc<dyn StorageEngine>,
+        catalog: Arc<RwLock<Catalog>>,
+        expected_format: u32,
+    ) -> Result<Self, StorageError> {
+        let mut sm = Self::new(storage, catalog).await?;
+        sm.expected_format = expected_format;
+        Ok(sm)
+    }
+
+    /// Apply a batch of committed Raft entries directly to the state machine
+    /// during pre-migration log replay.
+    pub(crate) async fn apply_entries_for_migration(
+        &mut self,
+        entries: Vec<crate::raft::Entry>,
+    ) -> Result<(), StorageError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let stream = futures_util::stream::iter(entries.into_iter().map(|entry| Ok((entry, None))));
+        self.apply(stream).await
     }
 
     /// Get storage engine reference (for applying data changes)
@@ -1620,7 +1651,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 EntryPayload::Normal(Command::Seed(entries)) => {
                     for (key, value) in entries {
                         if key.as_slice() == crate::storage::schema_version::SCHEMA_VERSION_KEY {
-                            let expected = crate::storage::schema_version::CURRENT_SCHEMA_VERSION;
+                            let expected = self.expected_format;
                             let stored = value
                                 .as_slice()
                                 .try_into()

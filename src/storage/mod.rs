@@ -4,6 +4,7 @@
 
 pub mod error;
 pub mod lsm;
+pub mod migration;
 pub mod row_id;
 pub mod schema_version;
 #[cfg(test)]

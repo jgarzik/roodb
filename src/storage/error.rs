@@ -62,6 +62,10 @@ pub enum StorageError {
     /// An entry of a replacement written later than the replacement itself.
     #[error("entry at sequence {seq} is past the replacement's sequence {replacement}")]
     SequenceAhead { seq: u64, replacement: u64 },
+
+    /// Deterministic crash-injection point triggered in tests.
+    #[error("Simulated crash point: {0}")]
+    CrashPoint(String),
 }
 
 /// Result type for storage operations

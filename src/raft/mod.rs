@@ -2,7 +2,7 @@
 
 mod changes;
 pub mod log_store;
-mod lsm_storage;
+pub(crate) mod lsm_storage;
 mod network;
 mod node;
 mod types;

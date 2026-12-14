@@ -271,14 +271,22 @@ impl Manifest {
         Ok(())
     }
 
-    /// Create or load manifest
+    /// Create or load manifest expecting `DATA_FORMAT_VERSION`.
     pub fn open(dir: &Path) -> StorageResult<Self> {
+        Self::open_at_format(dir, DATA_FORMAT_VERSION)
+    }
+
+    /// Create or load manifest expecting `expected_format`.
+    pub fn open_at_format(dir: &Path, expected_format: u32) -> StorageResult<Self> {
         let data = match Self::inspect(dir)? {
             Some(data) => {
-                Self::validate_current(dir, &data, DATA_FORMAT_VERSION)?;
+                Self::validate_current(dir, &data, expected_format)?;
                 data
             }
-            None => ManifestData::default(),
+            None => ManifestData {
+                format_version: expected_format,
+                ..ManifestData::default()
+            },
         };
 
         let manifest = Self {
@@ -289,18 +297,14 @@ impl Manifest {
         Ok(manifest)
     }
 
-    /// Delete what an interrupted run left behind: a half-written manifest,
-    /// and table files the manifest does not list (a flush or compaction that
-    /// wrote its output but did not get as far as recording it). Without this
-    /// a later table given the same name would land on top of the old file.
-    fn remove_leftovers(&self) -> StorageResult<()> {
-        let listed: std::collections::HashSet<&str> = self
-            .data
+    /// Remove `MANIFEST.tmp` and any `.sst` files in `dir` not listed in `data`.
+    pub fn remove_leftovers_for(dir: &Path, data: &ManifestData) -> StorageResult<()> {
+        let listed: std::collections::HashSet<&str> = data
             .levels
             .iter()
             .flat_map(|level| level.files.iter().map(|f| f.name.as_str()))
             .collect();
-        let entries = match std::fs::read_dir(&self.dir) {
+        let entries = match std::fs::read_dir(dir) {
             Ok(entries) => entries,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(e) => return Err(e.into()),
@@ -319,6 +323,14 @@ impl Manifest {
             }
         }
         Ok(())
+    }
+
+    /// Delete what an interrupted run left behind: a half-written manifest,
+    /// and table files the manifest does not list (a flush or compaction that
+    /// wrote its output but did not get as far as recording it). Without this
+    /// a later table given the same name would land on top of the old file.
+    fn remove_leftovers(&self) -> StorageResult<()> {
+        Self::remove_leftovers_for(&self.dir, &self.data)
     }
 
     /// The table lists and the forgotten ranges, to put back with

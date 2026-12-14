@@ -128,6 +128,11 @@ pub struct LsmConfig {
     /// Tombstones that, at half or more of a table, have it compacted to
     /// be rid of them.
     pub tombstone_compaction_trigger: u64,
+    /// Whether `LsmEngine::open` automatically migrates an older on-disk
+    /// format to [`crate::storage::DATA_FORMAT_VERSION`] (default: `true`).
+    /// When `false` (e.g. `--no-migrate`), an older data directory is refused
+    /// without touching disk.
+    pub migrate: bool,
     /// Stop at this point as a crash would (tests only).
     pub crash_point: Option<CrashPoint>,
 }
@@ -140,6 +145,7 @@ impl Default for LsmConfig {
             l0_compaction_trigger: L0_COMPACTION_TRIGGER,
             level_base_bytes: L1_BASE_SIZE,
             tombstone_compaction_trigger: crate::storage::lsm::compaction::TOMBSTONE_TRIGGER,
+            migrate: true,
             crash_point: None,
         }
     }
@@ -594,8 +600,42 @@ const CROWDED: usize = 8;
 
 impl LsmEngine {
     /// Open the engine on a directory, creating it if needed.
+    ///
+    /// Runs non-destructive version checks (and, when `config.migrate` is
+    /// `true`, sequential format migration) before opening the directory.
     pub async fn open(io: IoEngine, config: LsmConfig) -> StorageResult<Self> {
+        let policy = if config.migrate {
+            crate::storage::migration::MigrationPolicy::Auto
+        } else {
+            crate::storage::migration::MigrationPolicy::Refuse
+        };
+        crate::storage::migration::migrate_data_dir(&io, &config.dir, policy).await?;
         let inner = Arc::new(Inner::open(io, config).await?);
+        Self::from_inner(inner)
+    }
+
+    /// Open an existing directory at `expected_format` using an already-held
+    /// directory lock, strictly for pre-migration Raft log replay.
+    pub(crate) async fn open_for_migration_replay(
+        io: IoEngine,
+        config: LsmConfig,
+        expected_format: u32,
+        dir_lock: std::fs::File,
+    ) -> StorageResult<Self> {
+        let inner = Arc::new(Inner::open_with_lock(io, config, expected_format, dir_lock).await?);
+        Self::from_inner(inner)
+    }
+
+    /// Flush all memtables, stop background workers, mark the engine closed,
+    /// and return the held directory lock to the migration coordinator.
+    pub(crate) async fn close_returning_lock(&self) -> StorageResult<Option<std::fs::File>> {
+        self.inner.flush_all(Urgency::Background).await?;
+        self.stop_workers().await;
+        self.inner.closed.store(true, Ordering::SeqCst);
+        Ok(self.inner.dir_lock.lock().take())
+    }
+
+    fn from_inner(inner: Arc<Inner>) -> StorageResult<Self> {
         // Ranges forgotten before the last shutdown or crash may still have
         // tables to be removed or rewritten: nothing else would wake the
         // compaction task for them.
@@ -691,7 +731,8 @@ async fn background_task(engine: Weak<Inner>, wake: Arc<Notify>, work: Work) {
 
 /// Take the exclusive lock on a data directory, waiting a little for a
 /// previous engine in this process to let go of it.
-async fn lock_dir(dir: &std::path::Path) -> StorageResult<std::fs::File> {
+/// Acquire the exclusive directory lock (`LOCK`) for a data directory.
+pub(crate) async fn lock_dir(dir: &std::path::Path) -> StorageResult<std::fs::File> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -717,24 +758,29 @@ async fn lock_dir(dir: &std::path::Path) -> StorageResult<std::fs::File> {
 
 impl Inner {
     async fn open(io: IoEngine, config: LsmConfig) -> StorageResult<Self> {
+        let expected_format = crate::storage::schema_version::DATA_FORMAT_VERSION;
         // Check format and manifest versions read-only BEFORE creating the
         // directory, creating LOCK, or cleaning leftovers so that an
         // incompatible directory (especially from a newer build) is left
         // completely untouched on disk.
         if let Some(existing) = Manifest::inspect(&config.dir)? {
-            Manifest::validate_current(
-                &config.dir,
-                &existing,
-                crate::storage::schema_version::DATA_FORMAT_VERSION,
-            )?;
+            Manifest::validate_current(&config.dir, &existing, expected_format)?;
         }
 
         std::fs::create_dir_all(&config.dir)?;
         // Before anything is read or cleaned up: two engines on one directory
         // would overwrite each other's manifest and delete each other's files.
         let dir_lock = lock_dir(&config.dir).await?;
+        Self::open_with_lock(io, config, expected_format, dir_lock).await
+    }
 
-        let manifest = Manifest::open(&config.dir)?;
+    async fn open_with_lock(
+        io: IoEngine,
+        config: LsmConfig,
+        expected_format: u32,
+        dir_lock: std::fs::File,
+    ) -> StorageResult<Self> {
+        let manifest = Manifest::open_at_format(&config.dir, expected_format)?;
         let total_cache_bytes = config.total_cache_bytes;
         // Memtable starts empty, so full budget goes to block cache
         let block_cache = Arc::new(BlockCache::new(total_cache_bytes));
