@@ -357,7 +357,7 @@ pub fn apply_alter_table_ops(
                             return Err(ExecutorError::mysql(
                                 3106,
                                 "HY000",
-                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                                "'Changing the STORED status' is not supported for generated columns.",
                             ));
                         }
                     }
@@ -493,7 +493,7 @@ pub fn apply_alter_table_ops(
                             return Err(ExecutorError::mysql(
                                 3106,
                                 "HY000",
-                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                                "'Changing the STORED status' is not supported for generated columns.",
                             ));
                         }
                     }
@@ -1188,7 +1188,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                             return Err(ExecutorError::mysql(
                                 3106,
                                 "HY000",
-                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                                "'Changing the STORED status' is not supported for generated columns.",
                             ));
                         }
                     }
@@ -1313,7 +1313,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                             return Err(ExecutorError::mysql(
                                 3106,
                                 "HY000",
-                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                                "'Changing the STORED status' is not supported for generated columns.",
                             ));
                         }
                     }
@@ -3387,6 +3387,62 @@ fn omits_implicit_default_null(col: &crate::catalog::ColumnDef) -> bool {
     }
 }
 
+/// Format a generated column expression in MySQL 8.0 `SHOW CREATE TABLE` style:
+/// backtick-quote bare column identifiers, parenthesize binary/unary expressions,
+/// and emit lowercase function names with compact comma-separated arguments.
+fn format_mysql_gen_expr(expr_sql: &str) -> String {
+    let Ok(ast) = super::constraints::parse_check_expr(expr_sql) else {
+        return expr_sql.to_string();
+    };
+    format_mysql_gen_ast(&ast)
+}
+
+fn format_mysql_gen_ast(expr: &sqlparser::ast::Expr) -> String {
+    use sqlparser::ast as sp;
+    match expr {
+        sp::Expr::Identifier(id) => format!("`{}`", id.value),
+        sp::Expr::Nested(inner) => format_mysql_gen_ast(inner),
+        sp::Expr::BinaryOp { left, op, right } => {
+            format!(
+                "({} {} {})",
+                format_mysql_gen_ast(left),
+                op,
+                format_mysql_gen_ast(right)
+            )
+        }
+        sp::Expr::UnaryOp { op, expr } => match op {
+            sp::UnaryOperator::Minus => format!("(-{})", format_mysql_gen_ast(expr)),
+            sp::UnaryOperator::Plus => format!("(+{})", format_mysql_gen_ast(expr)),
+            sp::UnaryOperator::Not => format!("(not {})", format_mysql_gen_ast(expr)),
+            other => format!("({other} {})", format_mysql_gen_ast(expr)),
+        },
+        sp::Expr::Function(f) => {
+            let fname = f
+                .name
+                .0
+                .last()
+                .map(|p| p.to_string().trim_matches('`').to_ascii_lowercase())
+                .unwrap_or_else(|| f.name.to_string().to_ascii_lowercase());
+            match &f.args {
+                sp::FunctionArguments::List(list) if list.duplicate_treatment.is_none() => {
+                    let mut rendered = Vec::with_capacity(list.args.len());
+                    for arg in &list.args {
+                        match arg {
+                            sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) => {
+                                rendered.push(format_mysql_gen_ast(e));
+                            }
+                            other => rendered.push(other.to_string()),
+                        }
+                    }
+                    format!("{fname}({})", rendered.join(","))
+                }
+                _ => f.to_string(),
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Reconstruct a `CREATE [TEMPORARY] TABLE` DDL statement from a `TableDef`
 /// and optional live `AUTO_INCREMENT` next value (omitted when `<= 1`).
 pub fn reconstruct_create_table(
@@ -3416,7 +3472,7 @@ pub fn reconstruct_create_table(
             let kind = if gen_def.stored { "STORED" } else { "VIRTUAL" };
             col_str.push_str(&format!(
                 " GENERATED ALWAYS AS ({}) {kind}",
-                gen_def.expr_sql
+                format_mysql_gen_expr(&gen_def.expr_sql)
             ));
         }
         if !col.nullable {

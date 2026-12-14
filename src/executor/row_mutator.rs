@@ -314,6 +314,16 @@ impl<'a> RowMutator<'a> {
         let mut warnings = Vec::new();
         let mut auto_next = auto_next;
 
+        // 0. Populate generated columns before BEFORE INSERT triggers fire so
+        // triggers can read `NEW.<gcol>` (MySQL 8.0 evaluates generated columns
+        // both before and after BEFORE triggers).
+        if self.has_before_insert && !self.constraints.generated_cols.is_empty() {
+            let sql_mode = super::coerce::sql_mode_from_vars(&self.constraints.user_variables);
+            let _ =
+                self.constraints
+                    .evaluate_generated_columns(&mut row, sql_mode, opts.ignore, 1)?;
+        }
+
         // 1. BEFORE INSERT triggers (may mutate NEW.col in place)
         if self.has_before_insert {
             if let Some(host) = self.trigger_host {
@@ -844,6 +854,18 @@ impl<'a> RowMutator<'a> {
         ctx: &mut TransactionContext,
     ) -> ExecutorResult<UpdateRowOutcome> {
         let mut warnings = Vec::new();
+
+        // 0. Populate generated columns before BEFORE UPDATE triggers fire so
+        // triggers can read `NEW.<gcol>` (recomputed again after BEFORE triggers).
+        if fire_before_trigger
+            && self.has_before_update
+            && !self.constraints.generated_cols.is_empty()
+        {
+            let sql_mode = super::coerce::sql_mode_from_vars(&self.constraints.user_variables);
+            let _ =
+                self.constraints
+                    .evaluate_generated_columns(&mut new_row, sql_mode, ignore, 1)?;
+        }
 
         // 1. BEFORE UPDATE triggers (may mutate NEW.col in place)
         if fire_before_trigger && self.has_before_update {

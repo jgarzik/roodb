@@ -1480,7 +1480,97 @@ impl Parser {
             }
         }
 
+        // MySQL `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE`: wrap the
+        // `SELECT ...` query in parentheses so `sqlparser` 0.61's
+        // `parse_select_item` does not consume `ON` as a column alias on
+        // FROM-less `SELECT 5 ON DUPLICATE KEY UPDATE ...`.
+        if contains_ascii_ci(&cur, "DUPLICATE") && contains_ascii_ci(&cur, "SELECT") {
+            if let Cow::Owned(s) = Self::parenthesize_insert_select_odku(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
         cur
+    }
+
+    /// Wrap top-level `SELECT ...` before `ON DUPLICATE KEY UPDATE` in an
+    /// `INSERT` statement with parentheses so `sqlparser` 0.61 does not parse
+    /// `ON` as an implicit column alias on FROM-less `SELECT` queries.
+    fn parenthesize_insert_select_odku(sql: &str) -> Cow<'_, str> {
+        use sqlparser::tokenizer::{Token, Tokenizer};
+        let dialect = sqlparser::dialect::MySqlDialect {};
+        let Ok(tokens) = Tokenizer::new(&dialect, sql).tokenize_with_location() else {
+            return Cow::Borrowed(sql);
+        };
+        let sig: Vec<_> = tokens
+            .iter()
+            .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+            .collect();
+        let word_eq = |idx: usize, kw: &str| -> bool {
+            matches!(
+                sig.get(idx).map(|t| &t.token),
+                Some(Token::Word(w)) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw)
+            )
+        };
+        let mut start_k = 0usize;
+        if word_eq(start_k, "EXPLAIN") || word_eq(start_k, "DESC") || word_eq(start_k, "DESCRIBE") {
+            start_k += 1;
+            if word_eq(start_k, "FORMAT") {
+                start_k += 1;
+                if matches!(sig.get(start_k).map(|t| &t.token), Some(Token::Eq)) {
+                    start_k += 1;
+                }
+                start_k += 1;
+            }
+        }
+        if !word_eq(start_k, "INSERT") {
+            return Cow::Borrowed(sql);
+        }
+
+        let mut depth: i32 = 0;
+        let mut select_idx: Option<usize> = None;
+        let mut on_idx: Option<usize> = None;
+        for (i, tws) in sig.iter().enumerate().skip(start_k + 1) {
+            match tws.token {
+                Token::LParen => depth += 1,
+                Token::RParen => depth -= 1,
+                _ if depth == 0 => {
+                    if select_idx.is_none() && word_eq(i, "SELECT") {
+                        select_idx = Some(i);
+                    } else if select_idx.is_some()
+                        && word_eq(i, "ON")
+                        && word_eq(i + 1, "DUPLICATE")
+                        && word_eq(i + 2, "KEY")
+                        && word_eq(i + 3, "UPDATE")
+                    {
+                        on_idx = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let (Some(sel_i), Some(on_i)) = (select_idx, on_idx) else {
+            return Cow::Borrowed(sql);
+        };
+        let offset = crate::executor::procedure::byte_offsets(sql);
+        let (Some(sel_start), Some(on_start)) = (
+            offset(sig[sel_i].span.start.line, sig[sel_i].span.start.column),
+            offset(sig[on_i].span.start.line, sig[on_i].span.start.column),
+        ) else {
+            return Cow::Borrowed(sql);
+        };
+        if sel_start >= on_start {
+            return Cow::Borrowed(sql);
+        }
+        let query_slice = sql[sel_start..on_start].trim_end();
+        let mut out = String::with_capacity(sql.len() + 3);
+        out.push_str(&sql[..sel_start]);
+        out.push('(');
+        out.push_str(query_slice);
+        out.push_str(") ");
+        out.push_str(&sql[on_start..]);
+        Cow::Owned(out)
     }
 
     /// Quote-aware normalizer for MySQL index clauses that `sqlparser` 0.61
@@ -1650,6 +1740,21 @@ impl Parser {
         let mut depth: i32 = 0;
         let mut in_create_body = false;
         let mut clause_start_idx: Option<usize> = None;
+        let mut alter_clause_start_idx: Option<usize> = if is_alter_table {
+            // Clauses start after `ALTER TABLE [db.]tbl`.
+            if toks.len() > 5
+                && toks[3].kind == TokKind::Other
+                && &sql[toks[3].start..toks[3].end] == "."
+            {
+                Some(5)
+            } else if toks.len() > 3 {
+                Some(3)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         // Top-level `[EXPLAIN [FORMAT [=] ...]] UPDATE|DELETE ...` as well as
         // `UPDATE|DELETE` statements inside `BEGIN ... END` compound bodies
@@ -2253,6 +2358,9 @@ impl Parser {
                 match tok.kind {
                     TokKind::LParen => depth += 1,
                     TokKind::RParen => depth -= 1,
+                    TokKind::Comma if depth == 0 => {
+                        alter_clause_start_idx = Some(idx + 1);
+                    }
                     _ => {}
                 }
             }
@@ -2800,7 +2908,8 @@ impl Parser {
                 }
             }
 
-            // 2. Column-level `UNIQUE KEY` and bare `KEY` inside CREATE TABLE body (depth 1).
+            // 2. Column-level `UNIQUE KEY` and bare `KEY` inside CREATE TABLE body (depth 1)
+            //    or `ALTER TABLE ADD/MODIFY/CHANGE [COLUMN] ...` (depth 0).
             if in_create_body && depth == 1 && text.eq_ignore_ascii_case("KEY") {
                 if let Some(cstart) = clause_start_idx {
                     if idx >= cstart + 2 {
@@ -2823,6 +2932,50 @@ impl Parser {
                                 && !word_eq(idx - 1, "SPATIAL")
                             {
                                 // `col TYPE KEY` → `col TYPE PRIMARY KEY`
+                                edits.push((tok.start, tok.end, "PRIMARY KEY".to_string()));
+                            }
+                        }
+                    }
+                }
+            } else if is_alter_table && depth == 0 && text.eq_ignore_ascii_case("KEY") {
+                if let Some(astart) = alter_clause_start_idx {
+                    let col_def_start = if word_eq(astart, "ADD") {
+                        let next = astart + 1;
+                        if word_eq(next, "COLUMN") {
+                            Some(next + 1)
+                        } else if !(word_eq(next, "PRIMARY")
+                            || word_eq(next, "UNIQUE")
+                            || word_eq(next, "KEY")
+                            || word_eq(next, "INDEX")
+                            || word_eq(next, "CONSTRAINT")
+                            || word_eq(next, "FOREIGN")
+                            || word_eq(next, "CHECK")
+                            || word_eq(next, "FULLTEXT")
+                            || word_eq(next, "SPATIAL"))
+                        {
+                            Some(next)
+                        } else {
+                            None
+                        }
+                    } else if word_eq(astart, "MODIFY") || word_eq(astart, "CHANGE") {
+                        let next = astart + 1;
+                        Some(if word_eq(next, "COLUMN") {
+                            next + 1
+                        } else {
+                            next
+                        })
+                    } else {
+                        None
+                    };
+                    if let Some(cstart) = col_def_start {
+                        if idx >= cstart + 2 {
+                            if word_eq(idx - 1, "UNIQUE") {
+                                edits.push((tok.start, tok.end, String::new()));
+                            } else if !word_eq(idx - 1, "PRIMARY")
+                                && !word_eq(idx - 1, "FOREIGN")
+                                && !word_eq(idx - 1, "FULLTEXT")
+                                && !word_eq(idx - 1, "SPATIAL")
+                            {
                                 edits.push((tok.start, tok.end, "PRIMARY KEY".to_string()));
                             }
                         }

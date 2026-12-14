@@ -1405,6 +1405,7 @@ const DISALLOWED_CHECK_FUNCTIONS: &[&str] = &[
     "STATEMENT_DIGEST",
     "STATEMENT_DIGEST_TEXT",
     "SYSDATE",
+    "UPDATEXML",
     "SYSTEM_USER",
     "USER",
     "UTC_DATE",
@@ -2258,6 +2259,7 @@ const DISALLOWED_GENERATED_NAMED_FUNCTIONS: &[&str] = &[
     "CURTIME",
     "DATABASE",
     "ENCRYPT",
+    "EXTRACTVALUE",
     "FOUND_ROWS",
     "GET_LOCK",
     "IS_FREE_LOCK",
@@ -2282,6 +2284,7 @@ const DISALLOWED_GENERATED_NAMED_FUNCTIONS: &[&str] = &[
     "STATEMENT_DIGEST",
     "STATEMENT_DIGEST_TEXT",
     "SYSDATE",
+    "UPDATEXML",
     "SYSTEM_USER",
     "USER",
     "UTC_DATE",
@@ -2467,11 +2470,10 @@ fn validate_generated_ast(
             };
             let is_unix_ts_no_args = fname == "UNIX_TIMESTAMP" && arg_count == 0;
             let is_known_builtin = crate::executor::eval::is_builtin_function(&fname);
-            if DISALLOWED_GENERATED_NAMED_FUNCTIONS.contains(&fname.as_str())
-                || DISALLOWED_CHECK_FUNCTIONS.contains(&fname.as_str())
-                || is_unix_ts_no_args
-                || !is_known_builtin
-            {
+            let is_disallowed_builtin = DISALLOWED_GENERATED_NAMED_FUNCTIONS
+                .contains(&fname.as_str())
+                || DISALLOWED_CHECK_FUNCTIONS.contains(&fname.as_str());
+            if is_disallowed_builtin || is_unix_ts_no_args || !is_known_builtin {
                 let display = match fname.as_str() {
                     "CURRENT_DATE" => "curdate".to_string(),
                     "CURRENT_TIME" => "curtime".to_string(),
@@ -2480,7 +2482,7 @@ fn validate_generated_ast(
                     "SESSION_USER" | "SYSTEM_USER" => "user".to_string(),
                     "VERSION" => "version()".to_string(),
                     "JSON_MERGE" => "json_merge_preserve".to_string(),
-                    _ if !is_known_builtin || fname == "ENCRYPT" => {
+                    _ if (!is_known_builtin && !is_disallowed_builtin) || fname == "ENCRYPT" => {
                         format!("`{}`", raw_name.to_ascii_lowercase())
                     }
                     _ => raw_name.to_ascii_lowercase(),
@@ -2741,6 +2743,39 @@ pub fn validate_and_bind_fk(
                 "HY000",
                 format!("Cannot add foreign key constraint '{fk_name}'"),
             ));
+        }
+        if let Some(ref gen_def) = col.generated {
+            if !gen_def.stored {
+                return Err(ExecutorError::mysql(
+                    3733,
+                    "HY000",
+                    format!(
+                        "Foreign key '{fk_name}' uses virtual column '{}' which is not supported.",
+                        col.name
+                    ),
+                ));
+            }
+            if matches!(spec.on_update, ReferentialAction::SetNull) {
+                return Err(ExecutorError::mysql(
+                    3104,
+                    "HY000",
+                    "Cannot define foreign key with ON UPDATE SET NULL clause on a generated column.",
+                ));
+            }
+            if matches!(spec.on_update, ReferentialAction::Cascade) {
+                return Err(ExecutorError::mysql(
+                    3104,
+                    "HY000",
+                    "Cannot define foreign key with ON UPDATE CASCADE clause on a generated column.",
+                ));
+            }
+            if matches!(spec.on_delete, ReferentialAction::SetNull) {
+                return Err(ExecutorError::mysql(
+                    3104,
+                    "HY000",
+                    "Cannot define foreign key with ON DELETE SET NULL clause on a generated column.",
+                ));
+            }
         }
         if !col.nullable
             && (matches!(spec.on_delete, ReferentialAction::SetNull)

@@ -212,7 +212,7 @@ id	a	b	v_sum	s_prod	s_diff
 2	4	9	13	36	5
 3	6	7	13	42	1
 ALTER TABLE w4_gcol MODIFY COLUMN v_sum INT GENERATED ALWAYS AS (a + b) STORED;
-ERROR HY000: 'Changing the storage type of generated column' is not supported for generated columns.
+ERROR HY000: 'Changing the STORED status' is not supported for generated columns.
 CREATE TABLE w4_gcol_bad1 (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL DEFAULT 0);
 ERROR HY000: Incorrect usage of DEFAULT and generated column
 CREATE TABLE w4_gcol_bad2 (a INT, b DOUBLE GENERATED ALWAYS AS (RAND()) VIRTUAL);
