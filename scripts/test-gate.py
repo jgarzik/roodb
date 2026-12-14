@@ -53,6 +53,7 @@ POSIX_IO_SUITE_FILTERS = [
     "roodb_suite::restart",
     "roodb_suite::cluster_binary",
     "roodb_suite::lifecycle",
+    "roodb_suite::migration",
 ]
 
 
