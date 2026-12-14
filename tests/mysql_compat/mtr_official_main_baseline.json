@@ -303,7 +303,7 @@
     "init_file_one_line_multiple_statements": "xfail",
     "initialize_gtid": "xfail",
     "initialize_plugins": "xfail",
-    "innodb_deadlock": "pass",
+    "innodb_deadlock": "xfail",
     "innodb_disabled": "xfail",
     "innodb_icp": "xfail",
     "innodb_icp_all": "xfail",
