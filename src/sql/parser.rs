@@ -912,9 +912,78 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
         .with_unescape(true)
         .tokenize_with_location()?;
     join_quoted_user_variables(&mut tokens);
+    parenthesize_json_arrow_ops(&mut tokens);
     SqlParser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()
+}
+
+/// Wrap MySQL JSON path shorthand `col -> 'path'` and `col ->> 'path'` in
+/// parentheses at the token level. In `sqlparser` 0.61's default precedence
+/// table, `Token::Arrow` and `Token::LongArrow` have `PgOther` precedence
+/// (below `=`, `IS`, `LIKE`, `BETWEEN`, `+`, `*`), causing `j->'$.a' = 1` to
+/// parse as `j -> ('$.a' = 1)`. Wrapping `[col (. col)* ->|->> rhs]` restores
+/// MySQL's high-precedence binding without replacing `MySqlDialect`.
+fn parenthesize_json_arrow_ops(tokens: &mut Vec<TokenWithSpan>) {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if matches!(tokens[i].token, Token::Arrow | Token::LongArrow) {
+            // Walk backward over whitespace to find the LHS column reference
+            // (`ident`, `t.col`, `db.t.col`).
+            let mut l = i;
+            while l > 0 && matches!(tokens[l - 1].token, Token::Whitespace(_)) {
+                l -= 1;
+            }
+            if l == 0 || !matches!(tokens[l - 1].token, Token::Word(_)) {
+                i += 1;
+                continue;
+            }
+            let mut lhs_start = l - 1;
+            loop {
+                let mut prev = lhs_start;
+                while prev > 0 && matches!(tokens[prev - 1].token, Token::Whitespace(_)) {
+                    prev -= 1;
+                }
+                if prev == 0 || tokens[prev - 1].token != Token::Period {
+                    break;
+                }
+                let mut before_dot = prev - 1;
+                while before_dot > 0 && matches!(tokens[before_dot - 1].token, Token::Whitespace(_))
+                {
+                    before_dot -= 1;
+                }
+                if before_dot == 0 || !matches!(tokens[before_dot - 1].token, Token::Word(_)) {
+                    break;
+                }
+                lhs_start = before_dot - 1;
+            }
+
+            // Walk forward over whitespace to find the RHS path literal/placeholder.
+            let mut r = i + 1;
+            while r < tokens.len() && matches!(tokens[r].token, Token::Whitespace(_)) {
+                r += 1;
+            }
+            if r >= tokens.len()
+                || !matches!(
+                    tokens[r].token,
+                    Token::SingleQuotedString(_)
+                        | Token::DoubleQuotedString(_)
+                        | Token::Placeholder(_)
+                )
+            {
+                i += 1;
+                continue;
+            }
+
+            let lparen_span = tokens[lhs_start].span;
+            let rparen_span = tokens[r].span;
+            tokens.insert(r + 1, TokenWithSpan::new(Token::RParen, rparen_span));
+            tokens.insert(lhs_start, TokenWithSpan::new(Token::LParen, lparen_span));
+            i = r + 3;
+            continue;
+        }
+        i += 1;
+    }
 }
 
 /// Make each user variable named by a quoted name, `@` right before a

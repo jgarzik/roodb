@@ -1246,9 +1246,18 @@ impl QueryEngine {
     /// place of the end-of-rows marker; the connection stays usable.
     /// Start a result set (nothing, when its rows go to no one).
     fn begin_rows(&mut self, columns: &[crate::planner::logical::OutputColumn]) {
+        self.begin_rows_with_tables(columns, &[]);
+    }
+
+    fn begin_rows_with_tables(
+        &mut self,
+        columns: &[crate::planner::logical::OutputColumn],
+        tables: &[String],
+    ) {
         if !self.rows_as_ok {
             let schema = self.session.database.as_deref().unwrap_or("");
-            self.out.begin_result_set(columns, schema);
+            self.out
+                .begin_result_set_with_tables(columns, tables, schema);
         }
     }
 
@@ -1269,13 +1278,25 @@ impl QueryEngine {
         }
     }
 
+    #[cfg(test)]
     async fn stream_rows(
         &mut self,
         columns: &[crate::planner::logical::OutputColumn],
         executor: &mut dyn Executor,
         start: StatementStart,
     ) -> ProtocolResult<()> {
-        self.begin_rows(columns);
+        self.stream_rows_with_tables(columns, &[], executor, start)
+            .await
+    }
+
+    async fn stream_rows_with_tables(
+        &mut self,
+        columns: &[crate::planner::logical::OutputColumn],
+        tables: &[String],
+        executor: &mut dyn Executor,
+        start: StatementStart,
+    ) -> ProtocolResult<()> {
+        self.begin_rows_with_tables(columns, tables);
 
         let mut row_error = None;
         let mut row_count = 0u64;
@@ -2424,8 +2445,14 @@ impl QueryEngine {
             .with_stored_fn_host(host);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
-            self.send_result_set(&compiled.output_columns, &mut *executor, start)
-                .await?;
+            let tables = plan.output_table_names();
+            self.send_result_set_with_tables(
+                &compiled.output_columns,
+                &tables,
+                &mut *executor,
+                start,
+            )
+            .await?;
             if let Some(txn_id) = implicit_txn_id {
                 self.end_implicit_txn(txn_id, false).await?;
             }
@@ -3686,15 +3713,17 @@ impl QueryEngine {
         self.send_collected_result_set(&columns, rows).await
     }
 
-    /// Open an executor and send its rows to the client
-    async fn send_result_set(
+    /// Open an executor and send its rows to the client with per-column table metadata.
+    async fn send_result_set_with_tables(
         &mut self,
         columns: &[crate::planner::logical::OutputColumn],
+        tables: &[String],
         executor: &mut dyn Executor,
         start: StatementStart,
     ) -> ProtocolResult<()> {
         executor.open().await?;
-        self.stream_rows(columns, executor, start).await
+        self.stream_rows_with_tables(columns, tables, executor, start)
+            .await
     }
 
     /// Send a result set from pre-collected rows (used for UNION)

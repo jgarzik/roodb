@@ -575,6 +575,38 @@ pub enum PhysicalPlan {
 
 impl PhysicalPlan {
     /// Get the output columns of this plan node using default connection collation.
+    /// Return the source table name (or `""` for computed expressions) for each
+    /// output column, used for MySQL wire protocol `Table`/`Org_table` metadata.
+    pub fn output_table_names(&self) -> Vec<String> {
+        match self {
+            PhysicalPlan::TableScan { table, columns, .. }
+            | PhysicalPlan::PointGet { table, columns, .. }
+            | PhysicalPlan::MultiGet { table, columns, .. }
+            | PhysicalPlan::RangeScan { table, columns, .. }
+            | PhysicalPlan::MultiRange { table, columns, .. } => {
+                vec![table.table.clone(); columns.len()]
+            }
+            PhysicalPlan::Project { expressions, .. } => expressions
+                .iter()
+                .map(|(expr, _)| match expr {
+                    crate::planner::logical::ResolvedExpr::Column(c) => c.table.clone(),
+                    _ => String::new(),
+                })
+                .collect(),
+            PhysicalPlan::Filter { input, .. }
+            | PhysicalPlan::Sort { input, .. }
+            | PhysicalPlan::Limit { input, .. }
+            | PhysicalPlan::HashDistinct { input, .. } => input.output_table_names(),
+            PhysicalPlan::NestedLoopJoin { left, right, .. }
+            | PhysicalPlan::HashJoin { left, right, .. } => {
+                let mut tables = left.output_table_names();
+                tables.extend(right.output_table_names());
+                tables
+            }
+            _ => Vec::new(),
+        }
+    }
+
     pub fn output_columns(&self) -> Vec<OutputColumn> {
         self.output_columns_with_collation(crate::collation::CollationId::DEFAULT)
     }

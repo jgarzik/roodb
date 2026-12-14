@@ -58,6 +58,7 @@ pub mod column_flags {
     pub const AUTO_INCREMENT: u16 = 0x0200;
     pub const TIMESTAMP: u16 = 0x0400;
     pub const SET: u16 = 0x0800;
+    pub const NO_DEFAULT_VALUE: u16 = 0x1000;
     pub const NUM: u16 = 0x8000;
 }
 
@@ -124,8 +125,14 @@ pub fn datatype_flags(dt: &DataType, nullable: bool) -> u16 {
         | DataType::Double => {
             flags |= column_flags::NUM;
         }
-        DataType::Blob | DataType::Text | DataType::Geometry | DataType::Json => {
+        DataType::Blob | DataType::Text | DataType::Geometry => {
             flags |= column_flags::BLOB;
+        }
+        DataType::Json => {
+            flags |= column_flags::BLOB | column_flags::BINARY;
+            if !nullable {
+                flags |= column_flags::NO_DEFAULT_VALUE;
+            }
         }
         DataType::BigIntUnsigned => {
             flags |= column_flags::UNSIGNED | column_flags::NUM;

@@ -9765,7 +9765,7 @@ fn validate_index_spec_with_binary_bounds(
                     3152,
                     "42000",
                     format!(
-                        "JSON column '{}' cannot be used in key specification.",
+                        "JSON column '{}' supports indexing only via generated columns on a specified JSON path.",
                         col_def.name
                     ),
                 ));
