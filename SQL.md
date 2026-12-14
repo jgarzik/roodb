@@ -1338,8 +1338,7 @@ Creating tables in `information_schema` is refused (error 1044).
 `performance_schema` serves `global_variables`, `session_variables`,
 `global_status`, and `session_status` through the real SQL planner and executor
 from live system-variable and status-counter snapshots (supporting `SELECT`,
-`WHERE`, `JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, `USE performance_schema`,
-`SHOW [FULL] TABLES FROM performance_schema`, and `DESCRIBE
+`WHERE`, `JOIN`, `GROUP BY`, `ORDER BY`, `LIMIT`, and `DESCRIBE
 performance_schema.<table>`). Other `performance_schema.*` tables return an
 empty result set for client compatibility.
 

@@ -959,7 +959,7 @@ impl VirtualTable {
             .eq_ignore_ascii_case(crate::catalog::system_tables::SYSTEM_DATABASE)
         {
             VirtualMysqlTable::from_name(&name.table).map(Self::Mysql)
-        } else if name.database.eq_ignore_ascii_case("performance_schema") {
+        } else if is_perf_schema_db(&name.database) {
             PerfSchemaTable::from_name(&name.table).map(Self::PerfSchema)
         } else {
             None

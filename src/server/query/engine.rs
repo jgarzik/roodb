@@ -7424,8 +7424,9 @@ impl QueryEngine {
             };
 
             // Require any privilege on the table for DESCRIBE / SHOW COLUMNS
-            // (except information_schema and session temporary tables).
+            // (except information_schema, performance_schema, and session temporary tables).
             if !crate::catalog::info_schema::is_info_schema_db(&table_name.database)
+                && !crate::catalog::info_schema::is_perf_schema_db(&table_name.database)
                 && !self.temp.is_temp_table(&table_name)
             {
                 if let Err(err) =
