@@ -2459,12 +2459,17 @@ impl ExecutorEngine {
                 self.temp.clone(),
             ))),
 
-            PhysicalPlan::ShowCreateTable { table, .. } => Ok(Box::new(ShowCreateTable::new(
-                table.clone(),
-                self.catalog.clone(),
-                self.temp.clone(),
-                self.mvcc.clone(),
-            ))),
+            PhysicalPlan::ShowCreateTable { table, .. } => {
+                let engine_name =
+                    crate::executor::eval::effective_storage_engine_from_vars(&self.user_variables);
+                Ok(Box::new(ShowCreateTable::new(
+                    table.clone(),
+                    self.catalog.clone(),
+                    self.temp.clone(),
+                    self.mvcc.clone(),
+                    engine_name,
+                )))
+            }
 
             PhysicalPlan::AlterUser {
                 username,

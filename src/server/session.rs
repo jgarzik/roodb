@@ -391,6 +391,19 @@ impl Session {
         self.sync_sql_mode_flags();
         self.sync_auto_inc_vars();
         self.set_user_variable("__sys_time_zone", Datum::String(self.time_zone.clone()));
+        let engine = match self
+            .compat_sysvars
+            .get(&crate::sql::SysVar::DefaultStorageEngine)
+        {
+            Some(crate::sql::SysVarValue::String(s)) if !s.is_empty() => {
+                crate::executor::eval::canonical_storage_engine_name(s)
+            }
+            _ => "RooDB".to_string(),
+        };
+        self.set_user_variable(
+            crate::executor::eval::DEFAULT_STORAGE_ENGINE_VAR,
+            Datum::String(engine),
+        );
     }
 
     /// Return the session to its state at login: variables, SQL modes,

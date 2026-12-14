@@ -465,16 +465,27 @@ impl InfoSchemaTable {
         catalog: &Catalog,
         privs: Option<&crate::sql::EffectivePrivileges>,
     ) -> Vec<Row> {
+        self.materialize_filtered_with_engine(catalog, privs, "RooDB")
+    }
+
+    /// Materialize rows of this virtual table from `catalog`, filtering by
+    /// `privs` and reporting `storage_engine` for `TABLES` and `ENGINES`.
+    pub fn materialize_filtered_with_engine(
+        self,
+        catalog: &Catalog,
+        privs: Option<&crate::sql::EffectivePrivileges>,
+        storage_engine: &str,
+    ) -> Vec<Row> {
         let rows = match self {
             Self::Schemata => materialize_schemata(catalog),
-            Self::Tables => materialize_tables(catalog),
+            Self::Tables => materialize_tables(catalog, storage_engine),
             Self::Columns => materialize_columns(catalog),
             Self::Statistics => materialize_statistics(catalog),
             Self::TableConstraints => materialize_table_constraints(catalog),
             Self::KeyColumnUsage => materialize_key_column_usage(catalog),
             Self::ReferentialConstraints => materialize_referential_constraints(catalog),
             Self::CheckConstraints => return materialize_check_constraints(catalog, privs),
-            Self::Engines => materialize_engines(),
+            Self::Engines => materialize_engines(storage_engine),
             Self::Views => materialize_views(catalog),
             Self::Routines => materialize_routines(catalog),
             Self::Triggers => materialize_triggers(catalog),
@@ -1382,7 +1393,7 @@ fn materialize_schemata(catalog: &Catalog) -> Vec<Row> {
         .collect()
 }
 
-fn materialize_tables(catalog: &Catalog) -> Vec<Row> {
+fn materialize_tables(catalog: &Catalog, storage_engine: &str) -> Vec<Row> {
     let mut rows = Vec::new();
 
     // Virtual information_schema tables
@@ -1421,7 +1432,7 @@ fn materialize_tables(catalog: &Catalog) -> Vec<Row> {
             s(&def.name.database),
             s(&def.name.table),
             s("BASE TABLE"),
-            s("RooDB"),
+            s(storage_engine),
             Datum::Int(10),
             s("Dynamic"),
             Datum::Int(stats.row_count as i64),
@@ -2212,9 +2223,9 @@ fn materialize_check_constraints(
     rows
 }
 
-fn materialize_engines() -> Vec<Row> {
+fn materialize_engines(storage_engine: &str) -> Vec<Row> {
     vec![Row::new(vec![
-        s("RooDB"),
+        s(storage_engine),
         s("DEFAULT"),
         s("RooDB distributed LSM storage engine"),
         s("YES"),

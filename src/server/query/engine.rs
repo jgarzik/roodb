@@ -2531,12 +2531,22 @@ impl QueryEngine {
             self.session
                 .set_user_variable("__sys_row_count", Datum::Int(affected as i64));
 
+            let info = if matches!(plan, PhysicalPlan::AlterTable { .. }) {
+                Some(format!(
+                    "Records: {}  Duplicates: 0  Warnings: {}",
+                    affected,
+                    self.session.diagnostics.warning_count()
+                ))
+            } else {
+                None
+            };
             let status = self.status();
             self.out.ok(
                 OkInfo {
                     affected_rows: affected,
                     last_insert_id,
                     command,
+                    info,
                     ..Default::default()
                 },
                 status,
@@ -3474,9 +3484,12 @@ impl QueryEngine {
             } else {
                 Datum::Null
             };
+            let engine_name = crate::executor::eval::effective_storage_engine_from_vars(
+                &self.session.user_variables(),
+            );
             rows.push(crate::executor::row::Row::new(vec![
                 Datum::String(name),
-                Datum::String("RooDB".to_string()),
+                Datum::String(engine_name),
                 Datum::Int(10),
                 Datum::String("Dynamic".to_string()),
                 Datum::Int(stats.row_count as i64),
@@ -7554,8 +7567,11 @@ impl QueryEngine {
         }
         // SHOW ENGINES
         else if sql_upper.starts_with("SHOW ENGINES") || sql_upper.starts_with("SHOW STORAGE") {
+            let engine_name = crate::executor::eval::effective_storage_engine_from_vars(
+                &self.session.user_variables(),
+            );
             let rows: Vec<Vec<String>> = vec![vec![
-                "RooDB".to_string(),
+                engine_name,
                 "DEFAULT".to_string(),
                 "RooDB LSM storage engine".to_string(),
                 "YES".to_string(),

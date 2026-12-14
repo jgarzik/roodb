@@ -798,6 +798,9 @@ impl<'a> Resolver<'a> {
                     format!("Duplicate column name '{}'", col_def.name),
                 ));
             }
+            if let Some(blen) = col_def.type_meta.binary_len {
+                bounded_binary.insert(lower.clone(), blen);
+            }
             match &col.data_type {
                 sp::DataType::Binary(len) => {
                     bounded_binary.insert(lower, len.unwrap_or(1) as u32);
@@ -5659,6 +5662,14 @@ impl<'a> Resolver<'a> {
                         value: sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s),
                         ..
                     }) => Some(s.clone()),
+                    sp::Expr::Prefixed { value, .. } => match value.as_ref() {
+                        sp::Expr::Value(sp::ValueWithSpan {
+                            value:
+                                sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s),
+                            ..
+                        }) => Some(s.clone()),
+                        _ => raw_text.filter(|r| !r.is_empty()).map(str::to_string),
+                    },
                     _ => {
                         if let Some(raw) = raw_text {
                             if !raw.is_empty() {
@@ -8876,6 +8887,40 @@ fn convert_column_def_with_default(
         table_default_collation,
     )?;
     col_def = col_def.collation(resolved_collation);
+
+    // MySQL promotes string types (`CHAR`, `VARCHAR`, `TINYTEXT`..`LONGTEXT`)
+    // declared with `CHARACTER SET binary` (or inherited from table
+    // `DEFAULT CHARSET=binary`) into their binary counterparts (`BINARY`,
+    // `VARBINARY`, `TINYBLOB`..`LONGBLOB`).
+    if resolved_collation == crate::collation::CollationId::Binary
+        && col_def.enum_set.is_none()
+        && col_def.type_meta.text_kind != crate::catalog::TextKind::Time
+    {
+        match col_def.data_type {
+            DataType::Varchar(len) => {
+                let is_fixed = col_def.type_meta.fixed_char;
+                col_def.data_type = DataType::Blob;
+                col_def.type_meta.fixed_char = false;
+                col_def.type_meta.fixed_binary = is_fixed;
+                col_def.type_meta.binary_len = Some(len);
+                col_def.type_meta.blob_kind = crate::catalog::BlobKind::Regular;
+            }
+            DataType::Text => {
+                let blob_kind = match col_def.type_meta.text_kind {
+                    crate::catalog::TextKind::Tiny => crate::catalog::BlobKind::Tiny,
+                    crate::catalog::TextKind::Medium => crate::catalog::BlobKind::Medium,
+                    crate::catalog::TextKind::Long => crate::catalog::BlobKind::Long,
+                    _ => crate::catalog::BlobKind::Regular,
+                };
+                col_def.data_type = DataType::Blob;
+                col_def.type_meta.text_kind = crate::catalog::TextKind::Regular;
+                col_def.type_meta.blob_kind = blob_kind;
+                col_def.type_meta.binary_len = None;
+                col_def.type_meta.fixed_binary = false;
+            }
+            _ => {}
+        }
+    }
 
     // MySQL 8.0+ allows defaults on TEXT/BLOB columns (relaxed from older versions)
 

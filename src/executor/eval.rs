@@ -312,6 +312,36 @@ impl Drop for StrictDmlGuard {
 /// Internal variable name for `div_precision_increment` (0..=30, default 4).
 pub const DIV_PRECISION_INCREMENT_VAR: &str = "__sys_div_precision_increment";
 
+/// Internal variable name for the session's `default_storage_engine` (default `"RooDB"`).
+pub const DEFAULT_STORAGE_ENGINE_VAR: &str = "__sys_default_storage_engine";
+
+/// Normalize well-known MySQL storage engine names to their canonical casing.
+pub fn canonical_storage_engine_name(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("innodb") {
+        "InnoDB".to_string()
+    } else if trimmed.eq_ignore_ascii_case("roodb") {
+        "RooDB".to_string()
+    } else if trimmed.eq_ignore_ascii_case("myisam") {
+        "MyISAM".to_string()
+    } else if trimmed.eq_ignore_ascii_case("memory") || trimmed.eq_ignore_ascii_case("heap") {
+        "MEMORY".to_string()
+    } else if trimmed.is_empty() {
+        "RooDB".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Read the session's effective storage engine name (`"RooDB"` by default).
+pub fn effective_storage_engine_from_vars(vars: &UserVariables) -> String {
+    let r = vars.read();
+    match r.get(DEFAULT_STORAGE_ENGINE_VAR) {
+        Some(Datum::String(s)) if !s.is_empty() => canonical_storage_engine_name(s),
+        _ => "RooDB".to_string(),
+    }
+}
+
 /// Session sql_mode flags hoisted once per batch/statement so hot-path
 /// binary evaluation does not lock `UserVariables` on every operator.
 #[derive(Debug, Clone, Copy)]

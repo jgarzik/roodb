@@ -461,6 +461,7 @@ class RooDbWorker:
                 "SET GLOBAL character_set_server = DEFAULT;\n"
                 "SET GLOBAL collation_server = DEFAULT;\n"
                 "SET GLOBAL character_set_filesystem = DEFAULT;\n"
+                "SET GLOBAL default_storage_engine = 'InnoDB';\n"
                 "DROP DATABASE IF EXISTS test;\n"
                 "CREATE DATABASE test;\n"
             )
@@ -603,6 +604,7 @@ _MASTER_OPT_DYNAMIC_STR_VARS = {
     "character_set_server": ("character_set_server", True),
     "collation_server": ("collation_server", True),
     "character_set_filesystem": ("character_set_filesystem", True),
+    "default_storage_engine": ("default_storage_engine", True),
 }
 
 
