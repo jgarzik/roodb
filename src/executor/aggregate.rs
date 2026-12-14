@@ -372,20 +372,29 @@ impl Accumulator {
     }
 }
 
+/// Seen-value tracker for DISTINCT aggregates.
+#[derive(Debug, Clone)]
+enum DistinctSeen {
+    None,
+    Single(HashSet<CanonicalKey>),
+    Tuple(HashSet<Vec<CanonicalKey>>),
+}
+
 /// Wrapper that handles DISTINCT tracking for aggregates
 #[derive(Debug, Clone)]
 struct DistinctAccumulator {
     inner: Accumulator,
-    /// Collation for MIN/MAX comparisons and DISTINCT deduplication
+    /// Collation for MIN/MAX comparisons and single-arg DISTINCT deduplication
     collation: CollationId,
-    /// Set of seen values (only used when distinct=true)
-    seen: Option<HashSet<CanonicalKey>>,
+    /// Set of seen values/tuples (only used when distinct=true)
+    seen: DistinctSeen,
 }
 
 impl DistinctAccumulator {
     fn new(
         func_name: &str,
         distinct: bool,
+        multi_arg_count_distinct: bool,
         separator: Option<&str>,
         collation: CollationId,
         order_spec: Vec<(bool, CollationId)>,
@@ -396,17 +405,19 @@ impl DistinctAccumulator {
             collation,
             // MIN/MAX are naturally idempotent; GROUP_CONCAT handles DISTINCT
             // inside `finalize()` after applying any `ORDER BY`.
-            seen: if distinct && !matches!(upper.as_str(), "MIN" | "MAX" | "GROUP_CONCAT") {
-                Some(HashSet::new())
+            seen: if multi_arg_count_distinct {
+                DistinctSeen::Tuple(HashSet::new())
+            } else if distinct && !matches!(upper.as_str(), "MIN" | "MAX" | "GROUP_CONCAT") {
+                DistinctSeen::Single(HashSet::new())
             } else {
-                None
+                DistinctSeen::None
             },
         }
     }
 
     fn accumulate(&mut self, value: &Datum) {
         // If tracking distinct, check if we've seen this value
-        if let Some(seen) = &mut self.seen {
+        if let DistinctSeen::Single(seen) = &mut self.seen {
             // Skip nulls for distinct tracking (NULL != NULL in SQL)
             if value.is_null() {
                 return;
@@ -417,6 +428,30 @@ impl DistinctAccumulator {
             }
         }
         self.inner.accumulate(value, self.collation);
+    }
+
+    /// Accumulate a multi-argument `COUNT(DISTINCT e1, e2, ...)` tuple.
+    /// Per MySQL semantics, any row where any expression evaluates to NULL is
+    /// skipped; otherwise distinct tuples are counted using each argument's
+    /// collation.
+    fn accumulate_count_distinct_tuple(&mut self, values: &[Datum], collations: &[CollationId]) {
+        if values.iter().any(Datum::is_null) {
+            return;
+        }
+        let key: Vec<CanonicalKey> = values
+            .iter()
+            .enumerate()
+            .map(|(idx, v)| {
+                let col = collations.get(idx).copied().unwrap_or(self.collation);
+                CanonicalKey::from_datum(v, col)
+            })
+            .collect();
+        if let DistinctSeen::Tuple(seen) = &mut self.seen {
+            if !seen.insert(key) {
+                return;
+            }
+        }
+        self.inner.accumulate(&Datum::Int(1), self.collation);
     }
 
     fn accumulate_group_concat(
@@ -457,6 +492,7 @@ impl DistinctAccumulator {
 pub struct CompiledAggregate {
     pub name: String,
     pub args: Vec<Arc<ExecExpr>>,
+    pub arg_collations: Vec<CollationId>,
     pub order_by: Vec<(Arc<ExecExpr>, bool, CollationId)>,
     pub distinct: bool,
     pub separator: Option<String>,
@@ -476,6 +512,7 @@ impl CompiledAggregate {
         Self {
             name,
             args,
+            arg_collations: Vec::new(),
             order_by: Vec::new(),
             distinct,
             separator,
@@ -484,11 +521,29 @@ impl CompiledAggregate {
         }
     }
 
+    /// Attach per-argument collations for multi-arg `COUNT(DISTINCT ...)` and `GROUP_CONCAT`.
+    #[must_use]
+    pub fn with_arg_collations(mut self, arg_collations: Vec<CollationId>) -> Self {
+        self.arg_collations = arg_collations;
+        self
+    }
+
     /// Attach `ORDER BY` expressions for `GROUP_CONCAT(... ORDER BY ...)`.
     #[must_use]
     pub fn with_order_by(mut self, order_by: Vec<(Arc<ExecExpr>, bool, CollationId)>) -> Self {
         self.order_by = order_by;
         self
+    }
+
+    fn is_multi_arg_count_distinct(&self) -> bool {
+        self.distinct && self.name.eq_ignore_ascii_case("COUNT") && self.args.len() > 1
+    }
+
+    fn arg_collation(&self, idx: usize) -> CollationId {
+        self.arg_collations
+            .get(idx)
+            .copied()
+            .unwrap_or(self.collation)
     }
 
     fn order_spec(&self) -> Vec<(bool, CollationId)> {
@@ -540,9 +595,15 @@ impl HashAggregate {
         let compiled_aggs = aggregates
             .into_iter()
             .map(|(agg, _)| {
-                let col = agg.args.first().map_or(CollationId::DEFAULT, |a| {
-                    a.expr_collation(CollationId::DEFAULT)
-                });
+                let arg_collations: Vec<CollationId> = agg
+                    .args
+                    .iter()
+                    .map(|a| a.expr_collation(CollationId::DEFAULT))
+                    .collect();
+                let col = arg_collations
+                    .first()
+                    .copied()
+                    .unwrap_or(CollationId::DEFAULT);
                 let args = agg.args.iter().map(ExecExpr::compile_arc).collect();
                 let order_by = agg
                     .order_by
@@ -556,6 +617,7 @@ impl HashAggregate {
                     })
                     .collect();
                 CompiledAggregate::from_parts(agg.name, args, agg.distinct, agg.separator, col)
+                    .with_arg_collations(arg_collations)
                     .with_order_by(order_by)
             })
             .collect();
@@ -634,6 +696,7 @@ impl HashAggregate {
                 DistinctAccumulator::new(
                     &agg.name,
                     agg.distinct,
+                    agg.is_multi_arg_count_distinct(),
                     agg.separator.as_deref(),
                     agg.collation,
                     agg.order_spec(),
@@ -668,14 +731,15 @@ impl HashAggregate {
                     Vec::new()
                 };
                 let mut any_null = false;
-                for arg_expr in &agg.args {
+                for (arg_idx, arg_expr) in agg.args.iter().enumerate() {
                     let val = eval!(arg_expr, ctx)?;
                     if val.is_null() {
                         any_null = true;
                         break;
                     }
                     if agg.distinct {
-                        distinct_keys.push(CanonicalKey::from_datum(&val, agg.collation));
+                        distinct_keys
+                            .push(CanonicalKey::from_datum(&val, agg.arg_collation(arg_idx)));
                     }
                     rendered.push_str(&val.to_display_string());
                 }
@@ -686,6 +750,12 @@ impl HashAggregate {
                     }
                     accumulators[i].accumulate_group_concat(rendered, distinct_keys, sort_keys);
                 }
+            } else if agg.is_multi_arg_count_distinct() {
+                let mut values = Vec::with_capacity(agg.args.len());
+                for arg_expr in &agg.args {
+                    values.push(eval!(arg_expr, ctx)?);
+                }
+                accumulators[i].accumulate_count_distinct_tuple(&values, &agg.arg_collations);
             } else {
                 let value = if agg.args.is_empty() || agg.is_count_star {
                     Datum::Int(1)
@@ -884,6 +954,7 @@ impl Executor for HashAggregate {
                 let acc = DistinctAccumulator::new(
                     &agg.name,
                     agg.distinct,
+                    agg.is_multi_arg_count_distinct(),
                     agg.separator.as_deref(),
                     agg.collation,
                     agg.order_spec(),
@@ -1366,5 +1437,67 @@ mod tests {
         // Group 2 saw 42 first -> must preserve 42
         assert_eq!(results[1].get(0).unwrap(), &Datum::Int(2));
         assert_eq!(results[1].get(1).unwrap(), &Datum::Int(42));
+    }
+
+    #[tokio::test]
+    async fn test_count_distinct_multi_column() {
+        // Rows:
+        // (1, 11), (1, 11) [dup], (2, 11), (2, 12), (2, 13), (2, 13) [dup],
+        // (NULL, 13) [skip], (2, NULL) [skip]
+        // Distinct non-NULL tuples: (1,11), (2,11), (2,12), (2,13) => 4.
+        let rows = vec![
+            Row::new(vec![Datum::Int(1), Datum::Int(11)]),
+            Row::new(vec![Datum::Int(1), Datum::Int(11)]),
+            Row::new(vec![Datum::Int(2), Datum::Int(11)]),
+            Row::new(vec![Datum::Int(2), Datum::Int(12)]),
+            Row::new(vec![Datum::Int(2), Datum::Int(13)]),
+            Row::new(vec![Datum::Int(2), Datum::Int(13)]),
+            Row::new(vec![Datum::Null, Datum::Int(13)]),
+            Row::new(vec![Datum::Int(2), Datum::Null]),
+        ];
+        let input = Box::new(MockExecutor { rows, position: 0 });
+        let col_a = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "a".to_string(),
+            index: 0,
+            data_type: DataType::Int,
+            nullable: true,
+            default_value: None,
+            is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
+            enum_set: None,
+        });
+        let col_b = ResolvedExpr::Column(ResolvedColumn {
+            table: "t".to_string(),
+            name: "b".to_string(),
+            index: 1,
+            data_type: DataType::Int,
+            nullable: true,
+            default_value: None,
+            is_outer_ref: false,
+            collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
+            enum_set: None,
+        });
+        let aggregates = vec![(
+            AggregateFunc {
+                name: "COUNT".to_string(),
+                args: vec![col_a, col_b],
+                distinct: true,
+                result_type: DataType::BigInt,
+                separator: None,
+                order_by: Vec::new(),
+            },
+            "count_distinct_ab".to_string(),
+        )];
+        let mut agg = HashAggregate::new(input, vec![], aggregates, empty_vars());
+        agg.open().await.unwrap();
+        let result = crate::executor::collect_rows(&mut agg)
+            .await
+            .unwrap()
+            .remove(0);
+        agg.close().await.unwrap();
+        assert_eq!(result.get(0).unwrap().as_int(), Some(4));
     }
 }

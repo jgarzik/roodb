@@ -133,7 +133,11 @@ impl StatementEnv {
         args: Vec<Datum>,
     ) -> ExecutorResult<Datum> {
         let host = self.engine.stored_fn_host.as_ref().ok_or_else(|| {
-            ExecutorError::InvalidOperation(format!("unknown function: {database}.{name}"))
+            ExecutorError::mysql(
+                1305,
+                "42000",
+                format!("FUNCTION {database}.{name} does not exist"),
+            )
         })?;
         host.call_stored_function(database, name, args, self.engine.txn_context.as_ref())
             .await
@@ -1507,9 +1511,15 @@ impl ExecutorEngine {
                             ob.expr_collation(self.connection_collation),
                         ));
                     }
-                    let agg_col = agg.args.first().map_or(self.connection_collation, |a| {
-                        a.expr_collation(self.connection_collation)
-                    });
+                    let arg_collations: Vec<crate::collation::CollationId> = agg
+                        .args
+                        .iter()
+                        .map(|a| a.expr_collation(self.connection_collation))
+                        .collect();
+                    let agg_col = arg_collations
+                        .first()
+                        .copied()
+                        .unwrap_or(self.connection_collation);
                     compiled_aggs.push(
                         CompiledAggregate::from_parts(
                             agg.name.clone(),
@@ -1518,6 +1528,7 @@ impl ExecutorEngine {
                             agg.separator.clone(),
                             agg_col,
                         )
+                        .with_arg_collations(arg_collations)
                         .with_order_by(order_by),
                     );
                 }

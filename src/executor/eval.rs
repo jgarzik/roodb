@@ -6519,10 +6519,29 @@ pub(crate) fn eval_function_upper(
         // Note: Aggregate functions (COUNT, SUM, AVG, MIN, MAX) are handled
         // by the Aggregate executor, not here; stored functions are bound to
         // `ExecExpr::StoredFunction` via `StoredFunctionHost`.
-        _ => Err(ExecutorError::InvalidOperation(format!(
-            "unknown function: {}",
-            name
-        ))),
+        _ => {
+            let full_name = if name.contains('.') {
+                name.to_string()
+            } else {
+                let db = vars
+                    .and_then(|v| {
+                        v.read()
+                            .get("__sys_database")
+                            .and_then(|d| d.as_str().map(str::to_string))
+                    })
+                    .unwrap_or_default();
+                if db.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{db}.{name}")
+                }
+            };
+            Err(ExecutorError::mysql(
+                1305,
+                "42000",
+                format!("FUNCTION {full_name} does not exist"),
+            ))
+        }
     }
 }
 

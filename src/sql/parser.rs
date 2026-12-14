@@ -2483,6 +2483,20 @@ impl Parser {
                     idx += 5;
                     continue;
                 }
+                // `RENAME <new_tbl>` (without optional `TO`/`AS`) -> `RENAME TO <new_tbl>`
+                if alter_clause_start_idx == Some(idx)
+                    && text.eq_ignore_ascii_case("RENAME")
+                    && !word_eq(idx + 1, "TO")
+                    && !word_eq(idx + 1, "AS")
+                    && !word_eq(idx + 1, "COLUMN")
+                    && !word_eq(idx + 1, "INDEX")
+                    && !word_eq(idx + 1, "KEY")
+                    && is_ident_tok(idx + 1)
+                {
+                    edits.push((tok.start, tok.end, "RENAME TO".to_string()));
+                    idx += 2;
+                    continue;
+                }
                 // `ALTER INDEX <name> VISIBLE|INVISIBLE` -> `ALTER COLUMN `__roodb_idx_vis__<name>` SET DEFAULT 'VISIBLE'|'INVISIBLE'`
                 if text.eq_ignore_ascii_case("ALTER")
                     && word_eq(idx + 1, "INDEX")
@@ -4234,5 +4248,12 @@ mod tests {
         .is_ok());
         assert!(Parser::parse_one("SELECT * FROM (t1, ((SELECT 1 AS a, 2 AS b)) AS d)").is_ok());
         assert!(Parser::parse_one("SELECT * FROM ((t1, t2), (t3, t4))").is_ok());
+        // ALTER TABLE RENAME without optional TO/AS
+        assert!(Parser::parse_one("ALTER TABLE t1 RENAME t2").is_ok());
+        assert!(Parser::parse_one(
+            "ALTER TABLE information_schema.character_sets RENAME db_datadict.character_sets"
+        )
+        .is_ok());
+        assert!(Parser::parse_one("ALTER TABLE rename ADD COLUMN x INT").is_ok());
     }
 }
