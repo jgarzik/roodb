@@ -84,12 +84,6 @@ runs alternated on the same machine, which is shared)
   tests alone: a restarted server (`generated_ids_do_not_repeat_after_a_kill`)
   answered the harness's TCP probe, and the first real connection was then
   reset by the peer, with nothing in the server's log. Find what closed it.
-- Cluster: a member of a cluster of several cannot change the address it
-  advertises (only a node that is alone can); requests between nodes do not
-  check that the node answering is the node that was meant; the first node
-  keeps purging its whole log at each checkpoint after others have joined,
-  so a secondary that is briefly behind may be sent the whole database
-  where a few entries would do.
 
 - Reads that are guaranteed current on a follower (linearizable or
   lease-based reads).

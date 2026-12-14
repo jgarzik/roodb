@@ -1201,3 +1201,622 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
 
     node.shutdown().await.unwrap();
 }
+
+/// Every peer-directed Raft RPC carries the expected target node ID and
+/// verifies the responder's node ID. If an address now belongs to a different
+/// node, Vote, AppendEntries, and SnapshotStream are all refused before
+/// touching the answering node's Raft state or storage.
+#[tokio::test]
+async fn rpc_rejects_wrong_target_node_id() {
+    use openraft::async_runtime::WatchReceiver;
+    use openraft::network::v2::RaftNetworkV2;
+    use openraft::network::{RPCOption, RaftNetworkFactory};
+    use roodb::raft::{
+        AppendEntriesRequest, Node, RaftNetworkFactoryImpl, Snapshot, SnapshotData, SnapshotMeta,
+        Vote, VoteRequest,
+    };
+
+    let (tls1, tls2, _tls3, _cert_files) = generate_cluster_tls_configs();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", test_port(15450)).parse().unwrap();
+    let (storage3, log3) = test_storage("wrong_target_node3").await;
+    let mut node3 = RaftNode::new(3, addr3, tls1, storage3.clone(), test_catalog(), log3, true)
+        .await
+        .unwrap();
+    node3.start_rpc_server().await.unwrap();
+    node3.bootstrap_single_node().await.unwrap();
+    node3
+        .propose_changes(insert_change(b"keep", b"original"))
+        .await
+        .unwrap();
+
+    let metrics_before = node3.raft().metrics().borrow_watched().clone();
+    let vote_before = metrics_before.vote;
+    let opt = RPCOption::new(Duration::from_secs(5));
+    let mut factory = RaftNetworkFactoryImpl::new(tls2);
+
+    // 1. Vote meant for node 2 sent to node 3's address must be refused
+    //    without advancing node 3's vote/term.
+    let mut wrong_client = factory.new_client(2, &Node::new(addr3.to_string())).await;
+    let vote_req = VoteRequest::new(
+        Vote::new(vote_before.leader_id().term + 10, 1),
+        metrics_before.last_applied,
+    );
+    let err = wrong_client
+        .vote(vote_req.clone(), opt.clone())
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("wrong node") && msg.contains("node 2") && msg.contains("node 3"),
+        "expected wrong-node error on Vote, got: {msg}"
+    );
+    assert_eq!(
+        node3.raft().metrics().borrow_watched().vote,
+        vote_before,
+        "misrouted Vote must not modify node 3's vote"
+    );
+
+    // 2. AppendEntries meant for node 2 sent to node 3 must be refused.
+    let append_req = AppendEntriesRequest {
+        vote: Vote::new_committed(vote_before.leader_id().term + 10, 1),
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    };
+    let err = wrong_client
+        .append_entries(append_req.clone(), opt.clone())
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("wrong node") && msg.contains("node 2") && msg.contains("node 3"),
+        "expected wrong-node error on AppendEntries, got: {msg}"
+    );
+    assert_eq!(
+        node3.raft().metrics().borrow_watched().vote,
+        vote_before,
+        "misrouted AppendEntries must not modify node 3's vote"
+    );
+
+    // 3. SnapshotStream meant for node 2 sent to node 3 must be refused
+    //    before touching node 3's storage.
+    let (src_storage, _src_log) = test_storage("wrong_target_src").await;
+    let snap_view = src_storage.snapshot_view().await.unwrap();
+    let snap = Snapshot {
+        meta: SnapshotMeta::default(),
+        snapshot: SnapshotData::Stored(snap_view),
+    };
+    let err = wrong_client
+        .full_snapshot(
+            Vote::new(vote_before.leader_id().term + 10, 1),
+            snap,
+            std::future::pending(),
+            opt.clone(),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("wrong node") && msg.contains("node 2") && msg.contains("node 3"),
+        "expected wrong-node error on SnapshotStream, got: {msg}"
+    );
+    assert_eq!(
+        stored_row(&storage3, b"keep").await,
+        Some(b"original".to_vec()),
+        "misrouted SnapshotStream must not overwrite node 3's storage"
+    );
+
+    // 4. Targeting the actual node 3 reaches node 3's Raft engine cleanly.
+    let mut right_client = factory.new_client(3, &Node::new(addr3.to_string())).await;
+    right_client.vote(vote_req, opt.clone()).await.unwrap();
+    let _ = right_client.append_entries(append_req, opt).await.unwrap();
+    assert_eq!(
+        node3
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .vote
+            .leader_id()
+            .term,
+        vote_before.leader_id().term + 10,
+        "correctly targeted AppendEntries must reach node 3's Raft engine"
+    );
+
+    node3.shutdown().await.unwrap();
+}
+
+/// A first node starts alone, then admits secondaries. Once others have
+/// joined, a checkpoint on node 1 must retain OpenRaft's log tail behind
+/// the snapshot rather than purging everything, so a secondary that was
+/// briefly offline catches up from the log instead of a full snapshot.
+#[tokio::test]
+async fn first_node_retains_log_tail_after_follower_joins() {
+    use openraft::async_runtime::WatchReceiver;
+    use openraft::storage::RaftLogStorage;
+    use roodb::io::PAGE_SIZE;
+
+    let (tls1, tls2, tls3, _cert_files) = generate_cluster_tls_configs();
+    let base_port = test_port(15480);
+    let addr1: SocketAddr = format!("127.0.0.1:{base_port}").parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", base_port + 1).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", base_port + 2).parse().unwrap();
+
+    let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+    let segment_bytes = 64 * PAGE_SIZE as u64; // 256 KiB
+    let budget = segment_bytes; // trigger checkpoint after ~256 KiB of commits
+
+    let path1 = crate::test_utils::cleanup::scratch_dir("tail_n1");
+    let path2 = crate::test_utils::cleanup::scratch_dir("tail_n2");
+    let path3 = crate::test_utils::cleanup::scratch_dir("tail_n3");
+
+    let open_node_stores = |io: IoEngine, path: &std::path::PathBuf| {
+        let path = path.clone();
+        async move {
+            let log = LogStore::open(
+                io.clone(),
+                LogStoreConfig {
+                    segment_bytes,
+                    ..LogStoreConfig::for_data_dir(&path, Durability::Os)
+                },
+            )
+            .await
+            .unwrap();
+            let storage: Arc<dyn StorageEngine> = Arc::new(
+                LsmEngine::open(
+                    io,
+                    LsmConfig {
+                        dir: path,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            (storage, log)
+        }
+    };
+
+    // Node 1 starts alone (single_node = true), exactly like a real first node.
+    let (storage1, mut log1) = open_node_stores(io.clone(), &path1).await;
+    let mut node1 = RaftNode::new(1, addr1, tls1, storage1, test_catalog(), log1.clone(), true)
+        .await
+        .unwrap();
+    node1.set_log_budget(budget);
+    node1.start_rpc_server().await.unwrap();
+    node1.bootstrap_single_node().await.unwrap();
+
+    // Admit nodes 2 and 3 via request_membership (flipping node 1 out of solo mode).
+    let id2 = RaftNode::request_membership(&tls2, &[addr1.to_string()], &addr2.to_string())
+        .await
+        .unwrap();
+    let (storage2, log2) = open_node_stores(io.clone(), &path2).await;
+    let mut node2 = RaftNode::new(
+        id2,
+        addr2,
+        tls2.clone(),
+        storage2,
+        test_catalog(),
+        log2,
+        false,
+    )
+    .await
+    .unwrap();
+    node2.start_rpc_server().await.unwrap();
+    node2.wait_until_ready().await.unwrap();
+
+    let id3 = RaftNode::request_membership(&tls3, &[addr1.to_string()], &addr3.to_string())
+        .await
+        .unwrap();
+    let (storage3, log3) = open_node_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        id3,
+        addr3,
+        tls3.clone(),
+        storage3,
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+    node3.start_rpc_server().await.unwrap();
+    node3.wait_until_ready().await.unwrap();
+
+    // Wait until all 3 nodes are voting members (PRIMARY + 2 SECONDARY).
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let members = node1.members();
+        if members.len() == 3 && members.iter().all(|(_, _, r)| *r != "LEARNER") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cluster did not promote joiners to voters: {members:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Take node 3 offline briefly while nodes 1 & 2 commit enough data to
+    // trigger a checkpoint on node 1.
+    node3.shutdown().await.unwrap();
+    drop(node3);
+
+    let before_burst_idx = node1
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map_or(0, |id| id.index);
+
+    let payload = vec![0xABu8; 3000];
+    for i in 0..150u64 {
+        let key = format!("tail_row_{i:04}").into_bytes();
+        propose_on_leader(&[&node1, &node2], insert_change(&key, &payload), 30_000)
+            .await
+            .unwrap();
+    }
+
+    // Wait for node 1's checkpointer to build a snapshot covering the burst.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    let snap_idx = loop {
+        let snap = node1
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .snapshot
+            .map_or(0, |id| id.index);
+        if snap > before_burst_idx {
+            break snap;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 1 never checkpointed after exceeding log budget (disk_bytes={})",
+            log1.disk_bytes()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+
+    // Give any scheduled purge a moment to settle.
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // Node 1 must NOT have purged past `before_burst_idx` (total burst is
+    // ~150 entries, well within the 1000-entry retained tail).
+    let log_state = log1.get_log_state().await.unwrap();
+    let purged_idx = log_state.last_purged_log_id.map_or(0, |id| id.index);
+    assert!(
+        purged_idx < before_burst_idx.max(1) && purged_idx < snap_idx,
+        "node 1 purged its log tail up to {purged_idx} (snapshot={snap_idx}, before_burst={before_burst_idx}) after secondaries joined"
+    );
+
+    // Bring node 3 back: it must catch up via log replication, with no
+    // snapshot transfer from node 1.
+    let (storage3, log3) = open_node_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        id3,
+        addr3,
+        tls3,
+        storage3.clone(),
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+    node3.start_rpc_server().await.unwrap();
+    node3.wait_until_ready().await.unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while stored_row(&storage3, b"tail_row_0149").await.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 3 did not catch up on tail_row_0149"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let node3_snap = node3
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .snapshot
+        .map_or(0, |id| id.index);
+    assert!(
+        node3_snap <= before_burst_idx,
+        "node 3 should have caught up via log entries, not a snapshot at {node3_snap}"
+    );
+
+    node3.shutdown().await.unwrap();
+    node2.shutdown().await.unwrap();
+    node1.shutdown().await.unwrap();
+}
+
+/// Any member of a multi-node cluster (secondary or former primary) can
+/// restart with a new advertised Raft address (`--advertise-host` /
+/// `--raft-port`), update the cluster membership automatically, and continue
+/// replicating over the new address. Conflicting or unspecified addresses are
+/// refused.
+#[tokio::test]
+async fn member_can_change_advertised_address_in_cluster() {
+    let (tls1, tls2, tls3, _cert_files) = generate_cluster_tls_configs();
+    let base_port = test_port(15520);
+    let addr1: SocketAddr = format!("127.0.0.1:{base_port}").parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", base_port + 1).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", base_port + 2).parse().unwrap();
+    let addr3_new: SocketAddr = format!("127.0.0.1:{}", base_port + 3).parse().unwrap();
+    let addr1_new: SocketAddr = format!("127.0.0.1:{}", base_port + 4).parse().unwrap();
+
+    let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+    let path1 = crate::test_utils::cleanup::scratch_dir("readdr_n1");
+    let path2 = crate::test_utils::cleanup::scratch_dir("readdr_n2");
+    let path3 = crate::test_utils::cleanup::scratch_dir("readdr_n3");
+
+    let open_stores = |io: IoEngine, path: &std::path::PathBuf| {
+        let path = path.clone();
+        async move {
+            let log = LogStore::open(
+                io.clone(),
+                LogStoreConfig::for_data_dir(&path, Durability::Os),
+            )
+            .await
+            .unwrap();
+            let storage: Arc<dyn StorageEngine> = Arc::new(
+                LsmEngine::open(
+                    io,
+                    LsmConfig {
+                        dir: path,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            (storage, log)
+        }
+    };
+
+    // Start 3-node cluster: node 1 solo, then nodes 2 and 3 join.
+    let (storage1, log1) = open_stores(io.clone(), &path1).await;
+    let mut node1 = RaftNode::new(1, addr1, tls1.clone(), storage1, test_catalog(), log1, true)
+        .await
+        .unwrap();
+    node1.set_advertised_addr(addr1.to_string());
+    node1.start_rpc_server().await.unwrap();
+    node1.bootstrap_single_node().await.unwrap();
+
+    let id2 = RaftNode::request_membership(&tls2, &[addr1.to_string()], &addr2.to_string())
+        .await
+        .unwrap();
+    let (storage2, log2) = open_stores(io.clone(), &path2).await;
+    let mut node2 = RaftNode::new(
+        id2,
+        addr2,
+        tls2.clone(),
+        storage2.clone(),
+        test_catalog(),
+        log2,
+        false,
+    )
+    .await
+    .unwrap();
+    node2.set_advertised_addr(addr2.to_string());
+    node2.start_rpc_server().await.unwrap();
+    node2.wait_until_ready().await.unwrap();
+
+    let id3 = RaftNode::request_membership(&tls3, &[addr1.to_string()], &addr3.to_string())
+        .await
+        .unwrap();
+    let (storage3, log3) = open_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        id3,
+        addr3,
+        tls3.clone(),
+        storage3,
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+    node3.set_advertised_addr(addr3.to_string());
+    node3.start_rpc_server().await.unwrap();
+    node3.wait_until_ready().await.unwrap();
+
+    // Wait for all 3 nodes to be voting members.
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let members = node1.members();
+        if members.len() == 3 && members.iter().all(|(_, _, r)| *r != "LEARNER") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "cluster did not stabilize: {members:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 1. Secondary (node 3) restarts on a new Raft address `addr3_new`.
+    node3.shutdown().await.unwrap();
+    drop(node3);
+
+    let (storage3, log3) = open_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        id3,
+        addr3_new,
+        tls3.clone(),
+        storage3.clone(),
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+    node3.set_advertised_addr(addr3_new.to_string());
+    node3.start_rpc_server().await.unwrap();
+    node3.wait_until_ready().await.unwrap();
+
+    // Membership on node 1 must reflect node 3's new address (wait briefly in
+    // case another node led when node 3 committed the update), and replication
+    // to node 3 over `addr3_new` must work immediately.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let n3_addr = node1
+            .members()
+            .into_iter()
+            .find(|(id, _, _)| *id == id3)
+            .map(|(_, a, _)| a);
+        if n3_addr == Some(addr3_new.to_string()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 1 did not observe node 3's new address {addr3_new}: {n3_addr:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    propose_on_leader(
+        &[&node1, &node2, &node3],
+        insert_change(b"after_n3_move", b"val3"),
+        30_000,
+    )
+    .await
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while stored_row(&storage3, b"after_n3_move").await != Some(b"val3".to_vec()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 3 did not receive writes after moving to {addr3_new}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 2. Primary (node 1) restarts on a new Raft address `addr1_new` (with
+    //    `single_node = true`, matching how `startup.rs` starts node 1).
+    node1.shutdown().await.unwrap();
+    drop(node1);
+
+    // Wait for node 2 or node 3 to take over leadership so node 1 updates
+    // through the new leader.
+    let new_leader = wait_for_leader(&[&node2, &node3], 20_000)
+        .await
+        .expect("remaining nodes did not elect a leader");
+    let new_leader_id = new_leader.id();
+    assert!(new_leader_id == id2 || new_leader_id == id3);
+
+    let (storage1, log1) = open_stores(io.clone(), &path1).await;
+    let mut node1 = RaftNode::new(
+        1,
+        addr1_new,
+        tls1,
+        storage1.clone(),
+        test_catalog(),
+        log1,
+        true,
+    )
+    .await
+    .unwrap();
+    assert!(
+        !node1.is_alone(),
+        "restarted node 1 must know it is in a cluster"
+    );
+    node1.set_advertised_addr(addr1_new.to_string());
+    node1.start_rpc_server().await.unwrap();
+    node1.wait_until_ready().await.unwrap();
+
+    // Cluster must record node 1's new address and replicate writes to it.
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    loop {
+        let leader = wait_for_leader(&[&node1, &node2, &node3], 20_000)
+            .await
+            .expect("no leader after node 1 moved");
+        let n1_addr = leader
+            .members()
+            .into_iter()
+            .find(|(id, _, _)| *id == 1)
+            .map(|(_, a, _)| a);
+        if n1_addr == Some(addr1_new.to_string()) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "leader did not observe node 1's new address {addr1_new}: {n1_addr:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    propose_on_leader(
+        &[&node1, &node2, &node3],
+        insert_change(b"after_n1_move", b"val1"),
+        30_000,
+    )
+    .await
+    .unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    while stored_row(&storage1, b"after_n1_move").await != Some(b"val1".to_vec()) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 1 did not receive writes after moving to {addr1_new}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // 3. Conflicting address (belonging to another member) and unspecified
+    //    address (`0.0.0.0:...`) are both refused cleanly.
+    node3.shutdown().await.unwrap();
+    drop(node3);
+    drop(storage3);
+
+    let (storage3_bad, log3_bad) = open_stores(io.clone(), &path3).await;
+    let mut node3_conflict = RaftNode::new(
+        id3,
+        addr3_new,
+        tls3.clone(),
+        storage3_bad,
+        test_catalog(),
+        log3_bad,
+        false,
+    )
+    .await
+    .unwrap();
+    node3_conflict.set_advertised_addr(addr2.to_string());
+    node3_conflict.start_rpc_server().await.unwrap();
+    let err = node3_conflict
+        .wait_until_ready()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("already the address"),
+        "expected address conflict refusal, got: {err}"
+    );
+    node3_conflict.shutdown().await.unwrap();
+    drop(node3_conflict);
+
+    let (storage3_unspec, log3_unspec) = open_stores(io, &path3).await;
+    let mut node3_unspec = RaftNode::new(
+        id3,
+        addr3_new,
+        tls3,
+        storage3_unspec,
+        test_catalog(),
+        log3_unspec,
+        false,
+    )
+    .await
+    .unwrap();
+    node3_unspec.set_advertised_addr("0.0.0.0:15599".to_string());
+    node3_unspec.start_rpc_server().await.unwrap();
+    let err = node3_unspec
+        .wait_until_ready()
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err.contains("--advertise-host"),
+        "expected unspecified address refusal, got: {err}"
+    );
+    node3_unspec.shutdown().await.unwrap();
+
+    node2.shutdown().await.unwrap();
+    node1.shutdown().await.unwrap();
+}
