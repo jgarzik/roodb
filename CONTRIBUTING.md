@@ -173,6 +173,16 @@ protocol front-end (RooDbConnection / TdsConnection)
   falls back to the posix worker pool when io_uring is unavailable. Code must
   work on both backends.
 - `#[allow(dead_code)]` is not used in this code base.
+- **On-disk format changes:** any commit that changes stored bytes — file
+  layouts (`MANIFEST`, SSTables, Raft log segments), key encoding, row or
+  row-header encoding, system-table rows, or Raft log records — **must** bump
+  `DATA_FORMAT_VERSION` in `src/storage/schema_version.rs`, append a sequential
+  `N -> N + 1` `MigrationStep` to `MIGRATION_STEPS` in
+  `src/storage/migration.rs` (keeping format `N`'s readers in
+  `OldFormatReaders` apart from the current engine), and add a committed
+  fixture archive and generator update under `tests/fixtures/` with round-trip
+  and crash-recovery tests. Never add an error message that tells an operator
+  to delete a data directory.
 
 ## Tests
 
@@ -215,6 +225,10 @@ cargo test --profile fast --test suite roodb_suite::ddl  # same, quick rebuilds
 - `crash.rs`: starts its own server process on its own data directory, kills
   it without warning and checks that acknowledged work is still there.
 - `restart.rs`: data written before a restart is usable after it.
+- `migration.rs`: opens committed data-directory fixtures from `tests/fixtures/`
+  on both I/O backends, verifies full SQL readback and offline
+  `roodb_init --migrate`, and verifies newer-format refusal leaves directories
+  untouched.
 - `cluster_binary.rs`: clusters of real server processes, formed by nodes
   joining a running server: replication, read-only secondaries, failover,
   catching up by log and by snapshot, removing a node.
