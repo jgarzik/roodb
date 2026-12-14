@@ -130,13 +130,17 @@ pub async fn removed_from_cluster(
     false
 }
 
-/// Tell the node at `addr` that it has been taken out of the cluster. The
+/// Reply status byte on the Raft RPC wire.
+pub(crate) const RPC_STATUS_ERR: u8 = 0;
+pub(crate) const RPC_STATUS_OK: u8 = 1;
+
+/// Tell the node `id` at `addr` that it has been taken out of the cluster. The
 /// leader stops sending to a node once it is out, so without this the node
 /// would never hear of it. Tried a few times; a node that cannot be reached
 /// is down, and has nothing to stop.
-pub async fn notify_removed(tls_config: &RaftTlsConfig, addr: &str) {
+pub async fn notify_removed(tls_config: &RaftTlsConfig, id: NodeId, addr: &str) {
     let connection = RaftNetworkConnection {
-        target: 0,
+        target: id,
         addr: Some(addr.to_string()),
         tls_config: tls_config.clone(),
         stream: tokio::sync::Mutex::new(None),
@@ -300,15 +304,46 @@ impl RaftNetworkConnection {
             .map_err(|e| e.to_string())
     }
 
-    /// Send one framed request and read the framed reply.
-    async fn round_trip(stream: &mut PeerStream, request: &[u8]) -> std::io::Result<Vec<u8>> {
-        stream.write_all(request).await?;
-        stream.flush().await?;
-        // Response: [len: u32][body]
+    /// Read one framed reply: `[responder_id: u64][status: u8][len: u32][body]`.
+    async fn read_reply(stream: &mut PeerStream) -> std::io::Result<(NodeId, u8, Vec<u8>)> {
+        let responder_id = stream.read_u64().await?;
+        let status = stream.read_u8().await?;
         let len = stream.read_u32().await? as usize;
         let mut response = vec![0u8; len];
         stream.read_exact(&mut response).await?;
-        Ok(response)
+        Ok((responder_id, status, response))
+    }
+
+    /// Send one framed request and read the framed reply.
+    async fn round_trip(
+        stream: &mut PeerStream,
+        request: &[u8],
+    ) -> std::io::Result<(NodeId, u8, Vec<u8>)> {
+        stream.write_all(request).await?;
+        stream.flush().await?;
+        Self::read_reply(stream).await
+    }
+
+    /// Verify that the peer's reply came from `self.target` (when nonzero)
+    /// and succeeded (`RPC_STATUS_OK`).
+    fn verify_reply(
+        &self,
+        responder_id: NodeId,
+        status: u8,
+        body: &[u8],
+        fail: impl Fn(&dyn std::fmt::Display) -> String,
+    ) -> Result<(), String> {
+        if self.target != 0 && responder_id != self.target {
+            return Err(fail(&format!(
+                "wrong node answered: expected node {}, got node {responder_id}",
+                self.target
+            )));
+        }
+        if status != RPC_STATUS_OK {
+            let msg = String::from_utf8_lossy(body);
+            return Err(fail(&msg));
+        }
+        Ok(())
     }
 
     /// Send one request and read its reply, giving up after `limit`. A peer
@@ -359,8 +394,10 @@ impl RaftNetworkConnection {
         // restarted, say); then the request is made once more on a new one.
         let body = bincode::serialize(request).map_err(|e| fail(&e))?;
         let len = u32::try_from(body.len()).map_err(|_| fail(&"request larger than 4 GiB"))?;
-        let mut buf = BytesMut::with_capacity(5 + body.len());
+        // Request frame: [msg_type: u8][expected_target: u64][len: u32][body]
+        let mut buf = BytesMut::with_capacity(13 + body.len());
         buf.put_u8(msg_type as u8);
+        buf.put_u64(self.target);
         buf.put_u32(len);
         buf.put_slice(&body);
 
@@ -370,7 +407,7 @@ impl RaftNetworkConnection {
             Some(stream) => stream,
             None => self.connect(addr).await.map_err(|e| fail(&e))?,
         };
-        let resp_buf = match Self::round_trip(&mut tls_stream, &buf).await {
+        let (responder_id, status, resp_buf) = match Self::round_trip(&mut tls_stream, &buf).await {
             Ok(resp) => resp,
             Err(_) if reused => {
                 tls_stream = self.connect(addr).await.map_err(|e| fail(&e))?;
@@ -380,6 +417,7 @@ impl RaftNetworkConnection {
             }
             Err(e) => return Err(fail(&e)),
         };
+        self.verify_reply(responder_id, status, &resp_buf, fail)?;
         *self.stream.lock().await = Some(tls_stream);
         bincode::deserialize(&resp_buf).map_err(|e| fail(&e))
     }
@@ -500,13 +538,15 @@ impl RaftNetworkConnection {
             .map_err(|e| fail(&e))?;
 
         let body = bincode::serialize(header).map_err(|e| fail(&e))?;
-        let mut frame = BytesMut::with_capacity(5 + body.len());
+        let mut frame = BytesMut::with_capacity(13 + body.len());
         frame.put_u8(MessageType::SnapshotStream as u8);
+        frame.put_u64(self.target);
         frame.put_u32(body.len() as u32);
         frame.put_slice(&body);
         stream.write_all(&frame).await.map_err(|e| fail(&e))?;
 
         let mut after: Option<Vec<u8>> = None;
+        let mut write_failed: Option<String> = None;
         loop {
             let (entries, done) = view
                 .next_chunk(after.as_deref(), SNAPSHOT_CHUNK_BYTES)
@@ -523,35 +563,56 @@ impl RaftNetworkConnection {
                     stream.write_u32(len).await?;
                     stream.write_all(&body).await
                 };
-                tokio::time::timeout(SNAPSHOT_STALL, write)
-                    .await
-                    .map_err(step("sending"))?
-                    .map_err(|e| fail(&e))?;
+                match tokio::time::timeout(SNAPSHOT_STALL, write).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => {
+                        write_failed = Some(fail(&e));
+                        break;
+                    }
+                    Err(elapsed) => return Err(step("sending")(elapsed)),
+                }
             }
             if done {
                 break;
             }
         }
-        stream.write_u32(0).await.map_err(|e| fail(&e))?;
-        stream.flush().await.map_err(|e| fail(&e))?;
+        if write_failed.is_none() {
+            if let Err(e) = stream.write_u32(0).await {
+                write_failed = Some(fail(&e));
+            } else if let Err(e) = stream.flush().await {
+                write_failed = Some(fail(&e));
+            }
+        }
 
-        // The receiver switches to the new contents before it answers.
-        let read = async {
-            let len = stream.read_u32().await? as usize;
-            let mut body = vec![0u8; len];
-            stream.read_exact(&mut body).await?;
-            Ok::<_, std::io::Error>(body)
+        // The receiver switches to the new contents before it answers — or, on
+        // an immediate rejection (such as a wrong target node ID), sends an
+        // error reply before closing the stream.
+        let reply_timeout = if write_failed.is_some() {
+            std::time::Duration::from_millis(500)
+        } else {
+            SNAPSHOT_STALL * 10
         };
-        let body = tokio::time::timeout(SNAPSHOT_STALL * 10, read)
-            .await
-            .map_err(step("waiting for the answer"))?
-            .map_err(|e| fail(&e))?;
-        bincode::deserialize(&body).map_err(|e| fail(&e))
+        match tokio::time::timeout(reply_timeout, Self::read_reply(&mut stream)).await {
+            Ok(Ok((responder_id, status, body))) => {
+                self.verify_reply(responder_id, status, &body, fail)?;
+                if let Some(err) = write_failed {
+                    return Err(err);
+                }
+                bincode::deserialize(&body).map_err(|e| fail(&e))
+            }
+            Ok(Err(e)) => Err(write_failed.unwrap_or_else(|| fail(&e))),
+            Err(elapsed) => {
+                Err(write_failed.unwrap_or_else(|| step("waiting for the answer")(elapsed)))
+            }
+        }
     }
 }
 
 /// RPC server handler - processes incoming Raft messages
 pub struct RaftRpcHandler {
+    /// This node's Raft ID, verified against every incoming request's target
+    /// and returned in every reply header.
+    node_id: NodeId,
     raft: crate::raft::types::Raft,
     /// Set while this node is the only member of its cluster (see
     /// `RaftNode`); cleared here when a second node is admitted.
@@ -574,6 +635,7 @@ pub struct RaftRpcHandler {
 
 impl RaftRpcHandler {
     pub fn new(
+        node_id: NodeId,
         raft: crate::raft::types::Raft,
         alone: Arc<std::sync::atomic::AtomicBool>,
         removed: Arc<tokio::sync::Notify>,
@@ -581,6 +643,7 @@ impl RaftRpcHandler {
         storage: Arc<dyn crate::storage::StorageEngine>,
     ) -> Self {
         Self {
+            node_id,
             raft,
             alone,
             removed,
@@ -590,6 +653,11 @@ impl RaftRpcHandler {
             admitting: Arc::new(tokio::sync::Mutex::new(())),
             admitted: parking_lot::Mutex::new(Vec::new()),
         }
+    }
+
+    /// This node's Raft ID.
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
     }
 
     /// Whether a request of this type is a snapshot, whose contents follow

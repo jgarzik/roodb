@@ -1201,3 +1201,126 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
 
     node.shutdown().await.unwrap();
 }
+
+/// Every peer-directed Raft RPC carries the expected target node ID and
+/// verifies the responder's node ID. If an address now belongs to a different
+/// node, Vote, AppendEntries, and SnapshotStream are all refused before
+/// touching the answering node's Raft state or storage.
+#[tokio::test]
+async fn rpc_rejects_wrong_target_node_id() {
+    use openraft::async_runtime::WatchReceiver;
+    use openraft::network::v2::RaftNetworkV2;
+    use openraft::network::{RPCOption, RaftNetworkFactory};
+    use roodb::raft::{
+        AppendEntriesRequest, Node, RaftNetworkFactoryImpl, Snapshot, SnapshotData, SnapshotMeta,
+        Vote, VoteRequest,
+    };
+
+    let (tls1, tls2, _tls3, _cert_files) = generate_cluster_tls_configs();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", test_port(15450)).parse().unwrap();
+    let (storage3, log3) = test_storage("wrong_target_node3").await;
+    let mut node3 = RaftNode::new(3, addr3, tls1, storage3.clone(), test_catalog(), log3, true)
+        .await
+        .unwrap();
+    node3.start_rpc_server().await.unwrap();
+    node3.bootstrap_single_node().await.unwrap();
+    node3
+        .propose_changes(insert_change(b"keep", b"original"))
+        .await
+        .unwrap();
+
+    let metrics_before = node3.raft().metrics().borrow_watched().clone();
+    let vote_before = metrics_before.vote;
+    let opt = RPCOption::new(Duration::from_secs(5));
+    let mut factory = RaftNetworkFactoryImpl::new(tls2);
+
+    // 1. Vote meant for node 2 sent to node 3's address must be refused
+    //    without advancing node 3's vote/term.
+    let mut wrong_client = factory.new_client(2, &Node::new(addr3.to_string())).await;
+    let vote_req = VoteRequest::new(
+        Vote::new(vote_before.leader_id().term + 10, 1),
+        metrics_before.last_applied,
+    );
+    let err = wrong_client
+        .vote(vote_req.clone(), opt.clone())
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("wrong node") && msg.contains("node 2") && msg.contains("node 3"),
+        "expected wrong-node error on Vote, got: {msg}"
+    );
+    assert_eq!(
+        node3.raft().metrics().borrow_watched().vote,
+        vote_before,
+        "misrouted Vote must not modify node 3's vote"
+    );
+
+    // 2. AppendEntries meant for node 2 sent to node 3 must be refused.
+    let append_req = AppendEntriesRequest {
+        vote: Vote::new_committed(vote_before.leader_id().term + 10, 1),
+        prev_log_id: None,
+        entries: Vec::new(),
+        leader_commit: None,
+    };
+    let err = wrong_client
+        .append_entries(append_req.clone(), opt.clone())
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("wrong node") && msg.contains("node 2") && msg.contains("node 3"),
+        "expected wrong-node error on AppendEntries, got: {msg}"
+    );
+    assert_eq!(
+        node3.raft().metrics().borrow_watched().vote,
+        vote_before,
+        "misrouted AppendEntries must not modify node 3's vote"
+    );
+
+    // 3. SnapshotStream meant for node 2 sent to node 3 must be refused
+    //    before touching node 3's storage.
+    let (src_storage, _src_log) = test_storage("wrong_target_src").await;
+    let snap_view = src_storage.snapshot_view().await.unwrap();
+    let snap = Snapshot {
+        meta: SnapshotMeta::default(),
+        snapshot: SnapshotData::Stored(snap_view),
+    };
+    let err = wrong_client
+        .full_snapshot(
+            Vote::new(vote_before.leader_id().term + 10, 1),
+            snap,
+            std::future::pending(),
+            opt.clone(),
+        )
+        .await
+        .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("wrong node") && msg.contains("node 2") && msg.contains("node 3"),
+        "expected wrong-node error on SnapshotStream, got: {msg}"
+    );
+    assert_eq!(
+        stored_row(&storage3, b"keep").await,
+        Some(b"original".to_vec()),
+        "misrouted SnapshotStream must not overwrite node 3's storage"
+    );
+
+    // 4. Targeting the actual node 3 reaches node 3's Raft engine cleanly.
+    let mut right_client = factory.new_client(3, &Node::new(addr3.to_string())).await;
+    right_client.vote(vote_req, opt.clone()).await.unwrap();
+    let _ = right_client.append_entries(append_req, opt).await.unwrap();
+    assert_eq!(
+        node3
+            .raft()
+            .metrics()
+            .borrow_watched()
+            .vote
+            .leader_id()
+            .term,
+        vote_before.leader_id().term + 10,
+        "correctly targeted AppendEntries must reach node 3's Raft engine"
+    );
+
+    node3.shutdown().await.unwrap();
+}

@@ -603,9 +603,9 @@ impl RaftNode {
         if id != self.id {
             let tls_config = self.tls_config.clone();
             let addr = addr.clone();
-            tokio::spawn(
-                async move { crate::raft::network::notify_removed(&tls_config, &addr).await },
-            );
+            tokio::spawn(async move {
+                crate::raft::network::notify_removed(&tls_config, id, &addr).await
+            });
         }
         Ok(())
     }
@@ -901,6 +901,7 @@ impl RaftNode {
 
         let acceptor = TlsAcceptor::from(self.tls_config.server_config());
         let handler = Arc::new(RaftRpcHandler::new(
+            self.id,
             self.raft.clone(),
             self.alone.clone(),
             self.removed.clone(),
@@ -1084,37 +1085,90 @@ async fn handle_rpc_connection(
     let mut tls_stream = acceptor.accept(stream).await?;
 
     // A peer keeps its connection and sends one request after another.
+    let node_id = handler.node_id();
     loop {
-        // Read: [msg_type: u8][len: u32][body]
+        // Read: [msg_type: u8][expected_target: u64][len: u32][body]
         let msg_type = match tls_stream.read_u8().await {
             Ok(msg_type) => msg_type,
             // The peer has closed the connection between requests, cleanly
             // or not: either way there is no request to answer.
             Err(_) => return Ok(()),
         };
+        let expected_target = tls_stream.read_u64().await?;
         let len = tls_stream.read_u32().await? as usize;
 
         let mut body = vec![0u8; len];
         tls_stream.read_exact(&mut body).await?;
 
+        // Refuse requests intended for another node before touching Raft or
+        // snapshot ingestion, and tell the sender who actually answered.
+        if expected_target != 0 && expected_target != node_id {
+            let err = format!(
+                "wrong node: request was meant for node {expected_target}, reached node {node_id}"
+            );
+            write_rpc_reply(
+                &mut tls_stream,
+                node_id,
+                crate::raft::network::RPC_STATUS_ERR,
+                err.as_bytes(),
+            )
+            .await?;
+            return Err(err.into());
+        }
+
         // Process request. A snapshot's contents follow its request on the
         // connection.
-        let response = if RaftRpcHandler::is_snapshot(msg_type) {
-            handler.receive_snapshot(&body, &mut tls_stream).await?
+        let result = if RaftRpcHandler::is_snapshot(msg_type) {
+            handler.receive_snapshot(&body, &mut tls_stream).await
         } else {
-            handler.handle_request(msg_type, &body).await?
+            handler.handle_request(msg_type, &body).await
         };
 
-        // Write response: [len: u32][body], as one piece. Written as two,
-        // the second would wait for the peer to acknowledge the first, which
-        // a peer with nothing to send puts off for tens of milliseconds:
-        // longer than the peer waits for an answer.
-        let mut framed = Vec::with_capacity(4 + response.len());
-        framed.extend_from_slice(&(response.len() as u32).to_be_bytes());
-        framed.extend_from_slice(&response);
-        tls_stream.write_all(&framed).await?;
-        tls_stream.flush().await?;
+        match result {
+            Ok(response) => {
+                write_rpc_reply(
+                    &mut tls_stream,
+                    node_id,
+                    crate::raft::network::RPC_STATUS_OK,
+                    &response,
+                )
+                .await?;
+            }
+            Err(err) => {
+                let _ = write_rpc_reply(
+                    &mut tls_stream,
+                    node_id,
+                    crate::raft::network::RPC_STATUS_ERR,
+                    err.as_bytes(),
+                )
+                .await;
+                return Err(err.into());
+            }
+        }
     }
+}
+
+/// Write a framed Raft RPC reply as a single write:
+/// `[responder_id: u64][status: u8][len: u32][body]`.
+///
+/// Written as one piece: split writes would wait for the peer to acknowledge
+/// the first piece, delaying replies by tens of milliseconds.
+async fn write_rpc_reply<S>(
+    stream: &mut S,
+    responder_id: NodeId,
+    status: u8,
+    body: &[u8],
+) -> std::io::Result<()>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    let mut framed = Vec::with_capacity(13 + body.len());
+    framed.extend_from_slice(&responder_id.to_be_bytes());
+    framed.push(status);
+    framed.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    framed.extend_from_slice(body);
+    stream.write_all(&framed).await?;
+    stream.flush().await
 }
 
 impl Drop for RaftNode {
