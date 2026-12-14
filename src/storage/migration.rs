@@ -48,6 +48,7 @@ use crate::storage::{LsmConfig, LsmEngine};
 
 const RAFT_NEXT_DIR: &str = "raft.next";
 const RAFT_OLD_DIR: &str = "raft.old";
+const RAFT_NEXT_FORMAT_FILE: &str = ".format_version";
 
 /// Boxed future type returned by migration step and old-format reader hooks.
 pub type MigrationFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -382,7 +383,7 @@ pub async fn migrate_data_dir_with_steps(
     validate_precheck(dir, &manifest, target_format, steps, policy)?;
 
     // Recover any interrupted log-directory swap from an earlier migration crash.
-    recover_pending_log_swap(dir, manifest.format_version, target_format)?;
+    recover_pending_log_swap(dir, manifest.format_version)?;
 
     if manifest.format_version == target_format {
         Manifest::validate_current(dir, &manifest, target_format)?;
@@ -445,15 +446,16 @@ pub async fn migrate_data_dir_with_steps(
                         .await?,
                 );
                 let catalog = Arc::new(RwLock::new(Catalog::with_system_tables()));
-                let mut sm = LsmRaftStorage::new_for_migration(engine.clone(), catalog, current)
-                    .await
-                    .map_err(|e| {
-                        StorageError::Manifest(format!(
-                            "failed to initialize state machine for pre-migration log replay: {e}"
-                        ))
-                    })?;
-                let replay_res = sm.apply_entries_for_migration(snap.entries.clone()).await;
-                drop(sm);
+                let sm_res =
+                    LsmRaftStorage::new_for_migration(engine.clone(), catalog, current).await;
+                let replay_res = match sm_res {
+                    Ok(mut sm) => {
+                        let res = sm.apply_entries_for_migration(snap.entries.clone()).await;
+                        drop(sm);
+                        res
+                    }
+                    Err(e) => Err(e),
+                };
                 let recovered_lock = engine.close_returning_lock().await?;
                 dir_lock = recovered_lock.ok_or_else(|| {
                     StorageError::Manifest(
@@ -496,6 +498,7 @@ pub async fn migrate_data_dir_with_steps(
                 write_checkpointed_log_dir(io, &raft_next, snap)
                     .await
                     .map_err(StorageError::StdIo)?;
+                write_raft_next_format_marker(&raft_next, next)?;
                 staged_log_swap = true;
             }
         }
@@ -557,6 +560,8 @@ pub async fn migrate_data_dir_with_steps(
                 )));
             }
             std::fs::rename(&raft_next, &raft_dir)?;
+            let _ = std::fs::remove_file(raft_dir.join(RAFT_NEXT_FORMAT_FILE));
+            sync_dir_best_effort(&raft_dir);
             sync_dir_best_effort(dir);
             if raft_old.try_exists()? {
                 std::fs::remove_dir_all(&raft_old)?;
@@ -664,19 +669,31 @@ fn find_step(steps: &[MigrationStep], from: u32, to: u32) -> Option<&MigrationSt
         .find(|s| s.from_version == from && s.to_version == to)
 }
 
-fn recover_pending_log_swap(
-    dir: &Path,
-    manifest_format: u32,
-    target_format: u32,
-) -> StorageResult<()> {
+fn write_raft_next_format_marker(raft_next: &Path, target_step_version: u32) -> StorageResult<()> {
+    use std::io::Write;
+    let marker = raft_next.join(RAFT_NEXT_FORMAT_FILE);
+    let mut file = std::fs::File::create(&marker)?;
+    writeln!(file, "{target_step_version}")?;
+    file.sync_all()?;
+    sync_dir_best_effort(raft_next);
+    Ok(())
+}
+
+fn read_raft_next_format_marker(raft_next: &Path) -> Option<u32> {
+    let text = std::fs::read_to_string(raft_next.join(RAFT_NEXT_FORMAT_FILE)).ok()?;
+    text.trim().parse().ok()
+}
+
+fn recover_pending_log_swap(dir: &Path, manifest_format: u32) -> StorageResult<()> {
     let raft_dir = dir.join(LOG_DIR);
     let raft_next = dir.join(RAFT_NEXT_DIR);
     let raft_old = dir.join(RAFT_OLD_DIR);
 
-    if manifest_format == target_format {
-        // A crash occurred after the atomic MANIFEST rename switched to the new
-        // format, before finishing the staged log-directory swap or cleanup.
-        if raft_next.try_exists()? {
+    if raft_next.try_exists()? {
+        if read_raft_next_format_marker(&raft_next) == Some(manifest_format) {
+            // The atomic MANIFEST rename for the step that staged `raft.next/`
+            // already committed (whether it was an intermediate or final step):
+            // finish swapping `raft.next/` into `raft/`.
             if raft_dir.try_exists()? {
                 if raft_old.try_exists()? {
                     std::fs::remove_dir_all(&raft_old)?;
@@ -684,24 +701,25 @@ fn recover_pending_log_swap(
                 std::fs::rename(&raft_dir, &raft_old)?;
             }
             std::fs::rename(&raft_next, &raft_dir)?;
+            let _ = std::fs::remove_file(raft_dir.join(RAFT_NEXT_FORMAT_FILE));
+            sync_dir_best_effort(&raft_dir);
             sync_dir_best_effort(dir);
-        }
-        if raft_old.try_exists()? {
-            std::fs::remove_dir_all(&raft_old)?;
-        }
-    } else {
-        // A crash occurred before the MANIFEST rename (or between steps):
-        // discard any unactivated staging directory and keep `raft/` intact.
-        if !raft_dir.try_exists()? && raft_old.try_exists()? {
-            std::fs::rename(&raft_old, &raft_dir)?;
-            sync_dir_best_effort(dir);
-        }
-        if raft_next.try_exists()? {
+        } else {
+            // Crash occurred before the atomic MANIFEST rename committed:
+            // discard the unactivated staging directory and keep `raft/` intact.
+            if !raft_dir.try_exists()? && raft_old.try_exists()? {
+                std::fs::rename(&raft_old, &raft_dir)?;
+                sync_dir_best_effort(dir);
+            }
             std::fs::remove_dir_all(&raft_next)?;
         }
-        if raft_old.try_exists()? {
-            std::fs::remove_dir_all(&raft_old)?;
-        }
+    } else if !raft_dir.try_exists()? && raft_old.try_exists()? {
+        std::fs::rename(&raft_old, &raft_dir)?;
+        sync_dir_best_effort(dir);
+    }
+
+    if raft_old.try_exists()? {
+        std::fs::remove_dir_all(&raft_old)?;
     }
     Ok(())
 }
@@ -1181,5 +1199,63 @@ mod tests {
         assert!(!msg.to_ascii_lowercase().contains("remove"), "{msg}");
 
         assert_eq!(before, snapshot_dir(dir.path()));
+    }
+
+    #[tokio::test]
+    async fn crash_after_manifest_on_intermediate_log_changing_step_completes_swap() {
+        let dir = tempfile::tempdir().unwrap();
+        seed_v1_dir_with_raft_log(dir.path()).await;
+
+        let mut steps = test_steps_1_to_3();
+        steps[0].changes_log_format = true;
+        steps[1].changes_log_format = false;
+
+        for cp in [
+            MigrationCrashPoint::AfterManifestBeforeCleanup { step_from: 1 },
+            MigrationCrashPoint::AfterLogMovedToOldBeforeNext { step_from: 1 },
+        ] {
+            let run_dir = tempfile::tempdir().unwrap();
+            copy_dir_recursive(dir.path(), run_dir.path());
+            let _ = std::fs::remove_file(run_dir.path().join("LOCK"));
+            let _ = std::fs::remove_file(run_dir.path().join(LOG_DIR).join("spare.tmp"));
+
+            let err = migrate_data_dir_with_steps(
+                &test_io(),
+                run_dir.path(),
+                3,
+                &steps,
+                MigrationPolicy::Auto,
+                Some(cp),
+            )
+            .await
+            .expect_err("expected intermediate crash point");
+            assert!(matches!(err, StorageError::CrashPoint(_)));
+            assert!(run_dir.path().join(RAFT_NEXT_DIR).exists());
+
+            let outcome = migrate_data_dir_with_steps(
+                &test_io(),
+                run_dir.path(),
+                3,
+                &steps,
+                MigrationPolicy::Auto,
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(
+                outcome,
+                MigrationOutcome::Migrated {
+                    from: 2,
+                    to: 3,
+                    steps: vec![3],
+                }
+            );
+            assert!(!run_dir
+                .path()
+                .join(LOG_DIR)
+                .join(RAFT_NEXT_FORMAT_FILE)
+                .exists());
+            verify_migrated_v3_dir(run_dir.path()).await;
+        }
     }
 }
