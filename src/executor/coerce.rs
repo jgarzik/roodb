@@ -680,58 +680,52 @@ fn coerce_integer(
             }
         },
         Datum::Timestamp(ts) => i128::from(ts),
-        Datum::Json(ref j) => match j {
-            serde_json::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    i128::from(i)
-                } else if let Some(u) = n.as_u64() {
-                    i128::from(u)
-                } else if let Some(f) = n.as_f64() {
-                    f.round() as i128
-                } else {
-                    0
+        Datum::Json(ref j) => {
+            let invalid_json_cast = || -> ExecutorResult<CoercionOutcome> {
+                let msg = format!(
+                    "Invalid JSON value for CAST to INTEGER from column {} at row {}",
+                    ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(3156, "22018", msg));
                 }
-            }
-            serde_json::Value::Bool(b) => i128::from(*b),
-            serde_json::Value::String(s) => {
-                let trimmed = s.trim();
-                if let Ok(i) = trimmed.parse::<i128>() {
-                    i
-                } else if let Ok(f) = trimmed.parse::<f64>() {
-                    if f.is_finite() {
+                Ok(CoercionOutcome::with_diag(
+                    make_int_datum(0i128.clamp(min, max), data_type, meta),
+                    DiagnosticLevel::Warning,
+                    3156,
+                    msg,
+                ))
+            };
+            match j {
+                serde_json::Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        i128::from(i)
+                    } else if let Some(u) = n.as_u64() {
+                        i128::from(u)
+                    } else if let Some(f) = n.as_f64() {
                         f.round() as i128
                     } else {
-                        return Err(ExecutorError::mysql(
-                            3156,
-                            "22018",
-                            format!(
-                                "Invalid JSON value for CAST to INTEGER from column {} at row {}",
-                                ctx.col_name, ctx.row_num
-                            ),
-                        ));
+                        0
                     }
-                } else {
-                    return Err(ExecutorError::mysql(
-                        3156,
-                        "22018",
-                        format!(
-                            "Invalid JSON value for CAST to INTEGER from column {} at row {}",
-                            ctx.col_name, ctx.row_num
-                        ),
-                    ));
                 }
+                serde_json::Value::Bool(b) => i128::from(*b),
+                serde_json::Value::String(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(i) = trimmed.parse::<i128>() {
+                        i
+                    } else if let Ok(f) = trimmed.parse::<f64>() {
+                        if f.is_finite() {
+                            f.round() as i128
+                        } else {
+                            return invalid_json_cast();
+                        }
+                    } else {
+                        return invalid_json_cast();
+                    }
+                }
+                _ => return invalid_json_cast(),
             }
-            _ => {
-                return Err(ExecutorError::mysql(
-                    3156,
-                    "22018",
-                    format!(
-                        "Invalid JSON value for CAST to INTEGER from column {} at row {}",
-                        ctx.col_name, ctx.row_num
-                    ),
-                ));
-            }
-        },
+        }
         Datum::Geometry(_) | Datum::Null => 0,
     };
 

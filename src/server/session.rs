@@ -248,6 +248,8 @@ pub struct Session {
     pub collation_connection: crate::collation::CollationId,
     /// Client character set (`@@SESSION.character_set_client`)
     pub character_set_client: crate::collation::CharsetId,
+    /// Server-level `--sysdate-is-now` setting (persists across `COM_RESET_CONNECTION`).
+    pub sysdate_is_now: bool,
     /// Results character set (`@@SESSION.character_set_results`; `None` when set to `NULL`)
     pub character_set_results: Option<crate::collation::CharsetId>,
     /// Session `auto_increment_increment` (1..=65535, default 1)
@@ -308,6 +310,7 @@ impl Session {
             // Character set / collation session defaults — MySQL 8.0 utf8mb4_0900_ai_ci
             collation_connection: crate::collation::CollationId::DEFAULT,
             character_set_client: crate::collation::CharsetId::Utf8mb4,
+            sysdate_is_now: false,
             character_set_results: Some(crate::collation::CharsetId::Utf8mb4),
             auto_increment_increment: 1,
             auto_increment_offset: 1,
@@ -341,6 +344,12 @@ impl Session {
                 "__sys_connection_id".to_string(),
                 Datum::Int(self.connection_id as i64),
             );
+            if self.sysdate_is_now {
+                w.insert(
+                    crate::executor::eval::SYSDATE_IS_NOW_VAR.to_string(),
+                    Datum::Bool(true),
+                );
+            }
             // Store user, current_user, current_role and database for SQL session functions
             let user_str = format!("{}@{}", self.user, self.client_host);
             let cur_user_str = match &self.account {
