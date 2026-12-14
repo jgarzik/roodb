@@ -72,6 +72,7 @@ enum MessageType {
     Members = 9,
     SnapshotStream = 10,
     TransferLeader = 11,
+    UpdateAddress = 12,
 }
 
 /// The least time a request to take over as leader is given to be answered.
@@ -101,12 +102,7 @@ pub fn is_unspecified(addr: &str) -> bool {
 
 /// Ask the node at `addr` who is in the cluster.
 pub async fn ask_members(tls_config: &RaftTlsConfig, addr: &str) -> Result<MembersReply, String> {
-    let connection = RaftNetworkConnection {
-        target: 0,
-        addr: Some(addr.to_string()),
-        tls_config: tls_config.clone(),
-        stream: tokio::sync::Mutex::new(None),
-    };
+    let connection = RaftNetworkConnection::ephemeral(0, addr, tls_config);
     connection
         .send_request(MessageType::Members, &(), std::time::Duration::from_secs(5))
         .await
@@ -139,12 +135,7 @@ pub(crate) const RPC_STATUS_OK: u8 = 1;
 /// would never hear of it. Tried a few times; a node that cannot be reached
 /// is down, and has nothing to stop.
 pub async fn notify_removed(tls_config: &RaftTlsConfig, id: NodeId, addr: &str) {
-    let connection = RaftNetworkConnection {
-        target: id,
-        addr: Some(addr.to_string()),
-        tls_config: tls_config.clone(),
-        stream: tokio::sync::Mutex::new(None),
-    };
+    let connection = RaftNetworkConnection::ephemeral(id, addr, tls_config);
     for _ in 0..5 {
         let sent: Result<bool, String> = connection
             .send_request(MessageType::Removed, &(), std::time::Duration::from_secs(5))
@@ -191,18 +182,53 @@ pub async fn request_join(
     own_addr: &str,
     instance: u64,
 ) -> Result<JoinReply, String> {
-    let connection = RaftNetworkConnection {
-        target: 0,
-        addr: Some(member.to_string()),
-        tls_config: tls_config.clone(),
-        stream: tokio::sync::Mutex::new(None),
-    };
+    let connection = RaftNetworkConnection::ephemeral(0, member, tls_config);
     connection
         .send_request(
             MessageType::Join,
             &JoinRequest {
                 addr: own_addr.to_string(),
                 instance,
+            },
+            std::time::Duration::from_secs(30),
+        )
+        .await
+}
+
+/// A cluster member asking the leader to update its recorded Raft address.
+#[derive(Serialize, Deserialize)]
+struct UpdateAddressRequest {
+    node_id: NodeId,
+    addr: String,
+}
+
+/// What a member answers to a node asking to update its advertised address.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum UpdateAddressReply {
+    /// Recorded in the cluster membership (or already set to this address).
+    Updated,
+    /// Ask the leader instead (at this address, if known).
+    NotLeader { leader: Option<String> },
+    /// Will not be done (unspecified address, unknown member, or address conflict).
+    Refused(String),
+    /// Transient failure; caller may retry.
+    Failed(String),
+}
+
+/// Ask the member at `member` to update `node_id`'s advertised Raft address to `new_addr`.
+pub async fn request_update_address(
+    tls_config: &RaftTlsConfig,
+    member: &str,
+    node_id: NodeId,
+    new_addr: &str,
+) -> Result<UpdateAddressReply, String> {
+    let connection = RaftNetworkConnection::ephemeral(0, member, tls_config);
+    connection
+        .send_request(
+            MessageType::UpdateAddress,
+            &UpdateAddressRequest {
+                node_id,
+                addr: new_addr.to_string(),
             },
             std::time::Duration::from_secs(30),
         )
@@ -224,6 +250,7 @@ impl TryFrom<u8> for MessageType {
             9 => Ok(Self::Members),
             10 => Ok(Self::SnapshotStream),
             11 => Ok(Self::TransferLeader),
+            12 => Ok(Self::UpdateAddress),
             _ => Err(()),
         }
     }
@@ -234,6 +261,10 @@ impl TryFrom<u8> for MessageType {
 pub struct RaftNetworkFactoryImpl {
     tls_config: RaftTlsConfig,
     nodes: Arc<RwLock<HashMap<NodeId, SocketAddr>>>,
+    /// Live `NodeId -> host:port` addresses synced from Raft's effective
+    /// membership so already-running replication and heartbeat streams pick up
+    /// address changes (`ChangeMembers::SetNodes`) without rebuilding streams.
+    live_addrs: Arc<RwLock<HashMap<NodeId, String>>>,
 }
 
 impl RaftNetworkFactoryImpl {
@@ -241,6 +272,7 @@ impl RaftNetworkFactoryImpl {
         Self {
             tls_config,
             nodes: Arc::new(RwLock::new(HashMap::new())),
+            live_addrs: Arc::new(RwLock::new(HashMap::new())),
         }
     }
 
@@ -250,6 +282,25 @@ impl RaftNetworkFactoryImpl {
 
     pub fn remove_node(&self, id: NodeId) {
         self.nodes.write().remove(&id);
+        self.live_addrs.write().remove(&id);
+    }
+
+    /// Update a single node's live advertised address immediately.
+    pub fn set_node_addr(&self, id: NodeId, addr: String) {
+        if !addr.is_empty() {
+            self.live_addrs.write().insert(id, addr);
+        }
+    }
+
+    /// Replace the live address table from the current Raft membership.
+    pub fn sync_membership_addrs(&self, addrs: impl IntoIterator<Item = (NodeId, String)>) {
+        let mut guard = self.live_addrs.write();
+        guard.clear();
+        for (id, addr) in addrs {
+            if !addr.is_empty() {
+                guard.insert(id, addr);
+            }
+        }
     }
 }
 
@@ -268,6 +319,7 @@ impl RaftNetworkFactory<TypeConfig> for RaftNetworkFactoryImpl {
         RaftNetworkConnection {
             target,
             addr,
+            live_addrs: Some(self.live_addrs.clone()),
             tls_config: self.tls_config.clone(),
             stream: tokio::sync::Mutex::new(None),
         }
@@ -279,16 +331,38 @@ type PeerStream = tokio_rustls::client::TlsStream<TcpStream>;
 /// A single network connection to a Raft peer
 pub struct RaftNetworkConnection {
     target: NodeId,
-    /// `host:port`; a host name is resolved each time a connection is made.
+    /// Fallback `host:port` recorded when this connection handle was created.
     addr: Option<String>,
-    /// The connection to the peer, kept between requests. Taken out for the
-    /// length of a request and put back when the request has been answered,
-    /// so a request that fails or is abandoned half way leaves none behind.
-    stream: tokio::sync::Mutex<Option<PeerStream>>,
+    /// Shared live `NodeId -> host:port` map updated from Raft membership.
+    live_addrs: Option<Arc<RwLock<HashMap<NodeId, String>>>>,
+    /// The connection to the peer and the address it was dialed at, kept
+    /// between requests. Dropped immediately if the peer's address changes, or
+    /// if a request fails / is abandoned half way.
+    stream: tokio::sync::Mutex<Option<(String, PeerStream)>>,
     tls_config: RaftTlsConfig,
 }
 
 impl RaftNetworkConnection {
+    fn ephemeral(target: NodeId, addr: &str, tls_config: &RaftTlsConfig) -> Self {
+        Self {
+            target,
+            addr: Some(addr.to_string()),
+            live_addrs: None,
+            stream: tokio::sync::Mutex::new(None),
+            tls_config: tls_config.clone(),
+        }
+    }
+
+    /// Resolve the peer's current address, preferring the live Raft membership
+    /// table over the initial fallback captured at `new_client()` time.
+    fn resolve_addr(&self) -> Option<String> {
+        if let Some(ref live) = self.live_addrs {
+            if let Some(addr) = live.read().get(&self.target) {
+                return Some(addr.clone());
+            }
+        }
+        self.addr.clone()
+    }
     /// Open a connection to the peer.
     async fn connect(&self, addr: &str) -> Result<PeerStream, String> {
         let stream = TcpStream::connect(addr).await.map_err(|e| e.to_string())?;
@@ -381,11 +455,11 @@ impl RaftNetworkConnection {
         Resp: serde::de::DeserializeOwned,
     {
         let operation = format!("{:?}", msg_type);
+        let resolved_addr = self.resolve_addr();
         let fail = |err: &dyn std::fmt::Display| {
-            describe(self.target, self.addr.as_deref(), &operation, err)
+            describe(self.target, resolved_addr.as_deref(), &operation, err)
         };
-        let addr = self
-            .addr
+        let addr = resolved_addr
             .as_deref()
             .ok_or_else(|| fail(&"address not configured"))?;
 
@@ -401,7 +475,13 @@ impl RaftNetworkConnection {
         buf.put_u32(len);
         buf.put_slice(&body);
 
-        let kept = self.stream.lock().await.take();
+        let kept = self
+            .stream
+            .lock()
+            .await
+            .take()
+            .filter(|(connected_addr, _)| connected_addr == addr)
+            .map(|(_, s)| s);
         let reused = kept.is_some();
         let mut tls_stream = match kept {
             Some(stream) => stream,
@@ -418,7 +498,7 @@ impl RaftNetworkConnection {
             Err(e) => return Err(fail(&e)),
         };
         self.verify_reply(responder_id, status, &resp_buf, fail)?;
-        *self.stream.lock().await = Some(tls_stream);
+        *self.stream.lock().await = Some((addr.to_string(), tls_stream));
         bincode::deserialize(&resp_buf).map_err(|e| fail(&e))
     }
 }
@@ -508,21 +588,22 @@ impl RaftNetworkConnection {
         view: Arc<dyn crate::storage::traits::SnapshotView>,
     ) -> Result<SnapshotResponse, String> {
         let operation = "Snapshot";
+        let resolved_addr = self.resolve_addr();
         let fail = |err: &dyn std::fmt::Display| {
-            describe(self.target, self.addr.as_deref(), operation, err)
+            describe(self.target, resolved_addr.as_deref(), operation, err)
         };
         let step = |what: &'static str| {
+            let addr_ref = resolved_addr.as_deref();
             move |_| {
                 describe(
                     self.target,
-                    self.addr.as_deref(),
+                    addr_ref,
                     operation,
                     format_args!("stalled while {what}"),
                 )
             }
         };
-        let addr = self
-            .addr
+        let addr = resolved_addr
             .as_deref()
             .ok_or_else(|| fail(&"address not configured"))?;
         let stream = tokio::time::timeout(SNAPSHOT_STALL, TcpStream::connect(addr))
@@ -621,12 +702,15 @@ pub struct RaftRpcHandler {
     removed: Arc<tokio::sync::Notify>,
     /// For asking other nodes whether that is true.
     tls_config: RaftTlsConfig,
+    /// Shared peer network factory so committed address updates take effect
+    /// immediately on existing replication and heartbeat connections.
+    network: RaftNetworkFactoryImpl,
     /// Where a snapshot sent to this node is written.
     storage: Arc<dyn crate::storage::StorageEngine>,
     /// Held while a snapshot is being received.
     receiving_snapshot: tokio::sync::Mutex<()>,
-    /// Held while a node is being admitted: Raft changes its membership
-    /// one step at a time.
+    /// Held while a node is being admitted or updated: Raft changes its
+    /// membership one step at a time.
     admitting: Arc<tokio::sync::Mutex<()>>,
     /// Nodes admitted by this process: address, the instance that asked,
     /// and the ID it was given.
@@ -640,6 +724,7 @@ impl RaftRpcHandler {
         alone: Arc<std::sync::atomic::AtomicBool>,
         removed: Arc<tokio::sync::Notify>,
         tls_config: RaftTlsConfig,
+        network: RaftNetworkFactoryImpl,
         storage: Arc<dyn crate::storage::StorageEngine>,
     ) -> Self {
         Self {
@@ -648,6 +733,7 @@ impl RaftRpcHandler {
             alone,
             removed,
             tls_config,
+            network,
             storage,
             receiving_snapshot: tokio::sync::Mutex::new(()),
             admitting: Arc::new(tokio::sync::Mutex::new(())),
@@ -886,6 +972,88 @@ impl RaftRpcHandler {
         JoinReply::Joined { node_id }
     }
 
+    /// Update a cluster member's advertised Raft address. Only the leader can;
+    /// any other member points the caller at the current leader.
+    async fn update_address(&self, request: UpdateAddressRequest) -> UpdateAddressReply {
+        use openraft::async_runtime::WatchReceiver;
+
+        let _one_at_a_time = self.admitting.lock().await;
+        let (id, leader, membership) = {
+            let metrics = self.raft.metrics();
+            let metrics = metrics.borrow_watched();
+            (
+                metrics.id,
+                metrics.current_leader,
+                metrics.membership_config.clone(),
+            )
+        };
+        if leader != Some(id) {
+            let leader = leader.and_then(|leader| {
+                membership
+                    .nodes()
+                    .find(|(node, _)| **node == leader)
+                    .map(|(_, node)| node.addr.clone())
+            });
+            return UpdateAddressReply::NotLeader { leader };
+        }
+        if is_unspecified(&request.addr) {
+            return UpdateAddressReply::Refused(format!(
+                "cannot advertise {:?}: give --advertise-host (or bind to a specific address)",
+                request.addr
+            ));
+        }
+        let Some((_, current)) = membership.nodes().find(|(nid, _)| **nid == request.node_id)
+        else {
+            return UpdateAddressReply::Refused(format!(
+                "node {} is not a member of the cluster",
+                request.node_id
+            ));
+        };
+        if current.addr == request.addr {
+            self.network.set_node_addr(request.node_id, request.addr);
+            return UpdateAddressReply::Updated;
+        }
+        if let Some((other_id, _)) = membership
+            .nodes()
+            .find(|(nid, node)| **nid != request.node_id && node.addr == request.addr)
+        {
+            return UpdateAddressReply::Refused(format!(
+                "{} is already the address of node {other_id}",
+                request.addr
+            ));
+        }
+
+        let nodes =
+            std::collections::BTreeMap::from([(request.node_id, Node::new(request.addr.clone()))]);
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            match self
+                .raft
+                .change_membership(openraft::ChangeMembers::SetNodes(nodes.clone()), true)
+                .await
+            {
+                Ok(_) => {
+                    self.network
+                        .set_node_addr(request.node_id, request.addr.clone());
+                    let _ = self.raft.trigger().reset_backoff([request.node_id]).await;
+                    tracing::info!(
+                        node_id = request.node_id,
+                        addr = %request.addr,
+                        "Updated cluster member advertised address"
+                    );
+                    return UpdateAddressReply::Updated;
+                }
+                Err(e)
+                    if crate::raft::node::membership_change_in_progress(&e)
+                        && tokio::time::Instant::now() < deadline =>
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                Err(e) => return UpdateAddressReply::Failed(e.to_string()),
+            }
+        }
+    }
+
     /// Handle an incoming RPC request
     pub async fn handle_request(&self, msg_type: u8, body: &[u8]) -> Result<Bytes, String> {
         let msg_type = MessageType::try_from(msg_type)
@@ -958,6 +1126,13 @@ impl RaftRpcHandler {
             MessageType::Join => {
                 let request: JoinRequest = bincode::deserialize(body).map_err(|e| e.to_string())?;
                 let reply = self.join(request).await;
+                let encoded = bincode::serialize(&reply).map_err(|e| e.to_string())?;
+                Ok(Bytes::from(encoded))
+            }
+            MessageType::UpdateAddress => {
+                let request: UpdateAddressRequest =
+                    bincode::deserialize(body).map_err(|e| e.to_string())?;
+                let reply = self.update_address(request).await;
                 let encoded = bincode::serialize(&reply).map_err(|e| e.to_string())?;
                 Ok(Bytes::from(encoded))
             }

@@ -16,7 +16,7 @@ use parking_lot::RwLock;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::oneshot;
+use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use crate::catalog::Catalog;
@@ -50,7 +50,8 @@ pub struct RaftNode {
     raft: Raft,
     network: RaftNetworkFactoryImpl,
     tls_config: RaftTlsConfig,
-    shutdown_tx: parking_lot::Mutex<Option<oneshot::Sender<()>>>,
+    shutdown_tx: parking_lot::Mutex<Option<watch::Sender<bool>>>,
+    rpc_server: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     log_store: LogStore,
     /// The storage the state machine applies to.
     storage: Arc<dyn StorageEngine>,
@@ -71,6 +72,8 @@ pub struct RaftNode {
     log_budget: Arc<AtomicU64>,
     /// The task that requests checkpoints.
     checkpointer: tokio::task::JoinHandle<()>,
+    /// Keeps `network`'s live peer address table in sync with Raft membership.
+    addr_syncer: tokio::task::JoinHandle<()>,
     /// The task that keeps row IDs reserved ahead of use.
     row_id_reserver: parking_lot::Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Held while a commit makes a reservation of its own, so that a burst
@@ -402,6 +405,7 @@ impl RaftNode {
             log_budget.clone(),
             alone.clone(),
         ));
+        let addr_syncer = tokio::spawn(membership_addr_sync_task(raft.clone(), network.clone()));
 
         // Runs on every node: only a leader's reservations succeed, and a
         // follower that becomes leader needs them at once.
@@ -414,6 +418,7 @@ impl RaftNode {
             network,
             tls_config,
             shutdown_tx: parking_lot::Mutex::new(None),
+            rpc_server: parking_lot::Mutex::new(None),
             log_store,
             storage,
             advertised_addr: None,
@@ -424,6 +429,7 @@ impl RaftNode {
             xa_registry,
             log_budget,
             checkpointer,
+            addr_syncer,
             row_id_reserver: parking_lot::Mutex::new(Some(row_id_reserver)),
             row_id_gate: tokio::sync::Mutex::new(()),
         })
@@ -504,6 +510,13 @@ impl RaftNode {
         self.correct_own_address().await
     }
 
+    fn recorded_own_address(&self) -> Option<String> {
+        self.members()
+            .into_iter()
+            .find(|(id, _, _)| *id == self.id)
+            .map(|(_, addr, _)| addr)
+    }
+
     /// Record the address this node is now told to advertise, if the
     /// membership has another. A node alone can change it freely: nobody
     /// else has been told the old one.
@@ -511,20 +524,122 @@ impl RaftNode {
         let Some(advertised) = &self.advertised_addr else {
             return Ok(());
         };
-        let recorded = self
-            .members()
-            .into_iter()
-            .find(|(id, _, _)| *id == self.id)
-            .map(|(_, addr, _)| addr);
-        if recorded.as_deref() == Some(advertised.as_str()) || !self.is_alone() {
+        if self.recorded_own_address().as_deref() == Some(advertised.as_str()) || !self.is_alone() {
             return Ok(());
         }
         let nodes = BTreeMap::from([(self.id, Node::new(advertised.clone()))]);
         self.raft
-            .change_membership(openraft::ChangeMembers::SetNodes(nodes), false)
+            .change_membership(openraft::ChangeMembers::SetNodes(nodes), true)
             .await
             .map_err(|e| RaftNodeError::Raft(e.to_string()))?;
+        self.network.set_node_addr(self.id, advertised.clone());
         Ok(())
+    }
+
+    /// When a member of a multi-node cluster restarts with a new
+    /// `--advertise-host` or `--raft-port`, update its recorded address in the
+    /// cluster membership before waiting for heartbeats from the leader (since
+    /// peers are still dialing its old address until the change commits).
+    async fn correct_own_address_in_cluster(&self, peers: &[String]) -> Result<(), RaftNodeError> {
+        use crate::raft::network::{is_unspecified, request_update_address, UpdateAddressReply};
+
+        let Some(advertised) = self.advertised_addr.clone() else {
+            return Ok(());
+        };
+        let Some(recorded) = self.recorded_own_address() else {
+            // Fresh joiner whose membership has not arrived yet: it was just
+            // admitted with `advertised`.
+            return Ok(());
+        };
+        if recorded == advertised {
+            return Ok(());
+        }
+        if is_unspecified(&advertised) {
+            return Err(RaftNodeError::Raft(format!(
+                "this node would advertise {advertised:?}, which other nodes cannot reach it at; \
+                 give --advertise-host (or bind to a specific address)"
+            )));
+        }
+
+        let deadline = tokio::time::Instant::now() + READY_TIMEOUT;
+        let mut candidates: Vec<String> = peers.to_vec();
+        let mut last_error = String::from("no reachable cluster peer");
+        loop {
+            if self.recorded_own_address().as_deref() == Some(advertised.as_str()) {
+                return Ok(());
+            }
+            if self.raft.is_leader() {
+                if let Some((other_id, _, _)) = self
+                    .members()
+                    .into_iter()
+                    .find(|(id, addr, _)| *id != self.id && *addr == advertised)
+                {
+                    return Err(RaftNodeError::Raft(format!(
+                        "cannot advertise {advertised}: it is already the address of node {other_id}"
+                    )));
+                }
+                let nodes = BTreeMap::from([(self.id, Node::new(advertised.clone()))]);
+                match self
+                    .raft
+                    .change_membership(openraft::ChangeMembers::SetNodes(nodes), true)
+                    .await
+                {
+                    Ok(_) => {
+                        self.network.set_node_addr(self.id, advertised.clone());
+                        tracing::info!(
+                            node_id = self.id,
+                            addr = %advertised,
+                            "Updated own advertised address as leader"
+                        );
+                        return Ok(());
+                    }
+                    Err(e)
+                        if membership_change_in_progress(&e)
+                            && tokio::time::Instant::now() < deadline =>
+                    {
+                        last_error = e.to_string();
+                    }
+                    Err(e) => {
+                        last_error = e.to_string();
+                    }
+                }
+            } else {
+                for peer in candidates.clone() {
+                    match request_update_address(&self.tls_config, &peer, self.id, &advertised)
+                        .await
+                    {
+                        Ok(UpdateAddressReply::Updated) => {
+                            self.network.set_node_addr(self.id, advertised.clone());
+                            return Ok(());
+                        }
+                        Ok(UpdateAddressReply::NotLeader {
+                            leader: Some(leader),
+                        }) => {
+                            if !candidates.contains(&leader) {
+                                candidates.insert(0, leader);
+                            }
+                            last_error = format!("{peer} is not the leader");
+                        }
+                        Ok(UpdateAddressReply::NotLeader { leader: None }) => {
+                            last_error = format!("{peer} knows no leader yet");
+                        }
+                        Ok(UpdateAddressReply::Refused(reason)) => {
+                            return Err(RaftNodeError::Raft(format!(
+                                "the cluster refused the advertised address update: {reason}"
+                            )));
+                        }
+                        Ok(UpdateAddressReply::Failed(e)) => last_error = e,
+                        Err(e) => last_error = e,
+                    }
+                }
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return Err(RaftNodeError::Raft(format!(
+                    "could not update advertised address to {advertised}: {last_error}"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
     }
 
     /// Put what storage already holds into the log, as the cluster's first
@@ -880,6 +995,10 @@ impl RaftNode {
             if crate::raft::network::removed_from_cluster(&self.tls_config, self.id, &peers).await {
                 return Err(removed());
             }
+            // If this member restarted with a new --advertise-host or
+            // --raft-port, tell the leader before waiting for heartbeats
+            // (peers are still dialing our old address until this commits).
+            self.correct_own_address_in_cluster(&peers).await?;
             loop {
                 let known = metrics.wait_until(|m| m.current_leader.is_some());
                 match tokio::time::timeout(Duration::from_secs(3), known).await {
@@ -971,24 +1090,29 @@ impl RaftNode {
             self.alone.clone(),
             self.removed.clone(),
             self.tls_config.clone(),
+            self.network.clone(),
             self.storage.clone(),
         ));
 
-        let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         *self.shutdown_tx.lock() = Some(shutdown_tx);
 
         tracing::info!(addr = %self.addr, "Raft RPC server listening");
 
-        tokio::spawn(async move {
+        let server_task = tokio::spawn(async move {
+            let mut conns = tokio::task::JoinSet::new();
             loop {
                 tokio::select! {
                     result = listener.accept() => {
+                        // Reap completed connection tasks so JoinSet stays bounded.
+                        while conns.try_join_next().is_some() {}
                         match result {
                             Ok((stream, peer_addr)) => {
                                 let acceptor = acceptor.clone();
                                 let handler = handler.clone();
-                                tokio::spawn(async move {
-                                    if let Err(e) = handle_rpc_connection(stream, acceptor, handler).await {
+                                let conn_shutdown = shutdown_rx.clone();
+                                conns.spawn(async move {
+                                    if let Err(e) = handle_rpc_connection(stream, acceptor, handler, conn_shutdown).await {
                                         tracing::warn!(%peer_addr, error = %e, "RPC connection error");
                                     }
                                 });
@@ -998,13 +1122,17 @@ impl RaftNode {
                             }
                         }
                     }
-                    _ = &mut shutdown_rx => {
+                    _ = shutdown_rx.changed() => {
                         tracing::info!("Raft RPC server shutting down");
                         break;
                     }
                 }
             }
+            drop(listener);
+            conns.abort_all();
+            while conns.join_next().await.is_some() {}
         });
+        *self.rpc_server.lock() = Some(server_task);
 
         Ok(())
     }
@@ -1124,11 +1252,16 @@ impl RaftNode {
     /// the log written out.
     pub async fn shutdown(&self) -> Result<(), RaftNodeError> {
         self.checkpointer.abort();
+        self.addr_syncer.abort();
         if let Some(reserver) = self.row_id_reserver.lock().take() {
             reserver.abort();
         }
         if let Some(tx) = self.shutdown_tx.lock().take() {
-            let _ = tx.send(());
+            let _ = tx.send(true);
+        }
+        let rpc_server = self.rpc_server.lock().take();
+        if let Some(handle) = rpc_server {
+            let _ = handle.await;
         }
         self.raft
             .shutdown()
@@ -1143,21 +1276,28 @@ async fn handle_rpc_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     handler: Arc<RaftRpcHandler>,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Requests and answers are small and each is waited for: they must go
     // out at once, not sit waiting for more to send with them.
     stream.set_nodelay(true)?;
-    let mut tls_stream = acceptor.accept(stream).await?;
+    let mut tls_stream = tokio::select! {
+        res = acceptor.accept(stream) => res?,
+        _ = shutdown_rx.changed() => return Ok(()),
+    };
 
     // A peer keeps its connection and sends one request after another.
     let node_id = handler.node_id();
     loop {
         // Read: [msg_type: u8][expected_target: u64][len: u32][body]
-        let msg_type = match tls_stream.read_u8().await {
-            Ok(msg_type) => msg_type,
-            // The peer has closed the connection between requests, cleanly
-            // or not: either way there is no request to answer.
-            Err(_) => return Ok(()),
+        let msg_type = tokio::select! {
+            res = tls_stream.read_u8() => match res {
+                Ok(msg_type) => msg_type,
+                // The peer has closed the connection between requests, cleanly
+                // or not: either way there is no request to answer.
+                Err(_) => return Ok(()),
+            },
+            _ = shutdown_rx.changed() => return Ok(()),
         };
         let expected_target = tls_stream.read_u64().await?;
         let len = tls_stream.read_u32().await? as usize;
@@ -1240,8 +1380,39 @@ impl Drop for RaftNode {
     fn drop(&mut self) {
         // These tasks hold a handle to Raft and would keep it alive.
         self.checkpointer.abort();
+        self.addr_syncer.abort();
         if let Some(reserver) = self.row_id_reserver.lock().take() {
             reserver.abort();
+        }
+        if let Some(tx) = self.shutdown_tx.lock().take() {
+            let _ = tx.send(true);
+        }
+        if let Some(handle) = self.rpc_server.lock().take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Keep `network`'s live peer address table synchronized with Raft's effective
+/// membership so already-running replication/heartbeat streams immediately dial
+/// updated peer addresses after `ChangeMembers::SetNodes`.
+async fn membership_addr_sync_task(raft: Raft, network: RaftNetworkFactoryImpl) {
+    use openraft::async_runtime::WatchReceiver;
+    let mut metrics = raft.metrics();
+    loop {
+        {
+            let m = metrics.borrow_watched();
+            let addrs: Vec<(NodeId, String)> = m
+                .membership_config
+                .nodes()
+                .map(|(id, node)| (*id, node.addr.clone()))
+                .collect();
+            if !addrs.is_empty() {
+                network.sync_membership_addrs(addrs);
+            }
+        }
+        if metrics.changed().await.is_err() {
+            return;
         }
     }
 }
