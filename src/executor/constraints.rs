@@ -3153,14 +3153,24 @@ pub fn format_fk_violation_detail(
         .filter_map(|&cid| child.get_column_by_id(cid).map(|c| format!("`{}`", c.name)))
         .collect();
     let p_cols: Vec<String> = parent_col_names.iter().map(|c| format!("`{c}`")).collect();
+    let mut actions = String::new();
+    if fk.on_delete.modifies_child() {
+        actions.push_str(" ON DELETE ");
+        actions.push_str(fk.on_delete.sql_name());
+    }
+    if fk.on_update.modifies_child() {
+        actions.push_str(" ON UPDATE ");
+        actions.push_str(fk.on_update.sql_name());
+    }
     format!(
-        "(`{}`.`{}`, CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}))",
+        "(`{}`.`{}`, CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({}){})",
         child.name.database,
         child.name.table,
         fk.name,
         child_cols.join(", "),
         parent_name.table,
-        p_cols.join(", ")
+        p_cols.join(", "),
+        actions,
     )
 }
 

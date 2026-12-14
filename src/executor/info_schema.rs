@@ -86,6 +86,21 @@ impl Executor for InfoSchemaScan {
                     self.privileges.as_deref(),
                 )
             }
+            VirtualTable::InfoSchema(InfoSchemaTable::SchemaPrivileges) => {
+                let snap = self.acl_store.as_ref().map(|a| a.snapshot());
+                crate::catalog::info_schema::materialize_schema_privileges(
+                    snap.as_deref(),
+                    self.privileges.as_deref(),
+                )
+            }
+            VirtualTable::InfoSchema(InfoSchemaTable::TablePrivileges) => {
+                let snap = self.acl_store.as_ref().map(|a| a.snapshot());
+                crate::catalog::info_schema::materialize_table_privileges(
+                    snap.as_deref(),
+                    self.privileges.as_deref(),
+                )
+            }
+            VirtualTable::InfoSchema(InfoSchemaTable::ColumnPrivileges) => Vec::new(),
             VirtualTable::InfoSchema(t) => {
                 let engine_name =
                     crate::executor::eval::effective_storage_engine_from_vars(&self.user_variables);

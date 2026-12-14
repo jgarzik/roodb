@@ -8867,11 +8867,7 @@ impl QueryEngine {
                 return self.send_ok().await;
             }
             return self
-                .send_error(
-                    codes::ER_NO_SUCH_TABLE,
-                    states::NO_SUCH_TABLE,
-                    &format!("Trigger '{}' not found", trigger_name),
-                )
+                .send_error(1360, states::GENERAL_ERROR, "Trigger does not exist")
                 .await;
         }
         match self

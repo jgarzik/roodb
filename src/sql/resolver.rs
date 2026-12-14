@@ -7166,10 +7166,17 @@ impl<'a> Resolver<'a> {
                     let cs = crate::collation::CharsetId::from_compat_name(&cs_name).ok_or_else(
                         || {
                             SqlError::from(crate::collation::CollationError::UnknownCharset(
-                                cs_name,
+                                cs_name.clone(),
                             ))
                         },
                     )?;
+                    if cs_name.eq_ignore_ascii_case("utf8") {
+                        self.push_warning(
+                            3719,
+                            "HY000",
+                            "'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.",
+                        );
+                    }
                     Ok(ResolvedExpr::Collate {
                         expr: Box::new(resolved_expr),
                         collation: cs.default_collation(),

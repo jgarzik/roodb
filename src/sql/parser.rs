@@ -2918,6 +2918,58 @@ impl Parser {
                     idx += 2;
                     continue;
                 }
+                // MySQL `NUMERIC [ (p[,s]) ] UNSIGNED` -> `DECIMAL ... UNSIGNED`
+                // (`sqlparser` 0.61 parses `DECIMAL UNSIGNED` but not `NUMERIC UNSIGNED`).
+                if text.eq_ignore_ascii_case("NUMERIC") {
+                    let mut after = idx + 1;
+                    if toks.get(after).is_some_and(|t| t.kind == TokKind::LParen) {
+                        let mut pdepth = 1i32;
+                        after += 1;
+                        while after < toks.len() && pdepth > 0 {
+                            match toks[after].kind {
+                                TokKind::LParen => pdepth += 1,
+                                TokKind::RParen => pdepth -= 1,
+                                _ => {}
+                            }
+                            after += 1;
+                        }
+                    }
+                    if word_eq(after, "UNSIGNED") {
+                        edits.push((tok.start, tok.end, "DECIMAL".to_string()));
+                        idx += 1;
+                        continue;
+                    }
+                }
+                // MySQL column shorthand `CHAR ASCII` / `VARCHAR(n) ASCII` -> `CHARACTER SET latin1`
+                // and `CHAR UNICODE` / `VARCHAR(n) UNICODE` -> `CHARACTER SET ucs2`.
+                if (text.eq_ignore_ascii_case("ASCII") || text.eq_ignore_ascii_case("UNICODE"))
+                    && idx > 0
+                    && toks.get(idx + 1).is_none_or(|t| t.kind != TokKind::LParen)
+                {
+                    let prev_is_str_type = match toks[idx - 1].kind {
+                        TokKind::RParen => true,
+                        TokKind::Word => {
+                            let prev = &sql[toks[idx - 1].start..toks[idx - 1].end];
+                            prev.eq_ignore_ascii_case("CHAR")
+                                || prev.eq_ignore_ascii_case("VARCHAR")
+                                || prev.eq_ignore_ascii_case("TEXT")
+                                || prev.eq_ignore_ascii_case("TINYTEXT")
+                                || prev.eq_ignore_ascii_case("MEDIUMTEXT")
+                                || prev.eq_ignore_ascii_case("LONGTEXT")
+                        }
+                        _ => false,
+                    };
+                    if prev_is_str_type {
+                        let repl = if text.eq_ignore_ascii_case("ASCII") {
+                            "CHARACTER SET latin1"
+                        } else {
+                            "CHARACTER SET ucs2"
+                        };
+                        edits.push((tok.start, tok.end, repl.to_string()));
+                        idx += 1;
+                        continue;
+                    }
+                }
                 if text.eq_ignore_ascii_case("BINARY")
                     && idx > 0
                     && toks.get(idx + 1).is_none_or(|t| t.kind != TokKind::LParen)
@@ -2932,6 +2984,8 @@ impl Parser {
                                 || prev.eq_ignore_ascii_case("TINYTEXT")
                                 || prev.eq_ignore_ascii_case("MEDIUMTEXT")
                                 || prev.eq_ignore_ascii_case("LONGTEXT")
+                                || prev.eq_ignore_ascii_case("ASCII")
+                                || prev.eq_ignore_ascii_case("UNICODE")
                                 || (idx >= 3
                                     && word_eq(idx - 3, "CHARACTER")
                                     && word_eq(idx - 2, "SET"))
@@ -4255,5 +4309,10 @@ mod tests {
         )
         .is_ok());
         assert!(Parser::parse_one("ALTER TABLE rename ADD COLUMN x INT").is_ok());
+        // Column-level CHAR ASCII / UNICODE shorthand attributes & NUMERIC UNSIGNED
+        assert!(Parser::parse_one(
+            "CREATE TABLE tb3 (f119 CHAR BINARY NOT NULL DEFAULT b'101', f120 CHAR ASCII NOT NULL DEFAULT b'101', f121 VARCHAR(10) UNICODE BINARY, f171 NUMERIC UNSIGNED, f172 NUMERIC(10, 2) UNSIGNED)"
+        )
+        .is_ok());
     }
 }
