@@ -1,0 +1,29 @@
+{
+  "suite": "official:json",
+  "summary": {
+    "total": 18,
+    "pass": 1,
+    "xfail": 17,
+    "pass_pct": 5.56
+  },
+  "tests": {
+    "json/array_index": "xfail",
+    "json/json_agg": "xfail",
+    "json/json_client_innodb": "pass",
+    "json/json_conversions": "xfail",
+    "json/json_ddl_innodb": "xfail",
+    "json/json_fulltext_innodb": "xfail",
+    "json/json_functions_innodb": "xfail",
+    "json/json_gcol_innodb": "xfail",
+    "json/json_group_concat_innodb": "xfail",
+    "json/json_innodb": "xfail",
+    "json/json_insert_innodb": "xfail",
+    "json/json_no_table": "xfail",
+    "json/json_perfschema": "xfail",
+    "json/json_prep_stmts": "xfail",
+    "json/json_schema": "xfail",
+    "json/json_schema_validation_report": "xfail",
+    "json/json_table": "xfail",
+    "json/json_value": "xfail"
+  }
+}

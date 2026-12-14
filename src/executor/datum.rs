@@ -217,7 +217,7 @@ impl Datum {
             Datum::Timestamp(t) => t.to_string(),
             Datum::Decimal { value, scale } => format_decimal(*value, *scale),
             Datum::Json(v) => {
-                let j = serde_json::to_string(v).unwrap_or_else(|_| "null".to_string());
+                let j = crate::executor::json::format_mysql_json(v);
                 format!(
                     "CAST({} AS JSON)",
                     crate::executor::procedure::mysql_string_literal(&j)
@@ -252,7 +252,7 @@ impl Datum {
             Datum::Bit { value, .. } => value.to_string(),
             Datum::Timestamp(t) => t.to_string(),
             Datum::Decimal { value, scale } => format_decimal(*value, *scale),
-            Datum::Json(v) => serde_json::to_string(v).unwrap_or_else(|_| "null".to_string()),
+            Datum::Json(v) => crate::executor::json::format_mysql_json(v),
         }
     }
 
@@ -820,6 +820,45 @@ pub(crate) fn cmp_json(a: &serde_json::Value, b: &serde_json::Value) -> Ordering
     }
 }
 
+/// Compare a `serde_json::Value` against a non-null, non-JSON SQL [`Datum`]
+/// using MySQL 8.0 JSON comparison rules (SQL scalars are promoted to JSON
+/// values; exact numeric comparison is used when both sides are numeric).
+fn cmp_json_with_datum(j: &serde_json::Value, d: &Datum) -> Ordering {
+    if let serde_json::Value::Number(n) = j {
+        if (n.as_i64().is_some() || n.as_u64().is_some()) && !matches!(d, Datum::Float(_)) {
+            if let Some(d_exact) = ExactNum::from_datum(d) {
+                return json_number_exact(n).cmp(&d_exact);
+            }
+        }
+        if let (Some(jf), Some(df)) = (n.as_f64(), d.numeric_as_f64()) {
+            let jf = if jf == 0.0 { 0.0 } else { jf };
+            let df = if df == 0.0 { 0.0 } else { df };
+            return jf.total_cmp(&df);
+        }
+    }
+    let rhs = match d {
+        Datum::Bool(b) => serde_json::Value::Bool(*b),
+        Datum::Int(i) => serde_json::Value::Number((*i).into()),
+        Datum::UnsignedInt(u) | Datum::Bit { value: u, .. } => {
+            serde_json::Value::Number((*u).into())
+        }
+        Datum::Float(f) => serde_json::Number::from_f64(*f)
+            .map(serde_json::Value::Number)
+            .unwrap_or(serde_json::Value::Null),
+        Datum::Decimal { value, scale } => {
+            let s = format_decimal(*value, *scale);
+            s.parse::<f64>()
+                .ok()
+                .and_then(serde_json::Number::from_f64)
+                .map(serde_json::Value::Number)
+                .unwrap_or(serde_json::Value::String(s))
+        }
+        Datum::String(s) => serde_json::Value::String(s.clone()),
+        other => serde_json::Value::String(other.to_display_string()),
+    };
+    cmp_json(j, &rhs)
+}
+
 pub(crate) fn hash_json<H: Hasher>(v: &serde_json::Value, state: &mut H) {
     json_type_rank(v).hash(state);
     match v {
@@ -879,6 +918,12 @@ impl Datum {
             ) => return super::key::compare_numeric_and_string(other, text).reverse(),
             (Datum::Bytes(a), Datum::String(b)) => return a.as_slice().cmp(b.as_bytes()),
             (Datum::String(a), Datum::Bytes(b)) => return a.as_bytes().cmp(b.as_slice()),
+            (Datum::Json(j), other) if !matches!(other, Datum::Null | Datum::Json(_)) => {
+                return cmp_json_with_datum(j, other);
+            }
+            (other, Datum::Json(j)) if !matches!(other, Datum::Null | Datum::Json(_)) => {
+                return cmp_json_with_datum(j, other).reverse();
+            }
             _ => {}
         }
         self.cmp_collated(other, collation)

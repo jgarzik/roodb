@@ -1,0 +1,179 @@
+--echo # === Wave 6: Official mysql-testsuite-8.0 conformance (Pillars A, B, C) ===
+
+--echo # === 1. Storage engine reflection (@@default_storage_engine) ===
+CREATE TABLE w6_eng (a INT, b VARCHAR(10), j JSON, t TEXT, bl BLOB, KEY idx_ab (a, b));
+SHOW CREATE TABLE w6_eng;
+SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'w6_eng';
+SET SESSION default_storage_engine = 'innodb';
+SHOW CREATE TABLE w6_eng;
+SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'w6_eng';
+SELECT ENGINE, SUPPORT FROM information_schema.ENGINES WHERE SUPPORT = 'DEFAULT';
+SET SESSION default_storage_engine = DEFAULT;
+SHOW CREATE TABLE w6_eng;
+DROP TABLE w6_eng;
+
+--echo # === 2. CHARSET=binary column promotion & introducer headers ===
+CREATE TABLE w6_bin (
+  c CHAR(4),
+  v VARCHAR(8),
+  t TEXT
+) CHARSET=binary;
+SHOW CREATE TABLE w6_bin;
+DROP TABLE w6_bin;
+SELECT _binary'';
+
+--echo # === 3. Virtual mysql.* tables in INFORMATION_SCHEMA ===
+SELECT COUNT(*) AS db_col_count
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'db';
+SELECT TABLE_NAME, TABLE_TYPE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME IN ('user', 'db', 'tables_priv')
+ORDER BY TABLE_NAME;
+
+--echo # === 4. Canonical MySQL 8.0 JSON formatting, key ordering, & scalar comparison ===
+SELECT JSON_OBJECT('long_key', 1, 'b', 2, 'a', 3, 'bb', 4);
+SELECT JSON_KEYS('{"long_key": 1, "b": 2, "a": 3, "bb": 4}');
+CREATE TABLE w6_j (id INT PRIMARY KEY, j JSON);
+INSERT INTO w6_j VALUES
+  (1, '{"int": 123, "dec": 3.14, "str": "xyz", "flag": true, "arr": [10, 20]}'),
+  (2, '{"int": 456, "dec": 9.5, "str": "abc", "flag": false, "arr": [30]}');
+SELECT id FROM w6_j WHERE j->'$.int' = 123;
+SELECT id FROM w6_j WHERE j->'$.dec' = 3.14;
+SELECT id FROM w6_j WHERE j->'$.str' = 'xyz';
+SELECT id FROM w6_j WHERE j->>'$.str' = 'abc';
+SELECT id FROM w6_j WHERE j->'$.flag' = TRUE;
+SELECT CAST('"123"' AS JSON) IN ('123', '456') AS in_match,
+       CAST('"123"' AS JSON) = JSON_EXTRACT('123', '$') AS str_vs_num;
+DROP TABLE w6_j;
+
+--echo # === 5. Strict JSON validation & MySQL 8.0 error codes ===
+--error 3152
+CREATE TABLE w6_jbad (j JSON NOT NULL PRIMARY KEY);
+CREATE TABLE w6_jval (j JSON);
+--error 3140
+INSERT INTO w6_jval VALUES (123);
+--error 3144
+INSERT INTO w6_jval VALUES (x'cafe');
+--error 3151
+INSERT INTO w6_jval VALUES (CONCAT('{"', REPEAT('a', 65536), '": 1}'));
+INSERT INTO w6_jval VALUES (CONCAT('{"', REPEAT('a', 65535), '": 1}'));
+SELECT LENGTH(j) > 65535 AS ok_65535 FROM w6_jval;
+DROP TABLE w6_jval;
+--error 3141
+SELECT JSON_EXTRACT('{ "a": tru }', '$');
+--error 3141
+SELECT JSON_CONTAINS_PATH('{ "a": tru }', 'all', '$');
+--error 3154
+SELECT JSON_CONTAINS_PATH('{"a": 1}', 'foo', '$.a');
+--error 3143
+SELECT JSON_EXTRACT('{"a": 1}', 'bad_path');
+--error 3146
+SELECT JSON_EXTRACT(123, '$');
+--error 3144
+SELECT JSON_EXTRACT(x'7b7d', '$');
+
+--echo # === 6. JSON auto-wrap [0] & JSON-to-INT coercion (3156) in generated columns ===
+CREATE TABLE w6_jgcol (
+  id INT,
+  j JSON,
+  gc INT GENERATED ALWAYS AS (JSON_EXTRACT(j, '$[0]'))
+);
+INSERT INTO w6_jgcol (id, j) VALUES (0, '"5"'), (1, '[]'), (2, '[1, 2]'), (3, '5');
+--error 3156
+INSERT INTO w6_jgcol (id, j) VALUES (4, '{}');
+--error 3156
+INSERT INTO w6_jgcol (id, j) VALUES (5, '"abc"');
+SELECT id, j, gc FROM w6_jgcol ORDER BY id;
+DROP TABLE w6_jgcol;
+
+--echo # === 7. Generated column SHOW CREATE TABLE, BEFORE triggers, FKs, & errors ===
+CREATE TABLE w6_gcol (
+  a INT,
+  b INT GENERATED ALWAYS AS (a % 2) VIRTUAL,
+  c INT GENERATED ALWAYS AS (a * 2) STORED,
+  d DATETIME,
+  e INT GENERATED ALWAYS AS (WEEK(d, 1)) VIRTUAL
+);
+SHOW CREATE TABLE w6_gcol;
+--error 3106
+ALTER TABLE w6_gcol MODIFY b INT GENERATED ALWAYS AS (a % 2) STORED;
+DROP TABLE w6_gcol;
+
+--error 3763
+CREATE TABLE w6_gbad1 (a VARCHAR(64), b VARCHAR(64) GENERATED ALWAYS AS (LOAD_FILE(a)) VIRTUAL);
+--error 3763
+CREATE TABLE w6_gbad2 (a VARCHAR(64), b VARCHAR(64) GENERATED ALWAYS AS (UPDATEXML(a, '/a', '<e/>')) VIRTUAL);
+
+CREATE TABLE w6_parent (a INT PRIMARY KEY);
+--error 3733
+CREATE TABLE w6_fk_v (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL, FOREIGN KEY (b) REFERENCES w6_parent(a));
+--error 3104
+CREATE TABLE w6_fk_usn (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED, FOREIGN KEY (b) REFERENCES w6_parent(a) ON UPDATE SET NULL);
+--error 3104
+CREATE TABLE w6_fk_uc (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED, FOREIGN KEY (b) REFERENCES w6_parent(a) ON UPDATE CASCADE);
+--error 3104
+CREATE TABLE w6_fk_dsn (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED, FOREIGN KEY (b) REFERENCES w6_parent(a) ON DELETE SET NULL);
+DROP TABLE w6_parent;
+
+CREATE TABLE w6_trg (
+  a INT,
+  b INT GENERATED ALWAYS AS (a / 10) VIRTUAL,
+  c INT GENERATED ALWAYS AS (a / 10) STORED
+);
+delimiter |;
+CREATE TRIGGER w6_bi BEFORE INSERT ON w6_trg FOR EACH ROW
+BEGIN
+  IF (NEW.b < 10) THEN
+    SET NEW.a := 100;
+    SET NEW.b := 9;
+    SET NEW.c := 9;
+  END IF;
+  IF (NEW.c > 50) THEN
+    SET NEW.a := 500;
+  END IF;
+END|
+delimiter ;|
+INSERT INTO w6_trg (a) VALUES (200), (10), (600);
+SELECT a, b, c FROM w6_trg ORDER BY a;
+DROP TRIGGER w6_bi;
+DROP TABLE w6_trg;
+
+--echo # === 8. ALTER TABLE ADD COLUMN ... KEY & INSERT ... SELECT ... ODKU ===
+CREATE TABLE w6_akey (a INT);
+--error 3106
+ALTER TABLE w6_akey ADD COLUMN b INT GENERATED ALWAYS AS (a + 1) VIRTUAL KEY;
+ALTER TABLE w6_akey ADD COLUMN b INT GENERATED ALWAYS AS (a + 1) STORED KEY;
+--error 1068
+ALTER TABLE w6_akey ADD COLUMN c INT GENERATED ALWAYS AS (a + 2) STORED PRIMARY KEY;
+SHOW CREATE TABLE w6_akey;
+DROP TABLE w6_akey;
+
+CREATE TABLE w6_odku (
+  i1 INT PRIMARY KEY,
+  i2 INT GENERATED ALWAYS AS (i1 + i1) STORED,
+  v INT DEFAULT 0
+);
+INSERT INTO w6_odku (i1, v) SELECT 5, 10;
+--error 3105
+INSERT INTO w6_odku (i1) SELECT 5 ON DUPLICATE KEY UPDATE i2 = 4;
+INSERT INTO w6_odku (i1) SELECT 5 ON DUPLICATE KEY UPDATE i2 = DEFAULT, v = v + 1;
+SELECT i1, i2, v FROM w6_odku;
+DROP TABLE w6_odku;
+
+--echo # === 9. Updatable views reading computed columns in UPDATE/DELETE ===
+CREATE TABLE w6_vbase (
+  a INT PRIMARY KEY,
+  b INT,
+  c INT GENERATED ALWAYS AS (-a) VIRTUAL
+);
+INSERT INTO w6_vbase (a, b) VALUES (10, 2), (20, 3), (30, 4);
+CREATE VIEW w6_v (a, e, f) AS SELECT a, b + 1, c + 1 FROM w6_vbase;
+UPDATE w6_v SET a = a + e;
+SELECT a, e, f FROM w6_v ORDER BY a;
+--error 1348
+UPDATE w6_v SET e = 99;
+DELETE FROM w6_v WHERE e >= 4;
+SELECT a, b, c FROM w6_vbase ORDER BY a;
+DROP VIEW w6_v;
+DROP TABLE w6_vbase;

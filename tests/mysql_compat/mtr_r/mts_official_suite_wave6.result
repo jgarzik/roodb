@@ -1,0 +1,260 @@
+# === Wave 6: Official mysql-testsuite-8.0 conformance (Pillars A, B, C) ===
+# === 1. Storage engine reflection (@@default_storage_engine) ===
+CREATE TABLE w6_eng (a INT, b VARCHAR(10), j JSON, t TEXT, bl BLOB, KEY idx_ab (a, b));
+SHOW CREATE TABLE w6_eng;
+Table	Create Table
+w6_eng	CREATE TABLE `w6_eng` (
+  `a` int DEFAULT NULL,
+  `b` varchar(10) DEFAULT NULL,
+  `j` json DEFAULT NULL,
+  `t` text,
+  `bl` blob,
+  KEY `idx_ab` (`a`,`b`)
+) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'w6_eng';
+ENGINE
+RooDB
+SET SESSION default_storage_engine = 'innodb';
+SHOW CREATE TABLE w6_eng;
+Table	Create Table
+w6_eng	CREATE TABLE `w6_eng` (
+  `a` int DEFAULT NULL,
+  `b` varchar(10) DEFAULT NULL,
+  `j` json DEFAULT NULL,
+  `t` text,
+  `bl` blob,
+  KEY `idx_ab` (`a`,`b`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'w6_eng';
+ENGINE
+InnoDB
+SELECT ENGINE, SUPPORT FROM information_schema.ENGINES WHERE SUPPORT = 'DEFAULT';
+ENGINE	SUPPORT
+InnoDB	DEFAULT
+SET SESSION default_storage_engine = DEFAULT;
+SHOW CREATE TABLE w6_eng;
+Table	Create Table
+w6_eng	CREATE TABLE `w6_eng` (
+  `a` int DEFAULT NULL,
+  `b` varchar(10) DEFAULT NULL,
+  `j` json DEFAULT NULL,
+  `t` text,
+  `bl` blob,
+  KEY `idx_ab` (`a`,`b`)
+) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE w6_eng;
+# === 2. CHARSET=binary column promotion & introducer headers ===
+CREATE TABLE w6_bin (
+c CHAR(4),
+v VARCHAR(8),
+t TEXT
+) CHARSET=binary;
+SHOW CREATE TABLE w6_bin;
+Table	Create Table
+w6_bin	CREATE TABLE `w6_bin` (
+  `c` binary(4) DEFAULT NULL,
+  `v` varbinary(8) DEFAULT NULL,
+  `t` blob
+) ENGINE=RooDB DEFAULT CHARSET=binary
+DROP TABLE w6_bin;
+SELECT _binary'';
+
+
+# === 3. Virtual mysql.* tables in INFORMATION_SCHEMA ===
+SELECT COUNT(*) AS db_col_count
+FROM information_schema.COLUMNS
+WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME = 'db';
+db_col_count
+22
+SELECT TABLE_NAME, TABLE_TYPE
+FROM information_schema.TABLES
+WHERE TABLE_SCHEMA = 'mysql' AND TABLE_NAME IN ('user', 'db', 'tables_priv')
+ORDER BY TABLE_NAME;
+TABLE_NAME	TABLE_TYPE
+db	BASE TABLE
+tables_priv	BASE TABLE
+user	BASE TABLE
+# === 4. Canonical MySQL 8.0 JSON formatting, key ordering, & scalar comparison ===
+SELECT JSON_OBJECT('long_key', 1, 'b', 2, 'a', 3, 'bb', 4);
+JSON_OBJECT('long_key', 1, 'b', 2, 'a', 3, 'bb', 4)
+{"a": 3, "b": 2, "bb": 4, "long_key": 1}
+SELECT JSON_KEYS('{"long_key": 1, "b": 2, "a": 3, "bb": 4}');
+JSON_KEYS('{"long_key": 1, "b": 2, "a": 3, "bb": 4}')
+["a", "b", "bb", "long_key"]
+CREATE TABLE w6_j (id INT PRIMARY KEY, j JSON);
+INSERT INTO w6_j VALUES
+(1, '{"int": 123, "dec": 3.14, "str": "xyz", "flag": true, "arr": [10, 20]}'),
+(2, '{"int": 456, "dec": 9.5, "str": "abc", "flag": false, "arr": [30]}');
+SELECT id FROM w6_j WHERE j->'$.int' = 123;
+id
+1
+SELECT id FROM w6_j WHERE j->'$.dec' = 3.14;
+id
+1
+SELECT id FROM w6_j WHERE j->'$.str' = 'xyz';
+id
+1
+SELECT id FROM w6_j WHERE j->>'$.str' = 'abc';
+id
+2
+SELECT id FROM w6_j WHERE j->'$.flag' = TRUE;
+id
+1
+SELECT CAST('"123"' AS JSON) IN ('123', '456') AS in_match,
+CAST('"123"' AS JSON) = JSON_EXTRACT('123', '$') AS str_vs_num;
+in_match	str_vs_num
+1	0
+DROP TABLE w6_j;
+# === 5. Strict JSON validation & MySQL 8.0 error codes ===
+CREATE TABLE w6_jbad (j JSON NOT NULL PRIMARY KEY);
+ERROR 42000: JSON column 'j' supports indexing only via generated columns on a specified JSON path.
+CREATE TABLE w6_jval (j JSON);
+INSERT INTO w6_jval VALUES (123);
+ERROR 22032: Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 'j'.
+INSERT INTO w6_jval VALUES (x'cafe');
+ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+INSERT INTO w6_jval VALUES (CONCAT('{"', REPEAT('a', 65536), '": 1}'));
+ERROR 22032: JSON document contains a key that is too long.
+INSERT INTO w6_jval VALUES (CONCAT('{"', REPEAT('a', 65535), '": 1}'));
+SELECT LENGTH(j) > 65535 AS ok_65535 FROM w6_jval;
+ok_65535
+1
+DROP TABLE w6_jval;
+SELECT JSON_EXTRACT('{ "a": tru }', '$');
+ERROR 22032: Invalid JSON text in argument 1 to function json_extract: "Invalid value." at position 0.
+SELECT JSON_CONTAINS_PATH('{ "a": tru }', 'all', '$');
+ERROR 22032: Invalid JSON text in argument 1 to function json_contains_path: "Invalid value." at position 0.
+SELECT JSON_CONTAINS_PATH('{"a": 1}', 'foo', '$.a');
+ERROR 42000: The oneOrAll argument to json_contains_path may take these values only: 'one' or 'all'.
+SELECT JSON_EXTRACT('{"a": 1}', 'bad_path');
+ERROR 42000: Invalid JSON path expression. The error is around character position 1.
+SELECT JSON_EXTRACT(123, '$');
+ERROR 22032: Invalid data type for JSON data in argument 1 to function json_extract; a JSON string or JSON type is required.
+SELECT JSON_EXTRACT(x'7b7d', '$');
+ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
+# === 6. JSON auto-wrap [0] & JSON-to-INT coercion (3156) in generated columns ===
+CREATE TABLE w6_jgcol (
+id INT,
+j JSON,
+gc INT GENERATED ALWAYS AS (JSON_EXTRACT(j, '$[0]'))
+);
+INSERT INTO w6_jgcol (id, j) VALUES (0, '"5"'), (1, '[]'), (2, '[1, 2]'), (3, '5');
+INSERT INTO w6_jgcol (id, j) VALUES (4, '{}');
+ERROR 22018: Invalid JSON value for CAST to INTEGER from column gc at row 1
+INSERT INTO w6_jgcol (id, j) VALUES (5, '"abc"');
+ERROR 22018: Invalid JSON value for CAST to INTEGER from column gc at row 1
+SELECT id, j, gc FROM w6_jgcol ORDER BY id;
+id	j	gc
+0	"5"	5
+1	[]	NULL
+2	[1, 2]	1
+3	5	5
+DROP TABLE w6_jgcol;
+# === 7. Generated column SHOW CREATE TABLE, BEFORE triggers, FKs, & errors ===
+CREATE TABLE w6_gcol (
+a INT,
+b INT GENERATED ALWAYS AS (a % 2) VIRTUAL,
+c INT GENERATED ALWAYS AS (a * 2) STORED,
+d DATETIME,
+e INT GENERATED ALWAYS AS (WEEK(d, 1)) VIRTUAL
+);
+SHOW CREATE TABLE w6_gcol;
+Table	Create Table
+w6_gcol	CREATE TABLE `w6_gcol` (
+  `a` int DEFAULT NULL,
+  `b` int GENERATED ALWAYS AS ((`a` % 2)) VIRTUAL,
+  `c` int GENERATED ALWAYS AS ((`a` * 2)) STORED,
+  `d` datetime DEFAULT NULL,
+  `e` int GENERATED ALWAYS AS (week(`d`,1)) VIRTUAL
+) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+ALTER TABLE w6_gcol MODIFY b INT GENERATED ALWAYS AS (a % 2) STORED;
+ERROR HY000: 'Changing the STORED status' is not supported for generated columns.
+DROP TABLE w6_gcol;
+CREATE TABLE w6_gbad1 (a VARCHAR(64), b VARCHAR(64) GENERATED ALWAYS AS (LOAD_FILE(a)) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: load_file.
+CREATE TABLE w6_gbad2 (a VARCHAR(64), b VARCHAR(64) GENERATED ALWAYS AS (UPDATEXML(a, '/a', '<e/>')) VIRTUAL);
+ERROR HY000: Expression of generated column 'b' contains a disallowed function: updatexml.
+CREATE TABLE w6_parent (a INT PRIMARY KEY);
+CREATE TABLE w6_fk_v (a INT, b INT GENERATED ALWAYS AS (a + 1) VIRTUAL, FOREIGN KEY (b) REFERENCES w6_parent(a));
+ERROR HY000: Foreign key 'w6_fk_v_ibfk_1' uses virtual column 'b' which is not supported.
+CREATE TABLE w6_fk_usn (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED, FOREIGN KEY (b) REFERENCES w6_parent(a) ON UPDATE SET NULL);
+ERROR HY000: Cannot define foreign key with ON UPDATE SET NULL clause on a generated column.
+CREATE TABLE w6_fk_uc (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED, FOREIGN KEY (b) REFERENCES w6_parent(a) ON UPDATE CASCADE);
+ERROR HY000: Cannot define foreign key with ON UPDATE CASCADE clause on a generated column.
+CREATE TABLE w6_fk_dsn (a INT, b INT GENERATED ALWAYS AS (a + 1) STORED, FOREIGN KEY (b) REFERENCES w6_parent(a) ON DELETE SET NULL);
+ERROR HY000: Cannot define foreign key with ON DELETE SET NULL clause on a generated column.
+DROP TABLE w6_parent;
+CREATE TABLE w6_trg (
+a INT,
+b INT GENERATED ALWAYS AS (a / 10) VIRTUAL,
+c INT GENERATED ALWAYS AS (a / 10) STORED
+);
+CREATE TRIGGER w6_bi BEFORE INSERT ON w6_trg FOR EACH ROW
+BEGIN
+IF (NEW.b < 10) THEN
+SET NEW.a := 100;
+SET NEW.b := 9;
+SET NEW.c := 9;
+END IF;
+IF (NEW.c > 50) THEN
+SET NEW.a := 500;
+END IF;
+END|
+INSERT INTO w6_trg (a) VALUES (200), (10), (600);
+SELECT a, b, c FROM w6_trg ORDER BY a;
+a	b	c
+100	10	10
+200	20	20
+500	50	50
+DROP TRIGGER w6_bi;
+DROP TABLE w6_trg;
+# === 8. ALTER TABLE ADD COLUMN ... KEY & INSERT ... SELECT ... ODKU ===
+CREATE TABLE w6_akey (a INT);
+ALTER TABLE w6_akey ADD COLUMN b INT GENERATED ALWAYS AS (a + 1) VIRTUAL KEY;
+ERROR HY000: 'Defining a virtual generated column as primary key' is not supported for generated columns.
+ALTER TABLE w6_akey ADD COLUMN b INT GENERATED ALWAYS AS (a + 1) STORED KEY;
+ALTER TABLE w6_akey ADD COLUMN c INT GENERATED ALWAYS AS (a + 2) STORED PRIMARY KEY;
+ERROR 42000: Multiple primary key defined
+SHOW CREATE TABLE w6_akey;
+Table	Create Table
+w6_akey	CREATE TABLE `w6_akey` (
+  `a` int DEFAULT NULL,
+  `b` int GENERATED ALWAYS AS ((`a` + 1)) STORED NOT NULL,
+  PRIMARY KEY (`b`)
+) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
+DROP TABLE w6_akey;
+CREATE TABLE w6_odku (
+i1 INT PRIMARY KEY,
+i2 INT GENERATED ALWAYS AS (i1 + i1) STORED,
+v INT DEFAULT 0
+);
+INSERT INTO w6_odku (i1, v) SELECT 5, 10;
+INSERT INTO w6_odku (i1) SELECT 5 ON DUPLICATE KEY UPDATE i2 = 4;
+ERROR HY000: The value specified for generated column 'i2' in table 'w6_odku' is not allowed.
+INSERT INTO w6_odku (i1) SELECT 5 ON DUPLICATE KEY UPDATE i2 = DEFAULT, v = v + 1;
+SELECT i1, i2, v FROM w6_odku;
+i1	i2	v
+5	10	11
+DROP TABLE w6_odku;
+# === 9. Updatable views reading computed columns in UPDATE/DELETE ===
+CREATE TABLE w6_vbase (
+a INT PRIMARY KEY,
+b INT,
+c INT GENERATED ALWAYS AS (-a) VIRTUAL
+);
+INSERT INTO w6_vbase (a, b) VALUES (10, 2), (20, 3), (30, 4);
+CREATE VIEW w6_v (a, e, f) AS SELECT a, b + 1, c + 1 FROM w6_vbase;
+UPDATE w6_v SET a = a + e;
+SELECT a, e, f FROM w6_v ORDER BY a;
+a	e	f
+13	3	-12
+24	4	-23
+35	5	-34
+UPDATE w6_v SET e = 99;
+ERROR HY000: Column 'e' is not updatable
+DELETE FROM w6_v WHERE e >= 4;
+SELECT a, b, c FROM w6_vbase ORDER BY a;
+a	b	c
+13	2	-13
+DROP VIEW w6_v;
+DROP TABLE w6_vbase;

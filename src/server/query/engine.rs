@@ -523,6 +523,7 @@ impl QueryEngine {
         session.metadata_lock_wait = ctx.txn_manager.metadata_locks().default_wait();
         session.apply_defaults(ctx.txn_manager.defaults());
         session.apply_global_sysvars(&ctx.global_sysvars.read());
+        session.sysdate_is_now = ctx.sysdate_is_now;
         session.init_eval_flags();
         let interrupt = Interrupt::new();
         // As MySQL shows a TCP client's host: `ip:port`.
@@ -1243,9 +1244,18 @@ impl QueryEngine {
     /// place of the end-of-rows marker; the connection stays usable.
     /// Start a result set (nothing, when its rows go to no one).
     fn begin_rows(&mut self, columns: &[crate::planner::logical::OutputColumn]) {
+        self.begin_rows_with_tables(columns, &[]);
+    }
+
+    fn begin_rows_with_tables(
+        &mut self,
+        columns: &[crate::planner::logical::OutputColumn],
+        tables: &[String],
+    ) {
         if !self.rows_as_ok {
             let schema = self.session.database.as_deref().unwrap_or("");
-            self.out.begin_result_set(columns, schema);
+            self.out
+                .begin_result_set_with_tables(columns, tables, schema);
         }
     }
 
@@ -1266,13 +1276,25 @@ impl QueryEngine {
         }
     }
 
+    #[cfg(test)]
     async fn stream_rows(
         &mut self,
         columns: &[crate::planner::logical::OutputColumn],
         executor: &mut dyn Executor,
         start: StatementStart,
     ) -> ProtocolResult<()> {
-        self.begin_rows(columns);
+        self.stream_rows_with_tables(columns, &[], executor, start)
+            .await
+    }
+
+    async fn stream_rows_with_tables(
+        &mut self,
+        columns: &[crate::planner::logical::OutputColumn],
+        tables: &[String],
+        executor: &mut dyn Executor,
+        start: StatementStart,
+    ) -> ProtocolResult<()> {
+        self.begin_rows_with_tables(columns, tables);
 
         let mut row_error = None;
         let mut row_count = 0u64;
@@ -2421,8 +2443,14 @@ impl QueryEngine {
             .with_stored_fn_host(host);
             let mut executor = engine.build_compiled_async(compiled, params).await?;
 
-            self.send_result_set(&compiled.output_columns, &mut *executor, start)
-                .await?;
+            let tables = plan.output_table_names();
+            self.send_result_set_with_tables(
+                &compiled.output_columns,
+                &tables,
+                &mut *executor,
+                start,
+            )
+            .await?;
             if let Some(txn_id) = implicit_txn_id {
                 self.end_implicit_txn(txn_id, false).await?;
             }
@@ -2531,12 +2559,22 @@ impl QueryEngine {
             self.session
                 .set_user_variable("__sys_row_count", Datum::Int(affected as i64));
 
+            let info = if matches!(plan, PhysicalPlan::AlterTable { .. }) {
+                Some(format!(
+                    "Records: {}  Duplicates: 0  Warnings: {}",
+                    affected,
+                    self.session.diagnostics.warning_count()
+                ))
+            } else {
+                None
+            };
             let status = self.status();
             self.out.ok(
                 OkInfo {
                     affected_rows: affected,
                     last_insert_id,
                     command,
+                    info,
                     ..Default::default()
                 },
                 status,
@@ -3474,9 +3512,12 @@ impl QueryEngine {
             } else {
                 Datum::Null
             };
+            let engine_name = crate::executor::eval::effective_storage_engine_from_vars(
+                &self.session.user_variables(),
+            );
             rows.push(crate::executor::row::Row::new(vec![
                 Datum::String(name),
-                Datum::String("RooDB".to_string()),
+                Datum::String(engine_name),
                 Datum::Int(10),
                 Datum::String("Dynamic".to_string()),
                 Datum::Int(stats.row_count as i64),
@@ -3670,15 +3711,17 @@ impl QueryEngine {
         self.send_collected_result_set(&columns, rows).await
     }
 
-    /// Open an executor and send its rows to the client
-    async fn send_result_set(
+    /// Open an executor and send its rows to the client with per-column table metadata.
+    async fn send_result_set_with_tables(
         &mut self,
         columns: &[crate::planner::logical::OutputColumn],
+        tables: &[String],
         executor: &mut dyn Executor,
         start: StatementStart,
     ) -> ProtocolResult<()> {
         executor.open().await?;
-        self.stream_rows(columns, executor, start).await
+        self.stream_rows_with_tables(columns, tables, executor, start)
+            .await
     }
 
     /// Send a result set from pre-collected rows (used for UNION)
@@ -7554,8 +7597,11 @@ impl QueryEngine {
         }
         // SHOW ENGINES
         else if sql_upper.starts_with("SHOW ENGINES") || sql_upper.starts_with("SHOW STORAGE") {
+            let engine_name = crate::executor::eval::effective_storage_engine_from_vars(
+                &self.session.user_variables(),
+            );
             let rows: Vec<Vec<String>> = vec![vec![
-                "RooDB".to_string(),
+                engine_name,
                 "DEFAULT".to_string(),
                 "RooDB LSM storage engine".to_string(),
                 "YES".to_string(),

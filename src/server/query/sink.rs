@@ -88,6 +88,18 @@ pub trait ResponseSink: Send + Sync + 'static {
     /// database, for protocols that report it in column metadata.
     fn begin_result_set(&mut self, columns: &[OutputColumn], schema: &str);
 
+    /// Start a result set with per-column source table names (for wire protocol
+    /// `Table`/`Org_table` metadata). Defaults to [`begin_result_set`].
+    fn begin_result_set_with_tables(
+        &mut self,
+        columns: &[OutputColumn],
+        tables: &[String],
+        schema: &str,
+    ) {
+        let _ = tables;
+        self.begin_result_set(columns, schema);
+    }
+
     /// Emit one row of the current result set.
     fn row(&mut self, row: &Row);
 

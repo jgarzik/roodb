@@ -942,10 +942,17 @@ errors 3141/3143), `JSON_KEYS`, `JSON_TYPE`, `JSON_VALID`, `JSON_LENGTH`,
 `JSON_ARRAY_APPEND`, `JSON_ARRAY_INSERT`, `JSON_MERGE_PRESERVE`,
 `JSON_MERGE_PATCH`, `JSON_CONTAINS`, `JSON_CONTAINS_PATH`, `JSON_SEARCH`,
 `JSON_OVERLAPS`, `JSON_SCHEMA_VALID`, `JSON_SCHEMA_VALIDATION_REPORT` (enforces
-error 3853 for non-object schemas and checks the schema's `type`). `JSON`
-columns validate incoming values with MySQL errors 3140 (invalid JSON text /
-non-JSON non-string value) and 3144 (binary charset); `CAST(temporal AS JSON)`
-and `CAST(x'...' AS JSON)` produce JSON string / base64-opaque values.
+error 3853 for non-object schemas and checks the schema's `type`). JSON values
+display in canonical MySQL 8.0 format (`", "` / `": "` spacing, object keys
+sorted by `(byte_len, byte_order)`), compare against SQL scalars in `=` / `IN`
+expressions, auto-wrap non-arrays for `$[0]`, and enforce strict MySQL 8.0
+validation errors: 3140 (invalid JSON text or non-string scalar into `JSON`
+column), 3141 (invalid JSON text argument), 3143 (invalid path), 3144 (binary
+charset), 3146 (invalid scalar argument type), 3151 (object key > 65535 bytes),
+3152 (`JSON` column indexing only via generated columns), 3154 (invalid
+`one`/`all` mode), and 3156 (invalid JSON-to-integer coercion). `CAST(temporal
+AS JSON)` and `CAST(x'...' AS JSON)` produce JSON string / base64-opaque
+values.
 
 ### Hashing, encryption, compression
 
@@ -1390,7 +1397,7 @@ GLOBAL` updates). Unknown variables return MySQL error 1193.
 | `character_set_server`, `collation_server` | `utf8mb4` / `utf8mb4_0900_ai_ci` |
 | `time_zone` | `SYSTEM` |
 | `system_time_zone` | `UTC` |
-| `default_storage_engine`, `storage_engine` | `RooDB` |
+| `default_storage_engine`, `storage_engine` | `RooDB` (reflected dynamically in `SHOW CREATE TABLE`, `SHOW TABLE STATUS`, `SHOW ENGINES`, `I_S.TABLES`, and `I_S.ENGINES` when changed via `SET`) |
 | `lower_case_table_names` | `0` |
 | `have_ssl`, `have_openssl` | `YES` |
 | `wait_timeout`, `interactive_timeout` | `28800` |

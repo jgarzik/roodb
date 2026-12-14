@@ -40,6 +40,7 @@ fn settings(data_dir: &Path, certs: &RaftCertFiles, port: u16) -> ServerSettings
         secure_file_priv: None,
         ddl_backfill_batch_size: roodb::server::ddl_jobs::DEFAULT_DDL_BACKFILL_BATCH_SIZE,
         no_migrate: false,
+        sysdate_is_now: false,
     }
 }
 

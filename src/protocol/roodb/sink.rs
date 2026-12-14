@@ -193,11 +193,21 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
     }
 
     fn begin_result_set(&mut self, columns: &[OutputColumn], schema: &str) {
+        self.begin_result_set_with_tables(columns, &[], schema);
+    }
+
+    fn begin_result_set_with_tables(
+        &mut self,
+        columns: &[OutputColumn],
+        tables: &[String],
+        schema: &str,
+    ) {
         self.emit_pending(true);
 
         self.packet(&encode_column_count(columns.len() as u64));
-        for col in columns {
-            let def = ColumnDefinition41::from_output_column(col, "", schema);
+        for (i, col) in columns.iter().enumerate() {
+            let tbl = tables.get(i).map(String::as_str).unwrap_or("");
+            let def = ColumnDefinition41::from_output_column(col, tbl, schema);
             self.packet(&def.encode());
         }
         if !self.deprecate_eof {

@@ -46,6 +46,8 @@ pub struct ServerContext {
     pub port: u16,
     /// Primary-driven online DDL and table-rebuild job runner.
     pub ddl_jobs: Arc<DdlJobRunner>,
+    /// Make `SYSDATE()` behave identically to `NOW()` (`--sysdate-is-now`).
+    pub sysdate_is_now: bool,
 }
 
 impl ServerContext {
@@ -78,6 +80,7 @@ impl ServerContext {
             data_dir: format!("./data{}", std::path::MAIN_SEPARATOR),
             port: 3307,
             ddl_jobs,
+            sysdate_is_now: false,
         }
     }
 

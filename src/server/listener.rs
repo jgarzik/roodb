@@ -103,6 +103,12 @@ impl RooDbServer {
         self
     }
 
+    /// Configure `--sysdate-is-now` (alias `SYSDATE()` to `NOW()`).
+    pub fn sysdate_is_now(mut self, enabled: bool) -> Self {
+        self.ctx.sysdate_is_now = enabled;
+        self
+    }
+
     /// Get the listen address
     pub fn addr(&self) -> SocketAddr {
         self.addr

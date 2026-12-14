@@ -797,6 +797,26 @@ impl ExecExpr {
                     .unwrap_or(conn_col);
                 let compiled_lhs = Box::new(Self::compile_with_collation(expr, conn_col));
 
+                // JSON comparisons promote SQL scalars to JSON values via `Datum::sql_eq`;
+                // bypass `PreparedInSet`'s typed `CanonicalKey` fast path so `JSON IN (...)`
+                // matches `=` semantics identically.
+                let involves_json = matches!(expr.data_type(), DataType::Json)
+                    || list
+                        .iter()
+                        .any(|item| matches!(item.data_type(), DataType::Json));
+                if involves_json {
+                    let compiled_items: Vec<ExecExpr> = list
+                        .iter()
+                        .map(|e| Self::compile_with_collation(e, conn_col))
+                        .collect();
+                    return ExecExpr::InDynamic {
+                        expr: compiled_lhs,
+                        list: compiled_items,
+                        negated: *negated,
+                        collation,
+                    };
+                }
+
                 // Fast path 1: every list item folds to a compile-time constant.
                 let mut const_vals = Vec::with_capacity(list.len());
                 let mut all_const = true;

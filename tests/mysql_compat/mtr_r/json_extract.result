@@ -28,7 +28,7 @@ true
 # --- JSON_KEYS ---
 SELECT JSON_KEYS('{"a": 1, "b": 2, "c": 3}');
 JSON_KEYS('{"a": 1, "b": 2, "c": 3}')
-["a","b","c"]
+["a", "b", "c"]
 SELECT JSON_KEYS('{"x": {"y": 1}}', '$.x');
 JSON_KEYS('{"x": {"y": 1}}', '$.x')
 ["y"]

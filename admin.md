@@ -50,6 +50,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--secure-file-priv` | `ROODB_SECURE_FILE_PRIV` | (unset / `NULL`) | Directory `LOAD DATA INFILE` is restricted to. Unset (`NULL`) disables `LOAD DATA INFILE` (error 1290); `""` allows any readable path |
 | `--ddl-backfill-batch-size` | `ROODB_DDL_BACKFILL_BATCH_SIZE` | 256 | Number of clustered rows processed per online DDL backfill batch |
 | `--no-migrate` | `ROODB_NO_MIGRATE` | false | Refuse to start if the data directory uses an older on-disk format instead of migrating it automatically (`no_migrate` in TOML) |
+| `--sysdate-is-now` | `ROODB_SYSDATE_IS_NOW` | false | Make `SYSDATE()` behave identically to `NOW()` (honoring statement start time and `SET TIMESTAMP`) instead of wall-clock time at invocation (`sysdate_is_now` in TOML) |
 
 ### Config File
 

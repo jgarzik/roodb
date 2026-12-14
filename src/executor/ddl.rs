@@ -357,7 +357,7 @@ pub fn apply_alter_table_ops(
                             return Err(ExecutorError::mysql(
                                 3106,
                                 "HY000",
-                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                                "'Changing the STORED status' is not supported for generated columns.",
                             ));
                         }
                     }
@@ -493,7 +493,7 @@ pub fn apply_alter_table_ops(
                             return Err(ExecutorError::mysql(
                                 3106,
                                 "HY000",
-                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                                "'Changing the STORED status' is not supported for generated columns.",
                             ));
                         }
                     }
@@ -1188,7 +1188,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                             return Err(ExecutorError::mysql(
                                 3106,
                                 "HY000",
-                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                                "'Changing the STORED status' is not supported for generated columns.",
                             ));
                         }
                     }
@@ -1313,7 +1313,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                             return Err(ExecutorError::mysql(
                                 3106,
                                 "HY000",
-                                "'Changing the storage type of generated column' is not supported for generated columns.",
+                                "'Changing the STORED status' is not supported for generated columns.",
                             ));
                         }
                     }
@@ -3352,12 +3352,104 @@ impl RenameTable {
 
 impl_one_shot_ddl!(RenameTable);
 
+/// Format a column's literal `DEFAULT` clause matching MySQL 8.0 `SHOW CREATE TABLE`
+/// conventions (single-quoting bare numeric/boolean defaults, preserving
+/// `NULL`, `CURRENT_TIMESTAMP*`, already-quoted strings, and bit/charset literals).
+fn format_default_literal(raw: &str) -> String {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("NULL")
+        || t.to_ascii_uppercase().starts_with("CURRENT_TIMESTAMP")
+        || t.starts_with('\'')
+        || t.starts_with("b'")
+        || t.starts_with("B'")
+        || t.starts_with('_')
+    {
+        t.to_string()
+    } else if t.eq_ignore_ascii_case("TRUE") {
+        "'1'".to_string()
+    } else if t.eq_ignore_ascii_case("FALSE") {
+        "'0'".to_string()
+    } else {
+        format!("'{}'", t.replace('\'', "''"))
+    }
+}
+
+/// Whether MySQL 8.0 omits implicit `DEFAULT NULL` in `SHOW CREATE TABLE` for
+/// this nullable column (`TEXT`/`BLOB` columns have no implicit default;
+/// `JSON`, `BINARY(n)`/`VARBINARY(n)`, `ENUM`/`SET`, `TIME`, and `GEOMETRY` do).
+fn omits_implicit_default_null(col: &crate::catalog::ColumnDef) -> bool {
+    match col.data_type {
+        crate::catalog::DataType::Blob => col.type_meta.binary_len.is_none(),
+        crate::catalog::DataType::Text => {
+            col.enum_set.is_none() && col.type_meta.text_kind != crate::catalog::TextKind::Time
+        }
+        _ => false,
+    }
+}
+
+/// Format a generated column expression in MySQL 8.0 `SHOW CREATE TABLE` style:
+/// backtick-quote bare column identifiers, parenthesize binary/unary expressions,
+/// and emit lowercase function names with compact comma-separated arguments.
+fn format_mysql_gen_expr(expr_sql: &str) -> String {
+    let Ok(ast) = super::constraints::parse_check_expr(expr_sql) else {
+        return expr_sql.to_string();
+    };
+    format_mysql_gen_ast(&ast)
+}
+
+fn format_mysql_gen_ast(expr: &sqlparser::ast::Expr) -> String {
+    use sqlparser::ast as sp;
+    match expr {
+        sp::Expr::Identifier(id) => format!("`{}`", id.value),
+        sp::Expr::Nested(inner) => format_mysql_gen_ast(inner),
+        sp::Expr::BinaryOp { left, op, right } => {
+            format!(
+                "({} {} {})",
+                format_mysql_gen_ast(left),
+                op,
+                format_mysql_gen_ast(right)
+            )
+        }
+        sp::Expr::UnaryOp { op, expr } => match op {
+            sp::UnaryOperator::Minus => format!("(-{})", format_mysql_gen_ast(expr)),
+            sp::UnaryOperator::Plus => format!("(+{})", format_mysql_gen_ast(expr)),
+            sp::UnaryOperator::Not => format!("(not {})", format_mysql_gen_ast(expr)),
+            other => format!("({other} {})", format_mysql_gen_ast(expr)),
+        },
+        sp::Expr::Function(f) => {
+            let fname = f
+                .name
+                .0
+                .last()
+                .map(|p| p.to_string().trim_matches('`').to_ascii_lowercase())
+                .unwrap_or_else(|| f.name.to_string().to_ascii_lowercase());
+            match &f.args {
+                sp::FunctionArguments::List(list) if list.duplicate_treatment.is_none() => {
+                    let mut rendered = Vec::with_capacity(list.args.len());
+                    for arg in &list.args {
+                        match arg {
+                            sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e)) => {
+                                rendered.push(format_mysql_gen_ast(e));
+                            }
+                            other => rendered.push(other.to_string()),
+                        }
+                    }
+                    format!("{fname}({})", rendered.join(","))
+                }
+                _ => f.to_string(),
+            }
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Reconstruct a `CREATE [TEMPORARY] TABLE` DDL statement from a `TableDef`
 /// and optional live `AUTO_INCREMENT` next value (omitted when `<= 1`).
 pub fn reconstruct_create_table(
     td: &TableDef,
     next_auto_increment: Option<u64>,
     catalog: Option<&Catalog>,
+    storage_engine: &str,
 ) -> String {
     use crate::catalog::system_tables::column_type_to_string;
 
@@ -3380,7 +3472,7 @@ pub fn reconstruct_create_table(
             let kind = if gen_def.stored { "STORED" } else { "VIRTUAL" };
             col_str.push_str(&format!(
                 " GENERATED ALWAYS AS ({}) {kind}",
-                gen_def.expr_sql
+                format_mysql_gen_expr(&gen_def.expr_sql)
             ));
         }
         if !col.nullable {
@@ -3390,8 +3482,14 @@ pub fn reconstruct_create_table(
             if col.default_is_expr {
                 col_str.push_str(&format!(" DEFAULT ({default})"));
             } else {
-                col_str.push_str(&format!(" DEFAULT {default}"));
+                col_str.push_str(&format!(" DEFAULT {}", format_default_literal(default)));
             }
+        } else if col.nullable
+            && col.generated.is_none()
+            && !col.auto_increment
+            && !omits_implicit_default_null(col)
+        {
+            col_str.push_str(" DEFAULT NULL");
         }
         if col.on_update_current_timestamp {
             col_str.push_str(" ON UPDATE CURRENT_TIMESTAMP");
@@ -3429,11 +3527,11 @@ pub fn reconstruct_create_table(
             })
             .collect();
         let mut line = if index.is_primary() {
-            format!("PRIMARY KEY ({})", col_list.join(", "))
+            format!("PRIMARY KEY ({})", col_list.join(","))
         } else if index.unique {
-            format!("UNIQUE KEY `{}` ({})", index.name, col_list.join(", "))
+            format!("UNIQUE KEY `{}` ({})", index.name, col_list.join(","))
         } else {
-            format!("KEY `{}` ({})", index.name, col_list.join(", "))
+            format!("KEY `{}` ({})", index.name, col_list.join(","))
         };
         if !index.comment.is_empty() {
             let escaped = index.comment.replace('\'', "''");
@@ -3449,11 +3547,11 @@ pub fn reconstruct_create_table(
         match constraint {
             Constraint::PrimaryKey(cols) => {
                 let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
-                parts.push(format!("PRIMARY KEY ({})", col_list.join(", ")));
+                parts.push(format!("PRIMARY KEY ({})", col_list.join(",")));
             }
             Constraint::Unique(cols) => {
                 let col_list: Vec<String> = cols.iter().map(|c| format!("`{}`", c)).collect();
-                parts.push(format!("UNIQUE KEY ({})", col_list.join(", ")));
+                parts.push(format!("UNIQUE KEY ({})", col_list.join(",")));
             }
         }
     }
@@ -3564,7 +3662,7 @@ pub fn reconstruct_create_table(
         format!(" DEFAULT CHARSET={}", tbl_cs.sql_name())
     };
     format!(
-        "{create_kw} `{}` (\n  {}\n) ENGINE=RooDB{auto_inc_opt}{charset_opt}",
+        "{create_kw} `{}` (\n  {}\n) ENGINE={storage_engine}{auto_inc_opt}{charset_opt}",
         td.name.table,
         parts.join(",\n  ")
     )
@@ -3711,6 +3809,7 @@ pub struct ShowCreateTable {
     catalog: Arc<RwLock<Catalog>>,
     temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
     mvcc: Arc<crate::txn::MvccStorage>,
+    storage_engine: String,
     done: bool,
 }
 
@@ -3720,12 +3819,14 @@ impl ShowCreateTable {
         catalog: Arc<RwLock<Catalog>>,
         temp: Option<Arc<crate::server::temp_store::SessionStorage>>,
         mvcc: Arc<crate::txn::MvccStorage>,
+        storage_engine: String,
     ) -> Self {
         Self {
             table,
             catalog,
             temp,
             mvcc,
+            storage_engine,
             done: false,
         }
     }
@@ -3755,7 +3856,12 @@ impl ShowCreateTable {
             } else {
                 None
             };
-            let ddl = reconstruct_create_table(&td, next_auto_inc, Some(&self.catalog.read()));
+            let ddl = reconstruct_create_table(
+                &td,
+                next_auto_inc,
+                Some(&self.catalog.read()),
+                &self.storage_engine,
+            );
             Row::new(vec![Datum::String(td.name.table), Datum::String(ddl)])
         } else if let Some(vd) = self.catalog.read().get_view(&self.table).cloned() {
             let col_clause = if vd.columns.is_empty() {

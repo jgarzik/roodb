@@ -81,8 +81,10 @@ impl Executor for InfoSchemaScan {
                 )
             }
             VirtualTable::InfoSchema(t) => {
+                let engine_name =
+                    crate::executor::eval::effective_storage_engine_from_vars(&self.user_variables);
                 let guard = self.catalog.read();
-                t.materialize_filtered(&guard, self.privileges.as_deref())
+                t.materialize_filtered_with_engine(&guard, self.privileges.as_deref(), &engine_name)
             }
             VirtualTable::Mysql(mt) => {
                 let snap = self.acl_store.as_ref().map(|a| a.snapshot());

@@ -112,7 +112,7 @@ fn datum_to_binary(datum: &Datum, data_type: &DataType) -> Vec<u8> {
         }
 
         Datum::Json(v) => {
-            let s = serde_json::to_string(v).unwrap_or_default();
+            let s = crate::executor::json::format_mysql_json(v);
             let bytes = s.as_bytes();
             let mut out = encode_length_encoded_int(bytes.len() as u64);
             out.extend_from_slice(bytes);

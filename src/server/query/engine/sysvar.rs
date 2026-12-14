@@ -1131,7 +1131,18 @@ impl QueryEngine {
                             })?;
                             SysVarValue::String(col.sql_name().to_string())
                         }
-                        _ => SysVarValue::String(rhs_to_string(spec.name, other)?),
+                        _ => {
+                            let raw = rhs_to_string(spec.name, other)?;
+                            let normalized = if matches!(
+                                compat,
+                                SysVar::DefaultStorageEngine | SysVar::DefaultTmpStorageEngine
+                            ) {
+                                crate::executor::eval::canonical_storage_engine_name(&raw)
+                            } else {
+                                raw
+                            };
+                            SysVarValue::String(normalized)
+                        }
                     },
                 };
                 if global {
@@ -1142,6 +1153,13 @@ impl QueryEngine {
                             self.session.set_user_variable(
                                 crate::executor::eval::DIV_PRECISION_INCREMENT_VAR,
                                 Datum::UnsignedInt(v),
+                            );
+                        }
+                    } else if compat == SysVar::DefaultStorageEngine {
+                        if let SysVarValue::String(ref s) = new_val {
+                            self.session.set_user_variable(
+                                crate::executor::eval::DEFAULT_STORAGE_ENGINE_VAR,
+                                Datum::String(s.clone()),
                             );
                         }
                     }

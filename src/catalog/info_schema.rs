@@ -465,16 +465,27 @@ impl InfoSchemaTable {
         catalog: &Catalog,
         privs: Option<&crate::sql::EffectivePrivileges>,
     ) -> Vec<Row> {
+        self.materialize_filtered_with_engine(catalog, privs, "RooDB")
+    }
+
+    /// Materialize rows of this virtual table from `catalog`, filtering by
+    /// `privs` and reporting `storage_engine` for `TABLES` and `ENGINES`.
+    pub fn materialize_filtered_with_engine(
+        self,
+        catalog: &Catalog,
+        privs: Option<&crate::sql::EffectivePrivileges>,
+        storage_engine: &str,
+    ) -> Vec<Row> {
         let rows = match self {
             Self::Schemata => materialize_schemata(catalog),
-            Self::Tables => materialize_tables(catalog),
+            Self::Tables => materialize_tables(catalog, storage_engine),
             Self::Columns => materialize_columns(catalog),
             Self::Statistics => materialize_statistics(catalog),
             Self::TableConstraints => materialize_table_constraints(catalog),
             Self::KeyColumnUsage => materialize_key_column_usage(catalog),
             Self::ReferentialConstraints => materialize_referential_constraints(catalog),
             Self::CheckConstraints => return materialize_check_constraints(catalog, privs),
-            Self::Engines => materialize_engines(),
+            Self::Engines => materialize_engines(storage_engine),
             Self::Views => materialize_views(catalog),
             Self::Routines => materialize_routines(catalog),
             Self::Triggers => materialize_triggers(catalog),
@@ -622,6 +633,20 @@ impl VirtualMysqlTable {
             Self::SlowLog => "slow_log",
             Self::HelpCategory => "help_category",
         }
+    }
+
+    /// All virtual `mysql.*` tables in deterministic order.
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::User,
+            Self::Db,
+            Self::TablesPriv,
+            Self::ServerCost,
+            Self::EngineCost,
+            Self::GeneralLog,
+            Self::SlowLog,
+            Self::HelpCategory,
+        ]
     }
 
     pub fn columns(self) -> Vec<(String, DataType, bool)> {
@@ -1382,7 +1407,7 @@ fn materialize_schemata(catalog: &Catalog) -> Vec<Row> {
         .collect()
 }
 
-fn materialize_tables(catalog: &Catalog) -> Vec<Row> {
+fn materialize_tables(catalog: &Catalog, storage_engine: &str) -> Vec<Row> {
     let mut rows = Vec::new();
 
     // Virtual information_schema tables
@@ -1412,8 +1437,43 @@ fn materialize_tables(catalog: &Catalog) -> Vec<Row> {
         ]));
     }
 
+    // Virtual mysql.* system tables (skip any already present as physical catalog tables)
+    let perm_tables = sorted_tables(catalog);
+    for &vt in VirtualMysqlTable::all() {
+        let vname = vt.sql_name();
+        if perm_tables.iter().any(|t| {
+            t.name.database.eq_ignore_ascii_case("mysql")
+                && t.name.table.eq_ignore_ascii_case(vname)
+        }) {
+            continue;
+        }
+        rows.push(Row::new(vec![
+            s("def"),
+            s("mysql"),
+            s(vname),
+            s("BASE TABLE"),
+            s(storage_engine),
+            Datum::Int(10),
+            s("Dynamic"),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Int(0),
+            Datum::Null,
+            Datum::Null,
+            Datum::Null,
+            Datum::Null,
+            s("utf8mb3_bin"),
+            Datum::Null,
+            s(""),
+            s(""),
+        ]));
+    }
+
     // Permanent base tables with live committed stats
-    for def in sorted_tables(catalog) {
+    for def in perm_tables {
         let stats = catalog.table_stats(def.id);
         let avg_len = stats.avg_row_length();
         rows.push(Row::new(vec![
@@ -1421,7 +1481,7 @@ fn materialize_tables(catalog: &Catalog) -> Vec<Row> {
             s(&def.name.database),
             s(&def.name.table),
             s("BASE TABLE"),
-            s("RooDB"),
+            s(storage_engine),
             Datum::Int(10),
             s("Dynamic"),
             Datum::Int(stats.row_count as i64),
@@ -1882,8 +1942,51 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
         }
     }
 
+    // Columns of virtual mysql.* system tables (skip any already present as physical catalog tables)
+    let perm_tables = sorted_tables(catalog);
+    for &vt in VirtualMysqlTable::all() {
+        let vname = vt.sql_name();
+        if perm_tables.iter().any(|t| {
+            t.name.database.eq_ignore_ascii_case("mysql")
+                && t.name.table.eq_ignore_ascii_case(vname)
+        }) {
+            continue;
+        }
+        for (pos, (cname, dt, nullable)) in vt.columns().into_iter().enumerate() {
+            let meta = column_type_metadata(
+                &dt,
+                crate::collation::CollationId::Utf8mb3Bin,
+                &crate::catalog::ColumnTypeMeta::default(),
+            );
+            rows.push(Row::new(vec![
+                s("def"),
+                s("mysql"),
+                s(vname),
+                s(cname),
+                Datum::Int((pos + 1) as i64),
+                Datum::Null,
+                s(if nullable { "YES" } else { "NO" }),
+                s(meta.data_type),
+                opt_int(meta.char_max_len),
+                opt_int(meta.char_octet_len),
+                opt_int(meta.num_prec),
+                opt_int(meta.num_scale),
+                Datum::Null,
+                opt_str(meta.charset),
+                opt_str(meta.collation),
+                s(meta.column_type),
+                s(""),
+                s(""),
+                s("select,insert,update,references"),
+                s(""),
+                s(""),
+                Datum::Null,
+            ]));
+        }
+    }
+
     // Columns of all permanent tables
-    for def in sorted_tables(catalog) {
+    for def in perm_tables {
         for (pos, col) in def.columns.iter().enumerate() {
             let meta =
                 column_type_metadata(&col.data_type, col.effective_collation(), &col.type_meta);
@@ -2212,9 +2315,9 @@ fn materialize_check_constraints(
     rows
 }
 
-fn materialize_engines() -> Vec<Row> {
+fn materialize_engines(storage_engine: &str) -> Vec<Row> {
     vec![Row::new(vec![
-        s("RooDB"),
+        s(storage_engine),
         s("DEFAULT"),
         s("RooDB distributed LSM storage engine"),
         s("YES"),

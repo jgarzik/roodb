@@ -798,6 +798,9 @@ impl<'a> Resolver<'a> {
                     format!("Duplicate column name '{}'", col_def.name),
                 ));
             }
+            if let Some(blen) = col_def.type_meta.binary_len {
+                bounded_binary.insert(lower.clone(), blen);
+            }
             match &col.data_type {
                 sp::DataType::Binary(len) => {
                     bounded_binary.insert(lower, len.unwrap_or(1) as u32);
@@ -1514,8 +1517,8 @@ impl<'a> Resolver<'a> {
             if let Some(ref map) = view_col_map {
                 let lower = col_name.to_lowercase();
                 match map.get(&lower) {
-                    Some(Some(idx)) => Ok(*idx),
-                    Some(None) => Err(SqlError::mysql(
+                    Some(ViewColTarget::BaseCol(idx)) => Ok(*idx),
+                    Some(ViewColTarget::Expr(_)) => Err(SqlError::mysql(
                         1348,
                         "HY000",
                         format!("Column '{}' is not updatable", col_name),
@@ -1536,7 +1539,7 @@ impl<'a> Resolver<'a> {
                 let mut out = Vec::with_capacity(ordered.len());
                 for (_, mapped) in ordered {
                     match mapped {
-                        Some(idx) if seen.insert(*idx) => out.push(*idx),
+                        ViewColTarget::BaseCol(idx) if seen.insert(*idx) => out.push(*idx),
                         _ => {
                             return Err(SqlError::mysql(
                                 1471,
@@ -1882,7 +1885,7 @@ impl<'a> Resolver<'a> {
         target_alias: &str,
         table_def: &crate::catalog::TableDef,
         specified_col_indices: Option<&[usize]>,
-        view_col_map: Option<&HashMap<String, Option<usize>>>,
+        view_col_map: Option<&HashMap<String, ViewColTarget>>,
     ) -> SqlResult<Vec<(usize, ResolvedExpr)>> {
         let Some(sp::OnInsert::DuplicateKeyUpdate(ref assignments)) = insert.on else {
             return Ok(Vec::new());
@@ -1898,8 +1901,8 @@ impl<'a> Resolver<'a> {
 
         let mut values_cols = HashMap::with_capacity(offset);
         if let Some(map) = view_col_map {
-            for (view_col, maybe_idx) in map {
-                if let Some(idx) = maybe_idx {
+            for (view_col, target) in map {
+                if let ViewColTarget::BaseCol(idx) = target {
                     if let Some(col_def) = table_def.columns.get(*idx) {
                         values_cols.insert(
                             view_col.clone(),
@@ -1998,8 +2001,8 @@ impl<'a> Resolver<'a> {
             let col_name = extract_assignment_target(&assign.target)?;
             let col_idx = if let Some(map) = view_col_map {
                 match map.get(&col_name.to_lowercase()) {
-                    Some(Some(idx)) => *idx,
-                    Some(None) => {
+                    Some(ViewColTarget::BaseCol(idx)) => *idx,
+                    Some(ViewColTarget::Expr(_)) => {
                         return Err(SqlError::mysql(
                             1348,
                             "HY000",
@@ -2047,7 +2050,7 @@ impl<'a> Resolver<'a> {
         target_alias: &str,
         table_def: &crate::catalog::TableDef,
         view_security: Option<crate::planner::logical::ViewSecurity>,
-        view_col_map: Option<&HashMap<String, Option<usize>>>,
+        view_col_map: Option<&HashMap<String, ViewColTarget>>,
     ) -> SqlResult<ResolvedStatement> {
         let mut scope = Scope::new();
         if let Some(map) = view_col_map {
@@ -2086,8 +2089,8 @@ impl<'a> Resolver<'a> {
             let col_name = extract_assignment_target(&assign.target)?;
             let idx = if let Some(map) = view_col_map {
                 match map.get(&col_name.to_lowercase()) {
-                    Some(Some(i)) => *i,
-                    Some(None) => {
+                    Some(ViewColTarget::BaseCol(i)) => *i,
+                    Some(ViewColTarget::Expr(_)) => {
                         return Err(SqlError::mysql(
                             1348,
                             "HY000",
@@ -2226,7 +2229,7 @@ impl<'a> Resolver<'a> {
         &'a crate::catalog::TableDef,
         Option<ViewSecurity>,
         Option<ResolvedExpr>,
-        Option<HashMap<String, Option<usize>>>,
+        Option<HashMap<String, ViewColTarget>>,
     )> {
         let (base, def, sec, filter, map, _order) =
             self.resolve_updatable_target_ordered(target_name, verb)?;
@@ -2243,8 +2246,8 @@ impl<'a> Resolver<'a> {
         &'a crate::catalog::TableDef,
         Option<ViewSecurity>,
         Option<ResolvedExpr>,
-        Option<HashMap<String, Option<usize>>>,
-        Option<Vec<(String, Option<usize>)>>,
+        Option<HashMap<String, ViewColTarget>>,
+        Option<Vec<(String, ViewColTarget)>>,
     )> {
         if let Some(def) = self.table(target_name) {
             return Ok((target_name.clone(), def, None, None, None, None));
@@ -2350,21 +2353,21 @@ impl<'a> Resolver<'a> {
             }
 
             // Check projection items: no aggregates/window functions; map column names & order.
-            let mut col_map: HashMap<String, Option<usize>> = HashMap::new();
-            let mut col_order: Vec<(String, Option<usize>)> = Vec::new();
+            let mut col_map: HashMap<String, ViewColTarget> = HashMap::new();
+            let mut col_order: Vec<(String, ViewColTarget)> = Vec::new();
             for item in &select.projection {
                 match item {
                     sp::SelectItem::Wildcard(_) | sp::SelectItem::QualifiedWildcard(_, _) => {
                         if let Some(ref ord) = inner_order {
                             for (k, v) in ord {
-                                col_map.insert(k.clone(), *v);
-                                col_order.push((k.clone(), *v));
+                                col_map.insert(k.clone(), v.clone());
+                                col_order.push((k.clone(), v.clone()));
                             }
                         } else {
                             for (idx, col) in base_def.columns.iter().enumerate() {
                                 let k = col.name.to_lowercase();
-                                col_map.insert(k.clone(), Some(idx));
-                                col_order.push((k, Some(idx)));
+                                col_map.insert(k.clone(), ViewColTarget::BaseCol(idx));
+                                col_order.push((k, ViewColTarget::BaseCol(idx)));
                             }
                         }
                     }
@@ -2375,10 +2378,12 @@ impl<'a> Resolver<'a> {
                         }
                         if let ResolvedExpr::Column(c) = resolved {
                             let k = c.name.to_lowercase();
-                            col_map.insert(k.clone(), Some(c.index));
-                            col_order.push((k, Some(c.index)));
+                            col_map.insert(k.clone(), ViewColTarget::BaseCol(c.index));
+                            col_order.push((k, ViewColTarget::BaseCol(c.index)));
                         } else {
-                            col_order.push((expr.to_string().to_lowercase(), None));
+                            let k = expr.to_string().to_lowercase();
+                            col_map.insert(k.clone(), ViewColTarget::Expr(resolved.clone()));
+                            col_order.push((k, ViewColTarget::Expr(resolved)));
                         }
                     }
                     sp::SelectItem::ExprWithAlias { expr, alias } => {
@@ -2387,12 +2392,12 @@ impl<'a> Resolver<'a> {
                             return Err(non_updatable());
                         }
                         let mapped = if let ResolvedExpr::Column(c) = resolved {
-                            Some(c.index)
+                            ViewColTarget::BaseCol(c.index)
                         } else {
-                            None
+                            ViewColTarget::Expr(resolved)
                         };
                         let k = alias.value.to_lowercase();
-                        col_map.insert(k.clone(), mapped);
+                        col_map.insert(k.clone(), mapped.clone());
                         col_order.push((k, mapped));
                     }
                 }
@@ -2411,7 +2416,7 @@ impl<'a> Resolver<'a> {
                 for ((name, mapped), alias) in col_order.iter_mut().zip(view_def.columns.iter()) {
                     let lower = alias.to_lowercase();
                     *name = lower.clone();
-                    col_map.insert(lower, *mapped);
+                    col_map.insert(lower, mapped.clone());
                 }
             }
 
@@ -2542,8 +2547,8 @@ impl<'a> Resolver<'a> {
             }
             let idx = if let Some(ref map) = view_col_map {
                 match map.get(&col_name.to_lowercase()) {
-                    Some(Some(base_idx)) => *base_idx,
-                    Some(None) => {
+                    Some(ViewColTarget::BaseCol(base_idx)) => *base_idx,
+                    Some(ViewColTarget::Expr(_)) => {
                         return Err(SqlError::mysql(
                             1348,
                             "HY000",
@@ -2862,7 +2867,7 @@ impl<'a> Resolver<'a> {
                 &'a crate::catalog::TableDef,
                 Option<ViewSecurity>,
                 Option<ResolvedExpr>,
-                Option<HashMap<String, Option<usize>>>,
+                Option<HashMap<String, ViewColTarget>>,
             ),
         > = HashMap::new();
         for &f_idx in &target_factor_indices {
@@ -2921,7 +2926,9 @@ impl<'a> Resolver<'a> {
                     }
                     let col_map = if *fi == fi_a { map_a } else { map_b };
                     let idx_opt = match col_map {
-                        Some(m) => m.get(&col_name.to_lowercase()).copied().flatten(),
+                        Some(m) => m
+                            .get(&col_name.to_lowercase())
+                            .and_then(ViewColTarget::base_col),
                         None => def_a.get_column_index(col_name),
                     };
                     idx_opt.is_some_and(|idx| pk_indices.contains(&idx))
@@ -3097,8 +3104,8 @@ impl<'a> Resolver<'a> {
             let (base_name, base_def, _, _, col_map) = &unwrapped[f_idx];
             let idx = if let Some(ref map) = col_map {
                 match map.get(&col_name.to_lowercase()) {
-                    Some(Some(base_idx)) => *base_idx,
-                    Some(None) => {
+                    Some(ViewColTarget::BaseCol(base_idx)) => *base_idx,
+                    Some(ViewColTarget::Expr(_)) => {
                         return Err(SqlError::mysql(
                             1348,
                             "HY000",
@@ -3521,7 +3528,7 @@ impl<'a> Resolver<'a> {
                 &'a crate::catalog::TableDef,
                 Option<ViewSecurity>,
                 Option<ResolvedExpr>,
-                Option<HashMap<String, Option<usize>>>,
+                Option<HashMap<String, ViewColTarget>>,
             ),
         > = HashMap::new();
         for &f_idx in &target_factor_indices {
@@ -5659,6 +5666,14 @@ impl<'a> Resolver<'a> {
                         value: sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s),
                         ..
                     }) => Some(s.clone()),
+                    sp::Expr::Prefixed { value, .. } => match value.as_ref() {
+                        sp::Expr::Value(sp::ValueWithSpan {
+                            value:
+                                sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s),
+                            ..
+                        }) => Some(s.clone()),
+                        _ => raw_text.filter(|r| !r.is_empty()).map(str::to_string),
+                    },
                     _ => {
                         if let Some(raw) = raw_text {
                             if !raw.is_empty() {
@@ -7241,30 +7256,36 @@ impl<'a> Resolver<'a> {
                 .tables
                 .get(&table_key)
                 .ok_or_else(|| SqlError::ColumnNotFound(format!("{table_name}.{name}")))?;
-            let (local_idx, col_info) = table_info
+            if let Some((local_idx, col_info)) = table_info
                 .columns
                 .iter()
                 .enumerate()
                 .find(|(_, (n, _, _, _))| n.eq_ignore_ascii_case(name))
-                .ok_or_else(|| SqlError::ColumnNotFound(name.to_string()))?;
-            let global_idx = table_info.global_index(local_idx);
-            Ok(ResolvedExpr::Column(ResolvedColumn {
-                table: table_name.to_string(),
-                name: col_info.0.clone(),
-                index: global_idx,
-                data_type: col_info.1.clone(),
-                nullable: col_info.2,
-                default_value: None,
-                is_outer_ref: is_outer,
-                collation: col_info.3,
-                type_meta: table_info
-                    .col_metas
-                    .get(local_idx)
-                    .copied()
-                    .unwrap_or_default(),
-                enum_set: None,
-            }))
+            {
+                let global_idx = table_info.global_index(local_idx);
+                return Ok(ResolvedExpr::Column(ResolvedColumn {
+                    table: table_name.to_string(),
+                    name: col_info.0.clone(),
+                    index: global_idx,
+                    data_type: col_info.1.clone(),
+                    nullable: col_info.2,
+                    default_value: None,
+                    is_outer_ref: is_outer,
+                    collation: col_info.3,
+                    type_meta: table_info
+                        .col_metas
+                        .get(local_idx)
+                        .copied()
+                        .unwrap_or_default(),
+                    enum_set: None,
+                }));
+            }
+            if let Some(vexpr) = table_info.view_exprs.get(&name.to_lowercase()) {
+                return Ok(vexpr.clone());
+            }
+            Err(SqlError::ColumnNotFound(name.to_string()))
         } else {
+            let mut found_expr: Option<ResolvedExpr> = None;
             let mut found: Option<(
                 String,
                 String,
@@ -7274,6 +7295,7 @@ impl<'a> Resolver<'a> {
                 crate::collation::CollationId,
                 crate::catalog::ColumnTypeMeta,
             )> = None;
+            let lower_name = name.to_lowercase();
             for (table_alias, table_info) in &scope.tables {
                 if let Some((local_idx, col_info)) = table_info
                     .columns
@@ -7285,7 +7307,7 @@ impl<'a> Resolver<'a> {
                     if scope.suppressed_cols.contains(&global_idx) {
                         continue;
                     }
-                    if found.is_some() {
+                    if found.is_some() || found_expr.is_some() {
                         return Err(SqlError::AmbiguousColumn(name.to_string()));
                     }
                     let display_col_name = if table_info
@@ -7310,14 +7332,19 @@ impl<'a> Resolver<'a> {
                             .copied()
                             .unwrap_or_default(),
                     ));
+                } else if let Some(vexpr) = table_info.view_exprs.get(&lower_name) {
+                    if found.is_some() || found_expr.is_some() {
+                        return Err(SqlError::AmbiguousColumn(name.to_string()));
+                    }
+                    found_expr = Some(vexpr.clone());
                 }
             }
             if let Some(ref odku_new) = scope.odku_new {
                 if odku_new.allow_bare_col_alias {
                     if let Some((display_name, col_idx, data_type, nullable, collation)) =
-                        odku_new.alias_cols.get(&name.to_lowercase())
+                        odku_new.alias_cols.get(&lower_name)
                     {
-                        if found.is_some() {
+                        if found.is_some() || found_expr.is_some() {
                             return Err(SqlError::AmbiguousColumn(name.to_string()));
                         }
                         found = Some((
@@ -7334,6 +7361,9 @@ impl<'a> Resolver<'a> {
                         ));
                     }
                 }
+            }
+            if let Some(vexpr) = found_expr {
+                return Ok(vexpr);
             }
             match found {
                 Some((tbl, col_name, index, data_type, nullable, collation, type_meta)) => {
@@ -8379,6 +8409,24 @@ struct Scope {
 }
 
 #[derive(Clone)]
+enum ViewColTarget {
+    /// Updatable direct reference to a base-table column index.
+    BaseCol(usize),
+    /// Non-updatable computed view expression over the base table.
+    Expr(ResolvedExpr),
+}
+
+impl ViewColTarget {
+    #[inline]
+    fn base_col(&self) -> Option<usize> {
+        match self {
+            Self::BaseCol(idx) => Some(*idx),
+            Self::Expr(_) => None,
+        }
+    }
+}
+
+#[derive(Clone)]
 struct TableInfo {
     /// Owning database name for unaliased tables/views/information_schema tables,
     /// used to validate 3-part `db.table.column` references. `None` for derived
@@ -8390,6 +8438,9 @@ struct TableInfo {
     /// Optional mapping from exposed column index (e.g. aliased/subset view
     /// projection) to the physical column index in the underlying base table.
     col_indices: Option<Vec<usize>>,
+    /// Computed (non-updatable) view column expressions resolved over the base
+    /// table, indexed by lowercase view column name.
+    view_exprs: HashMap<String, ResolvedExpr>,
 }
 
 impl TableInfo {
@@ -8495,6 +8546,11 @@ impl Scope {
             if let Some(info) = inner.tables.get(alias) {
                 let mut shifted = info.clone();
                 shifted.column_offset += base_offset;
+                if base_offset > 0 {
+                    for expr in shifted.view_exprs.values_mut() {
+                        shift_expr_columns(expr, base_offset);
+                    }
+                }
                 let new_offset = shifted.column_offset;
                 self.tables.insert(alias.clone(), shifted);
                 self.table_order.push((alias.clone(), new_offset));
@@ -8552,6 +8608,7 @@ impl Scope {
                 col_metas: table_def.columns.iter().map(|c| c.type_meta).collect(),
                 column_offset,
                 col_indices: None,
+                view_exprs: HashMap::new(),
             },
         );
 
@@ -8567,12 +8624,12 @@ impl Scope {
         &mut self,
         alias: &str,
         base_def: &crate::catalog::TableDef,
-        view_col_map: &HashMap<String, Option<usize>>,
+        view_col_map: &HashMap<String, ViewColTarget>,
     ) {
         let column_offset = self.total_columns;
         let mut entries: Vec<(usize, String)> = view_col_map
             .iter()
-            .filter_map(|(name, idx)| idx.map(|i| (i, name.clone())))
+            .filter_map(|(name, target)| target.base_col().map(|i| (i, name.clone())))
             .collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
 
@@ -8592,6 +8649,17 @@ impl Scope {
             }
         }
 
+        let mut view_exprs = HashMap::new();
+        for (name, target) in view_col_map {
+            if let ViewColTarget::Expr(expr) = target {
+                let mut shifted = expr.clone();
+                if column_offset > 0 {
+                    shift_expr_columns(&mut shifted, column_offset);
+                }
+                view_exprs.insert(name.clone(), shifted);
+            }
+        }
+
         self.tables.insert(
             alias.to_lowercase(),
             TableInfo {
@@ -8600,6 +8668,7 @@ impl Scope {
                 col_metas,
                 column_offset,
                 col_indices: Some(col_indices),
+                view_exprs,
             },
         );
         self.table_order.push((alias.to_lowercase(), column_offset));
@@ -8634,6 +8703,7 @@ impl Scope {
                 col_metas: vec![Default::default(); columns.len()],
                 column_offset,
                 col_indices: None,
+                view_exprs: HashMap::new(),
             },
         );
 
@@ -8876,6 +8946,40 @@ fn convert_column_def_with_default(
         table_default_collation,
     )?;
     col_def = col_def.collation(resolved_collation);
+
+    // MySQL promotes string types (`CHAR`, `VARCHAR`, `TINYTEXT`..`LONGTEXT`)
+    // declared with `CHARACTER SET binary` (or inherited from table
+    // `DEFAULT CHARSET=binary`) into their binary counterparts (`BINARY`,
+    // `VARBINARY`, `TINYBLOB`..`LONGBLOB`).
+    if resolved_collation == crate::collation::CollationId::Binary
+        && col_def.enum_set.is_none()
+        && col_def.type_meta.text_kind != crate::catalog::TextKind::Time
+    {
+        match col_def.data_type {
+            DataType::Varchar(len) => {
+                let is_fixed = col_def.type_meta.fixed_char;
+                col_def.data_type = DataType::Blob;
+                col_def.type_meta.fixed_char = false;
+                col_def.type_meta.fixed_binary = is_fixed;
+                col_def.type_meta.binary_len = Some(len);
+                col_def.type_meta.blob_kind = crate::catalog::BlobKind::Regular;
+            }
+            DataType::Text => {
+                let blob_kind = match col_def.type_meta.text_kind {
+                    crate::catalog::TextKind::Tiny => crate::catalog::BlobKind::Tiny,
+                    crate::catalog::TextKind::Medium => crate::catalog::BlobKind::Medium,
+                    crate::catalog::TextKind::Long => crate::catalog::BlobKind::Long,
+                    _ => crate::catalog::BlobKind::Regular,
+                };
+                col_def.data_type = DataType::Blob;
+                col_def.type_meta.text_kind = crate::catalog::TextKind::Regular;
+                col_def.type_meta.blob_kind = blob_kind;
+                col_def.type_meta.binary_len = None;
+                col_def.type_meta.fixed_binary = false;
+            }
+            _ => {}
+        }
+    }
 
     // MySQL 8.0+ allows defaults on TEXT/BLOB columns (relaxed from older versions)
 
@@ -9661,7 +9765,7 @@ fn validate_index_spec_with_binary_bounds(
                     3152,
                     "42000",
                     format!(
-                        "JSON column '{}' cannot be used in key specification.",
+                        "JSON column '{}' supports indexing only via generated columns on a specified JSON path.",
                         col_def.name
                     ),
                 ));

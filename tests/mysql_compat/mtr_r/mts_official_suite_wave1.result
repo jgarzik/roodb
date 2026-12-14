@@ -322,7 +322,7 @@ ERROR 22032: Invalid JSON text in argument 1 to function cast_as_json: "Invalid 
 SELECT JSON_SCHEMA_VALIDATION_REPORT(POINT(1, 1), '{}');
 ERROR 22032: Invalid data type for JSON data in argument 1 to function json_schema_validation_report; a JSON string or JSON type is required.
 CREATE TABLE w1_bad_json (i INT, j JSON NOT NULL PRIMARY KEY);
-ERROR 42000: JSON column 'j' cannot be used in key specification.
+ERROR 42000: JSON column 'j' supports indexing only via generated columns on a specified JSON path.
 SELECT GROUP_CONCAT('3') OVER ();
 ERROR 42000: This version of RooDB doesn't yet support 'GROUP_CONCAT() OVER (...)'
 SHOW BINARY LOGS;

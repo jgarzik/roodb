@@ -681,14 +681,49 @@ fn coerce_integer(
         },
         Datum::Timestamp(ts) => i128::from(ts),
         Datum::Json(ref j) => {
-            if let Some(i) = j.as_i64() {
-                i128::from(i)
-            } else if let Some(u) = j.as_u64() {
-                i128::from(u)
-            } else if let Some(f) = j.as_f64() {
-                f.round() as i128
-            } else {
-                0
+            let invalid_json_cast = || -> ExecutorResult<CoercionOutcome> {
+                let msg = format!(
+                    "Invalid JSON value for CAST to INTEGER from column {} at row {}",
+                    ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(3156, "22018", msg));
+                }
+                Ok(CoercionOutcome::with_diag(
+                    make_int_datum(0i128.clamp(min, max), data_type, meta),
+                    DiagnosticLevel::Warning,
+                    3156,
+                    msg,
+                ))
+            };
+            match j {
+                serde_json::Value::Number(n) => {
+                    if let Some(i) = n.as_i64() {
+                        i128::from(i)
+                    } else if let Some(u) = n.as_u64() {
+                        i128::from(u)
+                    } else if let Some(f) = n.as_f64() {
+                        f.round() as i128
+                    } else {
+                        0
+                    }
+                }
+                serde_json::Value::Bool(b) => i128::from(*b),
+                serde_json::Value::String(s) => {
+                    let trimmed = s.trim();
+                    if let Ok(i) = trimmed.parse::<i128>() {
+                        i
+                    } else if let Ok(f) = trimmed.parse::<f64>() {
+                        if f.is_finite() {
+                            f.round() as i128
+                        } else {
+                            return invalid_json_cast();
+                        }
+                    } else {
+                        return invalid_json_cast();
+                    }
+                }
+                _ => return invalid_json_cast(),
             }
         }
         Datum::Geometry(_) | Datum::Null => 0,
@@ -1399,9 +1434,15 @@ fn coerce_boolean(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<Coerci
 
 fn coerce_json(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionOutcome> {
     match datum {
-        Datum::Json(_) => Ok(CoercionOutcome::clean(datum)),
+        Datum::Json(v) => {
+            super::json::validate_json_key_lengths(&v)?;
+            Ok(CoercionOutcome::clean(Datum::Json(v)))
+        }
         Datum::String(s) => match serde_json::from_str::<serde_json::Value>(&s) {
-            Ok(v) => Ok(CoercionOutcome::clean(Datum::Json(v))),
+            Ok(v) => {
+                super::json::validate_json_key_lengths(&v)?;
+                Ok(CoercionOutcome::clean(Datum::Json(v)))
+            }
             Err(_) => Err(ExecutorError::mysql(
                 3140,
                 "22032",
@@ -1411,7 +1452,7 @@ fn coerce_json(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionO
                 ),
             )),
         },
-        Datum::Bytes(_) => Err(ExecutorError::mysql(
+        Datum::Bytes(_) | Datum::Geometry(_) => Err(ExecutorError::mysql(
             3144,
             "22032",
             "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
@@ -1420,7 +1461,7 @@ fn coerce_json(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionO
             3140,
             "22032",
             format!(
-                "Invalid JSON text: \"Invalid value.\" at position 0 in value for column '{}'.",
+                "Invalid JSON text: \"not a JSON text, may need CAST\" at position 0 in value for column '{}'.",
                 ctx.col_name
             ),
         )),

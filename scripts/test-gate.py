@@ -250,8 +250,10 @@ def make_external_stage(suite_name: str, profile: str, jobs: int, quiet: bool) -
             "--jobs", str(jobs),
             *(["--quiet"] if quiet else []),
         ]
-        if official_suites == "main":
-            baseline_path = os.path.join(MYSQL_COMPAT_DIR, "mtr_official_main_baseline.json")
+        if "," not in official_suites:
+            baseline_path = os.path.join(
+                MYSQL_COMPAT_DIR, f"mtr_official_{official_suites}_baseline.json"
+            )
             if os.path.exists(baseline_path):
                 cmd.extend(["--baseline", baseline_path])
         return Stage(name=suite_name, cmd=cmd)
@@ -462,10 +464,17 @@ def build_heavy_or_release_stages(args, profile: str) -> List[Stage]:
     if not args.skip_compat:
         stages.append(make_external_stage("mysql-custom", profile, mtr_jobs, quiet=True))
         stages.append(make_external_stage("mtr-curated", profile, mtr_jobs, quiet=True))
-        if not include_ci and "mtr-official:main" not in args.extra_suites:
-            baseline_path = os.path.join(MYSQL_COMPAT_DIR, "mtr_official_main_baseline.json")
-            if os.path.exists(baseline_path):
-                stages.append(make_external_stage("mtr-official:main", profile, mtr_jobs, quiet=True))
+        if not include_ci:
+            for suite_key in ("main", "gcol", "json"):
+                stage_name = f"mtr-official:{suite_key}"
+                if stage_name not in args.extra_suites:
+                    baseline_path = os.path.join(
+                        MYSQL_COMPAT_DIR, f"mtr_official_{suite_key}_baseline.json"
+                    )
+                    if os.path.exists(baseline_path):
+                        stages.append(
+                            make_external_stage(stage_name, profile, mtr_jobs, quiet=True)
+                        )
 
     for extra in args.extra_suites:
         stages.append(make_external_stage(extra, profile, mtr_jobs, quiet=True))

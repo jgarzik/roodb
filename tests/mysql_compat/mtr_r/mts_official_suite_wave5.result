@@ -175,18 +175,18 @@ INSERT INTO t_json_w5 VALUES (1, '{"k": 1}'), (2, '[1, 2]'), (3, 'null'), (4, NU
 INSERT INTO t_json_w5 VALUES (5, 'not valid json');
 ERROR 22032: Invalid JSON text: "Invalid value." at position 0 in value for column 'j'.
 INSERT INTO t_json_w5 VALUES (6, 123);
-ERROR 22032: Invalid JSON text: "Invalid value." at position 0 in value for column 'j'.
+ERROR 22032: Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 'j'.
 INSERT INTO t_json_w5 VALUES (7, x'cafe');
 ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
 SET @j_int = 42;
 PREPARE ps_j FROM 'INSERT INTO t_json_w5 VALUES (8, ?)';
 EXECUTE ps_j USING @j_int;
-ERROR 22032: Invalid JSON text: "Invalid value." at position 0 in value for column 'j'.
+ERROR 22032: Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 'j'.
 DEALLOCATE PREPARE ps_j;
 SELECT id, j FROM t_json_w5 ORDER BY id;
 id	j
-1	{"k":1}
-2	[1,2]
+1	{"k": 1}
+2	[1, 2]
 3	null
 4	NULL
 CREATE TABLE t_json_alt (txt TEXT);
@@ -235,7 +235,7 @@ JSON_VALUE('{"d": 123.45}', '$.d' RETURNING DECIMAL(10,2)) AS d_dec,
 JSON_VALUE('{"s": "abc"}', '$.s' RETURNING CHAR CHARSET utf8mb4) AS s_char,
 JSON_VALUE('{"a": [1, 2]}', '$.a' RETURNING JSON) AS j_arr;
 b_signed	f_signed	d_dec	s_char	j_arr
-1	0	123.45	abc	[1,2]
+1	0	123.45	abc	[1, 2]
 # === 11. Quoted charset names & CAST(... AS CHAR CHARACTER SET cs) ===
 CREATE TABLE t_qcs (a VARCHAR(20) CHARACTER SET 'utf8mb4', b VARBINARY(10));
 INSERT INTO t_qcs VALUES (CAST('hello' AS CHAR CHARACTER SET 'ascii'), x'4142');

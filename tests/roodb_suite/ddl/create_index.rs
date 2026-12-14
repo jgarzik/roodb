@@ -218,7 +218,7 @@ async fn test_create_table_index_clauses_and_options() {
         "ddl:\n{ddl}"
     );
     assert!(
-        ddl.contains("UNIQUE KEY `u_comp` (`u1`, `name`(8) DESC) COMMENT 'composite unique'"),
+        ddl.contains("UNIQUE KEY `u_comp` (`u1`,`name`(8) DESC) COMMENT 'composite unique'"),
         "ddl:\n{ddl}"
     );
 
@@ -521,7 +521,7 @@ async fn test_show_index_15_columns_and_show_create_table() {
     );
     assert!(
         ddl.contains(
-            "KEY `k_note` (`note`(16), `code`) COMMENT 'note lookup' /*!80000 INVISIBLE */"
+            "KEY `k_note` (`note`(16),`code`) COMMENT 'note lookup' /*!80000 INVISIBLE */"
         ),
         "ddl:\n{ddl}"
     );

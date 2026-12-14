@@ -115,7 +115,14 @@ pub fn json_extract<'a>(doc: &'a Value, path: &[PathLeg]) -> Option<&'a Value> {
                 current = current.as_object()?.get(key)?;
             }
             PathLeg::Index(idx) => {
-                current = current.as_array()?.get(*idx)?;
+                if let Some(arr) = current.as_array() {
+                    current = arr.get(*idx)?;
+                } else if *idx == 0 {
+                    // MySQL 8.0 auto-wraps non-array JSON values as a 1-element
+                    // array when indexed with [0].
+                } else {
+                    return None;
+                }
             }
             PathLeg::ObjectWildcard | PathLeg::ArrayWildcard => {
                 // Wildcards return multiple values — for single extraction, return None
@@ -147,6 +154,10 @@ pub fn json_extract_all<'a>(doc: &'a Value, path: &[PathLeg]) -> Vec<&'a Value> 
                 if let Some(val) = arr.get(*idx) {
                     return json_extract_all(val, rest);
                 }
+            } else if *idx == 0 {
+                // MySQL 8.0 auto-wraps non-array JSON values as a 1-element
+                // array when indexed with [0].
+                return json_extract_all(doc, rest);
             }
             Vec::new()
         }
@@ -550,22 +561,141 @@ pub fn datum_to_json(datum: &super::datum::Datum) -> Value {
     }
 }
 
+/// Format a `serde_json::Value` using MySQL 8.0 canonical JSON text formatting:
+/// - `", "` after commas and `": "` after colons
+/// - Object keys sorted by `(key.len(), key.as_bytes())` (shorter keys first,
+///   then lexicographically), matching MySQL's canonical JSON key order.
+pub fn format_mysql_json(val: &Value) -> String {
+    let mut out = String::new();
+    write_mysql_json(val, &mut out);
+    out
+}
+
+fn write_mysql_json(val: &Value, out: &mut String) {
+    match val {
+        Value::Null => out.push_str("null"),
+        Value::Bool(true) => out.push_str("true"),
+        Value::Bool(false) => out.push_str("false"),
+        Value::Number(n) => out.push_str(&n.to_string()),
+        Value::String(s) => {
+            if let Ok(escaped) = serde_json::to_string(s) {
+                out.push_str(&escaped);
+            } else {
+                out.push_str("\"\"");
+            }
+        }
+        Value::Array(arr) => {
+            out.push('[');
+            for (i, item) in arr.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_mysql_json(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_by(|(ka, _), (kb, _)| {
+                ka.len()
+                    .cmp(&kb.len())
+                    .then_with(|| ka.as_bytes().cmp(kb.as_bytes()))
+            });
+            for (i, (k, v)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                if let Ok(escaped) = serde_json::to_string(k) {
+                    out.push_str(&escaped);
+                } else {
+                    out.push_str("\"\"");
+                }
+                out.push_str(": ");
+                write_mysql_json(v, out);
+            }
+            out.push('}');
+        }
+    }
+}
+
 /// Convert a serde_json::Value to a Datum::Json
 pub fn json_to_datum(val: Value) -> super::datum::Datum {
     super::datum::Datum::Json(val)
 }
 
-/// Parse a string argument as JSON, returning the Value
-pub fn parse_json_arg(datum: &super::datum::Datum) -> Option<Value> {
-    use super::datum::Datum;
-    match datum {
-        Datum::Null => None,
-        Datum::Json(v) => Some(v.clone()),
-        Datum::String(s) => serde_json::from_str(s).ok(),
-        other => {
-            let s = other.to_display_string();
-            serde_json::from_str(&s).ok().or(Some(Value::String(s)))
+/// Maximum JSON object key length in MySQL 8.0 (64 KiB - 1).
+pub const MAX_JSON_KEY_LEN: usize = 65535;
+
+/// Verify that no object key anywhere in `val` exceeds [`MAX_JSON_KEY_LEN`] bytes.
+pub fn validate_json_key_lengths(val: &Value) -> crate::executor::error::ExecutorResult<()> {
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                if k.len() > MAX_JSON_KEY_LEN {
+                    return Err(crate::executor::error::ExecutorError::mysql(
+                        3151,
+                        "22032",
+                        "JSON document contains a key that is too long.",
+                    ));
+                }
+                validate_json_key_lengths(v)?;
+            }
         }
+        Value::Array(arr) => {
+            for item in arr {
+                validate_json_key_lengths(item)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Strictly parse a JSON function argument per MySQL 8.0:
+/// - `Datum::Null` -> `Ok(None)`
+/// - `Datum::Json(v)` -> validates key lengths and returns `Ok(Some(v))`
+/// - `Datum::String(s)` -> parses JSON text (error `3141` on invalid syntax, `3155` on oversized key)
+/// - `Datum::Bytes(_) | Datum::Geometry(_)` -> error `3144` (`ER_INVALID_JSON_CHARSET`)
+/// - Other SQL scalars -> error `3146` (`ER_INVALID_TYPE_FOR_JSON`)
+pub fn parse_json_arg_strict(
+    datum: &super::datum::Datum,
+    arg_idx: usize,
+    fn_name: &str,
+) -> crate::executor::error::ExecutorResult<Option<Value>> {
+    use super::datum::Datum;
+    use crate::executor::error::ExecutorError;
+    match datum {
+        Datum::Null => Ok(None),
+        Datum::Json(v) => {
+            validate_json_key_lengths(v)?;
+            Ok(Some(v.clone()))
+        }
+        Datum::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(v) => {
+                validate_json_key_lengths(&v)?;
+                Ok(Some(v))
+            }
+            Err(_) => Err(ExecutorError::mysql(
+                3141,
+                "22032",
+                format!(
+                    "Invalid JSON text in argument {arg_idx} to function {fn_name}: \"Invalid value.\" at position 0."
+                ),
+            )),
+        },
+        Datum::Bytes(_) | Datum::Geometry(_) => Err(ExecutorError::mysql(
+            3144,
+            "22032",
+            "Cannot create a JSON value from a string with CHARACTER SET 'binary'.",
+        )),
+        _ => Err(ExecutorError::mysql(
+            3146,
+            "22032",
+            format!(
+                "Invalid data type for JSON data in argument {arg_idx} to function {fn_name}; a JSON string or JSON type is required."
+            ),
+        )),
     }
 }
 
