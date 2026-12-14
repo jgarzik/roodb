@@ -129,7 +129,7 @@ locks below).
 | block cache shards | parking_lot::Mutex each | LRU of SSTable blocks, split into shards to spread contention |
 | `work`, `compact_work`, `flushed` | tokio::sync::Notify | Wake the flush task, the compaction task, and stalled writers |
 | `background_error` | parking_lot::Mutex | Last failure of a background task, reported to stalled writers |
-| `dir_lock` | parking_lot::Mutex over a locked file | Exclusive lock on the data directory |
+| `dir_lock` | parking_lot::Mutex over a locked file | Exclusive lock on the data directory (`LOCK`); read-only format pre-checks run before acquiring it, and `storage/migration.rs` holds it continuously across pre-migration Raft log replay (`open_for_migration_replay` / `close_returning_lock`) and atomic migration steps |
 | `stopping`, `closed` | AtomicBool | Shutdown flags |
 
 Lock order where more than one is held: `flush_lock` or `compaction_lock` →
