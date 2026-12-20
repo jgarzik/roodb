@@ -1047,6 +1047,96 @@ fn should_enclose_column(
     )
 }
 
+/// Encode a UTF-8 string into the target `SELECT ... INTO OUTFILE` character set.
+pub fn encode_outfile_string_for_charset(s: &str, cs: crate::collation::CharsetId) -> Vec<u8> {
+    use crate::collation::CharsetId as Charset;
+    match cs {
+        Charset::Utf8mb4 | Charset::Utf8mb3 | Charset::Binary | Charset::Filename => {
+            s.as_bytes().to_vec()
+        }
+        Charset::Ascii => s
+            .chars()
+            .map(|c| if c.is_ascii() { c as u8 } else { b'?' })
+            .collect(),
+        Charset::Latin1 => s
+            .chars()
+            .map(|c| match c {
+                '\u{0000}'..='\u{007F}' | '\u{00A0}'..='\u{00FF}' => c as u8,
+                '\u{20AC}' => 0x80,
+                '\u{201A}' => 0x82,
+                '\u{0192}' => 0x83,
+                '\u{201E}' => 0x84,
+                '\u{2026}' => 0x85,
+                '\u{2020}' => 0x86,
+                '\u{2021}' => 0x87,
+                '\u{02C6}' => 0x88,
+                '\u{2030}' => 0x89,
+                '\u{0160}' => 0x8A,
+                '\u{2039}' => 0x8B,
+                '\u{0152}' => 0x8C,
+                '\u{017D}' => 0x8E,
+                '\u{2018}' => 0x91,
+                '\u{2019}' => 0x92,
+                '\u{201C}' => 0x93,
+                '\u{201D}' => 0x94,
+                '\u{2022}' => 0x95,
+                '\u{2013}' => 0x96,
+                '\u{2014}' => 0x97,
+                '\u{02DC}' => 0x98,
+                '\u{2122}' => 0x99,
+                '\u{0161}' => 0x9A,
+                '\u{203A}' => 0x9B,
+                '\u{0153}' => 0x9C,
+                '\u{017E}' => 0x9E,
+                '\u{0178}' => 0x9F,
+                _ => b'?',
+            })
+            .collect(),
+        Charset::Swe7 => s
+            .chars()
+            .map(|c| match c {
+                'É' => b'@',
+                'Ä' => b'[',
+                'Ö' => b'\\',
+                'Å' => b']',
+                'Ü' => b'^',
+                'é' => b'`',
+                'ä' => b'{',
+                'ö' => b'|',
+                'å' => b'}',
+                'ü' => b'~',
+                c if c.is_ascii() => c as u8,
+                _ => b'?',
+            })
+            .collect(),
+        Charset::Utf16 | Charset::Ucs2 => {
+            let mut out = Vec::with_capacity(s.len() * 2);
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_be_bytes());
+            }
+            out
+        }
+        Charset::Utf16le => {
+            let mut out = Vec::with_capacity(s.len() * 2);
+            for u in s.encode_utf16() {
+                out.extend_from_slice(&u.to_le_bytes());
+            }
+            out
+        }
+        Charset::Utf32 => {
+            let mut out = Vec::with_capacity(s.len() * 4);
+            for c in s.chars() {
+                out.extend_from_slice(&(c as u32).to_be_bytes());
+            }
+            out
+        }
+        _ => s
+            .chars()
+            .map(|c| if (c as u32) <= 0xFF { c as u8 } else { b'?' })
+            .collect(),
+    }
+}
+
 /// Format one query result row into `out` according to `OutfileSpec`.
 pub fn format_outfile_row(
     row: &crate::executor::row::Row,
@@ -1054,6 +1144,10 @@ pub fn format_outfile_row(
     spec: &OutfileSpec,
     out: &mut Vec<u8>,
 ) {
+    let target_cs = spec
+        .charset
+        .as_deref()
+        .and_then(crate::collation::CharsetId::from_name);
     out.extend_from_slice(&spec.line_starting_by);
     for (idx, datum) in row.iter().enumerate() {
         if idx > 0 {
@@ -1069,6 +1163,12 @@ pub fn format_outfile_row(
                 out.extend_from_slice(b"NULL");
             }
             continue;
+        };
+        let raw = match (target_cs, datum) {
+            (Some(cs), crate::executor::datum::Datum::String(s)) => {
+                encode_outfile_string_for_charset(s, cs)
+            }
+            _ => raw,
         };
 
         let enclose = should_enclose_column(spec, col, datum);

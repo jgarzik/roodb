@@ -2126,6 +2126,16 @@ impl<'a> Resolver<'a> {
                 column_indices.iter().map(|(i, _, _)| *i).collect();
             for (idx, col_def) in table_def.columns.iter().enumerate() {
                 if col_def.auto_increment {
+                    if !specified_indices.contains(&idx) {
+                        full_row[idx] = ResolvedExpr::Function {
+                            name: "__ROODB_OMITTED_AUTO_INC".to_string(),
+                            args: Vec::new(),
+                            distinct: false,
+                            result_type: col_def.data_type.clone(),
+                            separator: None,
+                            order_by: Vec::new(),
+                        };
+                    }
                     continue;
                 }
                 if !matches!(full_row[idx], ResolvedExpr::Literal(Literal::Null)) {
@@ -2459,7 +2469,16 @@ impl<'a> Resolver<'a> {
                 )
                 .is_empty();
         for (idx, col_def) in table_def.columns.iter().enumerate() {
-            if !col_def.auto_increment && !specified_indices.contains(&idx) {
+            if col_def.auto_increment && !specified_indices.contains(&idx) {
+                full_row[idx] = ResolvedExpr::Function {
+                    name: "__ROODB_OMITTED_AUTO_INC".to_string(),
+                    args: Vec::new(),
+                    distinct: false,
+                    result_type: col_def.data_type.clone(),
+                    separator: None,
+                    order_by: Vec::new(),
+                };
+            } else if !col_def.auto_increment && !specified_indices.contains(&idx) {
                 if col_def.default.is_some() {
                     full_row[idx] = resolve_column_default_expr(col_def);
                 } else if (!col_def.nullable || col_def.default_dropped)

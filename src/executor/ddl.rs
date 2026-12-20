@@ -3479,10 +3479,49 @@ fn format_default_literal_for_col(col: &crate::catalog::ColumnDef, raw: &str) ->
             && frac_part.bytes().all(|b| b.is_ascii_digit())
         {
             let s = usize::from(scale);
-            let formatted = if s == 0 {
+            let formatted = if frac_part.len() > s {
+                // Round half-away-from-zero to column scale `s` to match coerce_decimal.
+                let mut digits: Vec<u8> = int_part
+                    .bytes()
+                    .chain(frac_part[..s].bytes())
+                    .map(|b| b - b'0')
+                    .collect();
+                let round_up = frac_part.as_bytes()[s] >= b'5';
+                if round_up {
+                    let mut carry = 1u8;
+                    for d in digits.iter_mut().rev() {
+                        let sum = *d + carry;
+                        if sum >= 10 {
+                            *d = sum - 10;
+                            carry = 1;
+                        } else {
+                            *d = sum;
+                            carry = 0;
+                            break;
+                        }
+                    }
+                    if carry > 0 {
+                        digits.insert(0, carry);
+                    }
+                }
+                let all_zero = digits.iter().all(|&d| d == 0);
+                let out_sign = if all_zero { "" } else { sign };
+                let int_len = digits.len() - s;
+                let int_s: String = digits[..int_len]
+                    .iter()
+                    .map(|&d| (b'0' + d) as char)
+                    .collect();
+                if s == 0 {
+                    format!("{out_sign}{int_s}")
+                } else {
+                    let frac_s: String = digits[int_len..]
+                        .iter()
+                        .map(|&d| (b'0' + d) as char)
+                        .collect();
+                    format!("{out_sign}{int_s}.{frac_s}")
+                }
+            } else if s == 0 {
                 format!("{sign}{int_part}")
-            } else if frac_part.len() >= s {
-                format!("{sign}{int_part}.{}", &frac_part[..s])
             } else {
                 format!(
                     "{sign}{int_part}.{frac_part}{}",
@@ -3503,13 +3542,15 @@ fn format_default_literal_for_col(col: &crate::catalog::ColumnDef, raw: &str) ->
             let pad = (target_len as usize).saturating_sub(byte_len);
             let mut out = String::with_capacity(inner.len() + pad * 2 + 2);
             out.push('\'');
-            for b in inner.bytes() {
-                if b == b'\'' {
+            for ch in inner.chars() {
+                if ch == '\'' {
                     out.push_str("''");
-                } else if b == 0 {
+                } else if ch == '\\' {
+                    out.push_str("\\\\");
+                } else if ch == '\0' {
                     out.push_str("\\0");
                 } else {
-                    out.push(b as char);
+                    out.push(ch);
                 }
             }
             for _ in 0..pad {
@@ -3680,8 +3721,8 @@ pub fn reconstruct_create_table(
         }
         if let Some(ref comment) = col.comment {
             if !comment.is_empty() {
-                let escaped = comment.replace('\'', "''");
-                col_str.push_str(&format!(" COMMENT '{escaped}'"));
+                let lit = super::procedure::mysql_string_literal(comment);
+                col_str.push_str(&format!(" COMMENT {lit}"));
             }
         }
         parts.push(col_str);
@@ -3852,7 +3893,9 @@ pub fn reconstruct_create_table(
         format!(" DEFAULT CHARSET={}", tbl_cs.sql_name())
     };
     let comment_opt = match td.comment.as_deref() {
-        Some(c) if !c.is_empty() => format!(" COMMENT='{}'", c.replace('\'', "''")),
+        Some(c) if !c.is_empty() => {
+            format!(" COMMENT={}", super::procedure::mysql_string_literal(c))
+        }
         _ => String::new(),
     };
     format!(
@@ -5388,6 +5431,18 @@ impl Executor for CreateTableAs {
             Vec::new()
         };
 
+        let auto_inc_indices: Vec<usize> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.auto_increment)
+            .map(|(i, _)| i)
+            .collect();
+        let (ai_inc, ai_off) = super::coerce::auto_inc_params_from_vars(&self.user_variables);
+        let sql_mode_ctas = super::coerce::sql_mode_from_vars(&self.user_variables);
+        let no_auto_on_zero = sql_mode_ctas.contains(crate::sql::SqlMode::NO_AUTO_VALUE_ON_ZERO);
+        let mut fallback_auto_inc: u64 = 1;
+
         let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
         loop {
@@ -5414,6 +5469,55 @@ impl Executor for CreateTableAs {
                 } else {
                     src_row
                 };
+                for &idx in &auto_inc_indices {
+                    if idx >= row.len() {
+                        continue;
+                    }
+                    let col = &self.columns[idx];
+                    let omitted = needs_remap && col_slot_map.get(idx).copied().flatten().is_none();
+                    let cur = row.get(idx).cloned().unwrap_or(Datum::Null);
+                    let generate = omitted
+                        || (cur.is_null() && !col.nullable)
+                        || (!no_auto_on_zero
+                            && matches!(cur, Datum::Int(0) | Datum::UnsignedInt(0)));
+                    if generate {
+                        let max_val = col.type_meta.auto_increment_max(&col.data_type);
+                        let value = match &self.mvcc {
+                            Some(mvcc) => match mvcc
+                                .take_auto_increment_step(layout.id, ai_inc, ai_off, max_val)
+                                .await?
+                            {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    return Err(super::error::ExecutorError::mysql(
+                                        1467,
+                                        "HY000",
+                                        "Failed to read auto-increment value from storage engine",
+                                    ));
+                                }
+                            },
+                            None => {
+                                let v = fallback_auto_inc;
+                                fallback_auto_inc = fallback_auto_inc.saturating_add(1);
+                                v
+                            }
+                        };
+                        let datum = match col.data_type {
+                            crate::catalog::DataType::BigIntUnsigned => Datum::UnsignedInt(value),
+                            _ => Datum::Int(value as i64),
+                        };
+                        row.set(idx, datum)?;
+                    } else {
+                        let given = match cur {
+                            Datum::Int(g) if g > 0 => Some(g as u64),
+                            Datum::UnsignedInt(g) if g > 0 => Some(g),
+                            _ => None,
+                        };
+                        if let (Some(given), Some(mvcc)) = (given, &self.mvcc) {
+                            mvcc.observe_auto_increment(layout.id, given).await?;
+                        }
+                    }
+                }
                 if !ctas_constraints.generated_cols.is_empty() {
                     let strict = super::eval::StrictFlags::from_vars(&self.user_variables);
                     let sql_mode = if strict.strict_trans_tables {

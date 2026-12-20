@@ -72,6 +72,8 @@ pub struct InsertSelect {
     constraints: TableConstraints,
     /// Running 1-based row number for error/warning messages
     row_num: u64,
+    /// Optional forced auto-increment ID from `SET insert_id = n` (consumed once).
+    forced_insert_id: Option<u64>,
     /// Diagnostic warnings/notes accumulated during INSERT ... SELECT
     diagnostics: Vec<crate::sql::DiagnosticCondition>,
 }
@@ -120,6 +122,7 @@ impl InsertSelect {
             trigger_host: None,
             constraints: TableConstraints::empty(),
             row_num: 0,
+            forced_insert_id: None,
             diagnostics: Vec::new(),
         }
     }
@@ -260,30 +263,47 @@ impl InsertSelect {
             if idx >= datums.len() {
                 continue;
             }
-            if datums[idx].is_null()
+            let is_omitted = self.column_map.is_some() && !self.mapped_targets.contains(&idx);
+            let col_nullable = self.columns.get(idx).is_some_and(|c| c.nullable);
+            let generate = is_omitted
+                || (datums[idx].is_null() && !col_nullable)
                 || (!no_auto_on_zero
-                    && matches!(datums[idx], Datum::Int(0) | Datum::UnsignedInt(0)))
-            {
+                    && matches!(datums[idx], Datum::Int(0) | Datum::UnsignedInt(0)));
+            if generate {
                 let max_val = self
                     .columns
                     .get(idx)
                     .map(|c| c.type_meta.auto_increment_max(&c.data_type))
                     .unwrap_or(i64::MAX as u64);
-                let value = match &self.mvcc {
-                    Some(mvcc) => match mvcc
-                        .take_auto_increment_step(self.layout.id, ai_inc, ai_off, max_val)
-                        .await?
-                    {
-                        Ok(v) => v,
-                        Err(_) => {
-                            return Err(super::error::ExecutorError::mysql(
-                                1467,
-                                "HY000",
-                                "Failed to read auto-increment value from storage engine",
-                            ));
-                        }
-                    },
-                    None => row_id & 0x0000_FFFF_FFFF_FFFF,
+                let value = if let Some(forced) = self.forced_insert_id.take() {
+                    if forced > max_val {
+                        return Err(super::error::ExecutorError::mysql(
+                            1467,
+                            "HY000",
+                            "Failed to read auto-increment value from storage engine",
+                        ));
+                    }
+                    if let Some(mvcc) = &self.mvcc {
+                        mvcc.observe_auto_increment(self.layout.id, forced).await?;
+                    }
+                    forced
+                } else {
+                    match &self.mvcc {
+                        Some(mvcc) => match mvcc
+                            .take_auto_increment_step(self.layout.id, ai_inc, ai_off, max_val)
+                            .await?
+                        {
+                            Ok(v) => v,
+                            Err(_) => {
+                                return Err(super::error::ExecutorError::mysql(
+                                    1467,
+                                    "HY000",
+                                    "Failed to read auto-increment value from storage engine",
+                                ));
+                            }
+                        },
+                        None => row_id & 0x0000_FFFF_FFFF_FFFF,
+                    }
                 };
                 let is_u64 = self
                     .columns
@@ -394,6 +414,11 @@ impl Executor for InsertSelect {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows_inserted = 0;
         self.row_num = 0;
+        self.forced_insert_id = match self.user_variables.read().get("__sys_insert_id") {
+            Some(Datum::UnsignedInt(v)) if *v > 0 => Some(*v),
+            Some(Datum::Int(v)) if *v > 0 => Some(*v as u64),
+            _ => None,
+        };
         self.diagnostics.clear();
         self.done = false;
         self.source.open().await

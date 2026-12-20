@@ -348,6 +348,17 @@ impl Executor for Insert {
             let mut current_row = Row::new(default_row.clone());
             let mut skip_row = false;
             for (col_idx, expr) in value_row.iter().enumerate() {
+                if matches!(
+                    &**expr,
+                    super::exec_expr::ExecExpr::Function { name_upper, .. }
+                        if name_upper == "__ROODB_OMITTED_AUTO_INC"
+                ) {
+                    if col_idx < current_row.len() {
+                        let _ = current_row.set(col_idx, super::datum::Datum::Null);
+                    }
+                    datums.push(super::datum::Datum::Null);
+                    continue;
+                }
                 if let Some(col) = self.columns.get(col_idx) {
                     if matches!(
                         &**expr,
@@ -458,8 +469,16 @@ impl Executor for Insert {
                 if idx >= datums.len() {
                     continue;
                 }
+                let is_omitted_ai = value_row.get(idx).is_some_and(|e| {
+                    matches!(
+                        &**e,
+                        super::exec_expr::ExecExpr::Function { name_upper, .. }
+                            if name_upper == "__ROODB_OMITTED_AUTO_INC"
+                    )
+                });
                 let col_nullable = self.columns.get(idx).is_some_and(|c| c.nullable);
-                let generate = (datums[idx].is_null() && !col_nullable)
+                let generate = is_omitted_ai
+                    || (datums[idx].is_null() && !col_nullable)
                     || (!no_auto_on_zero
                         && matches!(
                             datums[idx],

@@ -298,7 +298,7 @@ fn format_mysql_float32(val: f32) -> String {
                 format!("{}.{}", &sig[..1], &sig[1..])
             };
             let sign = if exp >= 0 { "" } else { "-" };
-            format!("{m}e{sign}{:02}", exp.abs())
+            format!("{m}e{sign}{}", exp.abs())
         }
     };
     if neg {

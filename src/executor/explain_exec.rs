@@ -1738,11 +1738,15 @@ fn format_explain_note_1003(plan: &PhysicalPlan) -> Option<String> {
 
     if !tables.is_empty() {
         out.push_str(" from ");
-        for (idx, tbl) in tables.iter().enumerate() {
-            if idx > 0 {
-                out.push_str(" join ");
+        if let Some(from_clause) = render_note_from(plan, default_db, &tables) {
+            out.push_str(&from_clause);
+        } else {
+            for (idx, tbl) in tables.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(" join ");
+                }
+                let _ = write!(out, "`{}`.`{}`", tbl.database, tbl.table);
             }
-            let _ = write!(out, "`{}`.`{}`", tbl.database, tbl.table);
         }
     }
 
@@ -1828,6 +1832,103 @@ fn collect_note_parts<'a>(
             collect_note_parts(inner, tables, filters, projections);
         }
         _ => {}
+    }
+}
+
+fn render_note_from(plan: &PhysicalPlan, default_db: &str, tables: &[TableName]) -> Option<String> {
+    use crate::planner::logical::JoinType;
+    match plan {
+        PhysicalPlan::TableScan { table, .. }
+        | PhysicalPlan::PointGet { table, .. }
+        | PhysicalPlan::MultiGet { table, .. }
+        | PhysicalPlan::RangeScan { table, .. }
+        | PhysicalPlan::MultiRange { table, .. } => {
+            Some(format!("`{}`.`{}`", table.database, table.table))
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            left_keys,
+            right_keys,
+            condition,
+            ..
+        } => {
+            let l_str = render_note_from(left, default_db, tables)?;
+            let r_str = render_note_from(right, default_db, tables)?;
+            let kw = match join_type {
+                JoinType::Left => "left join",
+                JoinType::Right => "right join",
+                JoinType::Full => "full join",
+                JoinType::Inner | JoinType::Cross => "join",
+            };
+            let l_cols = left.output_columns();
+            let r_cols = right.output_columns();
+            let l_tbls = left.output_table_names();
+            let r_tbls = right.output_table_names();
+            let mut on_parts = Vec::new();
+            let qual = |tbl_opt: Option<&String>, col_name: &str| -> String {
+                match tbl_opt {
+                    Some(t) => {
+                        let db = tables
+                            .iter()
+                            .find(|tn| tn.table.eq_ignore_ascii_case(t))
+                            .map(|tn| tn.database.as_str())
+                            .unwrap_or(default_db);
+                        format!("`{db}`.`{t}`.`{col_name}`")
+                    }
+                    None => format!("`{col_name}`"),
+                }
+            };
+            for (&lk, &rk) in left_keys.iter().zip(right_keys.iter()) {
+                if let (Some(lc), Some(rc)) = (l_cols.get(lk), r_cols.get(rk)) {
+                    let l_qual = qual(l_tbls.first(), &lc.name);
+                    let r_qual = qual(r_tbls.first(), &rc.name);
+                    on_parts.push(format!("({l_qual} = {r_qual})"));
+                }
+            }
+            if let Some(cond) = condition {
+                on_parts.push(format_note_expr(cond, default_db, tables));
+            }
+            if on_parts.is_empty() {
+                Some(format!("{l_str} {kw} {r_str}"))
+            } else {
+                Some(format!(
+                    "{l_str} {kw} {r_str} on({})",
+                    on_parts.join(" and ")
+                ))
+            }
+        }
+        PhysicalPlan::NestedLoopJoin {
+            left,
+            right,
+            join_type,
+            condition,
+        } => {
+            let l_str = render_note_from(left, default_db, tables)?;
+            let r_str = render_note_from(right, default_db, tables)?;
+            let kw = match join_type {
+                JoinType::Left => "left join",
+                JoinType::Right => "right join",
+                JoinType::Full => "full join",
+                JoinType::Inner | JoinType::Cross => "join",
+            };
+            if let Some(cond) = condition {
+                let rendered = format_note_expr(cond, default_db, tables);
+                Some(format!("{l_str} {kw} {r_str} on({rendered})"))
+            } else {
+                Some(format!("{l_str} {kw} {r_str}"))
+            }
+        }
+        PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::HashDistinct { input }
+        | PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::Window { input, .. } => render_note_from(input, default_db, tables),
+        PhysicalPlan::Explain { inner, .. } => render_note_from(inner, default_db, tables),
+        _ => None,
     }
 }
 

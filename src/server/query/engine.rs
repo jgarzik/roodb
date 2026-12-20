@@ -2508,6 +2508,29 @@ impl QueryEngine {
                 plan_use.used.iter().map(|(name, _)| name.clone()).collect();
             let trigger_host = self.make_trigger_host(active_tables);
 
+            // Always clear `SET insert_id = n` when an INSERT / INSERT ... SELECT
+            // finishes, whether it succeeds or fails with an error.
+            struct ResetInsertIdGuard {
+                vars: crate::server::session::UserVariables,
+                active: bool,
+            }
+            impl Drop for ResetInsertIdGuard {
+                fn drop(&mut self) {
+                    if self.active {
+                        self.vars
+                            .write()
+                            .insert("__sys_insert_id".to_string(), Datum::UnsignedInt(0));
+                    }
+                }
+            }
+            let _reset_insert_id = ResetInsertIdGuard {
+                vars: self.session.user_variables(),
+                active: matches!(
+                    plan,
+                    PhysicalPlan::Insert { .. } | PhysicalPlan::InsertSelect { .. }
+                ),
+            };
+
             // DML/DDL - execute and count affected rows
             let engine = ExecutorEngine::with_raft(
                 mvcc.clone(),
@@ -2586,13 +2609,6 @@ impl QueryEngine {
             // Write DML results to session for LAST_INSERT_ID()/ROW_COUNT().
             // A statement that generated no value leaves LAST_INSERT_ID()
             // as it was.
-            if matches!(
-                plan,
-                PhysicalPlan::Insert { .. } | PhysicalPlan::InsertSelect { .. }
-            ) {
-                self.session
-                    .set_user_variable("__sys_insert_id", Datum::UnsignedInt(0));
-            }
             if last_insert_id != 0 {
                 let id_datum = if last_insert_id > i64::MAX as u64 {
                     Datum::UnsignedInt(last_insert_id)
@@ -9251,6 +9267,17 @@ impl QueryEngine {
             return Err(lock_tables::global_read_lock_conflict());
         }
         self.check_locked_write(&table)?;
+        // Always clear `SET insert_id = n` at the end of LOAD DATA regardless of success/failure.
+        struct ResetLoadInsertId(crate::server::session::UserVariables);
+        impl Drop for ResetLoadInsertId {
+            fn drop(&mut self) {
+                self.0
+                    .write()
+                    .insert("__sys_insert_id".to_string(), Datum::UnsignedInt(0));
+            }
+        }
+        let _reset_insert_id = ResetLoadInsertId(self.session.user_variables());
+
         if !is_temp && self.statement_read_only() {
             return Err(read_only_transaction_error());
         }
@@ -9327,6 +9354,18 @@ impl QueryEngine {
         if let Err(e) = self.authorize_requirements(&privs) {
             self.send_authz_error(&e).await?;
             return Ok(Some(()));
+        }
+
+        if let Some(ref cs_name) = spec.charset {
+            if crate::collation::CharsetId::from_name(cs_name).is_none() {
+                self.send_error(
+                    1115,
+                    states::SYNTAX_ERROR,
+                    &format!("Unknown character set: '{cs_name}'"),
+                )
+                .await?;
+                return Ok(Some(()));
+            }
         }
 
         let out_path = match resolve_secure_outfile_path(
@@ -9530,6 +9569,17 @@ impl QueryEngine {
                 }
             }
         };
+
+        // Always clear `SET insert_id = n` at the end of LOAD DATA regardless of success/failure.
+        struct ResetLoadInsertId(crate::server::session::UserVariables);
+        impl Drop for ResetLoadInsertId {
+            fn drop(&mut self) {
+                self.0
+                    .write()
+                    .insert("__sys_insert_id".to_string(), Datum::UnsignedInt(0));
+            }
+        }
+        let _reset_insert_id = ResetLoadInsertId(self.session.user_variables());
 
         if !is_temp && self.statement_read_only() {
             let e = read_only_transaction_error();
