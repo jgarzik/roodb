@@ -880,9 +880,13 @@ impl CanonicalKey {
             Datum::Null => CanonicalKeyRepr::Null,
             Datum::Bool(b) => CanonicalKeyRepr::Bool(*b),
             Datum::String(s) => {
-                let mut sort_key = Vec::with_capacity(s.len());
-                collation.sort_key(s, &mut sort_key);
-                CanonicalKeyRepr::String(sort_key)
+                if collation == CollationId::Binary {
+                    CanonicalKeyRepr::Bytes(s.as_bytes().to_vec())
+                } else {
+                    let mut sort_key = Vec::with_capacity(s.len());
+                    collation.sort_key(s, &mut sort_key);
+                    CanonicalKeyRepr::String(sort_key)
+                }
             }
             Datum::Bytes(b) => CanonicalKeyRepr::Bytes(b.clone()),
             Datum::Timestamp(t) => CanonicalKeyRepr::Timestamp(*t),

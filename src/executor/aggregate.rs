@@ -201,13 +201,20 @@ impl Accumulator {
                 dec_sum,
                 saw_non_decimal,
             } => {
-                if let Datum::Decimal { value: dv, scale } = value {
+                let exact_part = match value {
+                    Datum::Decimal { value: dv, scale } => Some((*dv, *scale)),
+                    Datum::Int(i) => Some((i128::from(*i), 0)),
+                    Datum::UnsignedInt(u) => Some((i128::from(*u), 0)),
+                    Datum::Bool(b) => Some((i128::from(*b), 0)),
+                    _ => None,
+                };
+                if let Some((dv, scale)) = exact_part {
                     if !*saw_non_decimal {
                         match dec_sum {
-                            None => *dec_sum = Some((*dv, *scale)),
+                            None => *dec_sum = Some((dv, scale)),
                             Some((acc, acc_scale)) => {
                                 if let Some((sum, sc)) =
-                                    add_decimals_exact(*acc, *acc_scale, *dv, *scale)
+                                    add_decimals_exact(*acc, *acc_scale, dv, scale)
                                 {
                                     *acc = sum;
                                     *acc_scale = sc;
@@ -220,6 +227,8 @@ impl Accumulator {
                     }
                     if let Some(v) = value.as_float() {
                         *float_sum = Some(float_sum.unwrap_or(0.0) + v);
+                    } else if let Some(v) = value.as_int() {
+                        *float_sum = Some(float_sum.unwrap_or(0.0) + v as f64);
                     }
                 } else if let Some(v) = value.as_float() {
                     *saw_non_decimal = true;

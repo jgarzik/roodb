@@ -2232,7 +2232,7 @@ fn coerce_timestamp(
 ) -> ExecutorResult<CoercionOutcome> {
     use crate::catalog::TemporalKind;
     let push_date_truncation_note = |diags: &mut Vec<DiagnosticCondition>, raw: &str| {
-        if ctx.sql_mode.is_strict() {
+        if ctx.is_strict() {
             diags.push(DiagnosticCondition {
                 level: DiagnosticLevel::Note,
                 code: 1292,
@@ -2313,7 +2313,9 @@ fn coerce_timestamp(
             match meta.temporal_kind {
                 TemporalKind::Date => {
                     let mut diags = Vec::new();
-                    push_date_truncation_note(&mut diags, &dt_str);
+                    if tod != 0 || ms.rem_euclid(1000) != 0 {
+                        push_date_truncation_note(&mut diags, &dt_str);
+                    }
                     Ok(CoercionOutcome {
                         value: Datum::String(format!("{y:04}-{m:02}-{d:02}")),
                         diagnostics: diags,
@@ -2716,10 +2718,11 @@ pub(crate) fn parse_mysql_temporal_meta(
             }
         }
     };
+    let frac_nonzero = frac_digits.is_some_and(|f| f.bytes().any(|b| b != b'0'));
     Ok(ParsedTemporalMeta {
         formatted,
         deprecated_delim,
-        had_time: has_time,
+        had_time: has_time && (hour != 0 || minute != 0 || second != 0 || frac_nonzero),
     })
 }
 

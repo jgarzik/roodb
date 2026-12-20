@@ -617,12 +617,78 @@ impl ExecutorEngine {
                     op,
                     right,
                     collation,
-                } => Ok(ExecExpr::BinaryOp {
-                    left: Box::new(Self::materialize_exec_expr_box(left, env).await?),
-                    op: *op,
-                    right: Box::new(Self::materialize_exec_expr_box(right, env).await?),
-                    collation: *collation,
-                }),
+                } => {
+                    // Row-value constructor compared against a multi-column scalar subquery:
+                    // `(c1, c2) <op> (SELECT c1, c2 ...)` or symmetric.
+                    if let (
+                        ExecExpr::Function {
+                            name_upper, args, ..
+                        },
+                        ExecExpr::ScalarSubquery { query },
+                    ) = (left.as_ref(), right.as_ref())
+                    {
+                        if name_upper == "__ROW" {
+                            let mut mat_args = Vec::with_capacity(args.len());
+                            for a in args {
+                                mat_args.push(Self::materialize_exec_expr_box(a, env).await?);
+                            }
+                            let rows = env
+                                .engine
+                                .execute_tuple_in_subquery(query, &env.params)
+                                .await?;
+                            if rows.len() > 1 {
+                                return Err(ExecutorError::mysql(
+                                    1242,
+                                    "21000",
+                                    "Subquery returns more than 1 row",
+                                ));
+                            }
+                            let rvals: Vec<ExecExpr> = if let Some(row) = rows.into_iter().next() {
+                                row.into_iter().map(ExecExpr::Literal).collect()
+                            } else {
+                                vec![ExecExpr::Literal(Datum::Null); mat_args.len()]
+                            };
+                            return Ok(lower_exec_tuple_cmp(&mat_args, *op, &rvals, *collation));
+                        }
+                    }
+                    if let (
+                        ExecExpr::ScalarSubquery { query },
+                        ExecExpr::Function {
+                            name_upper, args, ..
+                        },
+                    ) = (left.as_ref(), right.as_ref())
+                    {
+                        if name_upper == "__ROW" {
+                            let mut mat_args = Vec::with_capacity(args.len());
+                            for a in args {
+                                mat_args.push(Self::materialize_exec_expr_box(a, env).await?);
+                            }
+                            let rows = env
+                                .engine
+                                .execute_tuple_in_subquery(query, &env.params)
+                                .await?;
+                            if rows.len() > 1 {
+                                return Err(ExecutorError::mysql(
+                                    1242,
+                                    "21000",
+                                    "Subquery returns more than 1 row",
+                                ));
+                            }
+                            let lvals: Vec<ExecExpr> = if let Some(row) = rows.into_iter().next() {
+                                row.into_iter().map(ExecExpr::Literal).collect()
+                            } else {
+                                vec![ExecExpr::Literal(Datum::Null); mat_args.len()]
+                            };
+                            return Ok(lower_exec_tuple_cmp(&lvals, *op, &mat_args, *collation));
+                        }
+                    }
+                    Ok(ExecExpr::BinaryOp {
+                        left: Box::new(Self::materialize_exec_expr_box(left, env).await?),
+                        op: *op,
+                        right: Box::new(Self::materialize_exec_expr_box(right, env).await?),
+                        collation: *collation,
+                    })
+                }
                 ExecExpr::UnaryOp { op, expr: inner } => Ok(ExecExpr::UnaryOp {
                     op: *op,
                     expr: Box::new(Self::materialize_exec_expr_box(inner, env).await?),
@@ -2565,6 +2631,67 @@ impl ExecutorEngine {
                 self.temp.clone(),
             ))),
         }
+    }
+}
+
+/// Lower a row-value constructor comparison `(l0, l1, ...) <op> (r0, r1, ...)`
+/// into compiled `ExecExpr` terms (matching MySQL 3-valued tuple comparison).
+fn lower_exec_tuple_cmp(
+    lvals: &[ExecExpr],
+    op: crate::planner::logical::BinaryOp,
+    rvals: &[ExecExpr],
+    collation: crate::collation::CollationId,
+) -> ExecExpr {
+    use crate::planner::logical::BinaryOp;
+    let cmp = |l: &ExecExpr, o: BinaryOp, r: &ExecExpr| ExecExpr::BinaryOp {
+        left: Box::new(l.clone()),
+        op: o,
+        right: Box::new(r.clone()),
+        collation,
+    };
+    let and = |a: ExecExpr, b: ExecExpr| ExecExpr::BinaryOp {
+        left: Box::new(a),
+        op: BinaryOp::And,
+        right: Box::new(b),
+        collation,
+    };
+    let or = |a: ExecExpr, b: ExecExpr| ExecExpr::BinaryOp {
+        left: Box::new(a),
+        op: BinaryOp::Or,
+        right: Box::new(b),
+        collation,
+    };
+    match op {
+        BinaryOp::Eq | BinaryOp::Spaceship => lvals
+            .iter()
+            .zip(rvals.iter())
+            .map(|(l, r)| cmp(l, op, r))
+            .reduce(and)
+            .unwrap_or(ExecExpr::Literal(Datum::Bool(true))),
+        BinaryOp::NotEq => lvals
+            .iter()
+            .zip(rvals.iter())
+            .map(|(l, r)| cmp(l, BinaryOp::NotEq, r))
+            .reduce(or)
+            .unwrap_or(ExecExpr::Literal(Datum::Bool(false))),
+        BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+            let strict = match op {
+                BinaryOp::Lt | BinaryOp::LtEq => BinaryOp::Lt,
+                _ => BinaryOp::Gt,
+            };
+            let mut acc = cmp(
+                lvals.last().expect("non-empty tuple"),
+                op,
+                rvals.last().expect("non-empty tuple"),
+            );
+            for i in (0..lvals.len() - 1).rev() {
+                let s = cmp(&lvals[i], strict, &rvals[i]);
+                let eq = cmp(&lvals[i], BinaryOp::Eq, &rvals[i]);
+                acc = or(s, and(eq, acc));
+            }
+            acc
+        }
+        _ => cmp(&lvals[0], op, &rvals[0]),
     }
 }
 

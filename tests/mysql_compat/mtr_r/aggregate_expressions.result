@@ -103,8 +103,8 @@ JOIN products p ON s.product_id = p.id
 GROUP BY r.name
 ORDER BY r.name;
 region	total_qty	total_discount_given	gross_revenue	net_revenue
-East	40	10	2778.75	2698.75
-North	83	3.5	3275.00	3175.00
+East	40	10.00	2778.75	2698.75
+North	83	3.50	3275.00	3175.00
 South	57	10.50	1810.00	1705.00
 West	45	0	1050.00	1050.00
 # --- Aggregate with IF-like CASE and NULL ---

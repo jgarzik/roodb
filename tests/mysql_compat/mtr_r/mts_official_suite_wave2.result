@@ -61,8 +61,12 @@ SELECT @@SESSION.sql_mode;
 
 SET SESSION sql_mode = @w2_saved_mode;
 DROP SCHEMA IF EXISTS w2_schema;
+Warnings:
+Note	1008	Can't drop database 'w2_schema'; database doesn't exist
 CREATE SCHEMA w2_schema;
 CREATE SCHEMA IF NOT EXISTS w2_schema;
+Warnings:
+Note	1007	Can't create database 'w2_schema'; database exists
 SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'w2_schema';
 SCHEMA_NAME
 w2_schema

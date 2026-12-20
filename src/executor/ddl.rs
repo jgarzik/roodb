@@ -4550,6 +4550,7 @@ pub struct CreateDatabase {
     collation: crate::collation::CollationId,
     catalog: Arc<RwLock<Catalog>>,
     raft_node: Option<Arc<RaftNode>>,
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
     done: bool,
 }
 
@@ -4566,6 +4567,7 @@ impl CreateDatabase {
             collation,
             catalog,
             raft_node: None,
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -4583,6 +4585,7 @@ impl CreateDatabase {
             collation,
             catalog,
             raft_node: Some(raft_node),
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -4607,6 +4610,12 @@ impl CreateDatabase {
             let catalog = self.catalog.read();
             if catalog.database_exists(&self.name) {
                 if self.if_not_exists {
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Note,
+                        code: 1007,
+                        sqlstate: "HY000".to_string(),
+                        message: format!("Can't create database '{}'; database exists", self.name),
+                    });
                     self.done = true;
                     return Ok(Some(Row::new(vec![Datum::Int(0)])));
                 }
@@ -4639,7 +4648,29 @@ impl CreateDatabase {
     }
 }
 
-impl_one_shot_ddl!(CreateDatabase);
+#[async_trait]
+impl Executor for CreateDatabase {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.done = false;
+        self.diagnostics.clear();
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if let Some(row) = self.execute_one().await? {
+            out.push(row);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        Ok(())
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
+    }
+}
 
 /// ALTER DATABASE executor
 pub struct AlterDatabase {
@@ -4728,6 +4759,7 @@ pub struct DropDatabase {
     raft_node: Option<Arc<RaftNode>>,
     mvcc: Option<Arc<crate::txn::MvccStorage>>,
     foreign_key_checks: bool,
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
     done: bool,
 }
 
@@ -4740,6 +4772,7 @@ impl DropDatabase {
             raft_node: None,
             mvcc: None,
             foreign_key_checks: true,
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -4758,6 +4791,7 @@ impl DropDatabase {
             raft_node: Some(raft_node),
             mvcc: Some(mvcc),
             foreign_key_checks: true,
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -4793,6 +4827,15 @@ impl DropDatabase {
             let catalog = self.catalog.read();
             if !catalog.database_exists(&self.name) {
                 if self.if_exists {
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Note,
+                        code: 1008,
+                        sqlstate: "HY000".to_string(),
+                        message: format!(
+                            "Can't drop database '{}'; database doesn't exist",
+                            self.name
+                        ),
+                    });
                     self.done = true;
                     return Ok(Some(Row::new(vec![Datum::Int(0)])));
                 }
@@ -4948,7 +4991,29 @@ impl DropDatabase {
     }
 }
 
-impl_one_shot_ddl!(DropDatabase);
+#[async_trait]
+impl Executor for DropDatabase {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.done = false;
+        self.diagnostics.clear();
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if let Some(row) = self.execute_one().await? {
+            out.push(row);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        Ok(())
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
+    }
+}
 
 // ============ CREATE TABLE ... SELECT ============
 

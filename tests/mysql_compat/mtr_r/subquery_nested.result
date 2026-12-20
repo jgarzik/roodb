@@ -139,11 +139,11 @@ val - (SELECT AVG(val) FROM t1) AS diff_avg,
 val * 100 / (SELECT SUM(val) FROM t1) AS pct
 FROM t1 ORDER BY id;
 id	val	diff_avg	pct
-1	10	-20.0000	6.666666666666667
-2	20	-10.0000	13.333333333333334
-3	30	0.0000	20
-4	40	10.0000	26.666666666666668
-5	50	20.0000	33.333333333333336
+1	10	-20.0000	6.6667
+2	20	-10.0000	13.3333
+3	30	0.0000	20.0000
+4	40	10.0000	26.6667
+5	50	20.0000	33.3333
 # --- Multi-table join with independent subquery filter ---
 SELECT t1.id, t1.val, t2.amount
 FROM t1 JOIN t2 ON t1.id = t2.ref_id

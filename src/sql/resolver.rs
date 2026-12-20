@@ -6127,10 +6127,76 @@ impl<'a> Resolver<'a> {
                     Ok(extract)
                 }
             }
-            // Row-value constructor comparisons: (a, b) <op> (c, d) or ROW(a, b) <op> ROW(c, d)
+            // Row-value constructor comparisons: (a, b) <op> (c, d), ROW(a, b) <op> ROW(c, d),
+            // or (a, b) <op> (SELECT c, d FROM ...)
             sp::Expr::BinaryOp { left, op, right }
                 if extract_tuple_items(left).is_some() || extract_tuple_items(right).is_some() =>
             {
+                let binary_op = convert_binary_op(op)?;
+                if let (Some(lhs_items), sp::Expr::Subquery(subquery)) =
+                    (extract_tuple_items(left), right.as_ref())
+                {
+                    let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                    if inner_query.output_column_count() != lhs_items.len() {
+                        return Err(SqlError::mysql(
+                            1241,
+                            "21000",
+                            format!("Operand should contain {} column(s)", lhs_items.len()),
+                        ));
+                    }
+                    let lvals: Vec<ResolvedExpr> = lhs_items
+                        .iter()
+                        .map(|e| self.resolve_expr_with_aliases(e, scope, select_columns))
+                        .collect::<SqlResult<Vec<_>>>()?;
+                    return Ok(ResolvedExpr::BinaryOp {
+                        left: Box::new(ResolvedExpr::Function {
+                            name: "__ROW".to_string(),
+                            args: lvals,
+                            distinct: false,
+                            result_type: DataType::Text,
+                            separator: None,
+                            order_by: Vec::new(),
+                        }),
+                        op: binary_op,
+                        right: Box::new(ResolvedExpr::ScalarSubquery {
+                            query: Box::new(inner_query),
+                            result_type: DataType::Text,
+                        }),
+                        result_type: DataType::Boolean,
+                    });
+                }
+                if let (sp::Expr::Subquery(subquery), Some(rhs_items)) =
+                    (left.as_ref(), extract_tuple_items(right))
+                {
+                    let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                    if inner_query.output_column_count() != rhs_items.len() {
+                        return Err(SqlError::mysql(
+                            1241,
+                            "21000",
+                            format!("Operand should contain {} column(s)", rhs_items.len()),
+                        ));
+                    }
+                    let rvals: Vec<ResolvedExpr> = rhs_items
+                        .iter()
+                        .map(|e| self.resolve_expr_with_aliases(e, scope, select_columns))
+                        .collect::<SqlResult<Vec<_>>>()?;
+                    return Ok(ResolvedExpr::BinaryOp {
+                        left: Box::new(ResolvedExpr::ScalarSubquery {
+                            query: Box::new(inner_query),
+                            result_type: DataType::Text,
+                        }),
+                        op: binary_op,
+                        right: Box::new(ResolvedExpr::Function {
+                            name: "__ROW".to_string(),
+                            args: rvals,
+                            distinct: false,
+                            result_type: DataType::Text,
+                            separator: None,
+                            order_by: Vec::new(),
+                        }),
+                        result_type: DataType::Boolean,
+                    });
+                }
                 let lhs_items = extract_tuple_items(left).unwrap_or_else(|| vec![left.as_ref()]);
                 let rhs_items = extract_tuple_items(right).unwrap_or_else(|| vec![right.as_ref()]);
                 if lhs_items.len() != rhs_items.len() {
@@ -6140,7 +6206,6 @@ impl<'a> Resolver<'a> {
                         format!("Operand should contain {} column(s)", lhs_items.len()),
                     ));
                 }
-                let binary_op = convert_binary_op(op)?;
                 let lvals: Vec<ResolvedExpr> = lhs_items
                     .iter()
                     .map(|e| self.resolve_expr_with_aliases(e, scope, select_columns))
@@ -6422,10 +6487,76 @@ impl<'a> Resolver<'a> {
                     Ok(extract)
                 }
             }
-            // Row-value constructor comparisons: (a, b) <op> (c, d) or ROW(a, b) <op> ROW(c, d)
+            // Row-value constructor comparisons: (a, b) <op> (c, d), ROW(a, b) <op> ROW(c, d),
+            // or (a, b) <op> (SELECT c, d FROM ...)
             sp::Expr::BinaryOp { left, op, right }
                 if extract_tuple_items(left).is_some() || extract_tuple_items(right).is_some() =>
             {
+                let binary_op = convert_binary_op(op)?;
+                if let (Some(lhs_items), sp::Expr::Subquery(subquery)) =
+                    (extract_tuple_items(left), right.as_ref())
+                {
+                    let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                    if inner_query.output_column_count() != lhs_items.len() {
+                        return Err(SqlError::mysql(
+                            1241,
+                            "21000",
+                            format!("Operand should contain {} column(s)", lhs_items.len()),
+                        ));
+                    }
+                    let lvals: Vec<ResolvedExpr> = lhs_items
+                        .iter()
+                        .map(|e| self.resolve_expr(e, scope))
+                        .collect::<SqlResult<Vec<_>>>()?;
+                    return Ok(ResolvedExpr::BinaryOp {
+                        left: Box::new(ResolvedExpr::Function {
+                            name: "__ROW".to_string(),
+                            args: lvals,
+                            distinct: false,
+                            result_type: DataType::Text,
+                            separator: None,
+                            order_by: Vec::new(),
+                        }),
+                        op: binary_op,
+                        right: Box::new(ResolvedExpr::ScalarSubquery {
+                            query: Box::new(inner_query),
+                            result_type: DataType::Text,
+                        }),
+                        result_type: DataType::Boolean,
+                    });
+                }
+                if let (sp::Expr::Subquery(subquery), Some(rhs_items)) =
+                    (left.as_ref(), extract_tuple_items(right))
+                {
+                    let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
+                    if inner_query.output_column_count() != rhs_items.len() {
+                        return Err(SqlError::mysql(
+                            1241,
+                            "21000",
+                            format!("Operand should contain {} column(s)", rhs_items.len()),
+                        ));
+                    }
+                    let rvals: Vec<ResolvedExpr> = rhs_items
+                        .iter()
+                        .map(|e| self.resolve_expr(e, scope))
+                        .collect::<SqlResult<Vec<_>>>()?;
+                    return Ok(ResolvedExpr::BinaryOp {
+                        left: Box::new(ResolvedExpr::ScalarSubquery {
+                            query: Box::new(inner_query),
+                            result_type: DataType::Text,
+                        }),
+                        op: binary_op,
+                        right: Box::new(ResolvedExpr::Function {
+                            name: "__ROW".to_string(),
+                            args: rvals,
+                            distinct: false,
+                            result_type: DataType::Text,
+                            separator: None,
+                            order_by: Vec::new(),
+                        }),
+                        result_type: DataType::Boolean,
+                    });
+                }
                 let lhs_items = extract_tuple_items(left).unwrap_or_else(|| vec![left.as_ref()]);
                 let rhs_items = extract_tuple_items(right).unwrap_or_else(|| vec![right.as_ref()]);
                 if lhs_items.len() != rhs_items.len() {
@@ -6435,7 +6566,6 @@ impl<'a> Resolver<'a> {
                         format!("Operand should contain {} column(s)", lhs_items.len()),
                     ));
                 }
-                let binary_op = convert_binary_op(op)?;
                 let lvals: Vec<ResolvedExpr> = lhs_items
                     .iter()
                     .map(|e| self.resolve_expr(e, scope))
@@ -7251,6 +7381,13 @@ impl<'a> Resolver<'a> {
                 subquery,
                 negated,
             } => {
+                if subquery.limit_clause.is_some() {
+                    return Err(SqlError::mysql(
+                        1235,
+                        "42000",
+                        "This version of MySQL doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'",
+                    ));
+                }
                 let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
                 if let Some(lhs_exprs) = extract_tuple_items(expr) {
                     if inner_query.output_column_count() != lhs_exprs.len() {
@@ -7310,6 +7447,13 @@ impl<'a> Resolver<'a> {
                         )));
                     }
                 };
+                if subquery.limit_clause.is_some() {
+                    return Err(SqlError::mysql(
+                        1235,
+                        "42000",
+                        "This version of MySQL doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'",
+                    ));
+                }
                 let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
                 if inner_query.output_column_count() != 1 {
                     return Err(SqlError::mysql(
@@ -7350,6 +7494,13 @@ impl<'a> Resolver<'a> {
                         )));
                     }
                 };
+                if subquery.limit_clause.is_some() {
+                    return Err(SqlError::mysql(
+                        1235,
+                        "42000",
+                        "This version of MySQL doesn't yet support 'LIMIT & IN/ALL/ANY/SOME subquery'",
+                    ));
+                }
                 let inner_query = self.resolve_query_inner(subquery, Some(scope))?;
                 if inner_query.output_column_count() != 1 {
                     return Err(SqlError::mysql(

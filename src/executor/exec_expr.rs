@@ -783,8 +783,20 @@ impl ExecExpr {
                     if (is_time_col(left) && !is_invalid_time_str_lit(right))
                         || (is_time_col(right) && !is_invalid_time_str_lit(left))
                     {
-                        l = wrap_fn("__TIME_TO_SORT_INT", l);
-                        r = wrap_fn("__TIME_TO_SORT_INT", r);
+                        let l_peer = r.clone();
+                        let r_peer = l.clone();
+                        l = ExecExpr::Function {
+                            name: "__TIME_TO_SORT_INT".to_string(),
+                            name_upper: "__TIME_TO_SORT_INT".to_string(),
+                            args: vec![l, l_peer],
+                            collation,
+                        };
+                        r = ExecExpr::Function {
+                            name: "__TIME_TO_SORT_INT".to_string(),
+                            name_upper: "__TIME_TO_SORT_INT".to_string(),
+                            args: vec![r, r_peer],
+                            collation,
+                        };
                     } else if let (Some((members, ecol)), true) =
                         (enum_members(left), right.data_type().is_numeric())
                     {

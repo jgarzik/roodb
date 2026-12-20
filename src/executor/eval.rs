@@ -4033,6 +4033,14 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             let s = args[0].to_display_string();
+            let peer_is_datetime = args
+                .get(1)
+                .is_some_and(|p| !p.is_null() && is_full_datetime_str(&p.to_display_string()));
+            if peer_is_datetime || is_full_datetime_str(&s) {
+                if let Some(dt_us) = time_or_datetime_to_micros(&s, vars) {
+                    return Ok(Datum::Int(dt_us));
+                }
+            }
             match super::coerce::parse_mysql_time_micros(&s) {
                 Some(us) => Ok(Datum::Int(us)),
                 None => Ok(Datum::Null),
@@ -4230,10 +4238,8 @@ pub(crate) fn eval_function_upper(
             if day_num <= 0 {
                 return Ok(Datum::String("0000-00-00".to_string()));
             }
-            // MySQL TO_DAYS uses Julian Day Number formula where
-            // TO_DAYS('1970-01-01') = 2440588
-            // Convert MySQL day number to Unix epoch days
-            let epoch_days = day_num - 2440588;
+            // MySQL TO_DAYS('1970-01-01') = 719528 (days since year 0).
+            let epoch_days = day_num - 719_528;
             let (y, m, d) = days_from_epoch_to_ymd(epoch_days);
             Ok(Datum::String(format!("{:04}-{:02}-{:02}", y, m, d)))
         }
@@ -4883,8 +4889,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             match parse_to_parts(&args[0].to_display_string()) {
-                Some(p) => Ok(Datum::Int(p.day_of_week() as i64)),
-                None => Ok(Datum::Null),
+                Some(p) if p.month > 0 && p.day > 0 => Ok(Datum::Int(p.day_of_week() as i64)),
+                _ => Ok(Datum::Null),
             }
         }
 
@@ -4898,8 +4904,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             match parse_to_parts(&args[0].to_display_string()) {
-                Some(p) => Ok(Datum::Int(p.day_of_year() as i64)),
-                None => Ok(Datum::Null),
+                Some(p) if p.month > 0 && p.day > 0 => Ok(Datum::Int(p.day_of_year() as i64)),
+                _ => Ok(Datum::Null),
             }
         }
 
@@ -4913,8 +4919,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             match parse_to_parts(&args[0].to_display_string()) {
-                Some(p) => Ok(Datum::Int(p.weekday() as i64)),
-                None => Ok(Datum::Null),
+                Some(p) if p.month > 0 && p.day > 0 => Ok(Datum::Int(p.weekday() as i64)),
+                _ => Ok(Datum::Null),
             }
         }
 
@@ -4974,8 +4980,8 @@ pub(crate) fn eval_function_upper(
                 0
             };
             match parse_to_parts(&args[0].to_display_string()) {
-                Some(p) => Ok(Datum::Int(p.week_number(mode) as i64)),
-                None => Ok(Datum::Null),
+                Some(p) if p.month > 0 && p.day > 0 => Ok(Datum::Int(p.week_number(mode) as i64)),
+                _ => Ok(Datum::Null),
             }
         }
 
@@ -4990,8 +4996,8 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             match parse_to_parts(&args[0].to_display_string()) {
-                Some(p) => Ok(Datum::Int(p.week_number(3) as i64)),
-                None => Ok(Datum::Null),
+                Some(p) if p.month > 0 && p.day > 0 => Ok(Datum::Int(p.week_number(3) as i64)),
+                _ => Ok(Datum::Null),
             }
         }
 
@@ -5005,14 +5011,7 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             match parse_to_parts(&args[0].to_display_string()) {
-                Some(p) => {
-                    let q = p.quarter();
-                    if q == 0 {
-                        Ok(Datum::Null)
-                    } else {
-                        Ok(Datum::Int(q as i64))
-                    }
-                }
+                Some(p) => Ok(Datum::Int(p.quarter() as i64)),
                 None => Ok(Datum::Null),
             }
         }
@@ -5032,8 +5031,10 @@ pub(crate) fn eval_function_upper(
                 0
             };
             match parse_to_parts(&args[0].to_display_string()) {
-                Some(p) => {
-                    let wk = p.week_number(mode);
+                Some(p) if p.month > 0 && p.day > 0 => {
+                    // MySQL YEARWEEK always sets the WEEK_YEAR bit (mode | 2) so
+                    // early-January days before the first week belong to the prior year.
+                    let wk = p.week_number(mode | 2);
                     // If early January falls in the last week of the prior year,
                     // YEARWEEK must report the prior year
                     let display_year = if wk > 51 && p.month == 1 {
@@ -5043,7 +5044,7 @@ pub(crate) fn eval_function_upper(
                     };
                     Ok(Datum::Int(display_year * 100 + wk as i64))
                 }
-                None => Ok(Datum::Null),
+                _ => Ok(Datum::Null),
             }
         }
 
@@ -5089,9 +5090,21 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            match parse_to_parts(&args[0].to_display_string()) {
+            let raw = args[0].to_display_string();
+            match parse_to_parts(&raw) {
                 Some(p) => {
-                    if p.month == 0 || p.month > 12 {
+                    if p.month == 0 || p.month > 12 || p.day == 0 {
+                        let shown = if p.year == 0 && p.month == 0 && p.day == 0 {
+                            "0000-00-00"
+                        } else {
+                            raw.as_str()
+                        };
+                        push_eval_warning(
+                            vars,
+                            1292,
+                            "22007",
+                            &format!("Incorrect datetime value: '{shown}'"),
+                        );
                         return Ok(Datum::Null);
                     }
                     let last = days_in_month(p.year, p.month);
@@ -8448,15 +8461,40 @@ fn parse_date_to_days(s: &str) -> Option<i64> {
     let month: i64 = parts[1].parse().ok()?;
     let day: i64 = parts[2].parse().ok()?;
     if year == 0 && month == 0 && day == 0 {
-        return Some(0);
+        return None;
     }
-    // MySQL TO_DAYS formula
+    // MySQL TO_DAYS formula (days since year 0000: TO_DAYS('2000-01-01') = 730485).
     let (y, m) = if month <= 2 {
         (year - 1, month + 12)
     } else {
         (year, month)
     };
-    Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + day + 1721119)
+    Some(365 * y + y / 4 - y / 100 + y / 400 + (153 * (m - 3) + 2) / 5 + day + 59)
+}
+
+fn is_full_datetime_str(s: &str) -> bool {
+    let t = s.trim();
+    t.len() >= 19
+        && t.as_bytes()[4] == b'-'
+        && t.as_bytes()[7] == b'-'
+        && (t.as_bytes()[10] == b' ' || t.as_bytes()[10] == b'T')
+}
+
+fn time_or_datetime_to_micros(s: &str, vars: Option<&UserVariables>) -> Option<i64> {
+    let t = s.trim();
+    if is_full_datetime_str(t) {
+        let days = parse_date_to_days(&t[..10])?;
+        let us = super::coerce::parse_mysql_time_micros(&t[11..])?;
+        return days
+            .checked_mul(86_400_000_000)
+            .and_then(|d| d.checked_add(us));
+    }
+    let us = super::coerce::parse_mysql_time_micros(t)?;
+    let now = session_now_parts(vars);
+    let today_days = parse_date_to_days(&now.format_date())?;
+    today_days
+        .checked_mul(86_400_000_000)
+        .and_then(|d| d.checked_add(us))
 }
 
 /// Parse "YYYY-MM-DD" or "YYYY-MM-DD HH:MM:SS" into DateTimeParts
@@ -8836,6 +8874,7 @@ pub fn datum_to_literal(datum: &Datum) -> Literal {
         Datum::UnsignedInt(u) => Literal::UnsignedInteger(*u),
         Datum::Float(f) => Literal::Float(*f),
         Datum::String(s) => Literal::String(s.clone()),
+        Datum::Bytes(b) => Literal::Blob(b.clone()),
         Datum::Decimal { value, scale } => Literal::Decimal(*value, *scale),
         _ => Literal::String(datum.to_display_string()),
     }
@@ -10126,9 +10165,23 @@ mod tests {
 
     #[test]
     fn test_quarter_zero_date() {
-        // QUARTER('0000-00-00') should return NULL
+        // MySQL 8.0: QUARTER('0000-00-00') returns 0; DAYOFWEEK/DAYOFYEAR return NULL.
         let result = eval_function("QUARTER", &[Datum::String("0000-00-00".to_string())], None);
-        assert_eq!(result.unwrap(), Datum::Null);
+        assert_eq!(result.unwrap(), Datum::Int(0));
+        let dow = eval_function(
+            "DAYOFWEEK",
+            &[Datum::String("0000-00-00".to_string())],
+            None,
+        );
+        assert_eq!(dow.unwrap(), Datum::Null);
+        let doy = eval_function(
+            "DAYOFYEAR",
+            &[Datum::String("0000-00-00".to_string())],
+            None,
+        );
+        assert_eq!(doy.unwrap(), Datum::Null);
+        let td = eval_function("TO_DAYS", &[Datum::String("2000-01-01".to_string())], None);
+        assert_eq!(td.unwrap(), Datum::Int(730_485));
     }
 
     #[test]

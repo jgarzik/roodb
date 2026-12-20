@@ -111,6 +111,8 @@ NULL
 SELECT 1 FROM (SELECT LAST_DAY('0')) a;
 1
 1
+Warnings:
+Warning	1292	Incorrect datetime value: '0000-00-00'
 SELECT 1 FROM (SELECT MAKEDATE(2011,0)) a;
 1
 1
@@ -124,3 +126,5 @@ DROP TABLE t1;
 SELECT LAST_DAY('0000-00-00 00:00:00') IS NULL;
 LAST_DAY('0000-00-00 00:00:00') IS NULL
 1
+Warnings:
+Warning	1292	Incorrect datetime value: '0000-00-00'

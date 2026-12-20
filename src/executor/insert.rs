@@ -388,6 +388,19 @@ impl Executor for Insert {
                 };
                 // Unified strict/non-strict column coercion & validation.
                 let datum = if let Some(col) = self.columns.get(col_idx) {
+                    let time_str_lit_date_trunc = col.type_meta.text_kind
+                        == crate::catalog::TextKind::Time
+                        && matches!(
+                            &**expr,
+                            super::exec_expr::ExecExpr::Literal(Datum::String(_))
+                        )
+                        && matches!(&datum, Datum::String(s) if {
+                            let t = s.trim();
+                            t.len() >= 19
+                                && t.as_bytes()[4] == b'-'
+                                && t.as_bytes()[7] == b'-'
+                                && (t.as_bytes()[10] == b' ' || t.as_bytes()[10] == b'T')
+                        });
                     let outcome = super::coerce::coerce_for_column_def(
                         datum,
                         col,
@@ -398,6 +411,17 @@ impl Executor for Insert {
                             ignore: self.ignore,
                         },
                     )?;
+                    if outcome.diagnostics.is_empty() && time_str_lit_date_trunc {
+                        self.diagnostics.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Note,
+                            code: 1265,
+                            sqlstate: "01000".to_string(),
+                            message: format!(
+                                "Data truncated for column '{}' at row {}",
+                                col.name, row_num
+                            ),
+                        });
+                    }
                     self.diagnostics.extend(outcome.diagnostics);
                     outcome.value
                 } else {
