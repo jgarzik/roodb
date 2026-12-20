@@ -352,7 +352,12 @@ class RooDbWorker:
 
     def start(self) -> None:
         self._generation += 1
-        self.data_dir = os.path.join(self.worker_dir, f"data_{self._generation}")
+        if self.init_mtr_db:
+            # Match MySQL MTR's two-level datadir layout (<vardir>/mysqld.1/data)
+            # so datadir-relative paths like '../../tmp/t1.dat' land inside vardir.
+            self.data_dir = os.path.join(self.vardir, "mysqld.1", f"data_{self._generation}")
+        else:
+            self.data_dir = os.path.join(self.worker_dir, f"data_{self._generation}")
         os.makedirs(self.data_dir, exist_ok=True)
 
         init_env = os.environ.copy()
@@ -484,6 +489,7 @@ class RooDbWorker:
                 "SET GLOBAL default_storage_engine = 'InnoDB';\n"
                 "DROP DATABASE IF EXISTS test;\n"
                 "CREATE DATABASE test;\n"
+                "SHOW DATABASES;\n"
             )
         res = subprocess.run(
             cmd,
@@ -495,6 +501,27 @@ class RooDbWorker:
                 f"failed to initialize test DB on worker {self.worker_id} "
                 f"(port {self.port}): {res.stderr.strip() or res.stdout.strip()}"
             )
+        if self.init_mtr_db:
+            keep = {"information_schema", "mysql", "performance_schema", "sys", "mtr", "test"}
+            stray = []
+            in_dbs = False
+            for line in res.stdout.splitlines():
+                stripped = line.strip()
+                if stripped == "Database":
+                    in_dbs = True
+                    continue
+                if in_dbs and stripped and stripped not in keep:
+                    stray.append(stripped)
+            if stray:
+                drop_sql = "".join(
+                    f"DROP DATABASE IF EXISTS `{db.replace('`', '``')}`;\n"
+                    for db in stray
+                )
+                subprocess.run(
+                    cmd,
+                    input=drop_sql,
+                    capture_output=True, text=True, timeout=15,
+                )
 
     def ensure_mtr_db(self) -> None:
         """Seed the `mtr` helper schema used by official MySQL MTR suites."""
@@ -509,6 +536,8 @@ class RooDbWorker:
             f"--ssl-ca={self.certs.ca_cert}",
         ]
         mtr_sql = (
+            "CREATE DATABASE IF NOT EXISTS performance_schema;\n"
+            "CREATE DATABASE IF NOT EXISTS sys;\n"
             "CREATE DATABASE IF NOT EXISTS mtr;\n"
             "USE mtr;\n"
             "CREATE TABLE IF NOT EXISTS test_suppressions (pattern VARCHAR(255) NOT NULL);\n"

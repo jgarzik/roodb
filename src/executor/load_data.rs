@@ -44,7 +44,7 @@ pub struct LoadDataReport {
     pub skipped: u64,
     pub affected_rows: u64,
     pub last_insert_id: u64,
-    pub warnings: Vec<(u16, String)>,
+    pub warnings: Vec<(&'static str, u16, String)>,
 }
 
 impl LoadDataReport {
@@ -238,11 +238,13 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
             let expected = resolved_targets.len();
             if fields.len() < expected {
                 report.warnings.push((
+                    "Warning",
                     1261,
                     format!("Row {row_num} doesn't contain data for all columns"),
                 ));
             } else if fields.len() > expected {
                 report.warnings.push((
+                    "Warning",
                     1262,
                     format!(
                         "Row {row_num} was truncated; it contained more data than there were input columns"
@@ -294,7 +296,9 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
                     let raw = match eval!(expr, &eval_ctx) {
                         Ok(d) => d,
                         Err(e) if is_ignore => {
-                            report.warnings.push((1265, format!("Row {row_num}: {e}")));
+                            report
+                                .warnings
+                                .push(("Warning", 1265, format!("Row {row_num}: {e}")));
                             report.skipped += 1;
                             if needs_row_ids {
                                 next_row_id += 1;
@@ -316,7 +320,7 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
                         },
                     )?;
                     for d in outcome.diagnostics {
-                        report.warnings.push((d.code, d.message));
+                        report.warnings.push((d.level.as_str(), d.code, d.message));
                     }
                     eval_row.set(*col_idx, outcome.value)?;
                 }
@@ -394,6 +398,7 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
                     if !col.nullable && !col.auto_increment && datum.is_null() {
                         if is_ignore || !strict.strict_trans_tables {
                             report.warnings.push((
+                                "Warning",
                                 1263,
                                 format!(
                                     "Column set to default value; NULL supplied to NOT NULL column '{}' at row {row_num}",
@@ -432,9 +437,12 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
             let outcome = mutator
                 .insert_row(row, row_id, auto_next, &opts, ctx)
                 .await?;
-            report
-                .warnings
-                .extend(outcome.warnings.into_iter().map(|d| (d.code, d.message)));
+            report.warnings.extend(
+                outcome
+                    .warnings
+                    .into_iter()
+                    .map(|d| (d.level.as_str(), d.code, d.message)),
+            );
             if outcome.skipped {
                 report.skipped += 1;
                 continue 'row_loop;
@@ -461,15 +469,19 @@ fn field_bytes_to_datum(
     row_num: u64,
     sql_mode: crate::sql::SqlMode,
     is_ignore: bool,
-    warnings: &mut Vec<(u16, String)>,
+    warnings: &mut Vec<(&'static str, u16, String)>,
 ) -> ExecutorResult<Datum> {
     let raw = if matches!(target, DataType::Blob) {
         Datum::Bytes(bytes.to_vec())
     } else {
         Datum::String(String::from_utf8_lossy(bytes).into_owned())
     };
+    let raw_str = match &raw {
+        Datum::String(s) => Some(s.trim()),
+        _ => None,
+    };
     let outcome = super::coerce::coerce_for_column(
-        raw,
+        raw.clone(),
         target,
         meta,
         super::coerce::CoerceContext {
@@ -479,8 +491,38 @@ fn field_bytes_to_datum(
             ignore: is_ignore,
         },
     )?;
+    let had_diag = !outcome.diagnostics.is_empty();
     for d in outcome.diagnostics {
-        warnings.push((d.code, d.message));
+        warnings.push((d.level.as_str(), d.code, d.message));
+    }
+    if !had_diag {
+        if let Some(s) = raw_str {
+            if meta.text_kind == crate::catalog::TextKind::Time && looks_like_datetime_prefix(s) {
+                warnings.push((
+                    "Note",
+                    1265,
+                    format!("Data truncated for column '{col_name}' at row {row_num}"),
+                ));
+            } else if meta.is_year && !s.is_empty() && s.bytes().any(|b| !b.is_ascii_digit()) {
+                warnings.push((
+                    "Warning",
+                    1265,
+                    format!("Data truncated for column '{col_name}' at row {row_num}"),
+                ));
+            }
+        }
     }
     Ok(outcome.value)
+}
+
+fn looks_like_datetime_prefix(s: &str) -> bool {
+    let b = s.as_bytes();
+    let Some(sep) = b.iter().position(|&c| c == b' ' || c == b'T') else {
+        return false;
+    };
+    let date_part = &s[..sep];
+    date_part.len() >= 8
+        && date_part
+            .bytes()
+            .any(|c| c == b'-' || c == b'/' || c == b'.')
 }

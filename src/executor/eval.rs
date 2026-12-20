@@ -1871,6 +1871,7 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
                 }
                 Ok(Datum::Int(val))
             }
+            Datum::Bit { value, .. } => Ok(Datum::Int(*value as i64)),
             _ => Ok(Datum::Int(0)),
         },
         DataType::BigIntUnsigned => match val {

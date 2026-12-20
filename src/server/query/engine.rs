@@ -1709,6 +1709,9 @@ impl QueryEngine {
         if starts_with_ci("LOAD DATA ") {
             return self.handle_load_data(sql).await;
         }
+        if let Some(()) = self.try_handle_select_into_outfile(sql).await? {
+            return Ok(());
+        }
 
         // Handle CREATE TEMPORARY TABLE
         if let Some(()) = self.try_handle_create_temporary_table(sql).await? {
@@ -9272,6 +9275,121 @@ impl QueryEngine {
         result
     }
 
+    /// Handle `SELECT ... INTO OUTFILE '...'` statements, enforcing `FILE`
+    /// privilege and `--secure-file-priv`.
+    async fn try_handle_select_into_outfile(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
+        use crate::sql::load_data::{
+            extract_select_into_outfile, format_outfile_row, resolve_secure_outfile_path,
+            SecureOutfileError,
+        };
+        use std::io::Write;
+
+        let extracted = match extract_select_into_outfile(sql) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                self.send_error(e.code, e.sqlstate, &e.message).await?;
+                return Ok(Some(()));
+            }
+        };
+        let (clean_sql, spec) = extracted;
+
+        let privs: Vec<crate::sql::PrivilegeRequirement> =
+            vec![RequiredPrivilege::global(Privilege::File).into()];
+        if let Err(e) = self.authorize_requirements(&privs) {
+            self.send_authz_error(&e).await?;
+            return Ok(Some(()));
+        }
+
+        let out_path = match resolve_secure_outfile_path(
+            self.secure_file_priv.as_deref(),
+            Some(self.data_dir.as_str()),
+            &spec.file_path,
+        ) {
+            Ok(p) => p,
+            Err(SecureOutfileError::PreventedByOption) => {
+                self.send_error(
+                    1290,
+                    states::GENERAL_ERROR,
+                    "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement",
+                )
+                .await?;
+                return Ok(Some(()));
+            }
+            Err(SecureOutfileError::AlreadyExists) => {
+                self.send_error(
+                    1086,
+                    states::GENERAL_ERROR,
+                    &format!("File '{}' already exists", spec.file_path),
+                )
+                .await?;
+                return Ok(Some(()));
+            }
+            Err(SecureOutfileError::Io(e)) => {
+                self.send_error(
+                    1,
+                    states::GENERAL_ERROR,
+                    &format!("Can't create/write to file '{}' ({})", spec.file_path, e),
+                )
+                .await?;
+                return Ok(Some(()));
+            }
+        };
+
+        let (cols, rows) = match self.execute_select_buffered_typed(&clean_sql).await {
+            Ok(res) => res,
+            Err(e) => {
+                self.send_error(e.code, &e.sqlstate, &e.message).await?;
+                return Ok(Some(()));
+            }
+        };
+
+        let mut buf = Vec::new();
+        for row in &rows {
+            format_outfile_row(row, &cols, &spec, &mut buf);
+        }
+
+        let mut file = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&out_path)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                self.send_error(
+                    1086,
+                    states::GENERAL_ERROR,
+                    &format!("File '{}' already exists", spec.file_path),
+                )
+                .await?;
+                return Ok(Some(()));
+            }
+            Err(e) => {
+                self.send_error(
+                    1,
+                    states::GENERAL_ERROR,
+                    &format!("Can't create/write to file '{}' ({})", spec.file_path, e),
+                )
+                .await?;
+                return Ok(Some(()));
+            }
+        };
+
+        if let Err(e) = file.write_all(&buf) {
+            self.send_error(
+                1,
+                states::GENERAL_ERROR,
+                &format!("Can't create/write to file '{}' ({})", spec.file_path, e),
+            )
+            .await?;
+            return Ok(Some(()));
+        }
+
+        self.send_row_count(OkCommand::None, rows.len() as u64, 0)
+            .await?;
+        Ok(Some(()))
+    }
+
     /// Handle `LOAD DATA INFILE` via the hand-written parser (`src/sql/load_data.rs`)
     /// and chunked streaming executor (`src/executor/load_data.rs`), enforcing
     /// `--secure-file-priv` (default `NULL` → error 1290).
@@ -9289,7 +9407,8 @@ impl QueryEngine {
         use crate::executor::load_data::{execute_load_data, execute_load_data_reader};
         use crate::executor::rowcodec::TableLayout;
         use crate::sql::load_data::{
-            parse_load_data, resolve_secure_file_path, LoadDataDuplicate, SecureFileError,
+            parse_load_data, resolve_secure_file_path_with_datadir, LoadDataDuplicate,
+            SecureFileError,
         };
 
         let stmt = match parse_load_data(sql) {
@@ -9357,7 +9476,11 @@ impl QueryEngine {
         let resolved_path = if stmt.local {
             None
         } else {
-            match resolve_secure_file_path(self.secure_file_priv.as_deref(), &stmt.file_path) {
+            match resolve_secure_file_path_with_datadir(
+                self.secure_file_priv.as_deref(),
+                Some(self.data_dir.as_str()),
+                &stmt.file_path,
+            ) {
                 Ok(p) => Some(p),
                 Err(SecureFileError::PreventedByOption) => {
                     return self
@@ -9572,8 +9695,8 @@ impl QueryEngine {
         }
 
         self.session.clear_warnings();
-        for (code, msg) in &report.warnings {
-            self.session.add_warning("Warning", *code, msg.clone());
+        for (level, code, msg) in &report.warnings {
+            self.session.add_warning(level, *code, msg.clone());
         }
         if report.last_insert_id != 0 {
             self.session.set_user_variable(

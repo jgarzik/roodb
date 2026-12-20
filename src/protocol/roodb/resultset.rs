@@ -330,6 +330,67 @@ fn format_column_float(f: f64, col: &OutputColumn) -> Option<String> {
     None
 }
 
+/// Format a non-NULL `Datum` into its raw MySQL text-protocol payload bytes
+/// (without length-encoding prefix), applying `YEAR`, `FLOAT(M, D)` / `DOUBLE(M, D)`,
+/// single-precision `FLOAT`, and `ZEROFILL` formatting when column metadata is present.
+/// Returns `None` for `Datum::Null`.
+pub fn format_datum_raw_bytes(datum: &Datum, col: Option<&OutputColumn>) -> Option<Vec<u8>> {
+    if datum.is_null() {
+        return None;
+    }
+    if let Some(col) = col {
+        if col.type_meta.is_year {
+            match datum {
+                Datum::Int(i) if *i >= 0 => return Some(format!("{:04}", i).into_bytes()),
+                Datum::UnsignedInt(u) => return Some(format!("{:04}", u).into_bytes()),
+                _ => {}
+            }
+        }
+        let formatted_float = match datum {
+            Datum::Float(f) => format_column_float(*f, col),
+            _ => None,
+        };
+        if let Some(width) = col.type_meta.effective_zerofill_width(&col.data_type) {
+            let s = formatted_float.unwrap_or_else(|| datum.to_display_string());
+            let w = width as usize;
+            if s.len() < w && !s.starts_with('-') {
+                return Some(format!("{}{}", "0".repeat(w - s.len()), s).into_bytes());
+            }
+            return Some(s.into_bytes());
+        } else if let Some(s) = formatted_float {
+            return Some(s.into_bytes());
+        }
+    }
+    let bytes = match datum {
+        Datum::Null => return None,
+        Datum::Bool(b) => (if *b { b"1" } else { b"0" }).to_vec(),
+        Datum::Int(i) => i.to_string().into_bytes(),
+        Datum::UnsignedInt(u) => u.to_string().into_bytes(),
+        Datum::Float(f) => {
+            let clean = if *f == 0.0 { 0.0 } else { *f };
+            let abs = clean.abs();
+            let s = if abs != 0.0 && !(1e-15..=1e15).contains(&abs) {
+                format!("{:e}", clean)
+            } else {
+                clean.to_string()
+            };
+            s.into_bytes()
+        }
+        Datum::String(s) => s.as_bytes().to_vec(),
+        Datum::Bytes(b) | Datum::Geometry(b) => b.clone(),
+        Datum::Bit { value, width } => {
+            let byte_len = (*width as usize).div_ceil(8);
+            value.to_be_bytes()[8 - byte_len..].to_vec()
+        }
+        Datum::Timestamp(ts) => super::types::format_timestamp(*ts).into_bytes(),
+        Datum::Decimal { value, scale } => {
+            crate::executor::datum::format_decimal(*value, *scale).into_bytes()
+        }
+        Datum::Json(v) => crate::executor::json::format_mysql_json(v).into_bytes(),
+    };
+    Some(bytes)
+}
+
 /// Encode a result set row (text protocol), applying `FLOAT(M, D)` / `DOUBLE(M, D)`
 /// scale formatting, single-precision `FLOAT` formatting, and `ZEROFILL` zero-padding.
 pub fn encode_text_row_with_columns(row: &Row, columns: &[OutputColumn]) -> Vec<u8> {
@@ -338,44 +399,12 @@ pub fn encode_text_row_with_columns(row: &Row, columns: &[OutputColumn]) -> Vec<
     }
     let mut buf = Vec::new();
     for (idx, datum) in row.iter().enumerate() {
-        if let Some(col) = columns.get(idx) {
-            if col.type_meta.is_year {
-                match datum {
-                    Datum::Int(i) if *i >= 0 => {
-                        let s = format!("{:04}", i);
-                        buf.extend_from_slice(&encode_length_encoded_string(&s));
-                        continue;
-                    }
-                    Datum::UnsignedInt(u) => {
-                        let s = format!("{:04}", u);
-                        buf.extend_from_slice(&encode_length_encoded_string(&s));
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            let formatted_float = match datum {
-                Datum::Float(f) => format_column_float(*f, col),
-                _ => None,
-            };
-            if let Some(width) = col.type_meta.effective_zerofill_width(&col.data_type) {
-                if !datum.is_null() {
-                    let s = formatted_float.unwrap_or_else(|| datum.to_display_string());
-                    let w = width as usize;
-                    if s.len() < w && !s.starts_with('-') {
-                        let padded = format!("{}{}", "0".repeat(w - s.len()), s);
-                        buf.extend_from_slice(&encode_length_encoded_string(&padded));
-                        continue;
-                    }
-                    buf.extend_from_slice(&encode_length_encoded_string(&s));
-                    continue;
-                }
-            } else if let Some(s) = formatted_float {
-                buf.extend_from_slice(&encode_length_encoded_string(&s));
-                continue;
+        match format_datum_raw_bytes(datum, columns.get(idx)) {
+            None => buf.push(0xfb),
+            Some(bytes) => {
+                buf.extend_from_slice(&super::packet::encode_length_encoded_bytes(&bytes))
             }
         }
-        buf.extend_from_slice(&datum_to_text_bytes(datum));
     }
     buf
 }

@@ -80,6 +80,18 @@ pub enum SecureFileError {
     Io(std::io::Error),
 }
 
+/// Result of resolving a `SELECT ... INTO OUTFILE` path against `--secure-file-priv`.
+#[derive(Debug)]
+pub enum SecureOutfileError {
+    /// `--secure-file-priv` is unset (`NULL`), or the target path lies outside
+    /// the configured directory (MySQL error 1290).
+    PreventedByOption,
+    /// Target output file already exists (MySQL error 1086).
+    AlreadyExists,
+    /// Parent directory does not exist or cannot be written (MySQL error 1).
+    Io(std::io::Error),
+}
+
 /// Validate and resolve `file_path` under `secure_file_priv`.
 ///
 /// - `None` (`NULL`, the default): refuses every `LOAD DATA INFILE` (1290).
@@ -91,11 +103,44 @@ pub fn resolve_secure_file_path(
     secure_file_priv: Option<&str>,
     file_path: &str,
 ) -> Result<PathBuf, SecureFileError> {
+    resolve_secure_file_path_with_datadir(secure_file_priv, None, file_path)
+}
+
+fn candidate_path(base_priv: &Path, data_dir: Option<&str>, file_path: &str) -> PathBuf {
+    let requested = Path::new(file_path);
+    if requested.is_absolute() {
+        requested.to_path_buf()
+    } else if file_path.contains('/') {
+        if let Some(dd) = data_dir.filter(|s| !s.is_empty()) {
+            Path::new(dd).join(requested)
+        } else {
+            base_priv.join(requested)
+        }
+    } else {
+        base_priv.join(requested)
+    }
+}
+
+/// Validate and resolve a `LOAD DATA INFILE` path under `secure_file_priv`,
+/// resolving relative paths containing `/` against `data_dir` (matching MySQL's
+/// `datadir`-relative resolution for paths like `'../../tmp/t1.dat'`).
+pub fn resolve_secure_file_path_with_datadir(
+    secure_file_priv: Option<&str>,
+    data_dir: Option<&str>,
+    file_path: &str,
+) -> Result<PathBuf, SecureFileError> {
     let Some(priv_dir) = secure_file_priv else {
         return Err(SecureFileError::PreventedByOption);
     };
     if priv_dir.is_empty() {
-        let canon = std::fs::canonicalize(file_path).map_err(SecureFileError::Io)?;
+        let candidate = if Path::new(file_path).is_absolute() {
+            PathBuf::from(file_path)
+        } else if let Some(dd) = data_dir.filter(|s| !s.is_empty()) {
+            Path::new(dd).join(file_path)
+        } else {
+            PathBuf::from(file_path)
+        };
+        let canon = std::fs::canonicalize(candidate).map_err(SecureFileError::Io)?;
         if !canon.is_file() {
             return Err(SecureFileError::Io(std::io::Error::other(
                 "Not a regular file",
@@ -110,12 +155,7 @@ pub fn resolve_secure_file_path(
         return Err(SecureFileError::PreventedByOption);
     }
 
-    let requested = Path::new(file_path);
-    let candidate = if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        canon_base.join(requested)
-    };
+    let candidate = candidate_path(&canon_base, data_dir, file_path);
 
     // Normalize lexically and canonicalize the deepest existing ancestor so
     // macOS `/var` -> `/private/var`, Windows `C:\...` -> `\\?\C:\...`, and
@@ -162,6 +202,61 @@ pub fn resolve_secure_file_path(
     }
 
     Ok(canon_file)
+}
+
+/// Validate and resolve a `SELECT ... INTO OUTFILE` destination path against
+/// `--secure-file-priv` and `data_dir`. Fails with `AlreadyExists` (1086) if
+/// the destination already exists, or `PreventedByOption` (1290) if outside
+/// `secure_file_priv`.
+pub fn resolve_secure_outfile_path(
+    secure_file_priv: Option<&str>,
+    data_dir: Option<&str>,
+    file_path: &str,
+) -> Result<PathBuf, SecureOutfileError> {
+    let Some(priv_dir) = secure_file_priv else {
+        return Err(SecureOutfileError::PreventedByOption);
+    };
+    if priv_dir.is_empty() {
+        let candidate = if Path::new(file_path).is_absolute() {
+            PathBuf::from(file_path)
+        } else if let Some(dd) = data_dir.filter(|s| !s.is_empty()) {
+            Path::new(dd).join(file_path)
+        } else {
+            PathBuf::from(file_path)
+        };
+        if std::fs::symlink_metadata(&candidate).is_ok() {
+            return Err(SecureOutfileError::AlreadyExists);
+        }
+        return Ok(candidate);
+    }
+
+    let canon_base =
+        std::fs::canonicalize(priv_dir).map_err(|_| SecureOutfileError::PreventedByOption)?;
+    if !canon_base.is_dir() {
+        return Err(SecureOutfileError::PreventedByOption);
+    }
+
+    let candidate = candidate_path(&canon_base, data_dir, file_path);
+    let normalized = normalize_lexical(&candidate);
+    let resolved =
+        canonicalize_existing_ancestor(&normalized).ok_or(SecureOutfileError::PreventedByOption)?;
+    if !resolved.starts_with(&canon_base) {
+        return Err(SecureOutfileError::PreventedByOption);
+    }
+    if std::fs::symlink_metadata(&resolved).is_ok() {
+        return Err(SecureOutfileError::AlreadyExists);
+    }
+    let parent = resolved
+        .parent()
+        .ok_or_else(|| SecureOutfileError::Io(std::io::Error::other("Invalid output path")))?;
+    let canon_parent = std::fs::canonicalize(parent).map_err(SecureOutfileError::Io)?;
+    if !canon_parent.starts_with(&canon_base) {
+        return Err(SecureOutfileError::PreventedByOption);
+    }
+    let file_name = resolved
+        .file_name()
+        .ok_or_else(|| SecureOutfileError::Io(std::io::Error::other("Invalid file name")))?;
+    Ok(canon_parent.join(file_name))
 }
 
 /// Canonicalize the deepest existing ancestor of `path` and re-attach any
@@ -567,6 +662,10 @@ pub fn parse_load_data(sql: &str) -> Result<LoadDataStmt, LoadDataParseError> {
         LoadDataDuplicate::Replace
     } else if cur.eat_keyword("IGNORE") {
         LoadDataDuplicate::Ignore
+    } else if local {
+        // MySQL 8.0: LOAD DATA LOCAL INFILE defaults to IGNORE when neither
+        // REPLACE nor IGNORE is specified.
+        LoadDataDuplicate::Ignore
     } else {
         LoadDataDuplicate::Error
     };
@@ -598,74 +697,15 @@ pub fn parse_load_data(sql: &str) -> Result<LoadDataStmt, LoadDataParseError> {
         None
     };
 
-    // Defaults per MySQL 8.0 specification
-    let mut field_terminated_by = b"\t".to_vec();
-    let mut field_enclosed_by: Option<u8> = None;
-    let mut field_optionally_enclosed = false;
-    let mut field_escaped_by: Option<u8> = Some(b'\\');
-    let mut line_starting_by = Vec::new();
-    let mut line_terminated_by = b"\n".to_vec();
+    let mut opts = FieldsLinesOptions::default();
+    parse_fields_and_lines_options(&mut cur, &mut opts)?;
+    let field_terminated_by = opts.field_terminated_by;
+    let field_enclosed_by = opts.field_enclosed_by;
+    let field_optionally_enclosed = opts.field_optionally_enclosed;
+    let field_escaped_by = opts.field_escaped_by;
+    let line_starting_by = opts.line_starting_by;
+    let line_terminated_by = opts.line_terminated_by;
     let mut ignore_lines = 0u64;
-
-    // Optional {FIELDS | COLUMNS} [...]
-    if cur.eat_keyword("FIELDS") || cur.eat_keyword("COLUMNS") {
-        let mut saw_any = false;
-        loop {
-            if cur.eat_keyword("TERMINATED") {
-                cur.expect_keyword("BY")?;
-                field_terminated_by = cur.parse_byte_string()?;
-                saw_any = true;
-            } else if cur.eat_keyword("OPTIONALLY") {
-                cur.expect_keyword("ENCLOSED")?;
-                cur.expect_keyword("BY")?;
-                let bytes = cur.parse_byte_string()?;
-                field_enclosed_by = single_or_empty_byte(&bytes, "ENCLOSED BY")?;
-                field_optionally_enclosed = true;
-                saw_any = true;
-            } else if cur.eat_keyword("ENCLOSED") {
-                cur.expect_keyword("BY")?;
-                let bytes = cur.parse_byte_string()?;
-                field_enclosed_by = single_or_empty_byte(&bytes, "ENCLOSED BY")?;
-                field_optionally_enclosed = false;
-                saw_any = true;
-            } else if cur.eat_keyword("ESCAPED") {
-                cur.expect_keyword("BY")?;
-                let bytes = cur.parse_byte_string()?;
-                field_escaped_by = single_or_empty_byte(&bytes, "ESCAPED BY")?;
-                saw_any = true;
-            } else {
-                break;
-            }
-        }
-        if !saw_any {
-            return Err(LoadDataParseError::syntax(
-                "FIELDS/COLUMNS clause requires TERMINATED BY, ENCLOSED BY, or ESCAPED BY",
-            ));
-        }
-    }
-
-    // Optional LINES [STARTING BY '...'] [TERMINATED BY '...']
-    if cur.eat_keyword("LINES") {
-        let mut saw_any = false;
-        loop {
-            if cur.eat_keyword("STARTING") {
-                cur.expect_keyword("BY")?;
-                line_starting_by = cur.parse_byte_string()?;
-                saw_any = true;
-            } else if cur.eat_keyword("TERMINATED") {
-                cur.expect_keyword("BY")?;
-                line_terminated_by = cur.parse_byte_string()?;
-                saw_any = true;
-            } else {
-                break;
-            }
-        }
-        if !saw_any {
-            return Err(LoadDataParseError::syntax(
-                "LINES clause requires STARTING BY or TERMINATED BY",
-            ));
-        }
-    }
 
     // Optional IGNORE n {LINES | ROWS}
     if cur.eat_keyword("IGNORE") {
@@ -746,6 +786,327 @@ pub fn parse_load_data(sql: &str) -> Result<LoadDataStmt, LoadDataParseError> {
         targets,
         set_clauses,
     })
+}
+
+struct FieldsLinesOptions {
+    field_terminated_by: Vec<u8>,
+    field_enclosed_by: Option<u8>,
+    field_optionally_enclosed: bool,
+    field_escaped_by: Option<u8>,
+    line_starting_by: Vec<u8>,
+    line_terminated_by: Vec<u8>,
+}
+
+impl Default for FieldsLinesOptions {
+    fn default() -> Self {
+        Self {
+            field_terminated_by: b"\t".to_vec(),
+            field_enclosed_by: None,
+            field_optionally_enclosed: false,
+            field_escaped_by: Some(b'\\'),
+            line_starting_by: Vec::new(),
+            line_terminated_by: b"\n".to_vec(),
+        }
+    }
+}
+
+fn parse_fields_and_lines_options(
+    cur: &mut Cursor<'_>,
+    opts: &mut FieldsLinesOptions,
+) -> Result<(), LoadDataParseError> {
+    if cur.eat_keyword("FIELDS") || cur.eat_keyword("COLUMNS") {
+        let mut saw_any = false;
+        loop {
+            if cur.eat_keyword("TERMINATED") {
+                cur.expect_keyword("BY")?;
+                opts.field_terminated_by = cur.parse_byte_string()?;
+                saw_any = true;
+            } else if cur.eat_keyword("OPTIONALLY") {
+                cur.expect_keyword("ENCLOSED")?;
+                cur.expect_keyword("BY")?;
+                let bytes = cur.parse_byte_string()?;
+                opts.field_enclosed_by = single_or_empty_byte(&bytes, "ENCLOSED BY")?;
+                opts.field_optionally_enclosed = true;
+                saw_any = true;
+            } else if cur.eat_keyword("ENCLOSED") {
+                cur.expect_keyword("BY")?;
+                let bytes = cur.parse_byte_string()?;
+                opts.field_enclosed_by = single_or_empty_byte(&bytes, "ENCLOSED BY")?;
+                opts.field_optionally_enclosed = false;
+                saw_any = true;
+            } else if cur.eat_keyword("ESCAPED") {
+                cur.expect_keyword("BY")?;
+                let bytes = cur.parse_byte_string()?;
+                opts.field_escaped_by = single_or_empty_byte(&bytes, "ESCAPED BY")?;
+                saw_any = true;
+            } else {
+                break;
+            }
+        }
+        if !saw_any {
+            return Err(LoadDataParseError::syntax(
+                "FIELDS/COLUMNS clause requires TERMINATED BY, ENCLOSED BY, or ESCAPED BY",
+            ));
+        }
+    }
+
+    if cur.eat_keyword("LINES") {
+        let mut saw_any = false;
+        loop {
+            if cur.eat_keyword("STARTING") {
+                cur.expect_keyword("BY")?;
+                opts.line_starting_by = cur.parse_byte_string()?;
+                saw_any = true;
+            } else if cur.eat_keyword("TERMINATED") {
+                cur.expect_keyword("BY")?;
+                opts.line_terminated_by = cur.parse_byte_string()?;
+                saw_any = true;
+            } else {
+                break;
+            }
+        }
+        if !saw_any {
+            return Err(LoadDataParseError::syntax(
+                "LINES clause requires STARTING BY or TERMINATED BY",
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Parsed options for `SELECT ... INTO OUTFILE '...'`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OutfileSpec {
+    pub file_path: String,
+    pub charset: Option<String>,
+    pub field_terminated_by: Vec<u8>,
+    pub field_enclosed_by: Option<u8>,
+    pub field_optionally_enclosed: bool,
+    pub field_escaped_by: Option<u8>,
+    pub line_starting_by: Vec<u8>,
+    pub line_terminated_by: Vec<u8>,
+}
+
+/// If `sql` is a `SELECT` containing a top-level `INTO OUTFILE '...'` clause
+/// (either before `FROM` or near the end of the query), extract the `OutfileSpec`
+/// and return `(select_sql_without_into_outfile, spec)`.
+pub fn extract_select_into_outfile(
+    sql: &str,
+) -> Result<Option<(String, OutfileSpec)>, LoadDataParseError> {
+    let mut head = Cursor::new(sql);
+    let starts_select = head.eat_keyword("SELECT") || head.eat_byte(b'(');
+    if !starts_select {
+        return Ok(None);
+    }
+
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    while i < bytes.len() {
+        let b = bytes[i];
+        // Skip string/identifier literals.
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let quote = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && quote != b'`' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == quote {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Skip comments.
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-'
+            && i + 2 < bytes.len()
+            && bytes[i + 1] == b'-'
+            && bytes[i + 2].is_ascii_whitespace()
+        {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = (depth - 1).max(0);
+            i += 1;
+            continue;
+        }
+        if depth == 0 && is_ident_start(b) {
+            let word_start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_cont(bytes[i]) {
+                i += 1;
+            }
+            if sql[word_start..i].eq_ignore_ascii_case("INTO") {
+                let mut cur = Cursor::new(&sql[i..]);
+                if cur.eat_keyword("OUTFILE") {
+                    let file_path = cur.parse_utf8_string()?;
+                    let charset = if cur.eat_keyword("CHARACTER") {
+                        cur.expect_keyword("SET")?;
+                        Some(cur.parse_ident()?)
+                    } else if cur.eat_keyword("CHARSET") {
+                        Some(cur.parse_ident()?)
+                    } else {
+                        None
+                    };
+                    let mut opts = FieldsLinesOptions::default();
+                    parse_fields_and_lines_options(&mut cur, &mut opts)?;
+                    let clause_end = i + cur.pos;
+                    let clean_sql = format!("{} {}", &sql[..word_start], &sql[clause_end..]);
+                    return Ok(Some((
+                        clean_sql,
+                        OutfileSpec {
+                            file_path,
+                            charset,
+                            field_terminated_by: opts.field_terminated_by,
+                            field_enclosed_by: opts.field_enclosed_by,
+                            field_optionally_enclosed: opts.field_optionally_enclosed,
+                            field_escaped_by: opts.field_escaped_by,
+                            line_starting_by: opts.line_starting_by,
+                            line_terminated_by: opts.line_terminated_by,
+                        },
+                    )));
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    Ok(None)
+}
+
+fn should_enclose_column(
+    spec: &OutfileSpec,
+    col: Option<&crate::planner::logical::OutputColumn>,
+    datum: &crate::executor::datum::Datum,
+) -> bool {
+    if spec.field_enclosed_by.is_none() {
+        return false;
+    }
+    if !spec.field_optionally_enclosed {
+        return true;
+    }
+    use crate::catalog::DataType;
+    if let Some(c) = col {
+        if c.type_meta.is_year {
+            return false;
+        }
+        return !matches!(
+            c.data_type,
+            DataType::Boolean
+                | DataType::TinyInt
+                | DataType::SmallInt
+                | DataType::Int
+                | DataType::BigInt
+                | DataType::BigIntUnsigned
+                | DataType::Float
+                | DataType::Double
+                | DataType::Decimal { .. }
+                | DataType::Bit(_)
+        );
+    }
+    !matches!(
+        datum,
+        crate::executor::datum::Datum::Bool(_)
+            | crate::executor::datum::Datum::Int(_)
+            | crate::executor::datum::Datum::UnsignedInt(_)
+            | crate::executor::datum::Datum::Float(_)
+            | crate::executor::datum::Datum::Decimal { .. }
+            | crate::executor::datum::Datum::Bit { .. }
+    )
+}
+
+/// Format one query result row into `out` according to `OutfileSpec`.
+pub fn format_outfile_row(
+    row: &crate::executor::row::Row,
+    cols: &[crate::planner::logical::OutputColumn],
+    spec: &OutfileSpec,
+    out: &mut Vec<u8>,
+) {
+    out.extend_from_slice(&spec.line_starting_by);
+    for (idx, datum) in row.iter().enumerate() {
+        if idx > 0 {
+            out.extend_from_slice(&spec.field_terminated_by);
+        }
+        let col = cols.get(idx);
+        let Some(raw) = crate::protocol::roodb::resultset::format_datum_raw_bytes(datum, col)
+        else {
+            if let Some(esc) = spec.field_escaped_by {
+                out.push(esc);
+                out.push(b'N');
+            } else {
+                out.extend_from_slice(b"NULL");
+            }
+            continue;
+        };
+
+        let enclose = should_enclose_column(spec, col, datum);
+        if enclose {
+            out.push(spec.field_enclosed_by.unwrap());
+        }
+        if let Some(esc) = spec.field_escaped_by {
+            for &b in &raw {
+                if b == 0 {
+                    out.push(esc);
+                    out.push(b'0');
+                } else if b == esc
+                    || spec.field_enclosed_by == Some(b)
+                    || (!enclose && spec.field_terminated_by.first() == Some(&b))
+                    || spec.line_terminated_by.first() == Some(&b)
+                {
+                    out.push(esc);
+                    out.push(b);
+                } else {
+                    out.push(b);
+                }
+            }
+        } else if enclose {
+            let quote = spec.field_enclosed_by.unwrap();
+            for &b in &raw {
+                if b == quote {
+                    out.push(quote);
+                }
+                out.push(b);
+            }
+        } else {
+            out.extend_from_slice(&raw);
+        }
+        if enclose {
+            out.push(spec.field_enclosed_by.unwrap());
+        }
+    }
+    out.extend_from_slice(&spec.line_terminated_by);
 }
 
 fn single_or_empty_byte(bytes: &[u8], clause: &str) -> Result<Option<u8>, LoadDataParseError> {
@@ -993,7 +1354,7 @@ impl<R: BufRead> LoadDataReader<R> {
                 self.ensure_bytes(1)?;
                 if let Some(&next) = self.available().first() {
                     self.pos += 1;
-                    if out.is_empty() && !has_any_escape && b == b'\\' && next == b'N' {
+                    if out.is_empty() && !has_any_escape && next == b'N' {
                         saw_escape_n_only = true;
                         has_any_escape = true;
                     } else {
@@ -1252,5 +1613,143 @@ mod tests {
             rows2[0],
             vec![LoadField::Null, LoadField::Value(b"v".to_vec())]
         );
+
+        // Unenclosed custom ESCAPED BY '\'' recognizes "'N" as SQL NULL.
+        let stmt3 = parse_load_data(
+            "LOAD DATA INFILE 'x.csv' INTO TABLE t FIELDS TERMINATED BY ',' ESCAPED BY '\\''",
+        )
+        .unwrap();
+        let data3 = b"1,'N,'N\n";
+        let mut reader3 = LoadDataReader::new(IoCursor::new(&data3[..]), &stmt3);
+        let rows3 = reader3.next_chunk(10).unwrap();
+        assert_eq!(
+            rows3[0],
+            vec![
+                LoadField::Value(b"1".to_vec()),
+                LoadField::Null,
+                LoadField::Null,
+            ]
+        );
+    }
+
+    #[test]
+    fn load_data_local_defaults_to_ignore() {
+        let local_stmt = parse_load_data("LOAD DATA LOCAL INFILE 'a.csv' INTO TABLE t").unwrap();
+        assert!(local_stmt.local);
+        assert_eq!(local_stmt.duplicate, LoadDataDuplicate::Ignore);
+
+        let local_replace =
+            parse_load_data("LOAD DATA LOCAL INFILE 'a.csv' REPLACE INTO TABLE t").unwrap();
+        assert_eq!(local_replace.duplicate, LoadDataDuplicate::Replace);
+
+        let server_stmt = parse_load_data("LOAD DATA INFILE 'a.csv' INTO TABLE t").unwrap();
+        assert!(!server_stmt.local);
+        assert_eq!(server_stmt.duplicate, LoadDataDuplicate::Error);
+    }
+
+    #[test]
+    fn extract_outfile_and_roundtrip_format() {
+        assert!(extract_select_into_outfile("SELECT 1 INTO @x")
+            .unwrap()
+            .is_none());
+        assert!(
+            extract_select_into_outfile("SELECT 'INTO OUTFILE foo' FROM t")
+                .unwrap()
+                .is_none()
+        );
+
+        let (clean, spec) = extract_select_into_outfile(
+            "SELECT * INTO OUTFILE '../../tmp/t1.dat' \
+             FIELDS ENCLOSED BY '\"' OPTIONALLY ENCLOSED BY ':' \
+             LINES TERMINATED BY '\\r\\n' FROM t1",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            clean.split_whitespace().collect::<Vec<_>>(),
+            vec!["SELECT", "*", "FROM", "t1"]
+        );
+        assert_eq!(spec.file_path, "../../tmp/t1.dat");
+        assert_eq!(spec.field_enclosed_by, Some(b':'));
+        assert!(spec.field_optionally_enclosed);
+        assert_eq!(spec.line_terminated_by, b"\r\n");
+
+        let make_col =
+            |id, name: &str, data_type, nullable| crate::planner::logical::OutputColumn {
+                id,
+                name: name.to_string(),
+                data_type,
+                nullable,
+                collation: crate::collation::CollationId::DEFAULT,
+                type_meta: crate::catalog::ColumnTypeMeta::default(),
+            };
+        let cols = vec![
+            make_col(0, "c1", crate::catalog::DataType::Int, false),
+            make_col(1, "c2", crate::catalog::DataType::Blob, true),
+            make_col(2, "c3", crate::catalog::DataType::Varchar(20), true),
+        ];
+        let row = crate::executor::row::Row::new(vec![
+            crate::executor::datum::Datum::Int(7),
+            crate::executor::datum::Datum::Bytes(b"ab\0c".to_vec()),
+            crate::executor::datum::Datum::String("14:38:37".to_string()),
+        ]);
+        let mut buf = Vec::new();
+        format_outfile_row(&row, &cols, &spec, &mut buf);
+        assert_eq!(buf, b"7\t:ab\\0c:\t:14\\:38\\:37:\r\n");
+
+        let load_stmt = parse_load_data(
+            "LOAD DATA INFILE 'x' INTO TABLE t \
+             FIELDS ENCLOSED BY '\"' OPTIONALLY ENCLOSED BY ':' LINES TERMINATED BY '\\r\\n'",
+        )
+        .unwrap();
+        let mut reader = LoadDataReader::new(IoCursor::new(&buf[..]), &load_stmt);
+        let parsed = reader.next_chunk(10).unwrap();
+        assert_eq!(
+            parsed[0],
+            vec![
+                LoadField::Value(b"7".to_vec()),
+                LoadField::Value(b"ab\0c".to_vec()),
+                LoadField::Value(b"14:38:37".to_vec()),
+            ]
+        );
+    }
+
+    #[test]
+    fn datadir_relative_infile_and_outfile_security() {
+        let dir = tempfile::tempdir().unwrap();
+        let vardir = dir.path().join("var");
+        let datadir = vardir.join("mysqld.1").join("data_1");
+        let tmpdir = vardir.join("tmp");
+        std::fs::create_dir_all(&datadir).unwrap();
+        std::fs::create_dir_all(&tmpdir).unwrap();
+
+        let priv_str = vardir.to_str().unwrap();
+        let dd_str = datadir.to_str().unwrap();
+
+        let out_path =
+            resolve_secure_outfile_path(Some(priv_str), Some(dd_str), "../../tmp/t1.dat").unwrap();
+        assert_eq!(
+            out_path,
+            std::fs::canonicalize(&tmpdir).unwrap().join("t1.dat")
+        );
+
+        // Creating the file then calling outfile again -> AlreadyExists (1086).
+        std::fs::write(&out_path, "1\tabc\n").unwrap();
+        assert!(matches!(
+            resolve_secure_outfile_path(Some(priv_str), Some(dd_str), "../../tmp/t1.dat"),
+            Err(SecureOutfileError::AlreadyExists)
+        ));
+
+        // Reading it back via datadir-relative LOAD DATA INFILE succeeds.
+        let in_path =
+            resolve_secure_file_path_with_datadir(Some(priv_str), Some(dd_str), "../../tmp/t1.dat")
+                .unwrap();
+        assert_eq!(in_path, std::fs::canonicalize(&out_path).unwrap());
+
+        // Escaping secure_file_priv via extra ../ -> PreventedByOption (1290).
+        assert!(matches!(
+            resolve_secure_outfile_path(Some(priv_str), Some(dd_str), "../../../escape.dat"),
+            Err(SecureOutfileError::PreventedByOption)
+        ));
     }
 }
