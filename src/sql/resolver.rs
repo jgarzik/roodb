@@ -11853,6 +11853,7 @@ fn is_temporal_ast_expr(expr: &sp::Expr) -> bool {
                     | "MAKEDATE"
                     | "MAKETIME"
                     | "STR_TO_DATE"
+                    | "EXTRACTVALUE"
                     | "FROM_UNIXTIME"
                     | "DATE_ADD"
                     | "DATE_SUB"
@@ -12924,6 +12925,7 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
         | "DATE_FORMAT"
         | "TIME_FORMAT"
         | "STR_TO_DATE"
+        | "EXTRACTVALUE"
         | "GET_FORMAT"
         | "MAKEDATE"
         | "PERIOD_ADD"
@@ -13104,7 +13106,7 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         "JSON_ARRAYAGG" | "JSON_OBJECTAGG" => Ok(DataType::Json),
         "HEX" | "UNHEX" => Ok(DataType::Text),
         "LPAD" | "RPAD" | "LEFT" | "RIGHT" | "REVERSE" | "SOUNDEX" | "REPEAT" | "SPACE"
-        | "REPLACE" | "INSERT" | "_ROODB_INSERT" => Ok(DataType::Text),
+        | "REPLACE" | "EXTRACTVALUE" | "INSERT" | "_ROODB_INSERT" => Ok(DataType::Text),
         "STRCMP" => Ok(DataType::BigInt),
         "GROUP_CONCAT" => Ok(DataType::Text),
         "GROUPING" => Ok(DataType::BigIntUnsigned),

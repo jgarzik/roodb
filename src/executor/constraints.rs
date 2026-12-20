@@ -1255,6 +1255,9 @@ pub struct CompiledGeneratedCol {
     pub col_index: usize,
     pub expr: Arc<ExecExpr>,
     pub col_def: ColumnDef,
+    /// `(date_col_name, non_temporal_rhs_exprs)` extracted from `DATE [NOT] IN (...)`
+    /// comparisons so MySQL 1292 `Incorrect date value` warnings are emitted.
+    pub temporal_in_checks: Vec<(String, Vec<Arc<ExecExpr>>)>,
 }
 
 impl TableConstraints {
@@ -2237,13 +2240,67 @@ pub fn validate_and_compile_generated_columns(
                 ),
             )
         })?;
+        let mut temporal_in_checks = Vec::new();
+        collect_temporal_in_checks(&resolved, &mut temporal_in_checks);
         compiled.push(CompiledGeneratedCol {
             col_index: idx,
             expr: ExecExpr::compile_arc(&resolved),
             col_def: col.clone(),
+            temporal_in_checks,
         });
     }
     Ok(compiled)
+}
+
+fn collect_temporal_in_checks(
+    expr: &crate::planner::logical::ResolvedExpr,
+    out: &mut Vec<(String, Vec<Arc<ExecExpr>>)>,
+) {
+    use crate::planner::logical::ResolvedExpr;
+    match expr {
+        ResolvedExpr::InList {
+            expr: lhs, list, ..
+        } => {
+            if let ResolvedExpr::Column(c) = lhs.as_ref() {
+                if c.data_type == DataType::Timestamp
+                    && matches!(
+                        c.type_meta.temporal_kind,
+                        crate::catalog::TemporalKind::Date
+                            | crate::catalog::TemporalKind::DateTime
+                            | crate::catalog::TemporalKind::Timestamp
+                    )
+                {
+                    let non_temporal: Vec<Arc<ExecExpr>> = list
+                        .iter()
+                        .filter(|item| item.data_type() != DataType::Timestamp)
+                        .map(ExecExpr::compile_arc)
+                        .collect();
+                    if !non_temporal.is_empty() {
+                        out.push((c.name.clone(), non_temporal));
+                    }
+                }
+            }
+            collect_temporal_in_checks(lhs, out);
+            for item in list {
+                collect_temporal_in_checks(item, out);
+            }
+        }
+        ResolvedExpr::BinaryOp { left, right, .. } => {
+            collect_temporal_in_checks(left, out);
+            collect_temporal_in_checks(right, out);
+        }
+        ResolvedExpr::UnaryOp { expr: inner, .. }
+        | ResolvedExpr::IsNull { expr: inner, .. }
+        | ResolvedExpr::Cast { expr: inner, .. }
+        | ResolvedExpr::Collate { expr: inner, .. }
+        | ResolvedExpr::BooleanTest { expr: inner, .. } => collect_temporal_in_checks(inner, out),
+        ResolvedExpr::Function { args, .. } => {
+            for a in args {
+                collect_temporal_in_checks(a, out);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Named SQL functions disallowed in generated column expressions (MySQL 3763).
@@ -2259,7 +2316,6 @@ const DISALLOWED_GENERATED_NAMED_FUNCTIONS: &[&str] = &[
     "CURTIME",
     "DATABASE",
     "ENCRYPT",
-    "EXTRACTVALUE",
     "FOUND_ROWS",
     "GET_LOCK",
     "IS_FREE_LOCK",
@@ -2481,7 +2537,7 @@ fn validate_generated_ast(
             let is_known_builtin = crate::executor::eval::is_builtin_function(&fname);
             let is_disallowed_builtin = DISALLOWED_GENERATED_NAMED_FUNCTIONS
                 .contains(&fname.as_str())
-                || DISALLOWED_CHECK_FUNCTIONS.contains(&fname.as_str());
+                || (fname != "DEFAULT" && DISALLOWED_CHECK_FUNCTIONS.contains(&fname.as_str()));
             if is_disallowed_builtin || is_unix_ts_no_args || !is_known_builtin {
                 let display = match fname.as_str() {
                     "CURRENT_DATE" => "curdate".to_string(),
@@ -2505,7 +2561,14 @@ fn validate_generated_ast(
                 ));
             }
             if let sp::FunctionArguments::List(list) = &f.args {
-                for arg in &list.args {
+                let first_arg_is_keyword = matches!(
+                    fname.as_str(),
+                    "GET_FORMAT" | "TIMESTAMPADD" | "TIMESTAMPDIFF"
+                );
+                for (arg_idx, arg) in list.args.iter().enumerate() {
+                    if arg_idx == 0 && first_arg_is_keyword {
+                        continue;
+                    }
                     if let sp::FunctionArg::Unnamed(sp::FunctionArgExpr::Expr(e))
                     | sp::FunctionArg::Named {
                         arg: sp::FunctionArgExpr::Expr(e),
@@ -2585,6 +2648,26 @@ pub fn eval_compiled_generated_columns(
     let mut diags = Vec::new();
     for g in generated_cols {
         let ctx = EvalCtx::new(row, &[], vars);
+        for (date_col_name, rhs_list) in &g.temporal_in_checks {
+            let mut warned_vals: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            for rhs_expr in rhs_list {
+                if let Ok(Datum::String(s)) = evaluate(rhs_expr, &ctx) {
+                    if !super::coerce::is_plausible_temporal_string(&s, sql_mode)
+                        && warned_vals.insert(s.clone())
+                    {
+                        diags.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Warning,
+                            code: 1292,
+                            sqlstate: "22007".to_string(),
+                            message: format!(
+                                "Incorrect date value: '{s}' for column '{date_col_name}' at row {row_num}"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
         let raw_val = evaluate(&g.expr, &ctx)?;
         let coerced = super::coerce::coerce_for_column_def(
             raw_val,

@@ -2610,14 +2610,48 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
+            let target_len = args
+                .get(1)
+                .and_then(|d| d.as_int())
+                .and_then(|n| usize::try_from(n).ok());
             match &args[0] {
-                Datum::Bytes(b) => Ok(Datum::Bytes(b.clone())),
-                Datum::String(s) => Ok(Datum::Bytes(collation.weight_string(s))),
+                Datum::Bytes(b) => {
+                    let mut out = b.clone();
+                    if let Some(n) = target_len {
+                        out.resize(n, 0);
+                    }
+                    Ok(Datum::Bytes(out))
+                }
                 other => {
-                    let s = other.to_display_string();
+                    let mut s = match other {
+                        Datum::String(s) => s.clone(),
+                        _ => other.to_display_string(),
+                    };
+                    if let Some(n) = target_len {
+                        let char_count = s.chars().count();
+                        if char_count > n {
+                            s = s.chars().take(n).collect();
+                        } else if char_count < n {
+                            s.extend(std::iter::repeat_n(' ', n - char_count));
+                        }
+                    }
                     Ok(Datum::Bytes(collation.weight_string(&s)))
                 }
             }
+        }
+
+        "EXTRACTVALUE" => {
+            if args.len() != 2 {
+                return Err(ExecutorError::InvalidOperation(
+                    "EXTRACTVALUE requires 2 arguments".to_string(),
+                ));
+            }
+            if args[0].is_null() || args[1].is_null() {
+                return Ok(Datum::Null);
+            }
+            let xml = args[0].to_display_string();
+            let xpath = args[1].to_display_string();
+            Ok(Datum::String(extract_xml_value(&xml, &xpath)))
         }
 
         "CHARSET" => {
@@ -6958,11 +6992,13 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "DAYOFMONTH",
     "DAYOFWEEK",
     "DAYOFYEAR",
+    "DEFAULT",
     "DEGREES",
     "DENSE_RANK",
     "ELT",
     "EXP",
     "EXPORT_SET",
+    "EXTRACTVALUE",
     "FIELD",
     "FIND_IN_SET",
     "FIRST_VALUE",
@@ -7169,6 +7205,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "YEARWEEK",
     "_ROODB_INSERT",
     "_ROODB_MOD",
+    "__BINARY_EXPR",
     "__EXTRACT",
     "__HEX_SINGLE_BYTE",
     "__INTERVAL",
@@ -8909,6 +8946,45 @@ pub fn datum_to_literal(datum: &Datum) -> Literal {
         Datum::Decimal { value, scale } => Literal::Decimal(*value, *scale),
         _ => Literal::String(datum.to_display_string()),
     }
+}
+
+fn extract_xml_value(xml: &str, xpath: &str) -> String {
+    let steps: Vec<&str> = xpath.split('/').filter(|s| !s.is_empty()).collect();
+    if steps.is_empty() {
+        return String::new();
+    }
+    let mut current: Vec<&str> = vec![xml];
+    for step in steps {
+        let open_pat = format!("<{step}");
+        let close_pat = format!("</{step}>");
+        let mut next = Vec::new();
+        for frag in current {
+            let mut rest = frag;
+            while let Some(pos) = rest.find(&open_pat) {
+                let after = &rest[pos + open_pat.len()..];
+                let boundary_ok = after
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|&b| b == b'>' || b.is_ascii_whitespace() || b == b'/');
+                if !boundary_ok {
+                    rest = &rest[pos + 1..];
+                    continue;
+                }
+                let Some(gt) = after.find('>') else {
+                    break;
+                };
+                let body_start = &after[gt + 1..];
+                if let Some(end) = body_start.find(&close_pat) {
+                    next.push(&body_start[..end]);
+                    rest = &body_start[end + close_pat.len()..];
+                } else {
+                    break;
+                }
+            }
+        }
+        current = next;
+    }
+    current.join(" ")
 }
 
 fn mysql_soundex(s: &str) -> String {

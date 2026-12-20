@@ -1728,9 +1728,37 @@ impl Parser {
         });
         static RE_SELECT_BUFFER_RESULT: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\b(SELECT\s+)SQL_BUFFER_RESULT\s+").unwrap());
+        static RE_SOUNDS_LIKE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)([A-Za-z0-9_`.]+|'[^']*')\s+SOUNDS\s+LIKE\s+([A-Za-z0-9_`.]+|'[^']*')")
+                .unwrap()
+        });
+        static RE_WEIGHT_STRING_AS: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?i)\bWEIGHT_STRING\s*\(([^(),]+)\s+AS\s+(?:CHAR|BINARY)\s*\(\s*(\d+)\s*\)\s*\)",
+            )
+            .unwrap()
+        });
 
         // Process conditional comments first, before any other normalization
         let mut cur = Self::normalize_conditional_comments(sql);
+
+        // MySQL `WEIGHT_STRING(expr AS CHAR(n)|BINARY(n))` -> `WEIGHT_STRING(expr, n)`.
+        if contains_ascii_ci(&cur, "WEIGHT_STRING") {
+            if let Cow::Owned(s) =
+                replace_regex_outside_quotes(&cur, &RE_WEIGHT_STRING_AS, "WEIGHT_STRING($1, $2)")
+            {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL `a SOUNDS LIKE b` is equivalent to `SOUNDEX(a) = SOUNDEX(b)`.
+        if contains_ascii_ci(&cur, "SOUNDS") && contains_ascii_ci(&cur, "LIKE") {
+            if let Cow::Owned(s) =
+                replace_regex_outside_quotes(&cur, &RE_SOUNDS_LIKE, "(SOUNDEX($1) = SOUNDEX($2))")
+            {
+                cur = Cow::Owned(s);
+            }
+        }
 
         // Strip MySQL SELECT SQL_BUFFER_RESULT optimizer hint
         if contains_ascii_ci(&cur, "SQL_BUFFER_RESULT") {
