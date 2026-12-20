@@ -740,6 +740,41 @@ fn collect_explain_rows(
             ]));
         }
 
+        PhysicalPlan::JsonTable { table, .. } => {
+            rows.push(make_explain_row([
+                &qid,
+                sel_type,
+                &table.alias,
+                "NULL",
+                "ALL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "2",
+                "100.00",
+                "Table function: json_table; Using temporary",
+            ]));
+        }
+
+        PhysicalPlan::JsonTableJoin { left, table, .. } => {
+            collect_explain_rows(left, ctx, rows, extra);
+            rows.push(make_explain_row([
+                &qid,
+                sel_type,
+                &table.alias,
+                "NULL",
+                "ALL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "NULL",
+                "2",
+                "100.00",
+                "Table function: json_table; Using temporary",
+            ]));
+        }
+
         PhysicalPlan::Materialize { input } => {
             collect_explain_rows(input, ctx, rows, extra);
         }
@@ -1108,6 +1143,27 @@ fn format_tree_node(plan: &PhysicalPlan, view: SchemaView<'_>, indent: usize, ou
                 out,
                 "{pad}-> Rows fetched before execution (cost=0.00 rows=1)"
             );
+        }
+
+        PhysicalPlan::JsonTable { table, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Materialize table function json_table ({}) (cost={:.2} rows={:.0})",
+                table.alias,
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+        }
+
+        PhysicalPlan::JsonTableJoin { left, table, .. } => {
+            let _ = writeln!(
+                out,
+                "{pad}-> Nested loop join with json_table ({}) (cost={:.2} rows={:.0})",
+                table.alias,
+                cost.total(),
+                cost.rows.max(1.0)
+            );
+            format_tree_node(left, view, indent + 1, out);
         }
 
         PhysicalPlan::Filter { input, .. } => {

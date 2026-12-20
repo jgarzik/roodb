@@ -3998,6 +3998,33 @@ fn compile_plan_exprs(
                 }
             }
         }
+        PhysicalPlan::JsonTable { table, .. } => {
+            push_compiled(
+                &table.json_expr,
+                conn_col,
+                out,
+                has_subqueries,
+                has_param_in,
+            );
+        }
+        PhysicalPlan::JsonTableJoin {
+            left,
+            table,
+            condition,
+            ..
+        } => {
+            compile_plan_exprs(left, conn_col, out, has_subqueries, has_param_in);
+            push_compiled(
+                &table.json_expr,
+                conn_col,
+                out,
+                has_subqueries,
+                has_param_in,
+            );
+            if let Some(cond) = condition {
+                push_compiled(cond, conn_col, out, has_subqueries, has_param_in);
+            }
+        }
         PhysicalPlan::SingleRow
         | PhysicalPlan::Empty { .. }
         | PhysicalPlan::Explain { .. }

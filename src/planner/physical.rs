@@ -302,6 +302,21 @@ pub enum PhysicalPlan {
     /// Single empty row (TABLE_DEE)
     SingleRow,
 
+    /// Standalone `JSON_TABLE(...)` table-valued function
+    JsonTable {
+        table: crate::planner::logical::ResolvedJsonTable,
+        columns: Vec<OutputColumn>,
+    },
+
+    /// Correlated / lateral join with a `JSON_TABLE(...)` on the right side
+    JsonTableJoin {
+        left: Box<PhysicalPlan>,
+        table: crate::planner::logical::ResolvedJsonTable,
+        right_columns: Vec<OutputColumn>,
+        join_type: JoinType,
+        condition: Option<ResolvedExpr>,
+    },
+
     /// Window function computation
     Window {
         input: Box<PhysicalPlan>,
@@ -769,6 +784,27 @@ impl PhysicalPlan {
             | PhysicalPlan::CteWorkTable { columns, .. } => columns.clone(),
             PhysicalPlan::Window { input, .. } => input.output_columns_with_collation(conn_col),
             PhysicalPlan::SingleRow => vec![],
+            PhysicalPlan::JsonTable { columns, .. } => columns.clone(),
+            PhysicalPlan::JsonTableJoin {
+                left,
+                right_columns,
+                join_type,
+                ..
+            } => {
+                let mut cols = left.output_columns_with_collation(conn_col);
+                let mut right_cols = right_columns.clone();
+                if matches!(join_type, JoinType::Left | JoinType::Full) {
+                    for c in &mut right_cols {
+                        c.nullable = true;
+                    }
+                }
+                let base = cols.len();
+                for (i, c) in right_cols.iter_mut().enumerate() {
+                    c.id = base + i;
+                }
+                cols.extend(right_cols);
+                cols
+            }
 
             // DML/DDL operations don't produce query output
             PhysicalPlan::Insert { .. }
@@ -3601,6 +3637,40 @@ impl PhysicalPlanner {
                 join_type,
                 condition,
             } => {
+                if let LogicalPlan::JsonTable {
+                    table: jt,
+                    columns: right_columns,
+                } = *right
+                {
+                    let left_width = left.output_columns().len();
+                    let left_needed = needed.map(|set| {
+                        let mut ln = BTreeSet::new();
+                        for idx in set {
+                            if idx < left_width {
+                                ln.insert(idx);
+                            }
+                        }
+                        let mut expr_cols = BTreeSet::new();
+                        collect_resolved_expr_columns(&jt.json_expr, &mut expr_cols);
+                        if let Some(ref cond) = condition {
+                            collect_resolved_expr_columns(cond, &mut expr_cols);
+                        }
+                        for idx in expr_cols {
+                            if idx < left_width {
+                                ln.insert(idx);
+                            }
+                        }
+                        ln
+                    });
+                    let left_plan = Box::new(Self::plan_node(*left, catalog, left_needed, None)?);
+                    return Ok(PhysicalPlan::JsonTableJoin {
+                        left: left_plan,
+                        table: jt,
+                        right_columns,
+                        join_type,
+                        condition,
+                    });
+                }
                 let left_width = left.output_columns().len();
                 let (left_needed, right_needed) = match needed {
                     Some(set) => {
@@ -3897,6 +3967,10 @@ impl PhysicalPlanner {
             }
 
             LogicalPlan::SingleRow => Ok(PhysicalPlan::SingleRow),
+
+            LogicalPlan::JsonTable { table, columns } => {
+                Ok(PhysicalPlan::JsonTable { table, columns })
+            }
 
             // DML passthrough
             LogicalPlan::Insert {

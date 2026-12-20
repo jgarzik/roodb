@@ -95,7 +95,7 @@ impl PredicatePushdown {
                         right,
                         join_type: join_type @ (JoinType::Cross | JoinType::Inner),
                         condition,
-                    } => {
+                    } if !matches!(*right, LogicalPlan::JsonTable { .. }) => {
                         let left_width = left.output_columns().len();
                         let right_width = right.output_columns().len();
                         let total_width = left_width + right_width;

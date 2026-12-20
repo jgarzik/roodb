@@ -753,9 +753,27 @@ impl LogicalPlanBuilder {
         Ok(plan)
     }
 
-    /// Build a plan node for a single table source (physical table or derived table)
+    /// Build a plan node for a single table source (physical table, derived table, or JSON_TABLE)
     fn build_table_source(table: &ResolvedTableRef) -> PlannerResult<LogicalPlan> {
-        if let Some(inner_query) = &table.inner_query {
+        if let Some(jt) = &table.json_table {
+            let columns: Vec<OutputColumn> = table
+                .columns
+                .iter()
+                .enumerate()
+                .map(|(i, (name, data_type, nullable, collation))| OutputColumn {
+                    id: i,
+                    name: name.clone(),
+                    data_type: data_type.clone(),
+                    nullable: *nullable,
+                    collation: *collation,
+                    type_meta: Default::default(),
+                })
+                .collect();
+            Ok(LogicalPlan::JsonTable {
+                table: *jt.clone(),
+                columns,
+            })
+        } else if let Some(inner_query) = &table.inner_query {
             let alias = table.alias.clone().unwrap_or_else(|| table.name.clone());
             let inner_plan = Self::build_query(*inner_query.clone())?;
             Ok(LogicalPlan::DerivedTable {

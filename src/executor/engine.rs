@@ -1214,6 +1214,38 @@ impl ExecutorEngine {
         match plan {
             PhysicalPlan::SingleRow => Ok(Box::new(SingleRow::new())),
 
+            PhysicalPlan::JsonTable { table, .. } => {
+                let compiled_json = Self::take_expr(exprs, cursor);
+                Ok(Box::new(super::json_table::JsonTableExecutor::new(
+                    table.clone(),
+                    compiled_json,
+                    Arc::clone(params),
+                    self.user_variables.clone(),
+                )))
+            }
+
+            PhysicalPlan::JsonTableJoin {
+                left,
+                table,
+                right_columns,
+                join_type,
+                condition,
+            } => {
+                let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
+                let compiled_json = Self::take_expr(exprs, cursor);
+                let compiled_cond = condition.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(super::json_table::JsonTableJoinExecutor::new(
+                    left_exec,
+                    table.clone(),
+                    compiled_json,
+                    right_columns.len(),
+                    *join_type,
+                    compiled_cond,
+                    Arc::clone(params),
+                    self.user_variables.clone(),
+                )))
+            }
+
             PhysicalPlan::Empty { .. } => Ok(Box::new(Empty::new())),
 
             PhysicalPlan::TableScan {

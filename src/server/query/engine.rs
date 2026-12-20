@@ -246,6 +246,8 @@ fn returns_rows(plan: &PhysicalPlan) -> bool {
             | PhysicalPlan::Union { .. }
             | PhysicalPlan::Window { .. }
             | PhysicalPlan::SingleRow
+            | PhysicalPlan::JsonTable { .. }
+            | PhysicalPlan::JsonTableJoin { .. }
             | PhysicalPlan::Materialize { .. }
             | PhysicalPlan::ShowGrants { .. }
             | PhysicalPlan::ShowIndex { .. }

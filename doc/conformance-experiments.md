@@ -156,3 +156,33 @@ Other suites at baseline (`2bb35d4`):
   Curated MTR passes 215/215 (100%).
 - **Next experiment:** Implement `JSON_VALUE(... RETURNING ... ON EMPTY | ON
   ERROR)`, `JSON_TABLE(...)`, and drive `gcol` + `engines/iuds` high-ROI fixes.
+
+## Experiment 5: `JSON_VALUE` `ON EMPTY`/`ON ERROR` and `JSON_TABLE` (`json`)
+
+- **Hypothesis:** Implementing full `JSON_VALUE(doc, path [RETURNING type
+  [CHARSET cs]] [NULL|ERROR|DEFAULT expr ON EMPTY] [NULL|ERROR|DEFAULT expr ON
+  ERROR])` and end-to-end `JSON_TABLE(expr, path COLUMNS (...))` (including
+  `FOR ORDINALITY`, `EXISTS PATH`, `ON EMPTY`/`ON ERROR`, sibling `NESTED PATH`
+  outer-UNION expansion, resolve-time `ER_INVALID_DEFAULT`/`ER_DUP_FIELDNAME`/
+  `ER_TF_MUST_HAVE_ALIAS` validation, and correlated `JsonTableJoinExecutor`)
+  will unlock both `JSON_VALUE` and `JSON_TABLE` SQL workloads without
+  regressing any existing tests.
+- **Changes:** Added `parse_json_on_clauses` and full `JSON_VALUE` rewrite in
+  `src/sql/parser.rs`; added `JsonReturnType`, `convert_json_to_return_type`,
+  and `eval_json_value` in `src/executor/json.rs`; implemented
+  `src/executor/json_table.rs` (`JsonTableExecutor`, `JsonTableJoinExecutor`,
+  `materialize_json_table_rows`), `ResolvedJsonTable` / `LogicalPlan::JsonTable`
+  / `PhysicalPlan::JsonTable` / `PhysicalPlan::JsonTableJoin`, and `EXPLAIN`
+  table-function formatting across `resolver.rs`, `logical/mod.rs`,
+  `logical/builder.rs`, `optimizer.rs`, `physical.rs`, `cost.rs`, `explain.rs`,
+  `exec_expr.rs`, `executor/engine.rs`, `explain_exec.rs`, and
+  `server/query/engine.rs`.
+- **Result:** Confirmed. Both features work cleanly end-to-end (`json_table`
+  advanced from line 13 to line 319 covering `FOR ORDINALITY`, `EXISTS PATH`,
+  `ON EMPTY`/`ON ERROR`, nested paths, correlated joins, and views over
+  `JSON_TABLE`; `json_value` cleared all `ON ERROR`/`ON EMPTY`/
+  `ER_MULTIPLE_JSON_VALUES` checks). Unit tests pass (`json::tests` 12/12,
+  `json_table::tests` 1/1) and curated MTR passes 215/215 (100%).
+- **Next experiment:** Drive high-ROI `gcol` and `engines/iuds` tests
+  (`gcol_bugfixes_latin1`, `gcol_select_innodb`, `gcol_keys_innodb`,
+  `type_bit_iuds`, `insert_calendar`, `update_delete_calendar`).

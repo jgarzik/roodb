@@ -665,6 +665,45 @@ pub struct ViewSecurity {
     pub sql_security: crate::sql::SqlSecurity,
 }
 
+/// Error / empty-value handling clause on a `JSON_TABLE` column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonTableColErrorHandling {
+    Null,
+    Default(String),
+    Error,
+}
+
+/// Resolved column item inside a `JSON_TABLE(... COLUMNS (...))` clause.
+#[derive(Debug, Clone)]
+pub enum ResolvedJsonTableColumn {
+    ForOrdinality {
+        name: String,
+    },
+    Named {
+        name: String,
+        data_type: DataType,
+        return_type: crate::executor::json::JsonReturnType,
+        path: String,
+        exists: bool,
+        on_empty: JsonTableColErrorHandling,
+        on_error: JsonTableColErrorHandling,
+    },
+    Nested {
+        path: String,
+        columns: Vec<ResolvedJsonTableColumn>,
+    },
+}
+
+/// Resolved `JSON_TABLE(json_expr, root_path COLUMNS (...)) AS alias` specification.
+#[derive(Debug, Clone)]
+pub struct ResolvedJsonTable {
+    pub alias: String,
+    pub json_expr: ResolvedExpr,
+    pub root_path: String,
+    pub columns: Vec<ResolvedJsonTableColumn>,
+    pub output_columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
+}
+
 /// Resolved table reference
 #[derive(Debug, Clone)]
 pub struct ResolvedTableRef {
@@ -679,6 +718,8 @@ pub struct ResolvedTableRef {
     pub columns: Vec<(String, DataType, bool, crate::collation::CollationId)>, // (name, type, nullable, collation)
     /// Set for derived tables (subquery in FROM), CTEs, and view expansions
     pub inner_query: Option<Box<ResolvedQuery>>,
+    /// Set for `JSON_TABLE(...)` table-valued functions
+    pub json_table: Option<Box<ResolvedJsonTable>>,
     /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints on this table reference
     pub index_hints: Vec<ResolvedIndexHint>,
     /// Set when this table ref came from expanding a view (for DEFINER/INVOKER checks)
@@ -1601,6 +1642,12 @@ pub enum LogicalPlan {
     /// Single empty row (TABLE_DEE - for expression-only queries)
     SingleRow,
 
+    /// Materialized `JSON_TABLE` table-valued function
+    JsonTable {
+        table: ResolvedJsonTable,
+        columns: Vec<OutputColumn>,
+    },
+
     /// Derived table (subquery in FROM) — materializes inner plan
     DerivedTable {
         input: Box<LogicalPlan>,
@@ -1933,6 +1980,7 @@ impl LogicalPlan {
             LogicalPlan::Limit { input, .. } => input.output_columns(),
             LogicalPlan::Distinct { input } => input.output_columns(),
             LogicalPlan::SingleRow => vec![],
+            LogicalPlan::JsonTable { columns, .. } => columns.clone(),
             LogicalPlan::DerivedTable { input, .. } => input.output_columns(),
 
             // DML operations don't produce output columns for query purposes

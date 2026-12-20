@@ -312,6 +312,25 @@ impl ExplainOutput {
                 writeln!(out, "{}SingleRow (TABLE_DEE)", prefix).unwrap();
             }
 
+            PhysicalPlan::JsonTable { table, .. } => {
+                writeln!(out, "{}JsonTable ({})", prefix, table.alias).unwrap();
+            }
+
+            PhysicalPlan::JsonTableJoin {
+                left,
+                table,
+                join_type,
+                ..
+            } => {
+                writeln!(
+                    out,
+                    "{}JsonTableJoin ({:?}, {})",
+                    prefix, join_type, table.alias
+                )
+                .unwrap();
+                Self::format_node(left, indent + 1, out);
+            }
+
             PhysicalPlan::Insert { table, values, .. } => {
                 writeln!(out, "{}Insert: {} ({} rows)", prefix, table, values.len()).unwrap();
             }

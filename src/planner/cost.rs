@@ -420,6 +420,21 @@ impl CostEstimator {
                 io: 0.0,
             },
 
+            PhysicalPlan::JsonTable { .. } => Cost {
+                rows: 2.0,
+                cpu: 2.0,
+                io: 0.0,
+            },
+
+            PhysicalPlan::JsonTableJoin { left, .. } => {
+                let lc = Self::estimate_node(left, catalog);
+                Cost {
+                    rows: (lc.rows * 2.0).max(1.0),
+                    cpu: lc.cpu + lc.rows * 2.0,
+                    io: lc.io,
+                }
+            }
+
             PhysicalPlan::PointGet { .. } => Cost {
                 rows: 1.0,
                 cpu: 1.0,
