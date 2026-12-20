@@ -177,20 +177,27 @@ impl TypeChecker {
             sql_mode.without_zero_date_flags()
         };
         if !crate::executor::coerce::is_plausible_temporal_string(trimmed, cmp_mode) {
-            let kind_name = match col.type_meta.temporal_kind {
-                crate::catalog::TemporalKind::Date => "DATE",
-                _ => "DATETIME",
-            };
-            let (code, state) = if in_dml {
-                (1292, "22007")
+            let (code, state, msg) = if in_dml {
+                let kind_word = match col.type_meta.temporal_kind {
+                    crate::catalog::TemporalKind::Date => "date",
+                    _ => "datetime",
+                };
+                (
+                    1292,
+                    "22007",
+                    format!(
+                        "Incorrect {kind_word} value: '{s}' for column '{}' at row 1",
+                        col.name
+                    ),
+                )
             } else {
-                (1525, "HY000")
+                let kind_name = match col.type_meta.temporal_kind {
+                    crate::catalog::TemporalKind::Date => "DATE",
+                    _ => "DATETIME",
+                };
+                (1525, "HY000", format!("Incorrect {kind_name} value: '{s}'"))
             };
-            return Err(SqlError::mysql(
-                code,
-                state,
-                format!("Incorrect {kind_name} value: '{s}'"),
-            ));
+            return Err(SqlError::mysql(code, state, msg));
         }
         Ok(())
     }
@@ -287,9 +294,13 @@ impl TypeChecker {
                 high,
                 ..
             } => {
-                Self::check_expr_subqueries(inner, sql_mode)?;
-                Self::check_expr_subqueries(low, sql_mode)?;
-                Self::check_expr_subqueries(high, sql_mode)
+                if in_dml {
+                    Self::check_temporal_literal_cmp(inner, low, sql_mode, true)?;
+                    Self::check_temporal_literal_cmp(inner, high, sql_mode, true)?;
+                }
+                Self::check_expr_subqueries_inner(inner, sql_mode, in_dml)?;
+                Self::check_expr_subqueries_inner(low, sql_mode, in_dml)?;
+                Self::check_expr_subqueries_inner(high, sql_mode, in_dml)
             }
             ResolvedExpr::WindowFunction {
                 args,

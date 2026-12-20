@@ -517,9 +517,20 @@ impl Executor for MultiUpdate {
                 // execute, matching MySQL's left-to-right SET evaluation semantics.
                 let mut eval_join_row = join_row.clone();
 
-                // Pre-refresh any target slice whose row was already updated by
-                // an earlier join row (handles join fan-out stale reads).
-                for target in &self.targets {
+                // Pre-refresh driving-table or self-joined target slices whose row
+                // was already updated by an earlier join row. Non-driving tables
+                // (`t_idx > 0` without a self-join) follow MySQL's buffered update
+                // semantics so later join fan-out rows still read their original
+                // values (e.g. `UPDATE t1 STRAIGHT_JOIN t2 SET t1.d=t2.d, t2.d=30`).
+                for (t_idx, target) in self.targets.iter().enumerate() {
+                    let is_self_joined = self
+                        .targets
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| j != t_idx && other.layout.id == target.layout.id);
+                    if t_idx > 0 && !is_self_joined {
+                        continue;
+                    }
                     if let Some(Datum::Bytes(orig_key)) = join_row.get_opt(target.key_col_index) {
                         let live_key =
                             Self::resolve_live_key(&remapped_keys, target.layout.id, orig_key);

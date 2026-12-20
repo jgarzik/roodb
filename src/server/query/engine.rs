@@ -2590,6 +2590,13 @@ impl QueryEngine {
                     affected,
                     self.session.diagnostics.warning_count()
                 ))
+            } else if matches!(plan, PhysicalPlan::MultiUpdate { .. }) {
+                Some(format!(
+                    "Rows matched: {}  Changed: {}  Warnings: {}",
+                    affected,
+                    affected,
+                    self.session.diagnostics.warning_count()
+                ))
             } else {
                 None
             };

@@ -8796,10 +8796,26 @@ fn eval_date_add_sub(date_str: &str, interval_str: &str, is_sub: bool) -> Option
     let parts = parse_to_parts(date_str)?;
     let has_time = date_str.contains(' ') || (date_str.contains(':') && date_str.contains('-'));
 
-    // Parse interval: "<value> <UNIT>" e.g. "1 DAY", "'1 1:1:1' DAY_SECOND", "-2 YEAR"
+    // Parse interval: "<value> <UNIT>" e.g. "1 DAY", "'1 1:1:1' DAY_SECOND", "-2 YEAR",
+    // or a bare day count for 2-argument ADDDATE(date, days) / SUBDATE(date, days)
+    // (MySQL parses the leading integer prefix as days, e.g. '1' or '1 01:01:01' -> 1).
     let interval_str = interval_str.trim();
-    let (amount_str, unit) = interval_str.rsplit_once(' ')?;
-    let unit_upper = unit.to_uppercase();
+    let (amount_str, unit_upper) = match interval_str.rsplit_once(' ') {
+        Some((amt, unit)) if unit.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') => {
+            (amt, unit.to_uppercase())
+        }
+        _ => {
+            let lead_len = interval_str
+                .bytes()
+                .enumerate()
+                .take_while(|&(i, b)| b.is_ascii_digit() || (i == 0 && matches!(b, b'+' | b'-')))
+                .count();
+            if lead_len == 0 {
+                return None;
+            }
+            (&interval_str[..lead_len], "DAY".to_string())
+        }
+    };
 
     // Compound MySQL interval units (right-aligned components per MySQL spec).
     if unit_upper.contains('_') {

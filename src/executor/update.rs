@@ -864,7 +864,7 @@ impl Update {
         strict: StrictFlags,
     ) -> ExecutorResult<()> {
         let has_order_by = !self.order_by.is_empty();
-        let use_matched_row_num = has_order_by || self.filter_matches_skipped_temporal_index();
+        let use_matched_row_num = self.filter_matches_skipped_temporal_index();
         // Apply ORDER BY if present — precompute sort keys to propagate eval errors
         if has_order_by {
             let order_by = &self.order_by;
