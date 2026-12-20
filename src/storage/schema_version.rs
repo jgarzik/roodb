@@ -21,10 +21,10 @@ use crate::storage::{StorageEngine, StorageResult};
 /// a sequential migration step in [`crate::storage::migration`].
 ///
 /// v1: Initial unified format (MANIFEST v4, SSTable v4, Raft log v1,
-///     schema metadata with `ColumnTypeMeta`, `EnumSetDef`, subtypes,
-///     `DEFAULT (expr)`, `ON UPDATE CURRENT_TIMESTAMP`, generated columns,
-///     and `ViewDef::columns`).
-pub const DATA_FORMAT_VERSION: u32 = 1;
+///     bincode `system.tables` definitions).
+/// v2: Self-describing JSON `system.tables` definitions (extensible
+///     `ColumnTypeMeta`, `ColumnDef`, `IndexDef`, and `TableDef` metadata).
+pub const DATA_FORMAT_VERSION: u32 = 2;
 
 /// Alias for [`DATA_FORMAT_VERSION`] used by initialization and Raft snapshot
 /// compatibility checks.

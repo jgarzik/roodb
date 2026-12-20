@@ -6,29 +6,29 @@ INSERT INTO t1 VALUES(1,2,3);
 INSERT INTO t1 VALUES(11,22,33);
 INSERT INTO t2 VALUES(99);
 SELECT t1.* AS 'with_alias' FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 13
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias' FROM t1' at line 1
 SELECT t2.* AS 'with_alias' FROM t2;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 13
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias' FROM t2' at line 1
 SELECT t1.*, t1.* AS 'with_alias' FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 19
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias' FROM t1' at line 1
 SELECT t1.* AS 'with_alias', t1.* FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 13
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias', t1.* FROM t1' at line 1
 SELECT t1.* AS 'with_alias', t1.* AS 'alias2' FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 13
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias', t1.* AS 'alias2' FROM t1' at line 1
 SELECT t1.* AS 'with_alias', a, t1.* AS 'alias2' FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 13
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias', a, t1.* AS 'alias2' FROM t1' at line 1
 SELECT a, t1.* AS 'with_alias' FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 16
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias' FROM t1' at line 1
 SELECT t1.* AS 'with_alias', a FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 13
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias', a FROM t1' at line 1
 SELECT a, t1.* AS 'with_alias', b FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 16
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias', b FROM t1' at line 1
 SELECT a AS 'x', t1.* AS 'with_alias' FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 23
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias' FROM t1' at line 1
 SELECT t1.* AS 'with_alias', a AS 'x' FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 13
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias', a AS 'x' FROM t1' at line 1
 SELECT a AS 'x', t1.* AS 'with_alias', b AS 'x' FROM t1;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: AS at Line: 1, Column: 23
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'AS 'with_alias', b AS 'x' FROM t1' at line 1
 SELECT t1.* FROM t1;
 a	b	c
 1	2	3

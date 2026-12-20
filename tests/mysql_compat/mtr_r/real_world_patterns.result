@@ -14,8 +14,8 @@ INSERT INTO users VALUES (1,'alice'),(2,'bob');
 INSERT INTO orders VALUES (1,1,99.99),(2,1,49.50),(3,2,75.00);
 SELECT u.name, SUM(o.amount) as total FROM users u JOIN orders o ON u.id = o.user_id GROUP BY u.name ORDER BY u.name;
 name	total
-alice	149.490000000000009
-bob	75
+alice	149.49
+bob	75.00
 DROP TABLE users, orders;
 # --- CTE + Window ---
 CREATE TABLE t1 (id INT, val INT);

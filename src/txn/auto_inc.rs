@@ -116,7 +116,11 @@ impl AutoIncrement {
                 eff_off + steps * inc
             };
             if candidate > max_u128 {
-                return Err(AutoIncExhausted);
+                if max_value == u64::MAX {
+                    return Err(AutoIncExhausted);
+                }
+                *counter = max_u128 + 1;
+                return Ok(max_value);
             }
             let allocated = candidate as u64;
             *counter = candidate + 1;
@@ -223,7 +227,9 @@ mod tests {
             Ok(16)
         );
 
-        // Exhaustion at TINYINT max (127)
+        // Exhaustion at TINYINT max (127): MySQL 8.0 InnoDB clamps narrow integer
+        // AUTO_INCREMENT types to max_value (leading to 1062 duplicate PK on single-column PK),
+        // reserving 1467 (AutoIncExhausted) for BIGINT UNSIGNED (u64::MAX).
         ai.observe(storage.as_ref(), t, 126).await.unwrap();
         assert_eq!(
             ai.take_with_step(storage.as_ref(), t, 1, 1, 127)
@@ -235,7 +241,7 @@ mod tests {
             ai.take_with_step(storage.as_ref(), t, 1, 1, 127)
                 .await
                 .unwrap(),
-            Err(AutoIncExhausted)
+            Ok(127)
         );
     }
 

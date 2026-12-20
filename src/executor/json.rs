@@ -19,6 +19,8 @@ pub enum PathLeg {
     ArrayWildcard,
     /// Object wildcard: $.* (all keys)
     ObjectWildcard,
+    /// Recursive descent wildcard: $** (matches zero or more nested levels)
+    DoubleWildcard,
 }
 
 /// Parse a MySQL JSON path expression like '$.foo.bar[0]' into path legs.
@@ -62,7 +64,7 @@ pub fn parse_json_path(path: &str) -> Option<Vec<PathLeg>> {
                     // Unquoted key
                     let mut key = String::new();
                     while let Some(&c) = chars.peek() {
-                        if c == '.' || c == '[' {
+                        if c == '.' || c == '[' || c == '*' {
                             break;
                         }
                         key.push(c);
@@ -73,6 +75,17 @@ pub fn parse_json_path(path: &str) -> Option<Vec<PathLeg>> {
                     }
                     legs.push(PathLeg::Key(key));
                 }
+            }
+            '*' => {
+                chars.next(); // consume first '*'
+                if chars.next() != Some('*') {
+                    return None;
+                }
+                // MySQL 8.0: `**` must be followed by `.` or `[` (never trailing `$**`).
+                if !matches!(chars.peek(), Some('.') | Some('[')) {
+                    return None;
+                }
+                legs.push(PathLeg::DoubleWildcard);
             }
             '[' => {
                 chars.next(); // consume '['
@@ -124,7 +137,7 @@ pub fn json_extract<'a>(doc: &'a Value, path: &[PathLeg]) -> Option<&'a Value> {
                     return None;
                 }
             }
-            PathLeg::ObjectWildcard | PathLeg::ArrayWildcard => {
+            PathLeg::ObjectWildcard | PathLeg::ArrayWildcard | PathLeg::DoubleWildcard => {
                 // Wildcards return multiple values — for single extraction, return None
                 return None;
             }
@@ -133,54 +146,111 @@ pub fn json_extract<'a>(doc: &'a Value, path: &[PathLeg]) -> Option<&'a Value> {
     Some(current)
 }
 
-/// Extract with wildcard support — returns all matching values
+/// Extract with wildcard support — returns all matching values in document order,
+/// deduplicating matched nodes by identity across every leg (including `**` and
+/// `[0]` scalar auto-wrapping) so repeated wildcards cannot duplicate results or
+/// blow up combinatorially.
 pub fn json_extract_all<'a>(doc: &'a Value, path: &[PathLeg]) -> Vec<&'a Value> {
-    if path.is_empty() {
-        return vec![doc];
+    let mut current: Vec<&'a Value> = vec![doc];
+    let mut i = 0;
+    while i < path.len() {
+        if current.is_empty() {
+            break;
+        }
+        let leg = &path[i];
+        // Collapse consecutive `**` legs — `****` matches the exact same
+        // descendant-or-self set as a single `**`.
+        if matches!(leg, PathLeg::DoubleWildcard) {
+            while i + 1 < path.len() && matches!(path[i + 1], PathLeg::DoubleWildcard) {
+                i += 1;
+            }
+        }
+        let mut next: Vec<&'a Value> = Vec::new();
+        let mut seen: std::collections::HashSet<*const Value> = std::collections::HashSet::new();
+        match leg {
+            PathLeg::Key(key) => {
+                for node in &current {
+                    if let Some(obj) = node.as_object() {
+                        if let Some(val) = obj.get(key) {
+                            if seen.insert(val as *const Value) {
+                                next.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+            PathLeg::Index(idx) => {
+                for node in &current {
+                    if let Some(arr) = node.as_array() {
+                        if let Some(val) = arr.get(*idx) {
+                            if seen.insert(val as *const Value) {
+                                next.push(val);
+                            }
+                        }
+                    } else if *idx == 0 {
+                        // MySQL 8.0 auto-wraps non-array JSON values as a 1-element
+                        // array when indexed with [0].
+                        if seen.insert(*node as *const Value) {
+                            next.push(*node);
+                        }
+                    }
+                }
+            }
+            PathLeg::ObjectWildcard => {
+                for node in &current {
+                    if let Some(obj) = node.as_object() {
+                        for val in obj.values() {
+                            if seen.insert(val as *const Value) {
+                                next.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+            PathLeg::ArrayWildcard => {
+                for node in &current {
+                    if let Some(arr) = node.as_array() {
+                        for val in arr {
+                            if seen.insert(val as *const Value) {
+                                next.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+            PathLeg::DoubleWildcard => {
+                for node in &current {
+                    collect_descendants_unique(node, &mut seen, &mut next);
+                }
+            }
+        }
+        current = next;
+        i += 1;
     }
-    let leg = &path[0];
-    let rest = &path[1..];
-    match leg {
-        PathLeg::Key(key) => {
-            if let Some(obj) = doc.as_object() {
-                if let Some(val) = obj.get(key) {
-                    return json_extract_all(val, rest);
-                }
+    current
+}
+
+fn collect_descendants_unique<'a>(
+    doc: &'a Value,
+    seen: &mut std::collections::HashSet<*const Value>,
+    out: &mut Vec<&'a Value>,
+) {
+    if !seen.insert(doc as *const Value) {
+        return;
+    }
+    out.push(doc);
+    match doc {
+        Value::Object(obj) => {
+            for val in obj.values() {
+                collect_descendants_unique(val, seen, out);
             }
-            Vec::new()
         }
-        PathLeg::Index(idx) => {
-            if let Some(arr) = doc.as_array() {
-                if let Some(val) = arr.get(*idx) {
-                    return json_extract_all(val, rest);
-                }
-            } else if *idx == 0 {
-                // MySQL 8.0 auto-wraps non-array JSON values as a 1-element
-                // array when indexed with [0].
-                return json_extract_all(doc, rest);
+        Value::Array(arr) => {
+            for val in arr {
+                collect_descendants_unique(val, seen, out);
             }
-            Vec::new()
         }
-        PathLeg::ObjectWildcard => {
-            if let Some(obj) = doc.as_object() {
-                let mut results = Vec::new();
-                for val in obj.values() {
-                    results.extend(json_extract_all(val, rest));
-                }
-                return results;
-            }
-            Vec::new()
-        }
-        PathLeg::ArrayWildcard => {
-            if let Some(arr) = doc.as_array() {
-                let mut results = Vec::new();
-                for val in arr {
-                    results.extend(json_extract_all(val, rest));
-                }
-                return results;
-            }
-            Vec::new()
-        }
+        _ => {}
     }
 }
 
@@ -551,6 +621,8 @@ pub fn datum_to_json(datum: &super::datum::Datum) -> Value {
             serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone()))
         }
         Datum::Json(v) => v.clone(),
+        Datum::Geometry(wkb) => super::geometry::wkb_to_geojson(wkb)
+            .unwrap_or_else(|| Value::String(datum.to_display_string())),
         Datum::Decimal { value, scale } => {
             let s = super::datum::format_decimal(*value, *scale);
             serde_json::Number::from_f64(s.parse::<f64>().unwrap_or(0.0))

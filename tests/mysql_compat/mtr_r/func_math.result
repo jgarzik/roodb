@@ -5,24 +5,32 @@ floor(5.5)	floor(-5.5)
 explain select floor(5.5),floor(-5.5);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select floor(5.5) AS `FLOOR(5.5)`,floor((-5.5)) AS `FLOOR(-5.5)`
 select ceiling(5.5),ceiling(-5.5);
 ceiling(5.5)	ceiling(-5.5)
 6	-5
 explain select ceiling(5.5),ceiling(-5.5);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select ceiling(5.5) AS `CEILING(5.5)`,ceiling((-5.5)) AS `CEILING(-5.5)`
 select truncate(52.64,1),truncate(52.64,2),truncate(52.64,-1),truncate(52.64,-2), truncate(-52.64,1),truncate(-52.64,-1);
 truncate(52.64,1)	truncate(52.64,2)	truncate(52.64,-1)	truncate(52.64,-2)	truncate(-52.64,1)	truncate(-52.64,-1)
-52.600000000000001	52.640000000000001	50	0	-52.600000000000001	-50
+52.6	52.64	50	0	-52.6	-50
 explain select truncate(52.64,1),truncate(52.64,2),truncate(52.64,-1),truncate(52.64,-2), truncate(-52.64,1),truncate(-52.64,-1);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select truncate(52.64,1) AS `TRUNCATE(52.64,1)`,truncate(52.64,2) AS `TRUNCATE(52.64,2)`,truncate(52.64,(-1)) AS `TRUNCATE(52.64,-1)`,truncate(52.64,(-2)) AS `TRUNCATE(52.64,-2)`,truncate((-52.64),1) AS `TRUNCATE(-52.64,1)`,truncate((-52.64),(-1)) AS `TRUNCATE(-52.64,-1)`
 select round(5.5),round(-5.5);
 round(5.5)	round(-5.5)
 6	-6
 explain select round(5.5),round(-5.5);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select round(5.5) AS `ROUND(5.5)`,round((-5.5)) AS `ROUND(-5.5)`
 select round(5.64,1),round(5.64,2),round(5.64,-1),round(5.64,-2);
 round(5.64,1)	round(5.64,2)	round(5.64,-1)	round(5.64,-2)
 5.6	5.64	10	0
@@ -32,49 +40,65 @@ abs(-10)	sign(-5)	sign(5)	sign(0)
 explain select abs(-10), sign(-5), sign(5), sign(0);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select abs((-10)) AS `ABS(-10)`,sign((-5)) AS `SIGN(-5)`,sign(5) AS `SIGN(5)`,sign(0) AS `SIGN(0)`
 select log(exp(10)),exp(log(sqrt(10))*2),log(-1),log(NULL),log(1,1),log(3,9),log(-1,2),log(NULL,2);
 log(exp(10))	exp(log(sqrt(10))*2)	log(-1)	log(NULL)	log(1,1)	log(3,9)	log(-1,2)	log(NULL,2)
 10	10.000000000000002	NULL	NULL	NULL	2	NULL	NULL
 explain select log(exp(10)),exp(log(sqrt(10))*2),log(-1),log(NULL),log(1,1),log(3,9),log(-1,2),log(NULL,2);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select log(exp(10)) AS `LOG(EXP(10))`,exp((log(sqrt(10)) * 2)) AS `EXP(LOG(SQRT(10)) * 2)`,log((-1)) AS `LOG(-1)`,log(NULL) AS `LOG(NULL)`,log(1,1) AS `LOG(1,1)`,log(3,9) AS `LOG(3,9)`,log((-1),2) AS `LOG(-1,2)`,log(NULL,2) AS `LOG(NULL,2)`
 select ln(exp(10)),exp(ln(sqrt(10))*2),ln(-1),ln(0),ln(NULL);
 ln(exp(10))	exp(ln(sqrt(10))*2)	ln(-1)	ln(0)	ln(NULL)
 10	10.000000000000002	NULL	NULL	NULL
 explain select ln(exp(10)),exp(ln(sqrt(10))*2),ln(-1),ln(0),ln(NULL);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select ln(exp(10)) AS `LN(EXP(10))`,exp((ln(sqrt(10)) * 2)) AS `EXP(LN(SQRT(10)) * 2)`,ln((-1)) AS `LN(-1)`,ln(0) AS `LN(0)`,ln(NULL) AS `LN(NULL)`
 select log2(8),log2(15),log2(-2),log2(0),log2(NULL);
 log2(8)	log2(15)	log2(-2)	log2(0)	log2(NULL)
-3	3.906890595608519	NULL	NULL	NULL
+3	3.9068905956085187	NULL	NULL	NULL
 explain select log2(8),log2(15),log2(-2),log2(0),log2(NULL);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select log2(8) AS `LOG2(8)`,log2(15) AS `LOG2(15)`,log2((-2)) AS `LOG2(-2)`,log2(0) AS `LOG2(0)`,log2(NULL) AS `LOG2(NULL)`
 select log10(100),log10(18),log10(-4),log10(0),log10(NULL);
 log10(100)	log10(18)	log10(-4)	log10(0)	log10(NULL)
 2	1.255272505103306	NULL	NULL	NULL
 explain select log10(100),log10(18),log10(-4),log10(0),log10(NULL);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select log10(100) AS `LOG10(100)`,log10(18) AS `LOG10(18)`,log10((-4)) AS `LOG10(-4)`,log10(0) AS `LOG10(0)`,log10(NULL) AS `LOG10(NULL)`
 select pow(10,log10(10)),power(2,4);
 pow(10,log10(10))	power(2,4)
 10	16
 explain select pow(10,log10(10)),power(2,4);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select pow(10,log10(10)) AS `POW(10,LOG10(10))`,power(2,4) AS `POWER(2,4)`
 set @@rand_seed1=10000000,@@rand_seed2=1000000;
 select rand(999999),rand();
 rand(999999)	rand()
-0.014231365187309	0.807856816619501
+0.014231365187309091	0.8078568166195013
 explain select rand(999999),rand();
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select rand(999999) AS `RAND(999999)`,rand() AS `RAND()`
 select pi(),format(sin(pi()/2),6),format(cos(pi()/2),6),format(abs(tan(pi())),6),format(cot(1),6),format(asin(1),6),format(acos(0),6),format(atan(1),6);
 pi()	format(sin(pi()/2),6)	format(cos(pi()/2),6)	format(abs(tan(pi())),6)	format(cot(1),6)	format(asin(1),6)	format(acos(0),6)	format(atan(1),6)
 3.141592653589793	1.000000	0.000000	0.000000	0.642093	1.570796	1.570796	0.785398
 explain select pi(),format(sin(pi()/2),6),format(cos(pi()/2),6),format(abs(tan(pi())),6),format(cot(1),6),format(asin(1),6),format(acos(0),6),format(atan(1),6);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select pi() AS `PI()`,format(sin((pi() / 2)),6) AS `FORMAT(SIN(PI() / 2),6)`,format(cos((pi() / 2)),6) AS `FORMAT(COS(PI() / 2),6)`,format(abs(tan(pi())),6) AS `FORMAT(ABS(TAN(PI())),6)`,format(cot(1),6) AS `FORMAT(COT(1),6)`,format(asin(1),6) AS `FORMAT(ASIN(1),6)`,format(acos(0),6) AS `FORMAT(ACOS(0),6)`,format(atan(1),6) AS `FORMAT(ATAN(1),6)`
 select degrees(pi()),radians(360);
 degrees(pi())	radians(360)
 180	6.283185307179586
@@ -95,7 +119,7 @@ ACOS(1.0)
 0
 SELECT ASIN(1.0);
 ASIN(1.0)
-1.570796326794897
+1.5707963267948966
 SELECT ACOS(0.2*5.0);
 ACOS(0.2*5.0)
 0
@@ -104,16 +128,18 @@ ACOS(0.5*2.0)
 0
 SELECT ASIN(0.8+0.2);
 ASIN(0.8+0.2)
-1.570796326794897
+1.5707963267948966
 SELECT ASIN(1.2-0.2);
 ASIN(1.2-0.2)
-1.570796326794897
+1.5707963267948966
 select format(4.55, 1), format(4.551, 1);
 format(4.55, 1)	format(4.551, 1)
 4.6	4.6
 explain select degrees(pi()),radians(360);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select degrees(pi()) AS `DEGREES(PI())`,radians(360) AS `RADIANS(360)`
 select rand(rand);
 ERROR 42S22: Unknown column 'rand' in 'field list'
 create table t1 (col1 int, col2 decimal(60,30));
@@ -233,6 +259,7 @@ f2 smallint(5) unsigned not null,
 f3 int(10) unsigned not null default '0')
 default charset=utf8;
 Warnings:
+Warning	3719	'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
 Warning	1681	Integer display width is deprecated and will be removed in a future release.
 Warning	1681	Integer display width is deprecated and will be removed in a future release.
 insert into t1 values ('zombie',0,0),('gold',1,10000),('silver',2,10000);
@@ -242,6 +269,7 @@ f2 int(10) unsigned not null,
 f3 smallint(5) unsigned not null)
 default charset=utf8;
 Warnings:
+Warning	3719	'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.
 Warning	1681	Integer display width is deprecated and will be removed in a future release.
 Warning	1681	Integer display width is deprecated and will be removed in a future release.
 Warning	1681	Integer display width is deprecated and will be removed in a future release.
@@ -270,7 +298,7 @@ format(cast(-2 as unsigned), 2)	format(18446744073709551614, 2)	format(-2, 2)
 18,446,744,073,709,551,616.00	18,446,744,073,709,551,616.00	-2.00
 select sqrt(cast(-2 as unsigned)), sqrt(18446744073709551614), sqrt(-2);
 sqrt(cast(-2 as unsigned))	sqrt(18446744073709551614)	sqrt(-2)
-4294967296	4294967296	NaN
+4294967296	4294967296	NULL
 select round(cast(-2 as unsigned), 1), round(18446744073709551614, 1), round(-2, 1);
 round(cast(-2 as unsigned), 1)	round(18446744073709551614, 1)	round(-2, 1)
 1.8446744073709552e19	1.8446744073709552e19	-2
@@ -303,28 +331,28 @@ round(1.12e1, 4294967296)	truncate(1.12e1, 4294967296)
 11	11
 select round(1.5, 2147483640), truncate(1.5, 2147483640);
 round(1.5, 2147483640)	truncate(1.5, 2147483640)
-0	NaN
+1.5	1.5
 select round(1.5, -2147483649), round(1.5, 2147483648);
 round(1.5, -2147483649)	round(1.5, 2147483648)
-0	0
+0	1.5
 select truncate(1.5, -2147483649), truncate(1.5, 2147483648);
 truncate(1.5, -2147483649)	truncate(1.5, 2147483648)
-NaN	NaN
+0	1.5
 select round(1.5, -4294967296), round(1.5, 4294967296);
 round(1.5, -4294967296)	round(1.5, 4294967296)
-2	2
+0	1.5
 select truncate(1.5, -4294967296), truncate(1.5, 4294967296);
 truncate(1.5, -4294967296)	truncate(1.5, 4294967296)
-1	1
+0	1.5
 select round(1.5, -9223372036854775808), round(1.5, 9223372036854775808);
 round(1.5, -9223372036854775808)	round(1.5, 9223372036854775808)
-2	2
+0	1.5
 select truncate(1.5, -9223372036854775808), truncate(1.5, 9223372036854775808);
 truncate(1.5, -9223372036854775808)	truncate(1.5, 9223372036854775808)
-1	1
+0	1.5
 select round(1.5, 18446744073709551615), truncate(1.5, 18446744073709551615);
 round(1.5, 18446744073709551615)	truncate(1.5, 18446744073709551615)
-0	0
+1.5	1.5
 select round(18446744073709551614, -1), truncate(18446744073709551614, -1);
 round(18446744073709551614, -1)	truncate(18446744073709551614, -1)
 0	1.8446744073709552e19
@@ -399,8 +427,8 @@ a	ROUND(a)
 1.9	2
 -2.1	-2
 2.1	2
--2.5	-3
-2.5	3
+-2.5	-2
+2.5	2
 -2.9	-3
 2.9	3
 -1e16	-10000000000000000
@@ -435,16 +463,16 @@ ERROR 22003: DOUBLE value is out of range
 CREATE OR REPLACE VIEW v1 AS SELECT NULL AS a;
 SELECT RAND(a) FROM v1;
 RAND(a)
-0.155220427694936
+0.15522042769493574
 DROP VIEW v1;
 SELECT RAND(a) FROM (SELECT NULL AS a) b;
 RAND(a)
-0.155220427694936
+0.15522042769493574
 CREATE TABLE t1 (i INT);
 INSERT INTO t1 VALUES (NULL);
 SELECT RAND(i) FROM t1;
 RAND(i)
-0.155220427694936
+0.15522042769493574
 DROP TABLE t1;
 #
 # Bug#57477 SIGFPE when dividing a huge number a negative number
@@ -494,25 +522,25 @@ CREATE TABLE t1(f1 DECIMAL(22,1));
 INSERT INTO t1 VALUES (0),(1);
 SELECT ROUND(f1, f1) FROM t1;
 ROUND(f1, f1)
-0
-1
+0.0
+1.0
 SELECT ROUND(f1, f1) FROM t1 GROUP BY 1;
 ROUND(f1, f1)
-0
-1
+0.0
+1.0
 DROP TABLE t1;
 #
 # Bug#11764671  57533: UNINITIALISED VALUES IN COPY_AND_CONVERT (SQL_STRING.CC) WITH CERTAIN CHA
 #
 SELECT ROUND(LEAST(15, -4939092, 0.2704), STDDEV('a'));
 ROUND(LEAST(15, -4939092, 0.2704), STDDEV('a'))
--4939092
+NULL
 #
 # Bug#12392636  ASSERTION FAILED: SCALE >= 0 && PRECISION > 0 && SCALE <= PRECISION
 #
 SELECT SUM(DISTINCT (TRUNCATE((.1), NULL)));
 SUM(DISTINCT (TRUNCATE((.1), NULL)))
-0
+NULL
 End of 5.1 tests
 #
 # Bug #8433: Overflow must be an error
@@ -664,20 +692,20 @@ round(999999999, -9)
 1000000000
 select round(999999999.0, -9);
 round(999999999.0, -9)
-999999999
+1000000000
 select round(999999999999999999, -18);
 round(999999999999999999, -18)
 1000000000000000000
 select round(999999999999999999.0, -18);
 round(999999999999999999.0, -18)
-999999999999999872
+1000000000000000000
 #
 # Bug#12537160 ASSERTION FAILED:
 # STOP0 <= &TO->BUF[TO->LEN] WITH LARGE NUMBER.
 #
 select 999999999999999999999999999999999999999999999999999999999999999999999999999999999 % 0.1 as foo;
 foo
-0.072890102838474
+0.07289010283847391
 select 999999999999999999999999999999999999999999999999999999999999999999999999999999999 % 0.0 as foo;
 foo
 NULL
@@ -878,16 +906,18 @@ SELECT CRC32(-99999999999999999999999999999999);
 CRC32(-99999999999999999999999999999999)
 1052326872
 DROP TABLE IF EXISTS t;
+Warnings:
+Note	1051	Unknown table 'test.t'
 CREATE TABLE t(a INT, b VARCHAR(2));
 INSERT INTO t VALUES (1,'a'), (2,'qw'), (1,'t'), (3,'t');
 SELECT crc32(SUM(a)) FROM t;
 crc32(SUM(a))
-4089123719
+1790921346
 SELECT crc32(AVG(a)) FROM t GROUP BY b ORDER BY crc32(AVG(a));
 crc32(AVG(a))
-4117811564
-4117811564
-4147539765
+768278432
+2875100430
+2875100430
 SELECT crc32(MAX(b)) FROM t GROUP BY a ORDER BY crc32(MAX(b));
 crc32(MAX(b))
 2238339752
@@ -1015,6 +1045,8 @@ SELECT CRC32(false);
 CRC32(false)
 4108050209
 DROP TABLE IF EXISTS t1;
+Warnings:
+Note	1051	Unknown table 'test.t1'
 CREATE TABLE t1 (c1 BIT(5),
 c2 TINYINT,
 c3 MEDIUMINT,
@@ -1069,10 +1101,10 @@ CRC32(c2)
 1449026401
 SELECT CRC32(c3) FROM t1;
 CRC32(c3)
-404438478
+225145558
 SELECT CRC32(c4) FROM t1;
 CRC32(c4)
-3872614546
+1077283474
 SELECT CRC32(c5) FROM t1;
 CRC32(c5)
 955685210

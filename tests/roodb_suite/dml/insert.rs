@@ -932,6 +932,43 @@ async fn test_load_data_default_secure_file_priv_null_and_local_refused() {
     }
 
     conn.query_drop("DROP TABLE ld_denied").await.unwrap();
+
+    // LOAD_FILE must NOT allow bypassing secure_file_priv=NULL via @__sys_secure_file_priv
+    conn.query_drop("SET @__sys_secure_file_priv = ''")
+        .await
+        .unwrap();
+    let spoofed: Option<Option<Vec<u8>>> = conn
+        .query_first("SELECT LOAD_FILE('/etc/hosts')")
+        .await
+        .unwrap();
+    assert_eq!(
+        spoofed,
+        Some(None),
+        "LOAD_FILE must ignore @__sys_secure_file_priv user variable"
+    );
+
+    // Unprivileged user without global FILE privilege must be refused on LOAD_FILE()
+    conn.query_drop("CREATE USER 'nofile'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    conn.query_drop("GRANT SELECT ON test.* TO 'nofile'@'%'")
+        .await
+        .unwrap();
+    let mut nofile_conn = server.connect_as("nofile", "pw").await.unwrap();
+    let err = nofile_conn
+        .query_drop("SELECT LOAD_FILE('/etc/hosts')")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(
+            se.code, 1227,
+            "expected 1227 (Access denied; need FILE privilege), got {se:?}"
+        ),
+        other => panic!("expected server error 1227, got {other:?}"),
+    }
+    drop(nofile_conn);
+    conn.query_drop("DROP USER 'nofile'@'%'").await.unwrap();
+
     drop(conn);
     server.shutdown().await;
 }
@@ -1226,6 +1263,196 @@ async fn colon_equals_in_routine_and_trigger_bodies() {
     for sql in ["DROP PROCEDURE ce_p", "DROP TABLE ce_t"] {
         conn.query_drop(sql).await.unwrap();
     }
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_review_wave3_dml_ddl_show_create_outfile_and_nits() {
+    let server = TestServer::start("review_wave3").await;
+    let mut conn = server.connect().await;
+
+    // Finding #10: CREATE TABLE ... SELECT with extra AUTO_INCREMENT column numbers rows 1, 2, 3.
+    conn.query_drop("CREATE TABLE ctas_src (a INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ctas_src VALUES (10), (20), (30)")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE TABLE ctas_ai (id INT AUTO_INCREMENT PRIMARY KEY) SELECT a FROM ctas_src ORDER BY a",
+    )
+    .await
+    .unwrap();
+    let ctas_rows: Vec<(i32, i32)> = conn
+        .query("SELECT id, a FROM ctas_ai ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(ctas_rows, vec![(1, 10), (2, 20), (3, 30)]);
+    // Counter must have advanced past 3.
+    conn.query_drop("INSERT INTO ctas_ai (a) VALUES (40)")
+        .await
+        .unwrap();
+    let next_id: i32 = conn
+        .query_first("SELECT id FROM ctas_ai WHERE a = 40")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(next_id, 4);
+
+    // Finding #14: Omitting a nullable AUTO_INCREMENT column generates an id; explicit NULL stores NULL.
+    conn.query_drop("CREATE TABLE ai_null (a INT AUTO_INCREMENT NULL, b INT, KEY(a))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ai_null (b) VALUES (1)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ai_null (a, b) VALUES (NULL, 2)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ai_null (b) SELECT 3")
+        .await
+        .unwrap();
+    let ai_rows: Vec<(Option<i32>, i32)> = conn
+        .query("SELECT a, b FROM ai_null ORDER BY b")
+        .await
+        .unwrap();
+    assert_eq!(ai_rows, vec![(Some(1), 1), (None, 2), (Some(2), 3)]);
+
+    // Finding #15: SET insert_id is cleared even on failed INSERT, and is honored by INSERT...SELECT.
+    conn.query_drop("CREATE TABLE ins_a (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(10) UNIQUE)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE ins_b (id INT AUTO_INCREMENT PRIMARY KEY, v VARCHAR(10))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO ins_a (v) VALUES ('dup')")
+        .await
+        .unwrap();
+    conn.query_drop("SET insert_id = 100").await.unwrap();
+    let _ = conn
+        .query_drop("INSERT INTO ins_a VALUES (NULL, 'dup')")
+        .await
+        .unwrap_err();
+    conn.query_drop("INSERT INTO ins_b VALUES (NULL, 'x')")
+        .await
+        .unwrap();
+    let b_id: i32 = conn
+        .query_first("SELECT id FROM ins_b")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(b_id, 1, "failed INSERT must clear insert_id");
+    conn.query_drop("SET insert_id = 200").await.unwrap();
+    conn.query_drop("INSERT INTO ins_b (v) SELECT 'y'")
+        .await
+        .unwrap();
+    let y_id: i32 = conn
+        .query_first("SELECT id FROM ins_b WHERE v = 'y'")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(y_id, 200, "INSERT ... SELECT must honor SET insert_id");
+
+    // Finding #16: SHOW CREATE TABLE escapes backslashes in column and table comments.
+    conn.query_drop(r"CREATE TABLE cmt_t (a INT COMMENT 'C:\\temp') COMMENT='dir\\end'")
+        .await
+        .unwrap();
+    let (_, ddl): (String, String) = conn
+        .query_first("SHOW CREATE TABLE cmt_t")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ddl.contains(r"COMMENT 'C:\\temp'"),
+        "column comment missing escaped backslash: {ddl}"
+    );
+    assert!(
+        ddl.contains(r"COMMENT='dir\\end'"),
+        "table comment missing escaped backslash: {ddl}"
+    );
+
+    // Finding #17: SELECT ... INTO OUTFILE ... CHARACTER SET validates unknown charset (1115)
+    // and transcodes string output to target charset (e.g. latin1 'é' -> 0xE9).
+    let cs_err = conn
+        .query_drop("SELECT 'é' INTO OUTFILE '/tmp/no_such_outfile_cs.txt' CHARACTER SET nosuch")
+        .await
+        .unwrap_err();
+    match cs_err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1115, "expected 1115, got {se:?}"),
+        other => panic!("expected server error 1115, got {other:?}"),
+    }
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "é",
+            roodb::collation::CharsetId::Latin1
+        ),
+        vec![0xE9]
+    );
+
+    // Finding #19: SHOW CREATE TABLE BINARY(4) default with non-ASCII UTF-8 must not garble bytes.
+    conn.query_drop("CREATE TABLE bin_def (a BINARY(4) DEFAULT 'é')")
+        .await
+        .unwrap();
+    let (_, bin_ddl): (String, String) = conn
+        .query_first("SHOW CREATE TABLE bin_def")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        bin_ddl.contains(r"DEFAULT 'é\0\0'"),
+        "unexpected BINARY(4) default in SHOW CREATE TABLE: {bin_ddl}"
+    );
+
+    // Finding #20: SHOW CREATE TABLE DECIMAL default must round half-away-from-zero like INSERT.
+    conn.query_drop("CREATE TABLE dec_def (id INT, p DECIMAL(5,2) DEFAULT 1.239)")
+        .await
+        .unwrap();
+    let (_, dec_ddl): (String, String) = conn
+        .query_first("SHOW CREATE TABLE dec_def")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        dec_ddl.contains("DEFAULT '1.24'"),
+        "expected rounded DECIMAL default '1.24', got: {dec_ddl}"
+    );
+
+    // Finding #21: FLOAT scientific notation prints unpadded exponent (1.23457e-6, not 1.23457e-06).
+    conn.query_drop("CREATE TABLE flt_fmt (f FLOAT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO flt_fmt VALUES (0.00000123457)")
+        .await
+        .unwrap();
+    let flt_str: String = conn
+        .query_first("SELECT f FROM flt_fmt")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(flt_str, "1.23457e-6");
+
+    // Finding #22: EXPLAIN Note 1003 preserves LEFT JOIN and join ON conditions.
+    conn.query_drop("CREATE TABLE ex_a (a INT)").await.unwrap();
+    conn.query_drop("CREATE TABLE ex_b (b INT)").await.unwrap();
+    let _: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT * FROM ex_a LEFT JOIN ex_b ON ex_a.a = ex_b.b")
+        .await
+        .unwrap();
+    let warnings: Vec<(String, u16, String)> = conn.query("SHOW WARNINGS").await.unwrap();
+    let note = warnings
+        .iter()
+        .find(|(_, code, _)| *code == 1003)
+        .map(|(_, _, msg)| msg.as_str())
+        .expect("expected EXPLAIN Note 1003");
+    assert!(
+        note.contains("left join")
+            && note.contains("ex_a")
+            && note.contains("ex_b")
+            && note.contains('='),
+        "EXPLAIN Note 1003 missing left join / ON condition: {note}"
+    );
+
     drop(conn);
     server.shutdown().await;
 }

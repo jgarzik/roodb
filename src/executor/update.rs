@@ -293,14 +293,7 @@ impl Update {
                 ctx,
             )
             .await?;
-        for (code, msg) in outcome.warnings {
-            self.diagnostics.push(crate::sql::DiagnosticCondition {
-                level: crate::sql::DiagnosticLevel::Warning,
-                code,
-                sqlstate: "01000".to_string(),
-                message: msg,
-            });
-        }
+        self.diagnostics.extend(outcome.warnings);
         if outcome.updated {
             self.rows_updated += 1;
         }
@@ -393,7 +386,7 @@ impl Update {
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let mut new_value = eval!(expr, &eval_ctx)?;
+                let new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable && !defer_not_null {
                     if sql_mode.is_strict() && !self.ignore {
                         return Err(super::error::ExecutorError::NullValue(format!(
@@ -407,7 +400,11 @@ impl Update {
                         sqlstate: "23000".to_string(),
                         message: format!("Column '{}' cannot be null", col.name),
                     });
-                    new_value = super::datum::Datum::default_for_type(&col.data_type);
+                    row.set(
+                        col.index,
+                        super::coerce::implicit_default_for_resolved_column(col),
+                    )?;
+                    continue;
                 }
                 let coerced = super::coerce::coerce_for_column_def(
                     new_value,
@@ -493,7 +490,7 @@ impl Update {
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let mut new_value = eval!(expr, &eval_ctx)?;
+                let new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable && !defer_not_null {
                     if sql_mode.is_strict() && !self.ignore {
                         return Err(super::error::ExecutorError::NullValue(format!(
@@ -507,7 +504,11 @@ impl Update {
                         sqlstate: "23000".to_string(),
                         message: format!("Column '{}' cannot be null", col.name),
                     });
-                    new_value = super::datum::Datum::default_for_type(&col.data_type);
+                    row.set(
+                        col.index,
+                        super::coerce::implicit_default_for_resolved_column(col),
+                    )?;
+                    continue;
                 }
                 let coerced = super::coerce::coerce_for_column_def(
                     new_value,
@@ -606,9 +607,8 @@ impl Update {
             )
         };
 
-        // Collect matching rows (with keys for later update), streaming storage chunks
-        type MatchedUpdateRow = (Vec<u8>, Vec<u8>, Option<u64>, Row);
-        let mut matching: Vec<MatchedUpdateRow> = Vec::new();
+        // Collect matching rows (with 1-based scanned row number and keys for later update)
+        let mut matching: Vec<(u64, MatchedDmlRow)> = Vec::new();
         let early_limit = if self.order_by.is_empty() {
             self.limit
         } else {
@@ -765,7 +765,7 @@ impl Update {
                         continue;
                     }
                 }
-                matching.push((key, value, row_version, row));
+                matching.push((scanned as u64, (key, value, row_version, row)));
                 if early_limit.is_some_and(|lim| matching.len() >= lim) {
                     break 'scan;
                 }
@@ -784,7 +784,7 @@ impl Update {
             None
         };
         let scan = self.index_scan.as_ref().unwrap();
-        let matching = scan_index_for_dml(
+        let matching: Vec<(u64, MatchedDmlRow)> = scan_index_for_dml(
             scan,
             &self.layout,
             self.filter.as_deref(),
@@ -795,23 +795,83 @@ impl Update {
             early_limit,
             strict,
         )
-        .await?;
+        .await?
+        .into_iter()
+        .enumerate()
+        .map(|(i, m)| ((i + 1) as u64, m))
+        .collect();
         self.apply_matched_rows(matching, strict).await
+    }
+
+    /// True when the full-scan fallback ran only because the physical planner
+    /// skips index pushdown for leading `TIME`/`YEAR` key columns. In MySQL
+    /// those statements execute via an index lookup/range scan, so warning
+    /// row numbers count matched rows (`1..=N`) rather than table-scan position.
+    fn filter_matches_skipped_temporal_index(&self) -> bool {
+        let Some(filter) = self.filter.as_deref() else {
+            return false;
+        };
+        let is_temporal_col = |col_idx: usize| {
+            self.columns.get(col_idx).is_some_and(|c| {
+                c.type_meta.is_year || c.type_meta.text_kind == crate::catalog::TextKind::Time
+            })
+        };
+        let mut leading_cols: Vec<usize> = Vec::new();
+        if let Some(&pk0) = self.pk_column_indices.first() {
+            if is_temporal_col(pk0) {
+                leading_cols.push(pk0);
+            }
+        }
+        for idx in &self.indexes.indexes {
+            if let Some(p0) = idx.parts.first() {
+                if is_temporal_col(p0.col_idx) && !leading_cols.contains(&p0.col_idx) {
+                    leading_cols.push(p0.col_idx);
+                }
+            }
+        }
+        if leading_cols.is_empty() {
+            return false;
+        }
+        fn expr_references_any(expr: &ExecExpr, cols: &[usize]) -> bool {
+            match expr {
+                ExecExpr::Column(i) => cols.contains(i),
+                ExecExpr::And(parts) | ExecExpr::Or(parts) => {
+                    parts.iter().any(|p| expr_references_any(p, cols))
+                }
+                ExecExpr::BinaryOp { left, right, .. } => {
+                    expr_references_any(left, cols) || expr_references_any(right, cols)
+                }
+                ExecExpr::Between { expr, .. }
+                | ExecExpr::InDynamic { expr, .. }
+                | ExecExpr::InPrepared { expr, .. }
+                | ExecExpr::InParameterized { expr, .. } => expr_references_any(expr, cols),
+                ExecExpr::Function { args, .. } => {
+                    args.iter().any(|a| expr_references_any(a, cols))
+                }
+                ExecExpr::UnaryOp { expr, .. } | ExecExpr::Cast { expr, .. } => {
+                    expr_references_any(expr, cols)
+                }
+                _ => false,
+            }
+        }
+        expr_references_any(filter, &leading_cols)
     }
 
     /// Apply ORDER BY, LIMIT, assignments, and row/index updates to already-materialized
     /// matching rows (preventing Halloween revisits when modifying indexed columns or PK).
     async fn apply_matched_rows(
         &mut self,
-        mut matching: Vec<MatchedDmlRow>,
+        mut matching: Vec<(u64, MatchedDmlRow)>,
         strict: StrictFlags,
     ) -> ExecutorResult<()> {
+        let has_order_by = !self.order_by.is_empty();
+        let use_matched_row_num = self.filter_matches_skipped_temporal_index();
         // Apply ORDER BY if present — precompute sort keys to propagate eval errors
-        if !self.order_by.is_empty() {
+        if has_order_by {
             let order_by = &self.order_by;
             let user_vars = &self.user_variables;
             let mut sort_keys: Vec<Vec<Datum>> = Vec::with_capacity(matching.len());
-            for (_key, _val, _ver, row) in &matching {
+            for (_, (_key, _val, _ver, row)) in &matching {
                 let eval_ctx = EvalCtx::with_strict(row, &self.params, user_vars, strict);
                 let mut keys = Vec::with_capacity(order_by.len());
                 for (expr, _asc, _col) in order_by {
@@ -840,7 +900,14 @@ impl Update {
 
         // Perform the updates
         let sql_mode = super::coerce::sql_mode_from_vars(&self.user_variables);
-        for (row_idx, (key, _value, row_version, mut row)) in matching.into_iter().enumerate() {
+        for (row_idx, (scanned_row_num, (key, _value, row_version, mut row))) in
+            matching.into_iter().enumerate()
+        {
+            let warn_row_num = if use_matched_row_num {
+                (row_idx + 1) as u64
+            } else {
+                scanned_row_num
+            };
             let old_row = if self.needs_old_row() {
                 row.clone()
             } else {
@@ -850,7 +917,7 @@ impl Update {
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let mut new_value = eval!(expr, &eval_ctx)?;
+                let new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable && !defer_not_null {
                     if sql_mode.is_strict() && !self.ignore {
                         return Err(super::error::ExecutorError::NullValue(format!(
@@ -864,14 +931,18 @@ impl Update {
                         sqlstate: "23000".to_string(),
                         message: format!("Column '{}' cannot be null", col.name),
                     });
-                    new_value = super::datum::Datum::default_for_type(&col.data_type);
+                    row.set(
+                        col.index,
+                        super::coerce::implicit_default_for_resolved_column(col),
+                    )?;
+                    continue;
                 }
                 let coerced = super::coerce::coerce_for_column_def(
                     new_value,
                     col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
-                        row_num: (row_idx + 1) as u64,
+                        row_num: warn_row_num,
                         sql_mode,
                         ignore: self.ignore,
                     },

@@ -90,8 +90,8 @@ pub struct InsertRowOutcome {
     pub skipped: bool,
     /// Non-`None` if an ODKU assignment called `LAST_INSERT_ID(expr)`.
     pub explicit_last_insert_id: Option<u64>,
-    /// Warnings generated under `IGNORE` (when `collect_warnings` is enabled).
-    pub warnings: Vec<(u16, String)>,
+    /// Warnings/notes generated under `IGNORE` or `ON DUPLICATE KEY UPDATE`.
+    pub warnings: Vec<crate::sql::DiagnosticCondition>,
 }
 
 /// Outcome of updating a single row through [`RowMutator::update_row`].
@@ -104,8 +104,8 @@ pub struct UpdateRowOutcome {
     pub new_key: Vec<u8>,
     /// The final row values (including any mutations made by `BEFORE UPDATE` triggers).
     pub final_row: Row,
-    /// Warnings generated under `IGNORE`.
-    pub warnings: Vec<(u16, String)>,
+    /// Warnings/notes generated under `IGNORE` or generated columns.
+    pub warnings: Vec<crate::sql::DiagnosticCondition>,
 }
 
 /// Outcome of deleting a single row through [`RowMutator::delete_row`].
@@ -266,7 +266,7 @@ impl<'a> RowMutator<'a> {
                     let fallback = if let Some(ref default_expr) = col.default_value {
                         super::eval::eval_default_datum(default_expr, None)
                     } else {
-                        Datum::default_for_type(&col.data_type)
+                        super::coerce::implicit_default_for_resolved_column(col)
                     };
                     row.set(col_idx, fallback)?;
                 } else {
@@ -365,9 +365,7 @@ impl<'a> RowMutator<'a> {
             let gen_diags =
                 self.constraints
                     .evaluate_generated_columns(&mut row, sql_mode, opts.ignore, 1)?;
-            for d in gen_diags {
-                warnings.push((d.code, d.message));
-            }
+            warnings.extend(gen_diags);
             self.enforce_not_null(&mut row, opts.ignore, opts.is_multi_row)?;
         }
 
@@ -479,12 +477,17 @@ impl<'a> RowMutator<'a> {
                 }
                 let msg = format!(
                     "Duplicate entry '{}' for key '{}.PRIMARY'",
-                    format_pk_duplicate_values(self.pk_column_indices, &row),
+                    format_pk_duplicate_values(self.pk_column_indices, self.columns, &row),
                     self.table.table
                 );
                 if opts.ignore {
                     if opts.collect_warnings {
-                        warnings.push((1062, msg));
+                        warnings.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Warning,
+                            code: 1062,
+                            sqlstate: "23000".to_string(),
+                            message: msg,
+                        });
                     }
                     return Ok(InsertRowOutcome {
                         affected_rows: 0,
@@ -508,7 +511,12 @@ impl<'a> RowMutator<'a> {
                 }
                 if opts.ignore {
                     if opts.collect_warnings {
-                        warnings.push((1062, msg));
+                        warnings.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Warning,
+                            code: 1062,
+                            sqlstate: "23000".to_string(),
+                            message: msg,
+                        });
                     }
                     return Ok(InsertRowOutcome {
                         affected_rows: 0,
@@ -545,7 +553,12 @@ impl<'a> RowMutator<'a> {
                 } = e
                 {
                     if opts.collect_warnings {
-                        warnings.push((code, message));
+                        warnings.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Warning,
+                            code,
+                            sqlstate: "01000".to_string(),
+                            message,
+                        });
                     }
                     return Ok(InsertRowOutcome {
                         affected_rows: 0,
@@ -630,7 +643,7 @@ impl<'a> RowMutator<'a> {
         let prev_last_id = read_last_id(opts.user_variables);
 
         let sql_mode = super::coerce::sql_mode_from_vars(opts.user_variables);
-        let mut odku_warnings: Vec<(u16, String)> = Vec::new();
+        let mut odku_warnings: Vec<crate::sql::DiagnosticCondition> = Vec::new();
         for (col_idx, expr) in opts.on_duplicate {
             let dup_ctx =
                 EvalCtx::with_strict(&eval_row, opts.params, opts.user_variables, opts.strict);
@@ -659,9 +672,7 @@ impl<'a> RowMutator<'a> {
                         ignore: opts.ignore,
                     },
                 )?;
-                for d in coerced.diagnostics {
-                    odku_warnings.push((d.code, d.message));
-                }
+                odku_warnings.extend(coerced.diagnostics);
                 coerced.value
             } else {
                 raw_val
@@ -675,7 +686,7 @@ impl<'a> RowMutator<'a> {
                     new_val = if let Some(ref default_expr) = self.columns[*col_idx].default_value {
                         super::eval::eval_default_datum(default_expr, Some(opts.user_variables))
                     } else {
-                        Datum::default_for_type(&self.columns[*col_idx].data_type)
+                        super::coerce::implicit_default_for_resolved_column(&self.columns[*col_idx])
                     };
                 } else {
                     return Err(ExecutorError::NullValue(format!(
@@ -737,9 +748,7 @@ impl<'a> RowMutator<'a> {
                 opts.ignore,
                 1,
             )?;
-            for d in gen_diags {
-                odku_warnings.push((d.code, d.message));
-            }
+            odku_warnings.extend(gen_diags);
             self.enforce_not_null(&mut updated_row, opts.ignore, false)?;
         }
 
@@ -891,9 +900,7 @@ impl<'a> RowMutator<'a> {
             let gen_diags =
                 self.constraints
                     .evaluate_generated_columns(&mut new_row, sql_mode, ignore, 1)?;
-            for d in gen_diags {
-                warnings.push((d.code, d.message));
-            }
+            warnings.extend(gen_diags);
             self.enforce_not_null(&mut new_row, ignore, false)?;
         }
 
@@ -955,11 +962,16 @@ impl<'a> RowMutator<'a> {
                 }
                 let msg = format!(
                     "Duplicate entry '{}' for key '{}.PRIMARY'",
-                    format_pk_duplicate_values(self.pk_column_indices, &new_row),
+                    format_pk_duplicate_values(self.pk_column_indices, self.columns, &new_row),
                     self.table.table
                 );
                 if ignore {
-                    warnings.push((1062, msg));
+                    warnings.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Warning,
+                        code: 1062,
+                        sqlstate: "23000".to_string(),
+                        message: msg,
+                    });
                     return Ok(UpdateRowOutcome {
                         updated: false,
                         skipped: true,
@@ -985,7 +997,12 @@ impl<'a> RowMutator<'a> {
                         ctx.unlock_record(&new_key);
                     }
                     if ignore {
-                        warnings.push((1062, msg));
+                        warnings.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Warning,
+                            code: 1062,
+                            sqlstate: "23000".to_string(),
+                            message: msg,
+                        });
                         return Ok(UpdateRowOutcome {
                             updated: false,
                             skipped: true,
@@ -1019,7 +1036,12 @@ impl<'a> RowMutator<'a> {
                         ..
                     } = e
                     {
-                        warnings.push((code, message));
+                        warnings.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Warning,
+                            code,
+                            sqlstate: "01000".to_string(),
+                            message,
+                        });
                         return Ok(UpdateRowOutcome {
                             updated: false,
                             skipped: true,
@@ -1076,7 +1098,12 @@ impl<'a> RowMutator<'a> {
                                 ..
                             } = e
                             {
-                                warnings.push((code, message));
+                                warnings.push(crate::sql::DiagnosticCondition {
+                                    level: crate::sql::DiagnosticLevel::Warning,
+                                    code,
+                                    sqlstate: "01000".to_string(),
+                                    message,
+                                });
                                 return Ok(UpdateRowOutcome {
                                     updated: false,
                                     skipped: true,
@@ -1101,7 +1128,12 @@ impl<'a> RowMutator<'a> {
             .await?
             {
                 if ignore {
-                    warnings.push((1062, msg));
+                    warnings.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Warning,
+                        code: 1062,
+                        sqlstate: "23000".to_string(),
+                        message: msg,
+                    });
                     return Ok(UpdateRowOutcome {
                         updated: false,
                         skipped: true,
@@ -1125,7 +1157,12 @@ impl<'a> RowMutator<'a> {
                         ..
                     } = e
                     {
-                        warnings.push((code, message));
+                        warnings.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Warning,
+                            code,
+                            sqlstate: "01000".to_string(),
+                            message,
+                        });
                         return Ok(UpdateRowOutcome {
                             updated: false,
                             skipped: true,
@@ -1175,7 +1212,12 @@ impl<'a> RowMutator<'a> {
                                 ..
                             } = e
                             {
-                                warnings.push((code, message));
+                                warnings.push(crate::sql::DiagnosticCondition {
+                                    level: crate::sql::DiagnosticLevel::Warning,
+                                    code,
+                                    sqlstate: "01000".to_string(),
+                                    message,
+                                });
                                 return Ok(UpdateRowOutcome {
                                     updated: false,
                                     skipped: true,
@@ -1313,7 +1355,7 @@ impl<'a> RowMutator<'a> {
         if !self.pk_column_indices.is_empty() && ctx.has_buffered_key(&key) {
             return Err(ExecutorError::DuplicateKey(format!(
                 "Duplicate entry '{}' for key '{}.PRIMARY'",
-                format_pk_duplicate_values(self.pk_column_indices, row),
+                format_pk_duplicate_values(self.pk_column_indices, self.columns, row),
                 self.table.table
             )));
         }

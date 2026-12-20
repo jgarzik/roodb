@@ -1,4 +1,6 @@
 DROP TABLE IF EXISTS t1;
+Warnings:
+Note	1051	Unknown table 'test.t1'
 SELECT NULL + 1;
 NULL + 1
 NULL
@@ -163,10 +165,10 @@ COUNT(*)	COUNT(a)	COUNT(b)	COUNT(c)
 5	3	3	3
 SELECT SUM(a), AVG(a), MIN(a), MAX(a) FROM t1;
 SUM(a)	AVG(a)	MIN(a)	MAX(a)
-9	3	1	5
+9	3.0000	1	5
 SELECT SUM(c), AVG(c), MIN(c), MAX(c) FROM t1;
 SUM(c)	AVG(c)	MIN(c)	MAX(c)
-7	2.333333333333333	1.50	3.50
+7.00	2.333333	1.50	3.50
 SELECT a, COUNT(*) AS cnt FROM t1 GROUP BY a ORDER BY COALESCE(a, 999);
 a	cnt
 1	1

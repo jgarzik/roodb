@@ -277,6 +277,10 @@ class _UnixToTcpBridge:
         self._stop.set()
         if self._srv is not None:
             try:
+                self._srv.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            try:
                 self._srv.close()
             except OSError:
                 pass
@@ -316,26 +320,8 @@ class RooDbWorker:
         self._sock_bridge: Optional[_UnixToTcpBridge] = None
         os.makedirs(self.log_dir, exist_ok=True)
         os.makedirs(self.tmp_dir, exist_ok=True)
-        std_data_src = os.path.join(MYSQL_TEST_DIR, "std_data")
-        std_data_dst = os.path.join(self.vardir, "std_data")
-        if os.path.isdir(std_data_src) and not os.path.exists(std_data_dst):
-            # Materialize small std_data fixtures (and std_data/funcs_1) physically
-            # inside self.vardir so --secure-file-priv=<vardir> remains strict
-            # without symlink-escape failures on LOAD DATA INFILE tests.
-            os.makedirs(std_data_dst, exist_ok=True)
-            try:
-                for entry in os.scandir(std_data_src):
-                    dst_path = os.path.join(std_data_dst, entry.name)
-                    if entry.is_file(follow_symlinks=False):
-                        if entry.stat().st_size <= 2 * 1024 * 1024:
-                            try:
-                                os.link(entry.path, dst_path)
-                            except OSError:
-                                shutil.copy2(entry.path, dst_path)
-                    elif entry.is_dir(follow_symlinks=False) and entry.name == "funcs_1":
-                        shutil.copytree(entry.path, dst_path)
-            except OSError:
-                pass
+        if init_mtr_db:
+            self._stage_fixtures()
         self.certs = certs
         self.roodb_bin = roodb_bin
         self.roodb_init_bin = roodb_init_bin
@@ -349,9 +335,29 @@ class RooDbWorker:
         self._needs_external_reset = False
         self._extra_args: List[str] = []
 
+    def _stage_fixtures(self) -> None:
+        # LOAD DATA must resolve inside --secure-file-priv. Avoid hard links
+        # so a test cannot change the upstream files or another worker.
+        source = os.path.join(MYSQL_TEST_DIR, "std_data")
+        target = os.path.join(self.vardir, "std_data")
+        os.makedirs(target, exist_ok=True)
+        with os.scandir(source) as entries:
+            for entry in entries:
+                dest = os.path.join(target, entry.name)
+                if entry.is_file(follow_symlinks=False):
+                    if entry.stat().st_size <= 2 * 1024 * 1024:
+                        shutil.copy2(entry.path, dest)
+                elif entry.is_dir(follow_symlinks=False) and entry.name == "funcs_1":
+                    shutil.copytree(entry.path, dest)
+
     def start(self) -> None:
         self._generation += 1
-        self.data_dir = os.path.join(self.worker_dir, f"data_{self._generation}")
+        if self.init_mtr_db:
+            # Match MySQL MTR's two-level datadir layout (<vardir>/mysqld.1/data)
+            # so datadir-relative paths like '../../tmp/t1.dat' land inside vardir.
+            self.data_dir = os.path.join(self.vardir, "mysqld.1", f"data_{self._generation}")
+        else:
+            self.data_dir = os.path.join(self.worker_dir, f"data_{self._generation}")
         os.makedirs(self.data_dir, exist_ok=True)
 
         init_env = os.environ.copy()
@@ -366,6 +372,9 @@ class RooDbWorker:
         srv_env = os.environ.copy()
         for k, v in WORKER_SERVER_ENV.items():
             srv_env.setdefault(k, v)
+        if self.init_mtr_db:
+            # Match upstream mysql-test-run.pl default server timezone (GMT-3 / +03:00).
+            srv_env["TZ"] = "GMT-3"
 
         log_path = os.path.join(self.worker_dir, f"server_{self._generation}.log")
         self._log_fh = open(log_path, "ab")
@@ -466,6 +475,7 @@ class RooDbWorker:
                 "SET GLOBAL read_only = DEFAULT;\n"
                 "SET GLOBAL super_read_only = DEFAULT;\n"
                 "SET GLOBAL optimizer_trace = DEFAULT;\n"
+                "SET GLOBAL end_markers_in_json = DEFAULT;\n"
                 "SET GLOBAL session_track_system_variables = DEFAULT;\n"
                 "SET GLOBAL expire_logs_days = DEFAULT;\n"
                 "SET GLOBAL thread_cache_size = DEFAULT;\n"
@@ -480,6 +490,7 @@ class RooDbWorker:
                 "SET GLOBAL default_storage_engine = 'InnoDB';\n"
                 "DROP DATABASE IF EXISTS test;\n"
                 "CREATE DATABASE test;\n"
+                "SHOW DATABASES;\n"
             )
         res = subprocess.run(
             cmd,
@@ -491,6 +502,27 @@ class RooDbWorker:
                 f"failed to initialize test DB on worker {self.worker_id} "
                 f"(port {self.port}): {res.stderr.strip() or res.stdout.strip()}"
             )
+        if self.init_mtr_db:
+            keep = {"information_schema", "mysql", "performance_schema", "sys", "mtr", "test"}
+            stray = []
+            in_dbs = False
+            for line in res.stdout.splitlines():
+                stripped = line.strip()
+                if stripped == "Database":
+                    in_dbs = True
+                    continue
+                if in_dbs and stripped and stripped not in keep:
+                    stray.append(stripped)
+            if stray:
+                drop_sql = "".join(
+                    f"DROP DATABASE IF EXISTS `{db.replace('`', '``')}`;\n"
+                    for db in stray
+                )
+                subprocess.run(
+                    cmd,
+                    input=drop_sql,
+                    capture_output=True, text=True, timeout=15,
+                )
 
     def ensure_mtr_db(self) -> None:
         """Seed the `mtr` helper schema used by official MySQL MTR suites."""
@@ -505,6 +537,8 @@ class RooDbWorker:
             f"--ssl-ca={self.certs.ca_cert}",
         ]
         mtr_sql = (
+            "CREATE DATABASE IF NOT EXISTS performance_schema;\n"
+            "CREATE DATABASE IF NOT EXISTS sys;\n"
             "CREATE DATABASE IF NOT EXISTS mtr;\n"
             "USE mtr;\n"
             "CREATE TABLE IF NOT EXISTS test_suppressions (pattern VARCHAR(255) NOT NULL);\n"
@@ -618,6 +652,9 @@ _MASTER_OPT_DYNAMIC_INT_VARS = {
     "auto_increment_increment": ("auto_increment_increment", True),
     "auto_increment_offset": ("auto_increment_offset", True),
 }
+_MASTER_OPT_DYNAMIC_BOOL_VARS = {
+    "local_infile": ("local_infile", False),
+}
 _MASTER_OPT_DYNAMIC_STR_VARS = {
     "sql_mode": ("sql_mode", True),
     "default_time_zone": ("time_zone", True),
@@ -653,17 +690,28 @@ def _posix_tz_to_mysql_offset(tz: str) -> Optional[str]:
     return None
 
 
-def _parse_master_opt_server_flags(test_file: str) -> List[str]:
-    """Return supported RooDB CLI startup flags declared in `<stem>-master.opt`."""
+def _read_opt_files(test_file: str) -> str:
+    """Read suite-level `suite.opt` and per-test `<stem>-master.opt` if present."""
     if not test_file.endswith(".test"):
-        return []
-    opt_file = test_file[:-5] + "-master.opt"
-    if not os.path.exists(opt_file):
-        return []
-    try:
-        with open(opt_file, "r", encoding="latin-1") as f:
-            raw = f.read()
-    except OSError:
+        return ""
+    parts: List[str] = []
+    for opt_file in (
+        os.path.join(os.path.dirname(test_file), "suite.opt"),
+        test_file[:-5] + "-master.opt",
+    ):
+        if os.path.exists(opt_file):
+            try:
+                with open(opt_file, "r", encoding="latin-1") as f:
+                    parts.append(f.read())
+            except OSError:
+                pass
+    return "\n".join(parts)
+
+
+def _parse_master_opt_server_flags(test_file: str) -> List[str]:
+    """Return supported RooDB CLI startup flags declared in `suite.opt` / `<stem>-master.opt`."""
+    raw = _read_opt_files(test_file)
+    if not raw:
         return []
 
     flags: List[str] = []
@@ -685,16 +733,9 @@ def _parse_master_opt_server_flags(test_file: str) -> List[str]:
 
 def _parse_master_opt_sql(test_file: str) -> str:
     """Return silent `SET GLOBAL`/`SET SESSION` preamble lines for any
-    supported dynamic sysvars declared in `<stem>-master.opt`."""
-    if not test_file.endswith(".test"):
-        return ""
-    opt_file = test_file[:-5] + "-master.opt"
-    if not os.path.exists(opt_file):
-        return ""
-    try:
-        with open(opt_file, "r", encoding="latin-1") as f:
-            raw = f.read()
-    except OSError:
+    supported dynamic sysvars declared in `suite.opt` / `<stem>-master.opt`."""
+    raw = _read_opt_files(test_file)
+    if not raw:
         return ""
 
     stmts: List[str] = []
@@ -710,6 +751,12 @@ def _parse_master_opt_sql(test_file: str) -> str:
             if body.startswith("loose-"):
                 body = body[6:]
             if "=" not in body:
+                key_norm = body.lower().replace("-", "_")
+                if key_norm in _MASTER_OPT_DYNAMIC_BOOL_VARS:
+                    var_name, set_session = _MASTER_OPT_DYNAMIC_BOOL_VARS[key_norm]
+                    stmts.append(f"SET GLOBAL {var_name} = ON;")
+                    if set_session:
+                        stmts.append(f"SET SESSION {var_name} = ON;")
                 continue
             key, val = body.split("=", 1)
             key_norm = key.lower().replace("-", "_")
@@ -722,7 +769,19 @@ def _parse_master_opt_sql(test_file: str) -> str:
                     stmts.append(f"SET GLOBAL time_zone = '{offset}';")
                     stmts.append(f"SET SESSION time_zone = '{offset}';")
                 continue
-            if key_norm in _MASTER_OPT_DYNAMIC_INT_VARS:
+            if key_norm in _MASTER_OPT_DYNAMIC_BOOL_VARS:
+                var_name, set_session = _MASTER_OPT_DYNAMIC_BOOL_VARS[key_norm]
+                low = val.lower()
+                if low in ("1", "true", "on"):
+                    bval = "ON"
+                elif low in ("0", "false", "off"):
+                    bval = "OFF"
+                else:
+                    continue
+                stmts.append(f"SET GLOBAL {var_name} = {bval};")
+                if set_session:
+                    stmts.append(f"SET SESSION {var_name} = {bval};")
+            elif key_norm in _MASTER_OPT_DYNAMIC_INT_VARS:
                 var_name, set_session = _MASTER_OPT_DYNAMIC_INT_VARS[key_norm]
                 if val.isdigit():
                     stmts.append(f"SET GLOBAL {var_name} = {val};")
@@ -776,6 +835,7 @@ class TestOutcome:
     detail: str
     duration: float
     reject_path: Optional[str] = None
+    reason: str = ""
 
 
 def run_test_on_worker(
@@ -788,21 +848,18 @@ def run_test_on_worker(
     t0 = time.monotonic()
 
     if not os.path.exists(case.test_file):
-        return TestOutcome(case, "skip", f"test file not found: {case.test_file}", 0.0)
+        return TestOutcome(case, "error", case.test_file, 0.0, reason="missing_test")
     if not record and not os.path.exists(case.result_file):
-        return TestOutcome(case, "skip", f"result file not found: {case.result_file}", 0.0)
+        return TestOutcome(case, "error", case.result_file, 0.0, reason="missing_result")
 
     extra_flags = _parse_master_opt_server_flags(case.test_file) if worker.init_mtr_db else []
     worker.ensure_healthy(extra_args=extra_flags)
     worker.reset_tmp_dir()
 
-    # Build temp test file inside this worker's private log_dir so concurrent
-    # workers never clash even if two cases share a basename.
+    # Keep the original test path so mysqltest resolves suite-relative
+    # includes and reports the original line numbers.
     safe_stem = case.test_id.replace("/", "__")
-    tmp_test_file = os.path.join(worker.log_dir, f"{safe_stem}.test")
-
-    with open(case.test_file, "r", encoding="latin-1") as f:
-        body = f.read()
+    setup_file = os.path.join(worker.log_dir, "setup.inc")
 
     opt_preamble = _parse_master_opt_sql(case.test_file) if worker.init_mtr_db else ""
 
@@ -818,8 +875,8 @@ def run_test_on_worker(
     if case.preamble:
         prefix += case.preamble
 
-    with open(tmp_test_file, "w", encoding="latin-1") as f:
-        f.write(prefix + body)
+    with open(setup_file, "w", encoding="latin-1") as f:
+        f.write(prefix)
 
     # Remove stale reject file from any earlier run in this worker log_dir
     result_stem = os.path.splitext(os.path.basename(case.result_file))[0]
@@ -845,7 +902,8 @@ def run_test_on_worker(
         f"--logdir={worker.log_dir}",
         f"--tmpdir={worker.tmp_dir}",
         f"--result-file={case.result_file}",
-        f"--test-file={tmp_test_file}",
+        f"--include={setup_file}",
+        f"--test-file={case.test_file}",
     ]
     if record:
         cmd.append("--record")
@@ -859,6 +917,7 @@ def run_test_on_worker(
     test_env["MYSQL_UNIX_PORT"] = worker.sock_path
     test_env["MYSQL_TCP_PORT"] = str(worker.port)
     test_env["MYSQL_HOST"] = HOST
+    test_env["BIG_TEST"] = "1"
     mysql_bin = shutil.which("mysql")
     if mysql_bin:
         test_env["MYSQL"] = (
@@ -881,18 +940,25 @@ def run_test_on_worker(
             errors="replace",
             timeout=case.timeout,
             env=test_env,
+            cwd=MYSQL_TEST_DIR if os.path.isdir(MYSQL_TEST_DIR) else None,
         )
     except subprocess.TimeoutExpired:
         worker.mark_dirty()
         # A timed-out test may hold locks or leave runaway queries; restart cleanly.
         worker.stop()
-        return TestOutcome(case, "error", f"timeout after {case.timeout}s", time.monotonic() - t0)
+        return TestOutcome(
+            case, "error", f"timeout after {case.timeout}s",
+            time.monotonic() - t0, reason="timeout",
+        )
     except Exception as e:
         worker.mark_dirty()
         return TestOutcome(case, "error", str(e), time.monotonic() - t0)
 
     elapsed = time.monotonic() - t0
 
+    if not worker.is_alive():
+        log = worker._read_log_tail(worker._log_fh.name)
+        return TestOutcome(case, "error", log, elapsed, reason="server_exit")
     if res.returncode == 0:
         if record:
             return TestOutcome(case, "recorded", f"→ {case.result_file}", elapsed)
@@ -914,12 +980,27 @@ def run_test_on_worker(
 
     detail = (res.stderr.strip() or res.stdout.strip())
     if res.returncode == 1:
-        return TestOutcome(case, "mismatch", detail[:2000], elapsed, reject_path=saved_reject)
+        reason = "mismatch" if actual_reject else "test_error"
+        return TestOutcome(case, "mismatch", detail[:2000], elapsed,
+                           reject_path=saved_reject, reason=reason)
     if res.returncode == 62:
         # mysqltest exits 62 when a test self-skips via `--skip` (e.g.
         # have_debug.inc, have_archive_plugin.inc, big_test.inc).
         return TestOutcome(case, "skip", detail[:800], elapsed)
     return TestOutcome(case, "error", f"exit {res.returncode}: {detail[:800]}", elapsed)
+
+
+def run_isolated(worker, case, reject_dir):
+    """Share only TLS credentials and a reserved port across successive cases."""
+    with tempfile.TemporaryDirectory(dir=worker.root_tmpdir) as work:
+        fresh = RooDbWorker(
+            worker.worker_id, work, worker.certs, worker.roodb_bin,
+            worker.roodb_init_bin, worker.port_allocator, worker.port, True,
+        )
+        try:
+            return run_test_on_worker(fresh, case, reject_dir=reject_dir)
+        finally:
+            fresh.stop()
 
 
 def run_parallel_suite(
@@ -931,6 +1012,7 @@ def run_parallel_suite(
     reject_dir: Optional[str] = None,
     explicit_port: Optional[int] = None,
     init_mtr_db: bool = False,
+    isolated: bool = False,
     on_result: Optional[Callable[[TestOutcome], None]] = None,
 ) -> Tuple[List[TestOutcome], str]:
     """Run `cases` across `min(jobs, len(cases))` parallel RooDB workers.
@@ -940,6 +1022,8 @@ def run_parallel_suite(
     if not cases:
         return [], profile
 
+    if record and init_mtr_db:
+        raise ValueError("official tests cannot record expectations")
     if not os.path.exists(MYSQLTEST_BIN):
         raise RuntimeError(
             f"mysqltest not found at {MYSQLTEST_BIN}. "
@@ -980,7 +1064,7 @@ def run_parallel_suite(
         try:
             # Start all workers in parallel
             with ThreadPoolExecutor(max_workers=num_workers) as boot_pool:
-                futs = [boot_pool.submit(w.start) for w in workers]
+                futs = [boot_pool.submit(w.start) for w in workers if not isolated]
                 for f in as_completed(futs):
                     f.result()
 
@@ -992,9 +1076,17 @@ def run_parallel_suite(
                         return
                     if case is None:
                         return
-                    outcome = run_test_on_worker(
-                        worker, case, record=record, reject_dir=reject_dir
-                    )
+                    if isolated:
+                        try:
+                            outcome = run_isolated(worker, case, reject_dir)
+                        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                            outcome = TestOutcome(
+                                case, "error", str(exc), 0, reason="harness_error"
+                            )
+                    else:
+                        outcome = run_test_on_worker(
+                            worker, case, record=record, reject_dir=reject_dir
+                        )
                     with outcomes_lock:
                         outcomes.append(outcome)
                         if on_result is not None:
@@ -1072,9 +1164,13 @@ def evaluate_baseline(
     unexpected_new_failures: List[TestOutcome] = []
 
     for o in outcomes:
-        if o.status in ("skip", "recorded"):
-            continue
         expected = baseline.get(o.test.test_id)
+        if o.status == "recorded":
+            continue
+        if o.status == "skip":
+            if expected == "pass":
+                regressions.append(o)
+            continue
         if o.status == "pass":
             if expected == "xfail":
                 xpass.append(o)

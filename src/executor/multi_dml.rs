@@ -268,6 +268,7 @@ pub struct MultiUpdate {
     trigger_host: Option<Arc<dyn TriggerHost>>,
     ignore: bool,
     rows_updated: u64,
+    rows_matched: u64,
     done: bool,
     diagnostics: Vec<crate::sql::DiagnosticCondition>,
 }
@@ -307,6 +308,7 @@ impl MultiUpdate {
             trigger_host,
             ignore,
             rows_updated: 0,
+            rows_matched: 0,
             done: false,
             diagnostics: Vec::new(),
         }
@@ -346,8 +348,10 @@ impl MultiUpdate {
         live_rows_cache: &mut HashMap<(TableId, Vec<u8>), Row>,
         eval_join_row: &mut Row,
         rows_updated: &mut u64,
+        rows_matched: &mut u64,
         diagnostics: &mut Vec<crate::sql::DiagnosticCondition>,
     ) -> ExecutorResult<()> {
+        *rows_matched += 1;
         if staged.skipped {
             if staged.new_lock && !ctx.locks_gaps() {
                 ctx.unlock_record(&staged.current_key);
@@ -400,14 +404,7 @@ impl MultiUpdate {
             }
         };
 
-        for (code, message) in outcome.warnings {
-            diagnostics.push(crate::sql::DiagnosticCondition {
-                level: crate::sql::DiagnosticLevel::Warning,
-                code,
-                sqlstate: "01000".to_string(),
-                message,
-            });
-        }
+        diagnostics.extend(outcome.warnings);
 
         if outcome.skipped {
             if staged.new_lock && !ctx.locks_gaps() {
@@ -449,6 +446,7 @@ impl MultiUpdate {
 impl Executor for MultiUpdate {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows_updated = 0;
+        self.rows_matched = 0;
         self.diagnostics.clear();
         self.done = false;
         self.source.open().await
@@ -517,9 +515,20 @@ impl Executor for MultiUpdate {
                 // execute, matching MySQL's left-to-right SET evaluation semantics.
                 let mut eval_join_row = join_row.clone();
 
-                // Pre-refresh any target slice whose row was already updated by
-                // an earlier join row (handles join fan-out stale reads).
-                for target in &self.targets {
+                // Pre-refresh driving-table or self-joined target slices whose row
+                // was already updated by an earlier join row. Non-driving tables
+                // (`t_idx > 0` without a self-join) follow MySQL's buffered update
+                // semantics so later join fan-out rows still read their original
+                // values (e.g. `UPDATE t1 STRAIGHT_JOIN t2 SET t1.d=t2.d, t2.d=30`).
+                for (t_idx, target) in self.targets.iter().enumerate() {
+                    let is_self_joined = self
+                        .targets
+                        .iter()
+                        .enumerate()
+                        .any(|(j, other)| j != t_idx && other.layout.id == target.layout.id);
+                    if t_idx > 0 && !is_self_joined {
+                        continue;
+                    }
                     if let Some(Datum::Bytes(orig_key)) = join_row.get_opt(target.key_col_index) {
                         let live_key =
                             Self::resolve_live_key(&remapped_keys, target.layout.id, orig_key);
@@ -612,6 +621,7 @@ impl Executor for MultiUpdate {
                                 &mut live_rows_cache,
                                 &mut eval_join_row,
                                 &mut self.rows_updated,
+                                &mut self.rows_matched,
                                 &mut self.diagnostics,
                             )
                             .await
@@ -781,7 +791,7 @@ impl Executor for MultiUpdate {
                             {
                                 super::eval::eval_default_datum(d, Some(&self.user_variables))
                             } else {
-                                Datum::default_for_type(&col.data_type)
+                                super::coerce::implicit_default_for_resolved_column(col)
                             };
                         } else {
                             if let Some(ref ctx) = self.txn_context {
@@ -822,6 +832,7 @@ impl Executor for MultiUpdate {
                             &mut live_rows_cache,
                             &mut eval_join_row,
                             &mut self.rows_updated,
+                            &mut self.rows_matched,
                             &mut self.diagnostics,
                         )
                         .await
@@ -835,7 +846,11 @@ impl Executor for MultiUpdate {
         }
 
         self.done = true;
-        out.push(Row::new(vec![Datum::Int(self.rows_updated as i64)]));
+        out.push(Row::new(vec![
+            Datum::Int(self.rows_updated as i64),
+            Datum::Int(0),
+            Datum::Int(self.rows_matched as i64),
+        ]));
         Ok(())
     }
 

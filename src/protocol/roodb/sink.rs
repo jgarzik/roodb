@@ -215,9 +215,17 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
             self.packet(&eof);
         }
 
-        // Binary rows always need column types; text rows only need them when ZEROFILL is active.
+        // Binary rows always need column types; text rows need them for ZEROFILL,
+        // fixed-scale FLOAT(M,D)/DOUBLE(M,D), and single-precision FLOAT formatting.
         self.columns.clear();
-        if self.format == RowFormat::Binary || columns.iter().any(|c| c.type_meta.zerofill) {
+        if self.format == RowFormat::Binary
+            || columns.iter().any(|c| {
+                c.type_meta.zerofill
+                    || c.type_meta.is_year
+                    || c.type_meta.float_scale.is_some()
+                    || matches!(c.data_type, crate::catalog::DataType::Float)
+            })
+        {
             self.columns.extend_from_slice(columns);
         }
     }

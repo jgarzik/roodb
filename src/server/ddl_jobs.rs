@@ -124,6 +124,7 @@ pub struct RebuildTableParams<'a> {
     pub interrupt: Option<&'a Interrupt>,
     pub foreign_key_checks: bool,
     pub fks_to_validate: Vec<crate::catalog::ForeignKeyDef>,
+    pub order_by: Vec<(usize, bool, crate::collation::CollationId)>,
 }
 
 /// Errors returned while running a schema-change job.
@@ -239,12 +240,56 @@ impl Drop for ActiveJobGuard {
 }
 
 /// Replicated primary-driven schema-change job runner.
+/// Maximum in-memory row buffer size for `ALTER TABLE ... ORDER BY` on a
+/// keyless table before failing with MySQL error 1038 (Out of sort memory).
+const DEFAULT_MAX_KEYLESS_ORDER_BY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Estimate the heap memory footprint of one decoded row buffered in memory
+/// during a keyless `ALTER TABLE ... ORDER BY` rebuild.
+fn estimate_row_sort_bytes(row: &Row) -> usize {
+    let mut bytes = std::mem::size_of::<Row>() + row.len() * std::mem::size_of::<Datum>();
+    for i in 0..row.len() {
+        if let Some(d) = row.get_opt(i) {
+            bytes += match d {
+                Datum::String(s) => s.len(),
+                Datum::Bytes(b) => b.len(),
+                Datum::Geometry(b) => b.len(),
+                Datum::Json(v) => v.to_string().len(),
+                _ => 0,
+            };
+        }
+    }
+    bytes
+}
+
+/// Account `row` against the keyless `ORDER BY` sort memory budget, returning
+/// MySQL error 1038 when `limit` would be exceeded.
+fn check_keyless_sort_budget(
+    accumulated: &mut usize,
+    row: &Row,
+    limit: usize,
+) -> Result<(), DdlJobError> {
+    let next = accumulated.saturating_add(estimate_row_sort_bytes(row));
+    if next > limit {
+        return Err(DdlJobError::Executor(
+            crate::executor::error::ExecutorError::mysql(
+                1038,
+                "HY001",
+                "Out of sort memory, consider increasing server sort buffer size",
+            ),
+        ));
+    }
+    *accumulated = next;
+    Ok(())
+}
+
 pub struct DdlJobRunner {
     storage: Arc<dyn StorageEngine>,
     catalog: Arc<RwLock<Catalog>>,
     txn_manager: Arc<TransactionManager>,
     raft_node: Arc<RaftNode>,
     batch_size: usize,
+    max_keyless_sort_bytes: usize,
     active_jobs: Arc<Mutex<HashSet<u64>>>,
 }
 
@@ -262,6 +307,7 @@ impl DdlJobRunner {
             txn_manager,
             raft_node,
             batch_size: batch_size.max(1),
+            max_keyless_sort_bytes: DEFAULT_MAX_KEYLESS_ORDER_BY_BYTES,
             active_jobs: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -885,6 +931,7 @@ impl DdlJobRunner {
             interrupt,
             foreign_key_checks,
             fks_to_validate,
+            order_by,
         } = params;
         let old_def = &old_def;
         let old_name = &old_name;
@@ -908,9 +955,9 @@ impl DdlJobRunner {
                     decode_datum(encoded).map_err(|e| DdlJobError::Internal(e.to_string()))?;
                 sources.push(ColumnSource::NewDefault(d));
             } else if !col.nullable {
-                sources.push(ColumnSource::NewDefault(Datum::default_for_type(
-                    &col.data_type,
-                )));
+                sources.push(ColumnSource::NewDefault(
+                    crate::executor::coerce::implicit_default_for_column_def(col),
+                ));
             } else {
                 sources.push(ColumnSource::NewDefault(Datum::Null));
             }
@@ -985,6 +1032,9 @@ impl DdlJobRunner {
             (checks, gen_cols)
         };
         let empty_user_vars = crate::server::session::UserVariables::default();
+        let sort_keyless = !order_by.is_empty() && pk_col_indices.is_empty();
+        let mut collected_rows: Vec<Row> = Vec::new();
+        let mut collected_sort_bytes: usize = 0;
 
         // Stream all live rows from `old_table_id` into `new_table_id` in chunks.
         loop {
@@ -1036,13 +1086,17 @@ impl DdlJobRunner {
                 break;
             }
 
-            let mut next_row_id = if pk_col_indices.is_empty() {
+            let mut next_row_id = if pk_col_indices.is_empty() && !sort_keyless {
                 allocate_row_id_batch(batch.len() as u64)
             } else {
                 0
             };
 
-            let mut changes = Vec::with_capacity(batch.len() * (1 + table_indexes.indexes.len()));
+            let mut changes = if sort_keyless {
+                Vec::new()
+            } else {
+                Vec::with_capacity(batch.len() * (1 + table_indexes.indexes.len()))
+            };
             let mut last_old_rk = Vec::new();
 
             for (old_rk, old_row) in batch {
@@ -1119,6 +1173,16 @@ impl DdlJobRunner {
                     )
                     .map_err(DdlJobError::Executor)?;
                 }
+                if sort_keyless {
+                    check_keyless_sort_budget(
+                        &mut collected_sort_bytes,
+                        &new_row,
+                        self.max_keyless_sort_bytes,
+                    )?;
+                    collected_rows.push(new_row);
+                    last_old_rk = old_rk;
+                    continue;
+                }
                 let new_rk = if !pk_col_indices.is_empty() {
                     let pk_values: Vec<Datum> = pk_col_indices
                         .iter()
@@ -1141,6 +1205,11 @@ impl DdlJobRunner {
                 last_old_rk = old_rk;
             }
 
+            if sort_keyless {
+                cursor = Some(last_old_rk);
+                continue;
+            }
+
             let cs = ChangeSet::new_with_changes(changes);
             match self.propose(cs).await {
                 Ok(()) => {
@@ -1154,6 +1223,58 @@ impl DdlJobRunner {
                     return Err(DdlJobError::DuplicateKey(msg));
                 }
                 Err(msg) => return Err(DdlJobError::Internal(msg)),
+            }
+        }
+
+        if sort_keyless && !collected_rows.is_empty() {
+            collected_rows.sort_by(|a, b| {
+                for &(col_idx, asc, col) in &order_by {
+                    let da = a.get(col_idx).unwrap_or(&Datum::Null);
+                    let db = b.get(col_idx).unwrap_or(&Datum::Null);
+                    let ord = da.cmp_collated(db, col);
+                    let ord = if asc { ord } else { ord.reverse() };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            let mut next_row_id = allocate_row_id_batch(collected_rows.len() as u64);
+            for chunk in collected_rows.chunks(self.batch_size) {
+                if interrupt.is_some_and(Interrupt::is_raised) {
+                    return Err(DdlJobError::Interrupted);
+                }
+                if !self.raft_node.is_leader().await {
+                    return Err(DdlJobError::NotPrimary);
+                }
+                let mut changes =
+                    Vec::with_capacity(chunk.len() * (1 + table_indexes.indexes.len()));
+                for new_row in chunk {
+                    let rid = next_row_id;
+                    next_row_id += 1;
+                    let new_rk = encode_row_key(new_table_id, rid);
+                    let new_payload = new_layout
+                        .encode(new_row)
+                        .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+                    changes.push(RowChange::insert(new_rk.clone(), new_payload));
+                    for idx in &table_indexes.indexes {
+                        let idx_key = encode_index_key(new_table_id, idx, new_row, &new_rk);
+                        changes.push(RowChange::insert(idx_key, Vec::new()));
+                    }
+                }
+                let cs = ChangeSet::new_with_changes(changes);
+                match self.propose(cs).await {
+                    Ok(()) => tokio::task::yield_now().await,
+                    Err(msg) if msg.contains("read-only") || msg.contains(NOT_PRIMARY) => {
+                        return Err(DdlJobError::NotPrimary);
+                    }
+                    Err(msg)
+                        if msg.contains("Duplicate entry") || msg.contains("Duplicate key") =>
+                    {
+                        return Err(DdlJobError::DuplicateKey(msg));
+                    }
+                    Err(msg) => return Err(DdlJobError::Internal(msg)),
+                }
             }
         }
 
@@ -1432,5 +1553,25 @@ mod tests {
         let k1 = job_storage_key(1);
         let k2 = job_storage_key(2);
         assert!(k1 < k2);
+    }
+
+    #[test]
+    fn keyless_sort_budget_rejects_oversized_rows_with_1038() {
+        let row = Row::new(vec![Datum::String("x".repeat(512))]);
+        let mut used = 0usize;
+        check_keyless_sort_budget(&mut used, &row, 1024).unwrap();
+        assert!(used >= 512);
+        let err = check_keyless_sort_budget(&mut used, &row, 1024).unwrap_err();
+        match err {
+            DdlJobError::Executor(crate::executor::error::ExecutorError::Mysql {
+                code,
+                state,
+                ..
+            }) => {
+                assert_eq!(code, 1038);
+                assert_eq!(state, "HY001");
+            }
+            other => panic!("expected MySQL 1038 sort memory error, got {other:?}"),
+        }
     }
 }

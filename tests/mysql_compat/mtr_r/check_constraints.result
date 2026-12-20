@@ -2,11 +2,11 @@
 # Column and table check constraint syntax and validation errors
 #------------------------------------------------------------------------
 CREATE TABLE t1(f1 int CHECK);
-ERROR 42000: Parse error: sql parser error: Expected: (, found: ) at Line: 1, Column: 29
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near ')' at line 1
 CREATE TABLE t1(f1 int CHECK());
-ERROR 42000: Parse error: sql parser error: Expected: an expression, found: ) at Line: 1, Column: 30
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '))' at line 1
 CREATE TABLE t1(f1 int CONSTRAINT t1_ck CHECK(f1 < 10) NOT);
-ERROR 42000: Parse error: sql parser error: Expected: ',' or ')' after column definition, found: NOT at Line: 1, Column: 56
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near 'NOT)' at line 1
 CREATE TABLE t1(f1 int CHECK(f1));
 ERROR HY000: An expression of non-boolean type specified to a check constraint 't1_chk_1'.
 CREATE TABLE t1(f1 int CHECK(f1 + 10));

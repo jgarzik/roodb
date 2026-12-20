@@ -22,14 +22,69 @@ use super::row::Row;
 use super::Executor;
 use crate::collation::CollationId;
 
+/// Add two exact `i128` decimals, aligning to `max(s1, s2)` without precision loss.
+fn add_decimals_exact(a: i128, sa: u8, b: i128, sb: u8) -> Option<(i128, u8)> {
+    let target = sa.max(sb);
+    let a_scaled = if sa < target {
+        let factor = 10i128.checked_pow(u32::from(target - sa))?;
+        a.checked_mul(factor)?
+    } else {
+        a
+    };
+    let b_scaled = if sb < target {
+        let factor = 10i128.checked_pow(u32::from(target - sb))?;
+        b.checked_mul(factor)?
+    } else {
+        b
+    };
+    Some((a_scaled.checked_add(b_scaled)?, target))
+}
+
+/// Divide an exact `i128` decimal `(sum, src_scale)` by `count`, rounding
+/// half-away-from-zero to `target_scale` (MySQL `AVG(DECIMAL)` uses `scale + 4`).
+fn div_decimal_by_i64_exact(
+    sum: i128,
+    src_scale: u8,
+    count: i64,
+    target_scale: u8,
+) -> Option<i128> {
+    if count <= 0 {
+        return None;
+    }
+    let scale_diff = target_scale.checked_sub(src_scale)?;
+    let factor = 10i128.checked_pow(u32::from(scale_diff))?;
+    let numer = sum.checked_mul(factor)?;
+    let denom = i128::from(count);
+    let q = numer / denom;
+    let r = (numer % denom).abs();
+    // Half-away-from-zero: round when 2 * |r| >= denom.
+    if r.checked_mul(2)? >= denom {
+        if numer >= 0 {
+            q.checked_add(1)
+        } else {
+            q.checked_sub(1)
+        }
+    } else {
+        Some(q)
+    }
+}
+
 /// Accumulator for a single aggregate function
 #[derive(Debug, Clone)]
 enum Accumulator {
     Count(i64),
-    Sum(Option<f64>),
+    Sum {
+        float_sum: Option<f64>,
+        /// Exact `DECIMAL` accumulator: `Some((unscaled_sum, scale))` while all
+        /// non-null inputs are `Datum::Decimal` and fit in `i128`.
+        dec_sum: Option<(i128, u8)>,
+        saw_non_decimal: bool,
+    },
     Avg {
-        sum: f64,
+        float_sum: f64,
         count: i64,
+        dec_sum: Option<(i128, u8)>,
+        saw_non_decimal: bool,
     },
     Min(Option<Datum>),
     Max(Option<Datum>),
@@ -80,8 +135,17 @@ impl Accumulator {
     ) -> Self {
         match func_name.to_uppercase().as_str() {
             "COUNT" => Accumulator::Count(0),
-            "SUM" => Accumulator::Sum(None),
-            "AVG" => Accumulator::Avg { sum: 0.0, count: 0 },
+            "SUM" => Accumulator::Sum {
+                float_sum: None,
+                dec_sum: None,
+                saw_non_decimal: false,
+            },
+            "AVG" => Accumulator::Avg {
+                float_sum: 0.0,
+                count: 0,
+                dec_sum: None,
+                saw_non_decimal: false,
+            },
             "MIN" => Accumulator::Min(None),
             "MAX" => Accumulator::Max(None),
             "BIT_AND" => Accumulator::BitAnd(u64::MAX),
@@ -132,19 +196,96 @@ impl Accumulator {
                     *n += 1;
                 }
             }
-            Accumulator::Sum(sum) => {
-                if let Some(v) = value.as_float() {
-                    *sum = Some(sum.unwrap_or(0.0) + v);
+            Accumulator::Sum {
+                float_sum,
+                dec_sum,
+                saw_non_decimal,
+            } => {
+                let exact_part = match value {
+                    Datum::Decimal { value: dv, scale } => Some((*dv, *scale)),
+                    Datum::Int(i) => Some((i128::from(*i), 0)),
+                    Datum::UnsignedInt(u) => Some((i128::from(*u), 0)),
+                    Datum::Bool(b) => Some((i128::from(*b), 0)),
+                    _ => None,
+                };
+                if let Some((dv, scale)) = exact_part {
+                    if !*saw_non_decimal {
+                        match dec_sum {
+                            None => *dec_sum = Some((dv, scale)),
+                            Some((acc, acc_scale)) => {
+                                if let Some((sum, sc)) =
+                                    add_decimals_exact(*acc, *acc_scale, dv, scale)
+                                {
+                                    *acc = sum;
+                                    *acc_scale = sc;
+                                } else {
+                                    *saw_non_decimal = true;
+                                    *dec_sum = None;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(v) = value.as_float() {
+                        *float_sum = Some(float_sum.unwrap_or(0.0) + v);
+                    } else if let Some(v) = value.as_int() {
+                        *float_sum = Some(float_sum.unwrap_or(0.0) + v as f64);
+                    }
+                } else if let Some(v) = value.as_float() {
+                    *saw_non_decimal = true;
+                    *dec_sum = None;
+                    *float_sum = Some(float_sum.unwrap_or(0.0) + v);
                 } else if let Some(v) = value.as_int() {
-                    *sum = Some(sum.unwrap_or(0.0) + v as f64);
+                    *saw_non_decimal = true;
+                    *dec_sum = None;
+                    *float_sum = Some(float_sum.unwrap_or(0.0) + v as f64);
                 }
             }
-            Accumulator::Avg { sum, count } => {
-                if let Some(v) = value.as_float() {
-                    *sum += v;
+            Accumulator::Avg {
+                float_sum,
+                count,
+                dec_sum,
+                saw_non_decimal,
+            } => {
+                let exact_part = match value {
+                    Datum::Decimal { value: dv, scale } => Some((*dv, *scale)),
+                    Datum::Int(i) => Some((i128::from(*i), 0)),
+                    Datum::UnsignedInt(u) => Some((i128::from(*u), 0)),
+                    Datum::Bool(b) => Some((i128::from(*b), 0)),
+                    _ => None,
+                };
+                if let Some((dv, scale)) = exact_part {
+                    if !*saw_non_decimal {
+                        match dec_sum {
+                            None => *dec_sum = Some((dv, scale)),
+                            Some((acc, acc_scale)) => {
+                                if let Some((sum, sc)) =
+                                    add_decimals_exact(*acc, *acc_scale, dv, scale)
+                                {
+                                    *acc = sum;
+                                    *acc_scale = sc;
+                                } else {
+                                    *saw_non_decimal = true;
+                                    *dec_sum = None;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(v) = value.as_float() {
+                        *float_sum += v;
+                        *count += 1;
+                    } else if let Some(v) = value.as_int() {
+                        *float_sum += v as f64;
+                        *count += 1;
+                    }
+                } else if let Some(v) = value.as_float() {
+                    *saw_non_decimal = true;
+                    *dec_sum = None;
+                    *float_sum += v;
                     *count += 1;
                 } else if let Some(v) = value.as_int() {
-                    *sum += v as f64;
+                    *saw_non_decimal = true;
+                    *dec_sum = None;
+                    *float_sum += v as f64;
                     *count += 1;
                 }
             }
@@ -251,15 +392,44 @@ impl Accumulator {
     fn finalize(&self) -> Datum {
         match self {
             Accumulator::Count(n) => Datum::Int(*n),
-            Accumulator::Sum(sum) => match sum {
-                Some(s) => Datum::Float(*s),
-                None => Datum::Null,
-            },
-            Accumulator::Avg { sum, count } => {
+            Accumulator::Sum {
+                float_sum,
+                dec_sum,
+                saw_non_decimal,
+            } => {
+                if !*saw_non_decimal {
+                    if let Some((v, scale)) = *dec_sum {
+                        return Datum::Decimal { value: v, scale };
+                    }
+                }
+                match float_sum {
+                    Some(s) => Datum::Float(*s),
+                    None => Datum::Null,
+                }
+            }
+            Accumulator::Avg {
+                float_sum,
+                count,
+                dec_sum,
+                saw_non_decimal,
+            } => {
                 if *count == 0 {
                     Datum::Null
                 } else {
-                    Datum::Float(*sum / *count as f64)
+                    if !*saw_non_decimal {
+                        if let Some((sum, scale)) = *dec_sum {
+                            let target_scale = scale.saturating_add(4).min(30);
+                            if let Some(avg_val) =
+                                div_decimal_by_i64_exact(sum, scale, *count, target_scale)
+                            {
+                                return Datum::Decimal {
+                                    value: avg_val,
+                                    scale: target_scale,
+                                };
+                            }
+                        }
+                    }
+                    Datum::Float(*float_sum / *count as f64)
                 }
             }
             Accumulator::Min(min) => min.clone().unwrap_or(Datum::Null),
@@ -299,13 +469,28 @@ impl Accumulator {
                             for (i, &(asc, col)) in order_spec.iter().enumerate() {
                                 let va = ka.get(i).unwrap_or(&Datum::Null);
                                 let vb = kb.get(i).unwrap_or(&Datum::Null);
-                                let ord = va.cmp_collated(vb, col);
+                                // MySQL GROUP_CONCAT sorts JSON expressions by their formatted
+                                // string value under utf8mb4_0900_ai_ci.
+                                let ord = match (va, vb) {
+                                    (Datum::Json(_), Datum::Json(_)) => CollationId::DEFAULT
+                                        .cmp_str(&va.to_display_string(), &vb.to_display_string()),
+                                    _ => va.cmp_collated(vb, col),
+                                };
                                 let ord = if asc { ord } else { ord.reverse() };
                                 if ord != std::cmp::Ordering::Equal {
                                     return ord;
                                 }
                             }
                             std::cmp::Ordering::Equal
+                        });
+                    } else if *distinct
+                        && entries
+                            .iter()
+                            .all(|e| e.1.first().is_some_and(CanonicalKey::is_json))
+                    {
+                        indices.sort_by(|&a, &b| {
+                            CollationId::DEFAULT
+                                .cmp_str(entries[a].0.as_str(), entries[b].0.as_str())
                         });
                     }
                     let mut out_parts: Vec<&str> = Vec::with_capacity(indices.len());
@@ -1499,5 +1684,16 @@ mod tests {
             .remove(0);
         agg.close().await.unwrap();
         assert_eq!(result.get(0).unwrap().as_int(), Some(4));
+    }
+
+    #[test]
+    fn test_exact_decimal_sum_and_avg_helpers() {
+        assert_eq!(add_decimals_exact(12345, 2, 67890, 3), Some((191340, 3)));
+        // 100.00 / 3 at scale 6 => 33.333333
+        assert_eq!(div_decimal_by_i64_exact(10000, 2, 3, 6), Some(33_333_333));
+        // 200.00 / 3 at scale 6 => 66.666667 (half-away-from-zero)
+        assert_eq!(div_decimal_by_i64_exact(20000, 2, 3, 6), Some(66_666_667));
+        // Negative rounding half-away-from-zero: -200.00 / 3 => -66.666667
+        assert_eq!(div_decimal_by_i64_exact(-20000, 2, 3, 6), Some(-66_666_667));
     }
 }

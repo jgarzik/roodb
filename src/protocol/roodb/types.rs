@@ -162,19 +162,14 @@ pub fn datum_to_text_bytes(datum: &Datum) -> Vec<u8> {
         Datum::Int(i) => encode_length_encoded_string(&i.to_string()),
         Datum::UnsignedInt(u) => encode_length_encoded_string(&u.to_string()),
         Datum::Float(f) => {
-            // Format floats for MySQL wire protocol:
-            // - Very small/large values: scientific notation
-            // - Integer-valued floats (60.0, -3.0): display without decimal ("60", "-3")
-            // - Non-integer floats (1.6, 2.5): show needed decimal places
-            let abs = f.abs();
+            // Format f64 using Rust's shortest exact decimal representation
+            // (matching MySQL dtoa / my_gcvt without binary-float tail noise).
+            let clean = if *f == 0.0 { 0.0 } else { *f };
+            let abs = clean.abs();
             let result = if abs != 0.0 && !(1e-15..=1e15).contains(&abs) {
-                format!("{:e}", f)
+                format!("{:e}", clean)
             } else {
-                let formatted = format!("{:.15}", f);
-                formatted
-                    .trim_end_matches('0')
-                    .trim_end_matches('.')
-                    .to_string()
+                clean.to_string()
             };
             encode_length_encoded_string(&result)
         }

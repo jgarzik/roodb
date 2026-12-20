@@ -560,6 +560,7 @@ async fn test_create_and_drop_table() {
         auto_increment: None,
         if_not_exists: false,
         default_collation: roodb::catalog::DEFAULT_SCHEMA_COLLATION,
+        comment: None,
     };
 
     let mut exec = engine.build(create_plan).unwrap();

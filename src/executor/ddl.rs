@@ -160,6 +160,9 @@ pub struct AlterOpsOutcome {
     /// Foreign keys newly added that must be verified against existing rows
     /// when `foreign_key_checks = 1`.
     pub fks_to_validate: Vec<crate::catalog::ForeignKeyDef>,
+    /// Physical row ordering requested by `ALTER TABLE ... ORDER BY ...`
+    /// as `(column_index, ascending, collation)`.
+    pub order_by: Vec<(usize, bool, crate::collation::CollationId)>,
 }
 
 /// Apply a sequence of resolved `ALTER TABLE` operations to a cloned `TableDef`.
@@ -297,6 +300,7 @@ pub fn apply_alter_table_ops(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -345,6 +349,7 @@ pub fn apply_alter_table_ops(
                 default_is_expr,
                 on_update_current_timestamp,
                 generated,
+                comment,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -366,6 +371,10 @@ pub fn apply_alter_table_ops(
                         || existing.type_meta.is_year != type_meta.is_year
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
+                        || existing.type_meta.fsp != type_meta.fsp
+                        || existing.type_meta.temporal_kind != type_meta.temporal_kind
+                        || existing.type_meta.float_scale != type_meta.float_scale
+                        || existing.type_meta.display_width != type_meta.display_width
                         || existing.enum_set != *enum_set
                         || existing.generated != *generated
                     {
@@ -395,11 +404,13 @@ pub fn apply_alter_table_ops(
                     col.nullable = *nullable;
                     col.default = default.clone();
                     col.default_is_expr = *default_is_expr;
+                    col.default_dropped = false;
                     col.on_update_current_timestamp = *on_update_current_timestamp;
                     col.generated = generated.clone();
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
                     col.enum_set = enum_set.clone();
+                    col.comment = comment.clone();
                     (col.id, col.name.clone(), old_c)
                 };
                 if let Some(new_collation) = collation {
@@ -443,6 +454,7 @@ pub fn apply_alter_table_ops(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -481,6 +493,7 @@ pub fn apply_alter_table_ops(
                 default_is_expr,
                 on_update_current_timestamp,
                 generated,
+                comment,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -502,6 +515,10 @@ pub fn apply_alter_table_ops(
                         || existing.type_meta.is_year != type_meta.is_year
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
+                        || existing.type_meta.fsp != type_meta.fsp
+                        || existing.type_meta.temporal_kind != type_meta.temporal_kind
+                        || existing.type_meta.float_scale != type_meta.float_scale
+                        || existing.type_meta.display_width != type_meta.display_width
                         || existing.enum_set != *enum_set
                         || existing.generated != *generated
                     {
@@ -535,11 +552,13 @@ pub fn apply_alter_table_ops(
                     col.nullable = *nullable;
                     col.default = default.clone();
                     col.default_is_expr = *default_is_expr;
+                    col.default_dropped = false;
                     col.on_update_current_timestamp = *on_update_current_timestamp;
                     col.generated = generated.clone();
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
                     col.enum_set = enum_set.clone();
+                    col.comment = comment.clone();
                     (col.id, old_c)
                 };
                 if let Some(new_collation) = collation {
@@ -585,6 +604,7 @@ pub fn apply_alter_table_ops(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -638,6 +658,7 @@ pub fn apply_alter_table_ops(
                     })?;
                 col.default = Some(default.clone());
                 col.default_is_expr = *is_expr;
+                col.default_dropped = false;
             }
 
             AlterTableOp::AlterColumnDropDefault { name } => {
@@ -651,6 +672,7 @@ pub fn apply_alter_table_ops(
                     })?;
                 col.default = None;
                 col.default_is_expr = false;
+                col.default_dropped = true;
             }
 
             AlterTableOp::AlterColumnSetNotNull { name } => {
@@ -919,6 +941,10 @@ pub fn apply_alter_table_ops(
                 requested_auto_inc = Some(*n);
             }
 
+            AlterTableOp::TableComment(comment) => {
+                def.comment = comment.clone();
+            }
+
             AlterTableOp::DefaultCollation(collation) => {
                 def.default_collation = *collation;
             }
@@ -943,6 +969,20 @@ pub fn apply_alter_table_ops(
                     }
                 }
             }
+
+            AlterTableOp::OrderBy(items) => {
+                for (col_name, _) in items {
+                    if def.get_column_ci(col_name).is_none() {
+                        return Err(ExecutorError::ColumnNotFound {
+                            table: def.name.table.clone(),
+                            column: col_name.clone(),
+                        });
+                    }
+                }
+                if def.primary_index().is_none() {
+                    return Err(needs_rebuild("ALTER TABLE ... ORDER BY"));
+                }
+            }
         }
     }
 
@@ -952,6 +992,7 @@ pub fn apply_alter_table_ops(
         requested_auto_inc,
         checks_to_validate,
         fks_to_validate,
+        order_by: Vec::new(),
     })
 }
 
@@ -1113,6 +1154,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: true,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     add_pk_spec(def, &spec)?;
                 }
@@ -1128,6 +1170,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -1176,6 +1219,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 default_is_expr,
                 on_update_current_timestamp,
                 generated,
+                comment,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -1219,11 +1263,13 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 };
                 col.default = default.clone();
                 col.default_is_expr = *default_is_expr;
+                col.default_dropped = false;
                 col.on_update_current_timestamp = *on_update_current_timestamp;
                 col.generated = generated.clone();
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
                 col.enum_set = enum_set.clone();
+                col.comment = comment.clone();
                 if let Some(new_col) = collation {
                     col.collation = *new_col;
                 }
@@ -1243,6 +1289,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                             is_primary: true,
                             visible: true,
                             comment: String::new(),
+                            explicit_using_btree: false,
                         };
                         add_pk_spec(def, &spec)?;
                     }
@@ -1263,6 +1310,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -1301,6 +1349,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 default_is_expr,
                 on_update_current_timestamp,
                 generated,
+                comment,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -1347,11 +1396,13 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 };
                 col.default = default.clone();
                 col.default_is_expr = *default_is_expr;
+                col.default_dropped = false;
                 col.on_update_current_timestamp = *on_update_current_timestamp;
                 col.generated = generated.clone();
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
                 col.enum_set = enum_set.clone();
+                col.comment = comment.clone();
                 if let Some(new_col) = collation {
                     col.collation = *new_col;
                 }
@@ -1373,6 +1424,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                             is_primary: true,
                             visible: true,
                             comment: String::new(),
+                            explicit_using_btree: false,
                         };
                         add_pk_spec(def, &spec)?;
                     }
@@ -1393,6 +1445,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -1446,6 +1499,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     })?;
                 col.default = Some(default.clone());
                 col.default_is_expr = *is_expr;
+                col.default_dropped = false;
             }
 
             AlterTableOp::AlterColumnDropDefault { name } => {
@@ -1459,6 +1513,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     })?;
                 col.default = None;
                 col.default_is_expr = false;
+                col.default_dropped = true;
             }
 
             AlterTableOp::AlterColumnSetNotNull { name } => {
@@ -1605,6 +1660,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: true,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     add_pk_spec(def, &spec)?;
                 }
@@ -1744,6 +1800,10 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 requested_auto_inc = Some(*n);
             }
 
+            AlterTableOp::TableComment(comment) => {
+                def.comment = comment.clone();
+            }
+
             AlterTableOp::DefaultCollation(collation) => {
                 def.default_collation = *collation;
             }
@@ -1753,6 +1813,17 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 for col in &mut def.columns {
                     if col.has_charset_collation() {
                         col.collation = *collation;
+                    }
+                }
+            }
+
+            AlterTableOp::OrderBy(items) => {
+                for (col_name, _) in items {
+                    if def.get_column_ci(col_name).is_none() {
+                        return Err(ExecutorError::ColumnNotFound {
+                            table: def.name.table.clone(),
+                            column: col_name.clone(),
+                        });
                     }
                 }
             }
@@ -1785,6 +1856,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
             is_primary: idx.is_primary(),
             visible: idx.visible,
             comment: idx.comment.clone(),
+            explicit_using_btree: idx.explicit_using_btree,
         };
         crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
             .map_err(sql_to_exec_error)?;
@@ -1792,10 +1864,29 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
 
     super::constraints::validate_and_compile_generated_columns(def, catalog)?;
 
+    let mut order_by = Vec::new();
+    for op in ops {
+        if let AlterTableOp::OrderBy(items) = op {
+            order_by.clear();
+            for (col_name, asc) in items {
+                let idx = def
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                    .ok_or_else(|| ExecutorError::ColumnNotFound {
+                        table: def.name.table.clone(),
+                        column: col_name.clone(),
+                    })?;
+                order_by.push((idx, *asc, def.columns[idx].effective_collation()));
+            }
+        }
+    }
+
     Ok(AlterOpsOutcome {
         requested_auto_inc,
         checks_to_validate,
         fks_to_validate,
+        order_by,
     })
 }
 
@@ -2101,6 +2192,8 @@ pub struct CreateTable {
     auto_increment: Option<u64>,
     /// Default table collation
     default_collation: crate::collation::CollationId,
+    /// Optional table comment
+    comment: Option<String>,
     /// IF NOT EXISTS flag
     if_not_exists: bool,
     /// Catalog reference
@@ -2132,6 +2225,7 @@ impl CreateTable {
             foreign_key_checks: true,
             auto_increment: None,
             default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
+            comment: None,
             if_not_exists,
             catalog,
             raft_node: None,
@@ -2159,6 +2253,7 @@ impl CreateTable {
             foreign_key_checks: true,
             auto_increment: None,
             default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
+            comment: None,
             if_not_exists,
             catalog,
             raft_node: Some(raft_node),
@@ -2171,6 +2266,13 @@ impl CreateTable {
     #[must_use]
     pub fn with_default_collation(mut self, collation: crate::collation::CollationId) -> Self {
         self.default_collation = collation;
+        self
+    }
+
+    /// Set the optional table comment.
+    #[must_use]
+    pub fn with_comment(mut self, comment: Option<String>) -> Self {
+        self.comment = comment;
         self
     }
 
@@ -2271,6 +2373,7 @@ impl CreateTable {
 
         // Build table definition
         let mut table_def = TableDef::new(&self.name).default_collation(self.default_collation);
+        table_def.comment = self.comment.clone();
         for col in &self.columns {
             table_def = table_def.column(col.clone());
         }
@@ -3150,6 +3253,18 @@ impl RenameTable {
                     ));
                 }
 
+                let new_exists = working_tables.contains_key(new_name)
+                    || working_views.contains_key(new_name)
+                    || (!freed.contains(new_name)
+                        && (catalog.table_exists(new_name) || catalog.view_exists(new_name)));
+                if new_exists {
+                    return Err(ExecutorError::mysql(
+                        1050,
+                        "42S01",
+                        format!("Table '{}' already exists", new_name.table),
+                    ));
+                }
+
                 let old_exists = working_tables.contains_key(old_name)
                     || working_views.contains_key(old_name)
                     || (!freed.contains(old_name)
@@ -3159,18 +3274,6 @@ impl RenameTable {
                         1146,
                         "42S02",
                         format!("Table '{old_name}' doesn't exist"),
-                    ));
-                }
-
-                let new_exists = working_tables.contains_key(new_name)
-                    || working_views.contains_key(new_name)
-                    || (!freed.contains(new_name)
-                        && (catalog.table_exists(new_name) || catalog.view_exists(new_name)));
-                if new_exists {
-                    return Err(ExecutorError::mysql(
-                        1050,
-                        "42S01",
-                        format!("Table '{new_name}' already exists"),
                     ));
                 }
 
@@ -3355,6 +3458,119 @@ impl_one_shot_ddl!(RenameTable);
 /// Format a column's literal `DEFAULT` clause matching MySQL 8.0 `SHOW CREATE TABLE`
 /// conventions (single-quoting bare numeric/boolean defaults, preserving
 /// `NULL`, `CURRENT_TIMESTAMP*`, already-quoted strings, and bit/charset literals).
+fn format_default_literal_for_col(col: &crate::catalog::ColumnDef, raw: &str) -> String {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("NULL")
+        || t.to_ascii_uppercase().starts_with("CURRENT_TIMESTAMP")
+        || t.starts_with("b'")
+        || t.starts_with("B'")
+        || t.starts_with('_')
+    {
+        return t.to_string();
+    }
+    if let crate::catalog::DataType::Decimal { scale, .. } = col.data_type {
+        let inner = t
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(t)
+            .trim();
+        let (sign, rest) = if let Some(r) = inner.strip_prefix('-') {
+            ("-", r)
+        } else if let Some(r) = inner.strip_prefix('+') {
+            ("", r)
+        } else {
+            ("", inner)
+        };
+        let (int_part, frac_part) = rest.split_once('.').unwrap_or((rest, ""));
+        if !int_part.is_empty()
+            && int_part.bytes().all(|b| b.is_ascii_digit())
+            && frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            let s = usize::from(scale);
+            let formatted = if frac_part.len() > s {
+                // Round half-away-from-zero to column scale `s` to match coerce_decimal.
+                let mut digits: Vec<u8> = int_part
+                    .bytes()
+                    .chain(frac_part[..s].bytes())
+                    .map(|b| b - b'0')
+                    .collect();
+                let round_up = frac_part.as_bytes()[s] >= b'5';
+                if round_up {
+                    let mut carry = 1u8;
+                    for d in digits.iter_mut().rev() {
+                        let sum = *d + carry;
+                        if sum >= 10 {
+                            *d = sum - 10;
+                            carry = 1;
+                        } else {
+                            *d = sum;
+                            carry = 0;
+                            break;
+                        }
+                    }
+                    if carry > 0 {
+                        digits.insert(0, carry);
+                    }
+                }
+                let all_zero = digits.iter().all(|&d| d == 0);
+                let out_sign = if all_zero { "" } else { sign };
+                let int_len = digits.len() - s;
+                let int_s: String = digits[..int_len]
+                    .iter()
+                    .map(|&d| (b'0' + d) as char)
+                    .collect();
+                if s == 0 {
+                    format!("{out_sign}{int_s}")
+                } else {
+                    let frac_s: String = digits[int_len..]
+                        .iter()
+                        .map(|&d| (b'0' + d) as char)
+                        .collect();
+                    format!("{out_sign}{int_s}.{frac_s}")
+                }
+            } else if s == 0 {
+                format!("{sign}{int_part}")
+            } else {
+                format!(
+                    "{sign}{int_part}.{frac_part}{}",
+                    "0".repeat(s - frac_part.len())
+                )
+            };
+            return format!("'{formatted}'");
+        }
+    }
+    if col.data_type == crate::catalog::DataType::Blob && col.type_meta.fixed_binary {
+        if let Some(target_len) = col.type_meta.binary_len {
+            let inner = t
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .map(|s| s.replace("''", "'"))
+                .unwrap_or_else(|| t.to_string());
+            let byte_len = inner.len();
+            let pad = (target_len as usize).saturating_sub(byte_len);
+            let mut out = String::with_capacity(inner.len() + pad * 2 + 2);
+            out.push('\'');
+            for ch in inner.chars() {
+                if ch == '\'' {
+                    out.push_str("''");
+                } else if ch == '\\' {
+                    out.push_str("\\\\");
+                } else if ch == '\0' {
+                    out.push_str("\\0");
+                } else {
+                    out.push(ch);
+                }
+            }
+            for _ in 0..pad {
+                out.push_str("\\0");
+            }
+            out.push('\'');
+            return out;
+        }
+    }
+    format_default_literal(raw)
+}
+
 fn format_default_literal(raw: &str) -> String {
     let t = raw.trim();
     if t.eq_ignore_ascii_case("NULL")
@@ -3378,6 +3594,9 @@ fn format_default_literal(raw: &str) -> String {
 /// this nullable column (`TEXT`/`BLOB` columns have no implicit default;
 /// `JSON`, `BINARY(n)`/`VARBINARY(n)`, `ENUM`/`SET`, `TIME`, and `GEOMETRY` do).
 fn omits_implicit_default_null(col: &crate::catalog::ColumnDef) -> bool {
+    if col.default_dropped {
+        return true;
+    }
     match col.data_type {
         crate::catalog::DataType::Blob => col.type_meta.binary_len.is_none(),
         crate::catalog::DataType::Text => {
@@ -3477,12 +3696,23 @@ pub fn reconstruct_create_table(
         }
         if !col.nullable {
             col_str.push_str(" NOT NULL");
+        } else if col.data_type == crate::catalog::DataType::Timestamp
+            && matches!(
+                col.type_meta.temporal_kind,
+                crate::catalog::TemporalKind::Timestamp
+            )
+            && col.generated.is_none()
+        {
+            col_str.push_str(" NULL");
         }
         if let Some(ref default) = col.default {
             if col.default_is_expr {
                 col_str.push_str(&format!(" DEFAULT ({default})"));
             } else {
-                col_str.push_str(&format!(" DEFAULT {}", format_default_literal(default)));
+                col_str.push_str(&format!(
+                    " DEFAULT {}",
+                    format_default_literal_for_col(col, default)
+                ));
             }
         } else if col.nullable
             && col.generated.is_none()
@@ -3496,6 +3726,12 @@ pub fn reconstruct_create_table(
         }
         if col.auto_increment {
             col_str.push_str(" AUTO_INCREMENT");
+        }
+        if let Some(ref comment) = col.comment {
+            if !comment.is_empty() {
+                let lit = super::procedure::mysql_string_literal(comment);
+                col_str.push_str(&format!(" COMMENT {lit}"));
+            }
         }
         parts.push(col_str);
     }
@@ -3533,6 +3769,9 @@ pub fn reconstruct_create_table(
         } else {
             format!("KEY `{}` ({})", index.name, col_list.join(","))
         };
+        if index.explicit_using_btree {
+            line.push_str(" USING BTREE");
+        }
         if !index.comment.is_empty() {
             let escaped = index.comment.replace('\'', "''");
             line.push_str(&format!(" COMMENT '{escaped}'"));
@@ -3661,8 +3900,14 @@ pub fn reconstruct_create_table(
     } else {
         format!(" DEFAULT CHARSET={}", tbl_cs.sql_name())
     };
+    let comment_opt = match td.comment.as_deref() {
+        Some(c) if !c.is_empty() => {
+            format!(" COMMENT={}", super::procedure::mysql_string_literal(c))
+        }
+        _ => String::new(),
+    };
     format!(
-        "{create_kw} `{}` (\n  {}\n) ENGINE={storage_engine}{auto_inc_opt}{charset_opt}",
+        "{create_kw} `{}` (\n  {}\n) ENGINE={storage_engine}{auto_inc_opt}{charset_opt}{comment_opt}",
         td.name.table,
         parts.join(",\n  ")
     )
@@ -4404,6 +4649,7 @@ pub struct CreateDatabase {
     collation: crate::collation::CollationId,
     catalog: Arc<RwLock<Catalog>>,
     raft_node: Option<Arc<RaftNode>>,
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
     done: bool,
 }
 
@@ -4420,6 +4666,7 @@ impl CreateDatabase {
             collation,
             catalog,
             raft_node: None,
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -4437,6 +4684,7 @@ impl CreateDatabase {
             collation,
             catalog,
             raft_node: Some(raft_node),
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -4448,11 +4696,25 @@ impl CreateDatabase {
             return Ok(None);
         }
 
+        if self.name.eq_ignore_ascii_case("mysql") {
+            return Err(ExecutorError::mysql(
+                3552,
+                "HY000",
+                "Access to system schema 'mysql' is rejected.",
+            ));
+        }
+
         // Check if database already exists
         {
             let catalog = self.catalog.read();
             if catalog.database_exists(&self.name) {
                 if self.if_not_exists {
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Note,
+                        code: 1007,
+                        sqlstate: "HY000".to_string(),
+                        message: format!("Can't create database '{}'; database exists", self.name),
+                    });
                     self.done = true;
                     return Ok(Some(Row::new(vec![Datum::Int(0)])));
                 }
@@ -4485,7 +4747,29 @@ impl CreateDatabase {
     }
 }
 
-impl_one_shot_ddl!(CreateDatabase);
+#[async_trait]
+impl Executor for CreateDatabase {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.done = false;
+        self.diagnostics.clear();
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if let Some(row) = self.execute_one().await? {
+            out.push(row);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        Ok(())
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
+    }
+}
 
 /// ALTER DATABASE executor
 pub struct AlterDatabase {
@@ -4574,6 +4858,7 @@ pub struct DropDatabase {
     raft_node: Option<Arc<RaftNode>>,
     mvcc: Option<Arc<crate::txn::MvccStorage>>,
     foreign_key_checks: bool,
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
     done: bool,
 }
 
@@ -4586,6 +4871,7 @@ impl DropDatabase {
             raft_node: None,
             mvcc: None,
             foreign_key_checks: true,
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -4604,6 +4890,7 @@ impl DropDatabase {
             raft_node: Some(raft_node),
             mvcc: Some(mvcc),
             foreign_key_checks: true,
+            diagnostics: Vec::new(),
             done: false,
         }
     }
@@ -4639,6 +4926,15 @@ impl DropDatabase {
             let catalog = self.catalog.read();
             if !catalog.database_exists(&self.name) {
                 if self.if_exists {
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Note,
+                        code: 1008,
+                        sqlstate: "HY000".to_string(),
+                        message: format!(
+                            "Can't drop database '{}'; database doesn't exist",
+                            self.name
+                        ),
+                    });
                     self.done = true;
                     return Ok(Some(Row::new(vec![Datum::Int(0)])));
                 }
@@ -4794,7 +5090,29 @@ impl DropDatabase {
     }
 }
 
-impl_one_shot_ddl!(DropDatabase);
+#[async_trait]
+impl Executor for DropDatabase {
+    async fn open(&mut self) -> ExecutorResult<()> {
+        self.done = false;
+        self.diagnostics.clear();
+        Ok(())
+    }
+
+    async fn next_batch(&mut self, out: &mut Vec<Row>) -> ExecutorResult<()> {
+        if let Some(row) = self.execute_one().await? {
+            out.push(row);
+        }
+        Ok(())
+    }
+
+    async fn close(&mut self) -> ExecutorResult<()> {
+        Ok(())
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
+    }
+}
 
 // ============ CREATE TABLE ... SELECT ============
 
@@ -4815,12 +5133,14 @@ pub struct CreateTableAs {
     foreign_key_checks: bool,
     auto_increment: Option<u64>,
     default_collation: crate::collation::CollationId,
+    comment: Option<String>,
     if_not_exists: bool,
     catalog: Arc<RwLock<Catalog>>,
     mvcc: Option<Arc<crate::txn::MvccStorage>>,
     user_variables: crate::server::session::UserVariables,
     raft_node: Option<Arc<RaftNode>>,
     source: Box<dyn Executor>,
+    source_col_names: Vec<String>,
     txn_context: Option<TransactionContext>,
     diagnostics: Vec<crate::sql::DiagnosticCondition>,
     done: bool,
@@ -4838,12 +5158,14 @@ pub struct CreateTableAsParams {
     pub foreign_key_checks: bool,
     pub auto_increment: Option<u64>,
     pub default_collation: crate::collation::CollationId,
+    pub comment: Option<String>,
     pub if_not_exists: bool,
     pub catalog: Arc<RwLock<Catalog>>,
     pub mvcc: Option<Arc<crate::txn::MvccStorage>>,
     pub user_variables: crate::server::session::UserVariables,
     pub raft_node: Option<Arc<RaftNode>>,
     pub source: Box<dyn Executor>,
+    pub source_col_names: Vec<String>,
     pub txn_context: Option<TransactionContext>,
 }
 
@@ -4859,12 +5181,14 @@ impl CreateTableAs {
             foreign_key_checks: params.foreign_key_checks,
             auto_increment: params.auto_increment,
             default_collation: params.default_collation,
+            comment: params.comment,
             if_not_exists: params.if_not_exists,
             catalog: params.catalog,
             mvcc: params.mvcc,
             user_variables: params.user_variables,
             raft_node: params.raft_node,
             source: params.source,
+            source_col_names: params.source_col_names,
             txn_context: params.txn_context,
             diagnostics: Vec::new(),
             done: false,
@@ -4907,6 +5231,7 @@ impl CreateTableAs {
 
         // Build table definition
         let mut table_def = TableDef::new(&self.name).default_collation(self.default_collation);
+        table_def.comment = self.comment.clone();
         for col in &self.columns {
             table_def = table_def.column(col.clone());
         }
@@ -5071,6 +5396,61 @@ impl Executor for CreateTableAs {
             }
         };
 
+        // Map source SELECT columns by name into `self.columns` slots so CTAS
+        // with extra explicit columns or generated columns aligns every field.
+        let src_schema = &self.source_col_names;
+        let needs_remap = src_schema.len() != self.columns.len()
+            || src_schema
+                .iter()
+                .zip(self.columns.iter())
+                .any(|(sc, tc)| !sc.eq_ignore_ascii_case(&tc.name));
+        let col_slot_map: Vec<Option<usize>> = if needs_remap {
+            self.columns
+                .iter()
+                .map(|tc| {
+                    if tc.generated.is_some() {
+                        None
+                    } else {
+                        src_schema
+                            .iter()
+                            .position(|sc| sc.eq_ignore_ascii_case(&tc.name))
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let default_vals: Vec<Datum> = if needs_remap {
+            self.columns
+                .iter()
+                .map(|tc| {
+                    if tc.generated.is_some() {
+                        Datum::Null
+                    } else if let Some(ref d) = tc.default {
+                        super::eval::eval_default_datum(d, Some(&self.user_variables))
+                    } else if tc.nullable {
+                        Datum::Null
+                    } else {
+                        super::coerce::implicit_default_for_column_def(tc)
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let auto_inc_indices: Vec<usize> = self
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.auto_increment)
+            .map(|(i, _)| i)
+            .collect();
+        let (ai_inc, ai_off) = super::coerce::auto_inc_params_from_vars(&self.user_variables);
+        let sql_mode_ctas = super::coerce::sql_mode_from_vars(&self.user_variables);
+        let no_auto_on_zero = sql_mode_ctas.contains(crate::sql::SqlMode::NO_AUTO_VALUE_ON_ZERO);
+        let mut fallback_auto_inc: u64 = 1;
+
         let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
         loop {
@@ -5083,7 +5463,69 @@ impl Executor for CreateTableAs {
                 break;
             }
             batches += 1;
-            for mut row in src_batch.drain(..) {
+            for src_row in src_batch.drain(..) {
+                let mut row = if needs_remap {
+                    let vals = col_slot_map
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, slot)| match slot {
+                            Some(src_idx) => src_row.get(*src_idx).cloned().unwrap_or(Datum::Null),
+                            None => default_vals[idx].clone(),
+                        })
+                        .collect();
+                    Row::new(vals)
+                } else {
+                    src_row
+                };
+                for &idx in &auto_inc_indices {
+                    if idx >= row.len() {
+                        continue;
+                    }
+                    let col = &self.columns[idx];
+                    let omitted = needs_remap && col_slot_map.get(idx).copied().flatten().is_none();
+                    let cur = row.get(idx).cloned().unwrap_or(Datum::Null);
+                    let generate = omitted
+                        || (cur.is_null() && !col.nullable)
+                        || (!no_auto_on_zero
+                            && matches!(cur, Datum::Int(0) | Datum::UnsignedInt(0)));
+                    if generate {
+                        let max_val = col.type_meta.auto_increment_max(&col.data_type);
+                        let value = match &self.mvcc {
+                            Some(mvcc) => match mvcc
+                                .take_auto_increment_step(layout.id, ai_inc, ai_off, max_val)
+                                .await?
+                            {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    return Err(super::error::ExecutorError::mysql(
+                                        1467,
+                                        "HY000",
+                                        "Failed to read auto-increment value from storage engine",
+                                    ));
+                                }
+                            },
+                            None => {
+                                let v = fallback_auto_inc;
+                                fallback_auto_inc = fallback_auto_inc.saturating_add(1);
+                                v
+                            }
+                        };
+                        let datum = match col.data_type {
+                            crate::catalog::DataType::BigIntUnsigned => Datum::UnsignedInt(value),
+                            _ => Datum::Int(value as i64),
+                        };
+                        row.set(idx, datum)?;
+                    } else {
+                        let given = match cur {
+                            Datum::Int(g) if g > 0 => Some(g as u64),
+                            Datum::UnsignedInt(g) if g > 0 => Some(g),
+                            _ => None,
+                        };
+                        if let (Some(given), Some(mvcc)) = (given, &self.mvcc) {
+                            mvcc.observe_auto_increment(layout.id, given).await?;
+                        }
+                    }
+                }
                 if !ctas_constraints.generated_cols.is_empty() {
                     let strict = super::eval::StrictFlags::from_vars(&self.user_variables);
                     let sql_mode = if strict.strict_trans_tables {
@@ -5348,6 +5790,7 @@ mod tests {
             is_primary: true,
             visible: true,
             comment: String::new(),
+            explicit_using_btree: false,
         })
         .unwrap();
         td.apply_index_spec(&IndexSpec {
@@ -5361,6 +5804,7 @@ mod tests {
             is_primary: false,
             visible: true,
             comment: String::new(),
+            explicit_using_btree: false,
         })
         .unwrap();
         let layout = TableLayout::new(td.id, td.row_shape().unwrap());

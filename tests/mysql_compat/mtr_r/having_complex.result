@@ -48,9 +48,9 @@ GROUP BY o.customer
 HAVING SUM(li.qty * p.price) > 500
 ORDER BY total_spent DESC;
 customer	total_spent
-Charlie	2079.9699999999998
-Alice	1976.910000000000082
-Bob	924.400000000000091
+Charlie	2079.97
+Alice	1976.91
+Bob	924.40
 # --- HAVING with COUNT and SUM ---
 SELECT o.customer,
 COUNT(DISTINCT o.id) AS num_orders,
@@ -70,9 +70,9 @@ GROUP BY p.category
 HAVING AVG(p.price) > 50
 ORDER BY avg_price DESC;
 category	avg_price
-electronics	732.829999999999927
-clothing	86.326666666666668
-books	52.469999999999999
+electronics	732.830000
+clothing	86.326667
+books	52.470000
 # --- HAVING with arithmetic expression ---
 SELECT p.category,
 SUM(li.qty * p.price) AS revenue,
@@ -84,7 +84,7 @@ GROUP BY p.category
 HAVING SUM(li.qty * p.price) / SUM(li.qty) > 100
 ORDER BY p.category;
 category	revenue	units	avg_unit_price
-electronics	4198.469999999999345	5	839.690000000000055
+electronics	4198.47	5	839.69
 # --- HAVING with CASE expression ---
 SELECT p.category,
 SUM(CASE WHEN li.qty >= 2 THEN li.qty ELSE 0 END) AS bulk_qty,
@@ -155,9 +155,9 @@ GROUP BY o.customer
 HAVING COUNT(*) >= 4 OR SUM(li.qty * p.price) > 2000
 ORDER BY o.customer;
 customer	num_items	total_value
-Alice	5	1976.910000000000082
-Bob	4	924.400000000000091
-Charlie	2	2079.9699999999998
+Alice	5	1976.91
+Bob	4	924.40
+Charlie	2	2079.97
 # --- HAVING 1 (always true) ---
 SELECT p.category, COUNT(*) AS cnt
 FROM products p

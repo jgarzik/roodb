@@ -328,10 +328,16 @@ impl Executor for Insert {
                 } else if col.nullable {
                     Datum::Null
                 } else {
-                    Datum::default_for_type(&col.data_type)
+                    super::coerce::implicit_default_for_resolved_column(col)
                 }
             })
             .collect();
+        let mut forced_insert_id: Option<u64> =
+            match self.user_variables.read().get("__sys_insert_id") {
+                Some(super::datum::Datum::UnsignedInt(v)) if *v > 0 => Some(*v),
+                Some(super::datum::Datum::Int(v)) if *v > 0 => Some(*v as u64),
+                _ => None,
+            };
         'row_loop: for (row_idx, value_row) in self.values.iter().enumerate() {
             let row_num = (row_idx + 1) as u64;
             if row_idx > 0 && row_idx.is_multiple_of(super::DEFAULT_BATCH_SIZE * 2) {
@@ -342,6 +348,45 @@ impl Executor for Insert {
             let mut current_row = Row::new(default_row.clone());
             let mut skip_row = false;
             for (col_idx, expr) in value_row.iter().enumerate() {
+                if matches!(
+                    &**expr,
+                    super::exec_expr::ExecExpr::Function { name_upper, .. }
+                        if name_upper == "__ROODB_OMITTED_AUTO_INC"
+                ) {
+                    if col_idx < current_row.len() {
+                        let _ = current_row.set(col_idx, super::datum::Datum::Null);
+                    }
+                    datums.push(super::datum::Datum::Null);
+                    continue;
+                }
+                if let Some(col) = self.columns.get(col_idx) {
+                    if matches!(
+                        &**expr,
+                        super::exec_expr::ExecExpr::Function { name_upper, .. }
+                            if name_upper == "__ROODB_OMITTED_NOT_NULL"
+                    ) {
+                        let msg = format!("Field '{}' doesn't have a default value", col.name);
+                        if sql_mode.is_strict() && !self.ignore {
+                            return Err(super::error::ExecutorError::mysql(1364, "HY000", msg));
+                        }
+                        self.diagnostics.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Warning,
+                            code: 1364,
+                            sqlstate: "HY000".to_string(),
+                            message: msg,
+                        });
+                        let datum = if col.nullable {
+                            super::datum::Datum::Null
+                        } else {
+                            super::coerce::implicit_default_for_resolved_column(col)
+                        };
+                        if col_idx < current_row.len() {
+                            let _ = current_row.set(col_idx, datum.clone());
+                        }
+                        datums.push(datum);
+                        continue;
+                    }
+                }
                 let eval_ctx =
                     EvalCtx::with_strict(&current_row, &self.params, &self.user_variables, strict);
                 let datum = match eval!(expr, &eval_ctx) {
@@ -354,6 +399,19 @@ impl Executor for Insert {
                 };
                 // Unified strict/non-strict column coercion & validation.
                 let datum = if let Some(col) = self.columns.get(col_idx) {
+                    let time_str_lit_date_trunc = col.type_meta.text_kind
+                        == crate::catalog::TextKind::Time
+                        && matches!(
+                            &**expr,
+                            super::exec_expr::ExecExpr::Literal(Datum::String(_))
+                        )
+                        && matches!(&datum, Datum::String(s) if {
+                            let t = s.trim();
+                            t.len() >= 19
+                                && t.as_bytes()[4] == b'-'
+                                && t.as_bytes()[7] == b'-'
+                                && (t.as_bytes()[10] == b' ' || t.as_bytes()[10] == b'T')
+                        });
                     let outcome = super::coerce::coerce_for_column_def(
                         datum,
                         col,
@@ -364,6 +422,17 @@ impl Executor for Insert {
                             ignore: self.ignore,
                         },
                     )?;
+                    if outcome.diagnostics.is_empty() && time_str_lit_date_trunc {
+                        self.diagnostics.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Note,
+                            code: 1265,
+                            sqlstate: "01000".to_string(),
+                            message: format!(
+                                "Data truncated for column '{}' at row {}",
+                                col.name, row_num
+                            ),
+                        });
+                    }
                     self.diagnostics.extend(outcome.diagnostics);
                     outcome.value
                 } else {
@@ -400,7 +469,16 @@ impl Executor for Insert {
                 if idx >= datums.len() {
                     continue;
                 }
-                let generate = datums[idx].is_null()
+                let is_omitted_ai = value_row.get(idx).is_some_and(|e| {
+                    matches!(
+                        &**e,
+                        super::exec_expr::ExecExpr::Function { name_upper, .. }
+                            if name_upper == "__ROODB_OMITTED_AUTO_INC"
+                    )
+                });
+                let col_nullable = self.columns.get(idx).is_some_and(|c| c.nullable);
+                let generate = is_omitted_ai
+                    || (datums[idx].is_null() && !col_nullable)
                     || (!no_auto_on_zero
                         && matches!(
                             datums[idx],
@@ -412,23 +490,37 @@ impl Executor for Insert {
                         .get(idx)
                         .map(|c| c.type_meta.auto_increment_max(&c.data_type))
                         .unwrap_or(i64::MAX as u64);
-                    let value = match &self.mvcc {
-                        Some(mvcc) => match mvcc
-                            .take_auto_increment_step(self.layout.id, ai_inc, ai_off, max_val)
-                            .await?
-                        {
-                            Ok(v) => v,
-                            Err(_) => {
-                                return Err(super::error::ExecutorError::mysql(
-                                    1467,
-                                    "HY000",
-                                    "Failed to read auto-increment value from storage engine",
-                                ));
-                            }
-                        },
-                        // Run without storage (unit tests): there is no
-                        // table counter; the row ID's counter stands in.
-                        None => row_id & 0x0000_FFFF_FFFF_FFFF,
+                    let value = if let Some(forced) = forced_insert_id.take() {
+                        if forced > max_val {
+                            return Err(super::error::ExecutorError::mysql(
+                                1467,
+                                "HY000",
+                                "Failed to read auto-increment value from storage engine",
+                            ));
+                        }
+                        if let Some(mvcc) = &self.mvcc {
+                            mvcc.observe_auto_increment(self.layout.id, forced).await?;
+                        }
+                        forced
+                    } else {
+                        match &self.mvcc {
+                            Some(mvcc) => match mvcc
+                                .take_auto_increment_step(self.layout.id, ai_inc, ai_off, max_val)
+                                .await?
+                            {
+                                Ok(v) => v,
+                                Err(_) => {
+                                    return Err(super::error::ExecutorError::mysql(
+                                        1467,
+                                        "HY000",
+                                        "Failed to read auto-increment value from storage engine",
+                                    ));
+                                }
+                            },
+                            // Run without storage (unit tests): there is no
+                            // table counter; the row ID's counter stands in.
+                            None => row_id & 0x0000_FFFF_FFFF_FFFF,
+                        }
                     };
                     let is_u64 = self
                         .columns
@@ -480,6 +572,15 @@ impl Executor for Insert {
                         && datum.is_null()
                     {
                         if is_multi_row || self.ignore {
+                            self.diagnostics.push(crate::sql::DiagnosticCondition {
+                                level: crate::sql::DiagnosticLevel::Warning,
+                                code: 1048,
+                                sqlstate: "23000".to_string(),
+                                message: format!(
+                                    "Column '{}' cannot be null",
+                                    self.columns[col_idx].name
+                                ),
+                            });
                             *datum = if let Some(ref default_expr) =
                                 self.columns[col_idx].default_value
                             {
@@ -488,8 +589,8 @@ impl Executor for Insert {
                                     Some(&self.user_variables),
                                 )
                             } else {
-                                super::datum::Datum::default_for_type(
-                                    &self.columns[col_idx].data_type,
+                                super::coerce::implicit_default_for_resolved_column(
+                                    &self.columns[col_idx],
                                 )
                             };
                         } else {
@@ -526,14 +627,7 @@ impl Executor for Insert {
             let outcome = mutator
                 .insert_row(row, row_id, auto_next, &opts, ctx)
                 .await?;
-            for (code, msg) in outcome.warnings {
-                self.diagnostics.push(crate::sql::DiagnosticCondition {
-                    level: crate::sql::DiagnosticLevel::Warning,
-                    code,
-                    sqlstate: "01000".to_string(),
-                    message: msg,
-                });
-            }
+            self.diagnostics.extend(outcome.warnings);
             if let Some(explicit_id) = outcome.explicit_last_insert_id {
                 self.last_insert_id = explicit_id;
             } else if outcome.inserted {

@@ -32,10 +32,10 @@ Phone	10
 TV	600
 SELECT product, SUM(profit), AVG(profit) FROM t1 GROUP BY product;
 product	SUM(profit)	AVG(profit)
-Calculator	275	68.75
-Computer	6900	1380
-Phone	10	10
-TV	600	120
+Calculator	275	68.7500
+Computer	6900	1380.0000
+Phone	10	10.0000
+TV	600	120.0000
 SELECT product, country_id, year, SUM(profit) FROM t1
 GROUP BY product, country_id, year;
 product	country_id	year	SUM(profit)
@@ -111,39 +111,39 @@ product	country_id	year	SUM(profit)
 SELECT CONCAT(product,':',country_id) AS prod, CONCAT(":",year,":") AS yr,
 1+1, SUM(profit)/COUNT(*) FROM t1 GROUP BY CONCAT(product,':',country_id), CONCAT(":",year,":");
 prod	yr	1+1	SUM(profit)/COUNT(*)
-Calculator:1	:1999:	2	50
-Calculator:1	:2000:	2	75
-Calculator:2	:2000:	2	75
-Computer:1	:1999:	2	1350
-Computer:1	:2000:	2	1500
-Computer:2	:2000:	2	1350
-Phone:3	:2003:	2	10
-TV:1	:1999:	2	125
-TV:1	:2000:	2	150
-TV:2	:2000:	2	100
+Calculator:1	:1999:	2	50.0000
+Calculator:1	:2000:	2	75.0000
+Calculator:2	:2000:	2	75.0000
+Computer:1	:1999:	2	1350.0000
+Computer:1	:2000:	2	1500.0000
+Computer:2	:2000:	2	1350.0000
+Phone:3	:2003:	2	10.0000
+TV:1	:1999:	2	125.0000
+TV:1	:2000:	2	150.0000
+TV:2	:2000:	2	100.0000
 SELECT product, SUM(profit)/COUNT(*) FROM t1 GROUP BY product;
 product	SUM(profit)/COUNT(*)
-Calculator	68.75
-Computer	1380
-Phone	10
-TV	120
+Calculator	68.7500
+Computer	1380.0000
+Phone	10.0000
+TV	120.0000
 SELECT LEFT(product,4) AS prod, SUM(profit)/COUNT(*) FROM t1
 GROUP BY prod;
 prod	SUM(profit)/COUNT(*)
-Calc	68.75
-Comp	1380
-Phon	10
-TV	120
+Calc	68.7500
+Comp	1380.0000
+Phon	10.0000
+TV	120.0000
 SELECT CONCAT(product,':',country_id), 1+1, SUM(profit)/COUNT(*) FROM t1
 GROUP BY CONCAT(product,':',country_id);
 CONCAT(product,':',country_id)	1+1	SUM(profit)/COUNT(*)
-Calculator:1	2	62.5
-Calculator:2	2	75
-Computer:1	2	1400
-Computer:2	2	1350
-Phone:3	2	10
-TV:1	2	133.333333333333343
-TV:2	2	100
+Calculator:1	2	62.5000
+Calculator:2	2	75.0000
+Computer:1	2	1400.0000
+Computer:2	2	1350.0000
+Phone:3	2	10.0000
+TV:1	2	133.3333
+TV:2	2	100.0000
 SELECT product, country, year, SUM(profit) FROM t1,t2 WHERE
 t1.country_id=t2.country_id GROUP BY product, country, year
 ORDER BY product, country, year;
@@ -170,10 +170,10 @@ SELECT CONCAT(':',product,':'), SUM(profit), AVG(profit) FROM t1
 GROUP BY product
 ORDER BY product;
 CONCAT(':',product,':')	SUM(profit)	AVG(profit)
-:Calculator:	275	68.75
-:Computer:	6900	1380
-:Phone:	10	10
-:TV:	600	120
+:Calculator:	275	68.7500
+:Computer:	6900	1380.0000
+:Phone:	10	10.0000
+:TV:	600	120.0000
 drop table t1,t2;
 CREATE TABLE t1 (i int);
 INSERT INTO t1 VALUES(100);

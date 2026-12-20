@@ -47,12 +47,21 @@ impl KeyPart {
 
 const ABSENT: u8 = 0x00;
 const PRESENT: u8 = 0x01;
+/// Presence tag for 8-byte integer `Datum::Timestamp(i64)` keys so
+/// `DataType::Timestamp` columns that store canonical `Datum::String`
+/// (`YYYY-MM-DD[ HH:MM:SS]`, tag `PRESENT`) remain unambiguously distinguishable
+/// in `decode_part` and `skip_part`.
+const PRESENT_TIMESTAMP: u8 = 0x02;
 
 /// Append `datum` to `key` as one part.
 pub fn encode_part(key: &mut Vec<u8>, datum: &Datum, part: &KeyPart) {
     let start = key.len();
     match datum {
         Datum::Null => key.push(ABSENT),
+        Datum::Timestamp(_) => {
+            key.push(PRESENT_TIMESTAMP);
+            encode_value(key, datum, part);
+        }
         _ => {
             key.push(PRESENT);
             encode_value(key, datum, part);
@@ -241,7 +250,8 @@ pub fn decode_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Opti
     if presence == ABSENT {
         return Some((Datum::Null, 1));
     }
-    if presence != PRESENT {
+    if presence != PRESENT && !(presence == PRESENT_TIMESTAMP && *data_type == DataType::Timestamp)
+    {
         return None;
     }
     let read_u64 = || -> Option<u64> {
@@ -262,8 +272,28 @@ pub fn decode_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Opti
         }
         DataType::BigIntUnsigned => Some((Datum::UnsignedInt(read_u64()?), 9)),
         DataType::Timestamp => {
-            let v = (read_u64()? ^ (1 << 63)) as i64;
-            Some((Datum::Timestamp(v), 9))
+            if presence == PRESENT_TIMESTAMP {
+                let v = (read_u64()? ^ (1 << 63)) as i64;
+                Some((Datum::Timestamp(v), 9))
+            } else {
+                let mut raw = Vec::new();
+                let mut i = 1;
+                loop {
+                    let b = norm(*bytes.get(i)?);
+                    i += 1;
+                    if b != 0x00 {
+                        raw.push(b);
+                        continue;
+                    }
+                    let next = norm(*bytes.get(i)?);
+                    i += 1;
+                    match next {
+                        0x01 => return Some((Datum::String(String::from_utf8(raw).ok()?), i)),
+                        0xFF => raw.push(0x00),
+                        _ => return None,
+                    }
+                }
+            }
         }
         DataType::Bit(width) => Some((
             Datum::Bit {
@@ -413,7 +443,8 @@ pub fn skip_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Option
     if presence == ABSENT {
         return Some((1, true));
     }
-    if presence != PRESENT {
+    if presence != PRESENT && !(presence == PRESENT_TIMESTAMP && *data_type == DataType::Timestamp)
+    {
         return None;
     }
     match data_type {
@@ -425,8 +456,29 @@ pub fn skip_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Option
         | DataType::BigIntUnsigned
         | DataType::Float
         | DataType::Double
-        | DataType::Timestamp
         | DataType::Bit(_) => (bytes.len() >= 9).then_some((9, false)),
+        DataType::Timestamp => {
+            if presence == PRESENT_TIMESTAMP {
+                (bytes.len() >= 9).then_some((9, false))
+            } else {
+                let mut i = 1;
+                while i < bytes.len() {
+                    let b = norm(bytes[i]);
+                    i += 1;
+                    if b != 0x00 {
+                        continue;
+                    }
+                    let next = norm(*bytes.get(i)?);
+                    i += 1;
+                    match next {
+                        0x01 => return Some((i, false)),
+                        0xFF => continue,
+                        _ => return None,
+                    }
+                }
+                None
+            }
+        }
         DataType::Decimal { .. } => {
             let sign = norm(*bytes.get(1)?);
             match sign {
@@ -526,6 +578,33 @@ pub fn for_lookup(datum: Datum, column: &DataType, toward: Toward) -> Lookup {
             None => convert(datum, column),
         };
     }
+    if let DataType::Bit(width) = *column {
+        let max_val: u64 = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        return match whole_number(&datum, toward) {
+            Some((whole, exact)) => {
+                if whole < 0 {
+                    Lookup::Beyond(Ordering::Less)
+                } else if whole > i128::from(max_val) {
+                    Lookup::Beyond(Ordering::Greater)
+                } else {
+                    let d = Datum::Bit {
+                        value: whole as u64,
+                        width,
+                    };
+                    if exact {
+                        Lookup::Exact(d)
+                    } else {
+                        Lookup::Nearest(d)
+                    }
+                }
+            }
+            None => convert(datum, column),
+        };
+    }
     if matches!(column, DataType::Decimal { .. }) {
         // A decimal key orders by value whatever its scale, so the value
         // is looked up as it is, never rounded to the column's scale: 2.5
@@ -536,7 +615,60 @@ pub fn for_lookup(datum: Datum, column: &DataType, toward: Toward) -> Lookup {
             None => convert(datum, column),
         };
     }
+    if matches!(column, DataType::Timestamp) {
+        return for_lookup_temporal(datum, crate::catalog::TemporalKind::Default, 0);
+    }
     convert(datum, column)
+}
+
+/// Normalize a lookup/bound value for a `DATE`/`DATETIME(fsp)`/`TIMESTAMP(fsp)`
+/// key column without rounding away fractional seconds.
+pub fn for_lookup_temporal(datum: Datum, kind: crate::catalog::TemporalKind, fsp: u8) -> Lookup {
+    let raw = match &datum {
+        Datum::String(s) => s.clone(),
+        Datum::Timestamp(_) => datum.to_display_string(),
+        Datum::Int(0) | Datum::UnsignedInt(0) => {
+            let zero = if matches!(kind, crate::catalog::TemporalKind::Date) {
+                "0000-00-00".to_string()
+            } else if fsp > 0 {
+                format!("0000-00-00 00:00:00.{}", "0".repeat(fsp.min(6) as usize))
+            } else {
+                "0000-00-00 00:00:00".to_string()
+            };
+            return Lookup::Exact(Datum::String(zero));
+        }
+        _ => datum.to_display_string(),
+    };
+    match super::coerce::normalize_temporal_for_compare(&raw, kind, fsp) {
+        Ok(parsed) => Lookup::Exact(Datum::String(parsed.formatted)),
+        Err(_) => Lookup::Exact(datum),
+    }
+}
+
+/// Like [`for_bound`], but preserves fractional seconds and pads to the
+/// temporal column's `(kind, fsp)` precision.
+pub fn for_bound_temporal(
+    value: Datum,
+    inclusive: bool,
+    kind: crate::catalog::TemporalKind,
+    fsp: u8,
+    lower: bool,
+) -> Bound {
+    if value.is_null() {
+        return Bound::Nothing;
+    }
+    let _ = lower;
+    match for_lookup_temporal(value, kind, fsp) {
+        Lookup::Exact(v) => Bound::At {
+            value: v,
+            inclusive,
+        },
+        Lookup::Nearest(v) => Bound::At {
+            value: v,
+            inclusive: true,
+        },
+        Lookup::Beyond(_) => Bound::Nothing,
+    }
 }
 
 /// A number as a decimal of exactly its value. `Err` says on which side
@@ -792,6 +924,11 @@ enum CanonicalKeyRepr {
 }
 
 impl CanonicalKey {
+    /// True if this key wraps a JSON value.
+    pub fn is_json(&self) -> bool {
+        matches!(self.0, CanonicalKeyRepr::Json(_))
+    }
+
     /// Build a canonical key in the general domain using `collation` for strings.
     pub fn from_datum(datum: &Datum, collation: CollationId) -> Self {
         if let Some(num) = ExactNum::from_datum(datum) {
@@ -801,9 +938,13 @@ impl CanonicalKey {
             Datum::Null => CanonicalKeyRepr::Null,
             Datum::Bool(b) => CanonicalKeyRepr::Bool(*b),
             Datum::String(s) => {
-                let mut sort_key = Vec::with_capacity(s.len());
-                collation.sort_key(s, &mut sort_key);
-                CanonicalKeyRepr::String(sort_key)
+                if collation == CollationId::Binary {
+                    CanonicalKeyRepr::Bytes(s.as_bytes().to_vec())
+                } else {
+                    let mut sort_key = Vec::with_capacity(s.len());
+                    collation.sort_key(s, &mut sort_key);
+                    CanonicalKeyRepr::String(sort_key)
+                }
             }
             Datum::Bytes(b) => CanonicalKeyRepr::Bytes(b.clone()),
             Datum::Timestamp(t) => CanonicalKeyRepr::Timestamp(*t),
@@ -1575,5 +1716,44 @@ mod tests {
             CollationId::Utf8mb40900AiCi
         ));
         assert!(!is_decodable(&DataType::Text, CollationId::Utf8mb4Bin));
+    }
+
+    #[test]
+    fn string_encoded_timestamp_key_skips_and_decodes_without_truncation() {
+        let mut k1 = Vec::new();
+        let mut k2 = Vec::new();
+        encode_part(
+            &mut k1,
+            &Datum::String("1998-12-31".to_string()),
+            &KeyPart::PLAIN,
+        );
+        encode_part(
+            &mut k2,
+            &Datum::String("1998-12-30".to_string()),
+            &KeyPart::PLAIN,
+        );
+        let (len1, is_null1) = skip_part(&k1, &DataType::Timestamp, false).unwrap();
+        let (len2, is_null2) = skip_part(&k2, &DataType::Timestamp, false).unwrap();
+        assert!(!is_null1 && !is_null2);
+        assert_eq!(len1, k1.len());
+        assert_eq!(len2, k2.len());
+        assert_ne!(&k1[..len1], &k2[..len2]);
+        assert_eq!(
+            decode_part(&k1, &DataType::Timestamp, false).unwrap().0,
+            Datum::String("1998-12-31".to_string())
+        );
+
+        let mut k_ts = Vec::new();
+        encode_part(
+            &mut k_ts,
+            &Datum::Timestamp(1_700_000_000_000),
+            &KeyPart::PLAIN,
+        );
+        let (len_ts, is_null_ts) = skip_part(&k_ts, &DataType::Timestamp, false).unwrap();
+        assert!(!is_null_ts && len_ts == 9);
+        assert_eq!(
+            decode_part(&k_ts, &DataType::Timestamp, false).unwrap().0,
+            Datum::Timestamp(1_700_000_000_000)
+        );
     }
 }

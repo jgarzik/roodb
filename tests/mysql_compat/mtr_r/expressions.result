@@ -218,9 +218,9 @@ AVG(salary) AS avg_salary,
 IF(AVG(salary) > 80000, 'high', 'normal') AS dept_level
 FROM t1 GROUP BY dept ORDER BY dept;
 dept	avg_salary	dept_level
-eng	90000	high
-hr	65000	normal
-sales	72500	normal
+eng	90000.0000	high
+hr	65000.0000	normal
+sales	72500.0000	normal
 # COALESCE in aggregation
 SELECT dept, COALESCE(SUM(salary), 0) FROM t1 GROUP BY dept ORDER BY dept;
 dept	COALESCE(SUM(salary), 0)

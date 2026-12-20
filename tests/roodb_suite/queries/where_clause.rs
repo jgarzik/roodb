@@ -504,3 +504,587 @@ async fn test_where_string_comparison() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_review_wave2_query_temporal_numeric_semantics() {
+    let server = TestServer::start("review_wave2").await;
+    let mut conn = server.connect().await;
+
+    // Finding #3: Comma join comparing VARCHAR = INT must still coerce and match.
+    conn.query_drop("CREATE TABLE cj_a (code VARCHAR(10))")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE cj_b (id INT)").await.unwrap();
+    conn.query_drop("INSERT INTO cj_a VALUES ('5'), ('9')")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO cj_b VALUES (5), (7)")
+        .await
+        .unwrap();
+    let rows: Vec<(String, i32)> = conn
+        .query("SELECT cj_a.code, cj_b.id FROM cj_a, cj_b WHERE cj_a.code = cj_b.id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![("5".to_string(), 5)]);
+
+    // Finding #4: Correlated row-value comparison against a subquery.
+    conn.query_drop("CREATE TABLE rc_t1 (id INT, a INT, b INT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE rc_t2 (id INT, c INT, d INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO rc_t1 VALUES (1, 10, 20), (2, 30, 40), (3, 50, 60)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO rc_t2 VALUES (1, 10, 20), (2, 30, 99), (3, 50, 60)")
+        .await
+        .unwrap();
+    let rows: Vec<(i32,)> = conn
+        .query(
+            "SELECT id FROM rc_t1 \
+             WHERE (rc_t1.a, rc_t1.b) = (SELECT c, d FROM rc_t2 WHERE rc_t2.id = rc_t1.id) \
+             ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1,), (3,)]);
+    let rows_rev: Vec<(i32,)> = conn
+        .query(
+            "SELECT id FROM rc_t1 \
+             WHERE (SELECT c, d FROM rc_t2 WHERE rc_t2.id = rc_t1.id) = (rc_t1.a, rc_t1.b) \
+             ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows_rev, vec![(1,), (3,)]);
+
+    // Findings #6 & #7: DATETIME(6) comparisons with literals, prepared params, and NOW(6) on indexed column.
+    conn.query_drop("CREATE TABLE dt6_t (id INT PRIMARY KEY, ts DATETIME(6), KEY k_ts (ts))")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO dt6_t VALUES \
+         (1, '2020-01-01 12:34:56.789123'), \
+         (2, '2020-01-01 12:00:00.000000')",
+    )
+    .await
+    .unwrap();
+    let r1: Vec<(i32,)> = conn
+        .query("SELECT id FROM dt6_t WHERE ts = '2020-01-01 12:34:56.789123'")
+        .await
+        .unwrap();
+    assert_eq!(r1, vec![(1,)]);
+    let r2: Vec<(i32,)> = conn
+        .query("SELECT id FROM dt6_t WHERE ts = '2020-01-01 12:00:00'")
+        .await
+        .unwrap();
+    assert_eq!(r2, vec![(2,)]);
+    let r3: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM dt6_t WHERE ts = ?",
+            ("2020-01-01 12:34:56.789123",),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3, vec![(1,)]);
+    let r4: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM dt6_t WHERE ts = ?",
+            ("2020-01-01 12:00:00",),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4, vec![(2,)]);
+    // Insert a row at NOW(6) - 0.1s (still in the current/recent second) and query <= NOW(6).
+    conn.query_drop("INSERT INTO dt6_t VALUES (3, NOW(6))")
+        .await
+        .unwrap();
+    let r5: Vec<(i32,)> = conn
+        .query("SELECT id FROM dt6_t WHERE ts <= NOW(6) ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(r5, vec![(1,), (2,), (3,)]);
+
+    // Finding #8: TIME column filters with fractional literals must not round the literal.
+    conn.query_drop("CREATE TABLE tm_t (id INT, t TIME)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tm_t VALUES (1, '10:00:00'), (2, '10:00:01')")
+        .await
+        .unwrap();
+    let lt_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tm_t WHERE t < '10:00:00.4'")
+        .await
+        .unwrap();
+    assert_eq!(lt_rows, vec![(1,)]);
+    let le_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tm_t WHERE t <= '10:00:00.5'")
+        .await
+        .unwrap();
+    assert_eq!(le_rows, vec![(1,)]);
+    let eq_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tm_t WHERE t = '10:00:00.5'")
+        .await
+        .unwrap();
+    assert!(eq_rows.is_empty());
+
+    // Finding #9: ROUND() and TRUNCATE() on DECIMAL with huge requested decimals must not return 0.
+    let (rnd, trn): (String, String) = conn
+        .query_first(
+            "SELECT CAST(ROUND(1234567890.12, 30) AS CHAR), \
+             CAST(TRUNCATE(1234567890.12, 30) AS CHAR)",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rnd, "1234567890.12");
+    assert_eq!(trn, "1234567890.12");
+
+    // Finding #11: CAST(... AS DATETIME(6)) must preserve fractional seconds.
+    let dt_cast: String = conn
+        .query_first("SELECT CAST('2020-01-01 12:00:00.123456' AS DATETIME(6))")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dt_cast, "2020-01-01 12:00:00.123456");
+
+    // Finding #12: Composite PK (customer_id, yr YEAR) must still use PK prefix for customer_id = 42.
+    conn.query_drop(
+        "CREATE TABLE yr_pk (customer_id INT, yr YEAR, v INT, PRIMARY KEY (customer_id, yr))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO yr_pk VALUES (42, 2024, 1), (42, 2025, 2), (99, 2024, 3)")
+        .await
+        .unwrap();
+    let explain_rows: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT v FROM yr_pk WHERE customer_id = 42")
+        .await
+        .unwrap();
+    let key_used: Option<String> = explain_rows[0].get("key").flatten();
+    assert_eq!(
+        key_used.as_deref(),
+        Some("PRIMARY"),
+        "expected PRIMARY index prefix to be used for customer_id = 42"
+    );
+    let yr_vals: Vec<(i32,)> = conn
+        .query("SELECT v FROM yr_pk WHERE customer_id = 42 ORDER BY yr")
+        .await
+        .unwrap();
+    assert_eq!(yr_vals, vec![(1,), (2,)]);
+
+    // Fresh-eyes check: DATE PRIMARY KEY point & prepared lookup must match DATE keys without appending 00:00:00.
+    conn.query_drop("CREATE TABLE d_pk (d DATE PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO d_pk VALUES ('2020-01-01', 10), ('2020-01-02', 20)")
+        .await
+        .unwrap();
+    let d_lit: Vec<(i32,)> = conn
+        .query("SELECT v FROM d_pk WHERE d = '2020-01-01'")
+        .await
+        .unwrap();
+    assert_eq!(d_lit, vec![(10,)]);
+    let d_param: Vec<(i32,)> = conn
+        .exec("SELECT v FROM d_pk WHERE d = ?", ("2020-01-01",))
+        .await
+        .unwrap();
+    assert_eq!(d_param, vec![(10,)]);
+    let d_dt_param: Vec<(i32,)> = conn
+        .exec("SELECT v FROM d_pk WHERE d = ?", ("2020-01-01 00:00:00",))
+        .await
+        .unwrap();
+    assert_eq!(d_dt_param, vec![(10,)]);
+
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_review2_commit1_index_prefix_and_temporal_dml_cmp() {
+    let server = TestServer::start("review2_c1").await;
+    let mut conn = server.connect().await;
+
+    // Finding #1: Secondary index (a, yr YEAR) must still return rows & DELETE rows by leading `a`.
+    conn.query_drop(
+        "CREATE TABLE sec_yr (id INT PRIMARY KEY, a INT, yr YEAR, v INT, KEY k (a, yr))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "INSERT INTO sec_yr VALUES (1, 5, 2024, 10), (2, 5, 2025, 20), (3, 9, 2024, 30)",
+    )
+    .await
+    .unwrap();
+    let r1: Vec<(i32,)> = conn
+        .query("SELECT v FROM sec_yr WHERE a = 5 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(r1, vec![(10,), (20,)]);
+    conn.query_drop("DELETE FROM sec_yr WHERE a = 5")
+        .await
+        .unwrap();
+    let r1_after: Vec<(i32,)> = conn.query("SELECT id FROM sec_yr").await.unwrap();
+    assert_eq!(r1_after, vec![(3,)]);
+
+    // Finding #2: DELETE/UPDATE by leading column of composite PK (customer_id, yr YEAR).
+    conn.query_drop(
+        "CREATE TABLE pk_yr (customer_id INT, yr YEAR, v INT, PRIMARY KEY (customer_id, yr))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO pk_yr VALUES (42, 2024, 1), (42, 2025, 2), (99, 2024, 3)")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE pk_yr SET v = v + 10 WHERE customer_id = 42")
+        .await
+        .unwrap();
+    let u_rows: Vec<(i32,)> = conn
+        .query("SELECT v FROM pk_yr WHERE customer_id = 42 ORDER BY yr")
+        .await
+        .unwrap();
+    assert_eq!(u_rows, vec![(11,), (12,)]);
+    conn.query_drop("DELETE FROM pk_yr WHERE customer_id = 42")
+        .await
+        .unwrap();
+    let d_rows: Vec<(i32,)> = conn.query("SELECT customer_id FROM pk_yr").await.unwrap();
+    assert_eq!(d_rows, vec![(99,)]);
+
+    // Finding #5: ALTER TABLE MODIFY changing DATETIME -> DATETIME(6) must rebuild stored rows & index keys.
+    conn.query_drop("CREATE TABLE alt_fsp (id INT PRIMARY KEY, dt DATETIME, KEY(dt))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO alt_fsp VALUES (1, '2020-01-01 10:00:00')")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE alt_fsp MODIFY dt DATETIME(6)")
+        .await
+        .unwrap();
+    let alt_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM alt_fsp WHERE dt = '2020-01-01 10:00:00'")
+        .await
+        .unwrap();
+    assert_eq!(alt_rows, vec![(1,)]);
+
+    // Finding #6: UPDATE/DELETE by DATETIME(6) PRIMARY KEY & DATETIME PRIMARY KEY with date-only param.
+    conn.query_drop("CREATE TABLE dt6_pk (dt DATETIME(6) PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dt6_pk VALUES ('2020-01-01 12:00:00.000000', 0)")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE dt6_pk SET v = 1 WHERE dt = '2020-01-01 12:00:00'")
+        .await
+        .unwrap();
+    let v_dt6: i32 = conn
+        .query_first("SELECT v FROM dt6_pk")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v_dt6, 1);
+    conn.query_drop("CREATE TABLE dt0_pk (dt DATETIME PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dt0_pk VALUES ('2020-01-01 00:00:00', 7)")
+        .await
+        .unwrap();
+    conn.exec_drop("DELETE FROM dt0_pk WHERE dt = ?", ("2020-01-01",))
+        .await
+        .unwrap();
+    let rem_dt0: i64 = conn
+        .query_first("SELECT COUNT(*) FROM dt0_pk")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rem_dt0, 0);
+
+    // Finding #7: Non-indexed DATETIME(6) column compared with ?, NOW(), and DATETIME(0) column.
+    conn.query_drop("CREATE TABLE dt_noidx (id INT, dt6 DATETIME(6))")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE dt_zero (id INT, dt0 DATETIME)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dt_noidx VALUES (1, '2020-01-01 10:00:00.000000')")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dt_zero VALUES (1, '2020-01-01 10:00:00')")
+        .await
+        .unwrap();
+    let p_rows: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM dt_noidx WHERE dt6 = ?",
+            ("2020-01-01 10:00:00",),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_rows, vec![(1,)]);
+    let j_rows: Vec<(i32,)> = conn
+        .query("SELECT dt_noidx.id FROM dt_noidx JOIN dt_zero ON dt_noidx.dt6 = dt_zero.dt0")
+        .await
+        .unwrap();
+    assert_eq!(j_rows, vec![(1,)]);
+    let in_rows: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM dt_noidx WHERE dt6 IN (?)",
+            ("2020-01-01 10:00:00",),
+        )
+        .await
+        .unwrap();
+    assert_eq!(in_rows, vec![(1,)]);
+
+    // Finding #17: CAST(x AS DATE) must strip the time part.
+    let d_only: String = conn
+        .query_first("SELECT CAST('2020-01-01 10:00:00' AS DATE)")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d_only, "2020-01-01");
+
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_review2_commit3_decimal_tz_fixed_xml_json_interval() {
+    let server = TestServer::start("review2_c3").await;
+    let mut conn = server.connect().await;
+
+    // Finding #4: Long decimal string with 40 fractional digits must round to column scale, not 0.00/1.00.
+    conn.query_drop("CREATE TABLE long_dec (id INT PRIMARY KEY, d DECIMAL(10,2))")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO long_dec VALUES \
+         (1, '0.3333333333333333333333333333333333333333'), \
+         (2, '1.2365678901234567890123456789012345678901')",
+    )
+    .await
+    .unwrap();
+    let decs: Vec<(i32, String)> = conn
+        .query("SELECT id, CAST(d AS CHAR) FROM long_dec ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(decs, vec![(1, "0.33".to_string()), (2, "1.24".to_string())]);
+
+    // Finding #8: TIMESTAMP DEFAULT CURRENT_TIMESTAMP stays consistent (UTC) across different session time_zones.
+    conn.query_drop(
+        "CREATE TABLE tz_ts (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+    )
+    .await
+    .unwrap();
+    let mut conn_a = server.connect().await;
+    let mut conn_b = server.connect().await;
+    conn_a.query_drop("SET time_zone = '+09:00'").await.unwrap();
+    conn_b.query_drop("SET time_zone = '+00:00'").await.unwrap();
+    conn_a
+        .query_drop("INSERT INTO tz_ts (id) VALUES (1)")
+        .await
+        .unwrap();
+    conn_b
+        .query_drop("INSERT INTO tz_ts (id) VALUES (2)")
+        .await
+        .unwrap();
+    let ordered: Vec<(i32,)> = conn
+        .query("SELECT id FROM tz_ts ORDER BY ts, id")
+        .await
+        .unwrap();
+    assert_eq!(ordered, vec![(1,), (2,)]);
+    drop(conn_a);
+    drop(conn_b);
+
+    // Finding #11: Unquoted column named `fixed` in CREATE TABLE, KEY(fixed), and CTAS.
+    conn.query_drop("CREATE TABLE has_fixed (id INT, fixed INT, v FIXED(6,2), KEY (fixed))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO has_fixed VALUES (1, 42, 3.14)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE has_fixed_copy AS SELECT id, fixed, v FROM has_fixed")
+        .await
+        .unwrap();
+    let fx: Vec<(i32, i32, String)> = conn
+        .query("SELECT id, fixed, CAST(v AS CHAR) FROM has_fixed_copy")
+        .await
+        .unwrap();
+    assert_eq!(fx, vec![(1, 42, "3.14".to_string())]);
+    conn.query_drop("CREATE TABLE idx_fixed (id INT, KEY fixed (id))")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE has_fixed ADD COLUMN f2 FIXED(6,2) UNSIGNED")
+        .await
+        .unwrap();
+
+    // Finding #13: EXTRACTVALUE parses XML tree and returns only direct text of matched nodes.
+    let (ev1, ev2, ev3, ev4): (String, String, String, String) = conn
+        .query_first(
+            "SELECT EXTRACTVALUE('<a><b>x</b></a>', '/a'), \
+             EXTRACTVALUE('<a><b/><b>x</b></a>', '/a/b'), \
+             EXTRACTVALUE('<a><b>x</b><b>y</b></a>', '//b[1]'), \
+             EXTRACTVALUE('<a><b id=\"7\">x</b></a>', '/a/b/@id')",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev1, "");
+    assert_eq!(ev2, "x");
+    assert_eq!(ev3, "x");
+    assert_eq!(ev4, "7");
+    let bad_xpath: Result<Option<String>, _> = conn
+        .query_first("SELECT EXTRACTVALUE('<a><b>x</b></a>', '//b[@id=\"1\"]')")
+        .await;
+    assert!(bad_xpath.is_err(), "unsupported XPath must return an error");
+
+    // Finding #14: JSON_EXTRACT with $** wildcard deduplicates matched elements.
+    let (jw1, jw2): (String, String) = conn
+        .query_first(
+            "SELECT JSON_EXTRACT('[1]', '$**[0]'), \
+             JSON_EXTRACT('[[[[1]]]]', '$**[*]**[*]**[*]**[*]')",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(jw1, "[1]");
+    assert_eq!(jw2, "[1]");
+
+    // Finding #15: Compound INTERVAL out-of-range / overflow returns NULL instead of garbage/wrap.
+    let (iv1, iv2): (Option<String>, Option<String>) = conn
+        .query_first(
+            "SELECT DATE_ADD('2020-01-01', INTERVAL '9000 0' YEAR_MONTH), \
+             DATE_ADD('2020-01-01', INTERVAL '9999999999999999 0:0:0' DAY_SECOND)",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(iv1, None);
+    assert_eq!(iv2, None);
+
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_review2_commit4_outfile_implicit_defaults_multi_update() {
+    let server = TestServer::start("review2_commit4").await;
+    let mut conn = server.connect().await;
+
+    // Finding #10: Single-byte non-Latin1 charsets in OUTFILE transcode accurately.
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "Привет",
+            roodb::collation::CharsetId::Cp1251
+        ),
+        vec![0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "Привет",
+            roodb::collation::CharsetId::Koi8r
+        ),
+        vec![0xF0, 0xD2, 0xC9, 0xD7, 0xC5, 0xD4]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "Привет",
+            roodb::collation::CharsetId::Cp866
+        ),
+        vec![0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "Łódź",
+            roodb::collation::CharsetId::Latin2
+        ),
+        vec![0xA3, 0xF3, 0x64, 0xBC]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "İstanbul",
+            roodb::collation::CharsetId::Latin5
+        ),
+        vec![0xDD, 0x73, 0x74, 0x61, 0x6E, 0x62, 0x75, 0x6C]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "€Ł",
+            roodb::collation::CharsetId::Cp1250
+        ),
+        vec![0x80, 0xA3]
+    );
+
+    // Finding #16: INSERT IGNORE ... SELECT NULL, ADD COLUMN NOT NULL, and ODKU NULL
+    // store typed implicit defaults ('0000-00-00', '00:00:00', first ENUM member).
+    conn.query_drop(
+        "CREATE TABLE t_imp (id INT PRIMARY KEY, d DATE NOT NULL, tm TIME NOT NULL, e ENUM('alpha', 'beta') NOT NULL)",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT IGNORE INTO t_imp SELECT 1, NULL, NULL, NULL")
+        .await
+        .unwrap();
+    let imp_rows: Vec<(i32, String, String, String)> = conn
+        .query("SELECT id, CAST(d AS CHAR), CAST(tm AS CHAR), CAST(e AS CHAR) FROM t_imp")
+        .await
+        .unwrap();
+    assert_eq!(
+        imp_rows,
+        vec![(
+            1,
+            "0000-00-00".to_string(),
+            "00:00:00".to_string(),
+            "alpha".to_string()
+        )]
+    );
+    conn.query_drop("SET sql_mode = ''").await.unwrap();
+    let found_zero: Vec<(i32,)> = conn
+        .query("SELECT id FROM t_imp WHERE d = '0000-00-00'")
+        .await
+        .unwrap();
+    assert_eq!(found_zero, vec![(1,)]);
+    conn.query_drop("SET sql_mode = DEFAULT").await.unwrap();
+
+    conn.query_drop("ALTER TABLE t_imp ADD COLUMN d2 DATE NOT NULL")
+        .await
+        .unwrap();
+    let d2_val: String = conn
+        .query_first("SELECT CAST(d2 AS CHAR) FROM t_imp WHERE id = 1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d2_val, "0000-00-00");
+
+    conn.query_drop(
+        "INSERT IGNORE INTO t_imp VALUES (1, '2020-01-01', '01:02:03', 'beta', '2020-01-01') \
+         ON DUPLICATE KEY UPDATE d = NULL",
+    )
+    .await
+    .unwrap();
+    let d_after_odku: String = conn
+        .query_first("SELECT CAST(d AS CHAR) FROM t_imp WHERE id = 1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d_after_odku, "0000-00-00");
+
+    // Finding #19: Multi-table UPDATE reports matched rows separately from changed rows.
+    conn.query_drop("CREATE TABLE mu1 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE mu2 (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO mu1 VALUES (1, 5), (2, 5), (3, 1)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO mu2 VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE mu1 JOIN mu2 ON mu1.id = mu2.id SET mu1.v = 5")
+        .await
+        .unwrap();
+    assert_eq!(conn.info(), "Rows matched: 3  Changed: 1  Warnings: 0");
+
+    drop(conn);
+    server.shutdown().await;
+}

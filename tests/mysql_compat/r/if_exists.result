@@ -8,7 +8,13 @@ Note	1050	Table 'if_t1' already exists
 DROP TABLE IF EXISTS if_t1;
 # DROP IF EXISTS (table does not exist, should succeed silently)
 DROP TABLE IF EXISTS if_t1;
+Warnings:
+Note	1051	Unknown table 'test.if_t1'
 # CREATE DATABASE IF NOT EXISTS
 CREATE DATABASE IF NOT EXISTS test;
+Warnings:
+Note	1007	Can't create database 'test'; database exists
 # DROP DATABASE IF EXISTS
 DROP DATABASE IF EXISTS nonexistent_db_xyz;
+Warnings:
+Note	1008	Can't drop database 'nonexistent_db_xyz'; database doesn't exist

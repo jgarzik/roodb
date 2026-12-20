@@ -49,7 +49,7 @@ w3_types	CREATE TABLE `w3_types` (
   `c_date` date DEFAULT NULL,
   `c_dt` datetime DEFAULT NULL,
   `c_time` time DEFAULT NULL,
-  `c_ts` timestamp DEFAULT NULL,
+  `c_ts` timestamp NULL DEFAULT NULL,
   PRIMARY KEY (`id`)
 ) ENGINE=RooDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_0900_ai_ci
 SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE
@@ -267,6 +267,7 @@ filename	filename	17	NO PAD
 cp1250_general_ci	cp1250	26	PAD SPACE
 latin5_turkish_ci	latin5	30	PAD SPACE
 cp866_general_ci	cp866	36	PAD SPACE
+cp1250_croatian_ci	cp1250	44	PAD SPACE
 cp1251_bin	cp1251	50	PAD SPACE
 cp1251_general_ci	cp1251	51	PAD SPACE
 cp1251_general_cs	cp1251	52	PAD SPACE

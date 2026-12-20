@@ -29,7 +29,7 @@ a	b	c
 DROP TABLE t1;
 CREATE TABLE t1 (id int NOT NULL DEFAULT 8);
 INSERT INTO t1 VALUES(NULL);
-ERROR 23000: Invalid operation: Column 'id' cannot be NULL
+ERROR 23000: Column 'id' cannot be null
 SELECT * FROM t1;
 id
 DROP TABLE t1;

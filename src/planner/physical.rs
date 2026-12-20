@@ -417,6 +417,7 @@ pub enum PhysicalPlan {
         auto_increment: Option<u64>,
         if_not_exists: bool,
         default_collation: crate::collation::CollationId,
+        comment: Option<String>,
     },
 
     /// CREATE TABLE ... SELECT
@@ -430,6 +431,7 @@ pub enum PhysicalPlan {
         auto_increment: Option<u64>,
         if_not_exists: bool,
         default_collation: crate::collation::CollationId,
+        comment: Option<String>,
         source: Box<PhysicalPlan>,
     },
 
@@ -626,21 +628,33 @@ impl PhysicalPlan {
 
             PhysicalPlan::Filter { input, .. } => input.output_columns_with_collation(conn_col),
 
-            PhysicalPlan::Project { expressions, .. } => expressions
-                .iter()
-                .enumerate()
-                .map(|(i, (expr, alias))| OutputColumn {
-                    id: i,
-                    name: alias.clone(),
-                    data_type: expr.data_type(),
-                    nullable: expr.is_nullable(),
-                    collation: expr.expr_collation(conn_col),
-                    type_meta: match expr {
-                        crate::planner::logical::ResolvedExpr::Column(c) => c.type_meta,
-                        _ => Default::default(),
-                    },
-                })
-                .collect(),
+            PhysicalPlan::Project { input, expressions } => {
+                let input_cols = input.output_columns_with_collation(conn_col);
+                expressions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (expr, alias))| OutputColumn {
+                        id: i,
+                        name: alias.clone(),
+                        data_type: expr.data_type(),
+                        nullable: expr.is_nullable(),
+                        collation: expr.expr_collation(conn_col),
+                        type_meta: match expr {
+                            crate::planner::logical::ResolvedExpr::Column(c) => {
+                                if c.type_meta == Default::default() {
+                                    input_cols
+                                        .get(c.index)
+                                        .map(|ic| ic.type_meta)
+                                        .unwrap_or_default()
+                                } else {
+                                    c.type_meta
+                                }
+                            }
+                            _ => Default::default(),
+                        },
+                    })
+                    .collect()
+            }
 
             PhysicalPlan::NestedLoopJoin { left, right, .. }
             | PhysicalPlan::HashJoin { left, right, .. } => {
@@ -667,7 +681,10 @@ impl PhysicalPlan {
                         data_type: expr.data_type(),
                         nullable: expr.is_nullable(),
                         collation: expr.expr_collation(conn_col),
-                        type_meta: Default::default(),
+                        type_meta: match expr {
+                            crate::planner::logical::ResolvedExpr::Column(c) => c.type_meta,
+                            _ => Default::default(),
+                        },
                     })
                     .collect();
                 let offset = cols.len();
@@ -684,13 +701,32 @@ impl PhysicalPlan {
                         } else {
                             conn_col
                         };
+                    let type_meta = match agg.args.first() {
+                        Some(crate::planner::logical::ResolvedExpr::Column(c)) => {
+                            match agg.name.to_ascii_uppercase().as_str() {
+                                "MIN" | "MAX" | "SUM" => crate::catalog::ColumnTypeMeta {
+                                    float_scale: c.type_meta.float_scale,
+                                    ..Default::default()
+                                },
+                                "AVG" => crate::catalog::ColumnTypeMeta {
+                                    float_scale: c
+                                        .type_meta
+                                        .float_scale
+                                        .map(|d| d.saturating_add(4)),
+                                    ..Default::default()
+                                },
+                                _ => Default::default(),
+                            }
+                        }
+                        _ => Default::default(),
+                    };
                     cols.push(OutputColumn {
                         id: offset + i,
                         name: alias.clone(),
                         data_type: agg.result_type.clone(),
                         nullable: true,
                         collation,
-                        type_meta: Default::default(),
+                        type_meta,
                     });
                 }
                 cols
@@ -2013,6 +2049,52 @@ fn extract_equi_keys(
     (equi_keys, remaining)
 }
 
+/// Return whether two columns compare identically under `CanonicalKey` hashing
+/// as under MySQL's `=` operator. Cross-type comparisons (such as `VARCHAR = INT`,
+/// `ENUM = INT`, `DATETIME(0) = DATETIME(6)`, or `TIME = VARCHAR`) require `=`'s
+/// coercion semantics and must stay in the residual join condition rather than
+/// becoming hash-join equi-keys.
+fn equi_key_types_compatible(
+    lc: &crate::planner::logical::ResolvedColumn,
+    rc: &crate::planner::logical::ResolvedColumn,
+) -> bool {
+    if lc.type_meta.is_year != rc.type_meta.is_year {
+        return false;
+    }
+    let l_time = lc.type_meta.text_kind == crate::catalog::TextKind::Time;
+    let r_time = rc.type_meta.text_kind == crate::catalog::TextKind::Time;
+    if l_time || r_time {
+        return l_time && r_time && lc.type_meta.fsp == rc.type_meta.fsp;
+    }
+    let is_num = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Boolean
+                | DataType::TinyInt
+                | DataType::SmallInt
+                | DataType::Int
+                | DataType::BigInt
+                | DataType::BigIntUnsigned
+                | DataType::Float
+                | DataType::Double
+                | DataType::Decimal { .. }
+        )
+    };
+    let is_str = |dt: &DataType| matches!(dt, DataType::Varchar(_) | DataType::Text);
+    match (&lc.data_type, &rc.data_type) {
+        (a, b) if is_num(a) && is_num(b) => true,
+        (a, b) if is_str(a) && is_str(b) => true,
+        (DataType::Blob, DataType::Blob) => true,
+        (DataType::Bit(_), DataType::Bit(_)) => true,
+        (DataType::Json, DataType::Json) => true,
+        (DataType::Timestamp, DataType::Timestamp) => {
+            lc.type_meta.temporal_kind == rc.type_meta.temporal_kind
+                && lc.type_meta.fsp == rc.type_meta.fsp
+        }
+        _ => false,
+    }
+}
+
 /// Recursively collect equi-join key pairs from AND-connected conditions.
 fn collect_equi_keys(
     expr: &ResolvedExpr,
@@ -2040,19 +2122,21 @@ fn collect_equi_keys(
             if let (ResolvedExpr::Column(lc), ResolvedExpr::Column(rc)) =
                 (left.unwrap_collate(), right.unwrap_collate())
             {
-                if let Ok(cmp_col) = ResolvedExpr::comparison_collation(
-                    left,
-                    right,
-                    "=",
-                    crate::collation::CollationId::DEFAULT,
-                ) {
-                    if lc.index < left_width && rc.index >= left_width {
-                        equi_keys.push((lc.index, rc.index - left_width, cmp_col));
-                        return;
-                    }
-                    if rc.index < left_width && lc.index >= left_width {
-                        equi_keys.push((rc.index, lc.index - left_width, cmp_col));
-                        return;
+                if equi_key_types_compatible(lc, rc) {
+                    if let Ok(cmp_col) = ResolvedExpr::comparison_collation(
+                        left,
+                        right,
+                        "=",
+                        crate::collation::CollationId::DEFAULT,
+                    ) {
+                        if lc.index < left_width && rc.index >= left_width {
+                            equi_keys.push((lc.index, rc.index - left_width, cmp_col));
+                            return;
+                        }
+                        if rc.index < left_width && lc.index >= left_width {
+                            equi_keys.push((rc.index, lc.index - left_width, cmp_col));
+                            return;
+                        }
                     }
                 }
             }
@@ -2127,32 +2211,54 @@ impl PhysicalPlanner {
                 return None;
             }
             let mut parts = Vec::with_capacity(pk_idx.parts.len());
-            for part in &pk_idx.parts {
+            let mut usable_prefix = pk_idx.parts.len();
+            for (pos, part) in pk_idx.parts.iter().enumerate() {
                 let col_idx = table_def.get_column_index_by_id(part.column_id)?;
                 let col = &table_def.columns[col_idx];
+                if usable_prefix == pk_idx.parts.len()
+                    && (col.type_meta.text_kind == crate::catalog::TextKind::Time
+                        || col.type_meta.is_year)
+                {
+                    usable_prefix = pos;
+                }
                 parts.push(
                     KeyColumnSpec::plain(col_idx, col.data_type.clone())
                         .with_descending(part.descending)
                         .with_prefix(part.prefix_len.map(|n| n as usize))
-                        .with_collation(table_def.index_part_collation(part)),
+                        .with_collation(table_def.index_part_collation(part))
+                        .with_temporal(col.type_meta.temporal_kind, col.type_meta.fsp.unwrap_or(0)),
                 );
             }
-            return Some(KeySchema::new(parts, true));
+            if usable_prefix == 0 {
+                return None;
+            }
+            return Some(KeySchema::new(parts, true).with_usable_prefix(usable_prefix));
         }
         let pk_cols = table_def.primary_key()?;
         if pk_cols.is_empty() {
             return None;
         }
         let mut parts = Vec::with_capacity(pk_cols.len());
-        for col_name in &pk_cols {
+        let mut usable_prefix = pk_cols.len();
+        for (pos, col_name) in pk_cols.iter().enumerate() {
             let idx = table_def.get_column_index(col_name)?;
             let col = &table_def.columns[idx];
+            if usable_prefix == pk_cols.len()
+                && (col.type_meta.text_kind == crate::catalog::TextKind::Time
+                    || col.type_meta.is_year)
+            {
+                usable_prefix = pos;
+            }
             parts.push(
                 KeyColumnSpec::plain(idx, col.data_type.clone())
-                    .with_collation(col.effective_collation()),
+                    .with_collation(col.effective_collation())
+                    .with_temporal(col.type_meta.temporal_kind, col.type_meta.fsp.unwrap_or(0)),
             );
         }
-        Some(KeySchema::new(parts, true))
+        if usable_prefix == 0 {
+            return None;
+        }
+        Some(KeySchema::new(parts, true).with_usable_prefix(usable_prefix))
     }
 
     fn combine_and(parts: Vec<ResolvedExpr>) -> Option<ResolvedExpr> {
@@ -2182,27 +2288,33 @@ impl PhysicalPlanner {
             }
             let mut parts = Vec::with_capacity(idx.parts.len());
             let mut valid = true;
-            for part in &idx.parts {
+            let mut usable_prefix = idx.parts.len();
+            for (pos, part) in idx.parts.iter().enumerate() {
                 let Some(col_idx) = table_def.get_column_index_by_id(part.column_id) else {
                     valid = false;
                     break;
                 };
                 let col = &table_def.columns[col_idx];
+                if usable_prefix == idx.parts.len()
+                    && (col.type_meta.text_kind == crate::catalog::TextKind::Time
+                        || col.type_meta.is_year)
+                {
+                    usable_prefix = pos;
+                }
                 parts.push(
                     KeyColumnSpec::plain(col_idx, col.data_type.clone())
                         .with_nullable(col.nullable)
                         .with_descending(part.descending)
                         .with_prefix(part.prefix_len.map(|n| n as usize))
-                        .with_collation(table_def.index_part_collation(part)),
+                        .with_collation(table_def.index_part_collation(part))
+                        .with_temporal(col.type_meta.temporal_kind, col.type_meta.fsp.unwrap_or(0)),
                 );
             }
-            if valid && !parts.is_empty() {
-                schemas.push(KeySchema::for_index(
-                    idx.id,
-                    idx.name.clone(),
-                    parts,
-                    idx.unique,
-                ));
+            if valid && usable_prefix > 0 {
+                schemas.push(
+                    KeySchema::for_index(idx.id, idx.name.clone(), parts, idx.unique)
+                        .with_usable_prefix(usable_prefix),
+                );
             }
         }
         schemas
@@ -2507,8 +2619,9 @@ impl PhysicalPlanner {
         // Each entry is `(col_index, descending, usable_for_order, collation)`.
         let mut effective_parts: Vec<(usize, bool, bool, crate::collation::CollationId)> =
             Vec::with_capacity(schema.len() + 2);
-        for part in &schema.parts {
-            let usable = !part.is_prefix_truncated()
+        for (pos, part) in schema.parts.iter().enumerate() {
+            let usable = pos < schema.usable_prefix_len
+                && !part.is_prefix_truncated()
                 && !matches!(part.data_type, DataType::Json | DataType::Geometry);
             effective_parts.push((part.col_index, part.descending, usable, part.collation));
         }
@@ -2988,10 +3101,13 @@ impl PhysicalPlanner {
         let remaining_filter = Self::combine_and(ext.residual);
         let index = schema.index_id;
         let index_name = schema.index_name.clone();
-        let plain_parts = schema
-            .parts
-            .iter()
-            .all(|p| !p.descending && !p.is_prefix_truncated());
+        let plain_parts = schema.usable_prefix_len == schema.len()
+            && schema.parts.iter().all(|p| {
+                !p.descending
+                    && !p.is_prefix_truncated()
+                    && !matches!(p.data_type, DataType::Timestamp)
+            })
+            && (!schema.is_primary() || schema.unique);
 
         match ext.source {
             RangeSource::Static(range_set) => {
@@ -3270,7 +3386,14 @@ impl PhysicalPlanner {
             return DmlAccessPlan::full_scan(Some(ResolvedExpr::Literal(Literal::Boolean(false))));
         }
 
-        if schema.is_primary() && allow_point_fast_path {
+        let dml_plain_parts = schema.unique
+            && schema.usable_prefix_len == schema.len()
+            && schema.parts.iter().all(|p| {
+                !p.descending
+                    && !p.is_prefix_truncated()
+                    && !matches!(p.data_type, DataType::Timestamp)
+            });
+        if schema.is_primary() && allow_point_fast_path && dml_plain_parts {
             match &ext.source {
                 RangeSource::Static(range_set) => {
                     if let Some(points) = range_set.all_full_points(&schema) {
@@ -3995,6 +4118,7 @@ impl PhysicalPlanner {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
             } => Ok(PhysicalPlan::CreateTable {
                 name,
                 columns,
@@ -4005,6 +4129,7 @@ impl PhysicalPlanner {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
             }),
 
             LogicalPlan::CreateTableAs {
@@ -4017,6 +4142,7 @@ impl PhysicalPlanner {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source,
             } => {
                 let source_plan = Self::plan_node(*source, catalog, None, None)?;
@@ -4030,6 +4156,7 @@ impl PhysicalPlanner {
                     auto_increment,
                     if_not_exists,
                     default_collation,
+                    comment,
                     source: Box::new(source_plan),
                 })
             }

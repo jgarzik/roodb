@@ -132,6 +132,24 @@ async fn format_v1_fixture_opens_and_reads_back_intact() {
         "roodb_init --migrate failed on format_v1 fixture: {}",
         String::from_utf8_lossy(&init_out.stderr)
     );
+    let after_mig = Manifest::inspect(tmp.path())
+        .expect("inspect migrated manifest")
+        .expect("migrated MANIFEST exists");
+    assert_eq!(after_mig.format_version, DATA_FORMAT_VERSION);
+
+    // Second run of `roodb_init --migrate` is idempotent.
+    let init_out2 = Command::new(env!("CARGO_BIN_EXE_roodb_init"))
+        .arg("--data-dir")
+        .arg(tmp.path())
+        .arg("--migrate")
+        .env_remove("ROODB_ROOT_PASSWORD")
+        .output()
+        .expect("re-run roodb_init --migrate on fixture");
+    assert!(
+        init_out2.status.success(),
+        "second roodb_init --migrate failed: {}",
+        String::from_utf8_lossy(&init_out2.stderr)
+    );
 
     // Start a real RooDB server on the extracted fixture directory.
     let certs = write_raft_cluster_certs();

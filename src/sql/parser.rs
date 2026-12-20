@@ -12,6 +12,93 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Word};
 use crate::sql::error::{SqlError, SqlResult};
 
 /// Zero-allocation ASCII case-insensitive substring check (`needle_upper` must be ASCII uppercase).
+/// Rewrite MySQL compound INTERVAL units (`DAY_SECOND`, `YEAR_MONTH`, etc.)
+/// outside quotes into standard `DAY TO SECOND` / `YEAR TO MONTH` so
+/// `sqlparser` 0.61 parses them into `Expr::Interval { leading_field, last_field }`.
+fn normalize_mysql_compound_intervals(sql: &str) -> Cow<'_, str> {
+    const COMPOUND_UNITS: [(&str, &str); 11] = [
+        ("SECOND_MICROSECOND", "SECOND TO MICROSECOND"),
+        ("MINUTE_MICROSECOND", "MINUTE TO MICROSECOND"),
+        ("MINUTE_SECOND", "MINUTE TO SECOND"),
+        ("HOUR_MICROSECOND", "HOUR TO MICROSECOND"),
+        ("HOUR_SECOND", "HOUR TO SECOND"),
+        ("HOUR_MINUTE", "HOUR TO MINUTE"),
+        ("DAY_MICROSECOND", "DAY TO MICROSECOND"),
+        ("DAY_SECOND", "DAY TO SECOND"),
+        ("DAY_MINUTE", "DAY TO MINUTE"),
+        ("DAY_HOUR", "DAY TO HOUR"),
+        ("YEAR_MONTH", "YEAR TO MONTH"),
+    ];
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && q != b'`' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if let Some((_, replacement)) = COMPOUND_UNITS
+                .iter()
+                .find(|(u, _)| word.eq_ignore_ascii_case(u))
+            {
+                let buf = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
+                buf.push_str(&sql[last..start]);
+                buf.push_str(replacement);
+                last = i;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
 fn contains_ascii_ci(haystack: &str, needle_upper: &str) -> bool {
     let h = haystack.as_bytes();
     let n = needle_upper.as_bytes();
@@ -23,6 +110,31 @@ fn contains_ascii_ci(haystack: &str, needle_upper: &str) -> bool {
     }
     h.windows(n.len())
         .any(|w| w.iter().zip(n).all(|(&a, &b)| a.to_ascii_uppercase() == b))
+}
+
+fn is_numeric_column_type(name: &str) -> bool {
+    [
+        "TINYINT",
+        "SMALLINT",
+        "MEDIUMINT",
+        "INT",
+        "INTEGER",
+        "BIGINT",
+        "INT1",
+        "INT2",
+        "INT3",
+        "INT4",
+        "INT8",
+        "DECIMAL",
+        "DEC",
+        "NUMERIC",
+        "FIXED",
+        "FLOAT",
+        "DOUBLE",
+        "REAL",
+    ]
+    .iter()
+    .any(|ty| name.eq_ignore_ascii_case(ty))
 }
 
 /// Replace standalone `ZEROFILL` keywords outside string/backtick literals with
@@ -896,6 +1008,10 @@ pub const ALTER_DB_SENTINEL: &str = "__roodb_alter_db__";
 /// and `ALTER TABLE ... CONVERT TO CHARACTER SET` through `AlterColumn`.
 pub const ALTER_TBL_CHARSET_SENTINEL: &str = "__roodb_tbl_charset__";
 pub const ALTER_TBL_CONVERT_SENTINEL: &str = "__roodb_tbl_convert__";
+pub const ALTER_TBL_COMMENT_SENTINEL: &str = "__roodb_tbl_comment__";
+/// Sentinel column name used to carry `ALTER TABLE t ORDER BY c1 [ASC|DESC], ...`
+/// through `AlterColumn`.
+pub const ALTER_TBL_ORDER_BY_SENTINEL: &str = "__roodb_tbl_order_by__";
 /// Sentinel column name used to carry accepted no-op table options in `ALTER TABLE`
 /// (e.g. `ALTER TABLE t COMMENT 'text'`, `ALTER TABLE t ORDER BY a, b`).
 pub const ALTER_TBL_NOOP_SENTINEL: &str = "__roodb_tbl_noop__";
@@ -903,19 +1019,374 @@ pub const ALTER_TBL_NOOP_SENTINEL: &str = "__roodb_tbl_noop__";
 /// (e.g. `VARCHAR(10) BINARY`), resolved to the column charset's binary collation.
 pub const BINARY_COLLATE_SENTINEL: &str = "__roodb_binary__";
 
+/// Unescape a raw MySQL quoted string body (from `Tokenizer::with_unescape(false)`)
+/// using MySQL 8.0's exact escape table: only `\0`, `\'`, `\"`, `\b`, `\n`, `\r`,
+/// `\t`, `\Z`, `\\`, `\%`, `\_` are special; any other `\X` (such as `\a`, `\f`,
+/// `\v`) drops the backslash and yields `X`.
+fn mysql_unescape_string(raw: &str, quote: char) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == quote && chars.peek() == Some(&quote) {
+            chars.next();
+            out.push(quote);
+        } else if c == '\\' {
+            match chars.next() {
+                Some('0') => out.push('\0'),
+                Some('\'') => out.push('\''),
+                Some('"') => out.push('"'),
+                Some('b') => out.push('\x08'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('Z') => out.push('\x1a'),
+                Some('\\') => out.push('\\'),
+                Some('%') => {
+                    out.push('\\');
+                    out.push('%');
+                }
+                Some('_') => {
+                    out.push('\\');
+                    out.push('_');
+                }
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn mysql_unescape_string_tokens(tokens: &mut [TokenWithSpan]) {
+    for tok in tokens.iter_mut() {
+        match &mut tok.token {
+            Token::SingleQuotedString(s) => *s = mysql_unescape_string(s, '\''),
+            Token::DoubleQuotedString(s) => *s = mysql_unescape_string(s, '"'),
+            Token::Word(w) if w.quote_style == Some('`') && w.value.contains("``") => {
+                w.value = w.value.replace("``", "`");
+            }
+            _ => {}
+        }
+    }
+}
+
 /// `sql`'s statements, read by sqlparser's MySQL dialect with a user
 /// variable named by a quoted name read as MySQL reads it (see
 /// [`join_quoted_user_variables`]).
 pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
     let dialect = MySqlDialect {};
     let mut tokens = Tokenizer::new(&dialect, sql)
-        .with_unescape(true)
+        .with_unescape(false)
         .tokenize_with_location()?;
+    mysql_unescape_string_tokens(&mut tokens);
     join_quoted_user_variables(&mut tokens);
     parenthesize_json_arrow_ops(&mut tokens);
     SqlParser::new(&dialect)
         .with_tokens_with_locations(tokens)
         .parse_statements()
+}
+
+/// Format a `sqlparser` error in MySQL 8.0's standard 1064 syntax-error shape:
+/// `You have an error in your SQL syntax; check the manual that corresponds to
+/// your MySQL server version for the right syntax to use near '<excerpt>' at line <N>`.
+pub(crate) fn format_mysql_syntax_error(sql: &str, err: &ParserError) -> String {
+    let msg = err.to_string();
+    if let Some(loc) = msg.rsplit_once(" at Line: ") {
+        let rest = loc.1;
+        if let Some((line_s, col_s)) = rest.split_once(", Column: ") {
+            if let (Ok(line), Ok(col)) = (
+                line_s.trim().parse::<usize>(),
+                col_s.trim().parse::<usize>(),
+            ) {
+                let near = sql_excerpt_at(sql, line, col);
+                return format!(
+                    "You have an error in your SQL syntax; check the manual that corresponds to \
+                     your MySQL server version for the right syntax to use near '{near}' at line {line}"
+                );
+            }
+        }
+    }
+    let line = sql.lines().count().max(1);
+    format!(
+        "You have an error in your SQL syntax; check the manual that corresponds to \
+         your MySQL server version for the right syntax to use near '' at line {line}"
+    )
+}
+
+fn sql_excerpt_at(sql: &str, line: usize, col: usize) -> &str {
+    let target_line = line.max(1);
+    let mut cur_line = 1usize;
+    let mut line_start = 0usize;
+    for (idx, b) in sql.bytes().enumerate() {
+        if cur_line == target_line {
+            break;
+        }
+        if b == b'\n' {
+            cur_line += 1;
+            line_start = idx + 1;
+        }
+    }
+    if cur_line != target_line {
+        return "";
+    }
+    let line_slice = &sql[line_start..];
+    let byte_off = line_slice
+        .char_indices()
+        .nth(col.saturating_sub(1))
+        .map(|(i, _)| i)
+        .unwrap_or(line_slice.len());
+    // MySQL's yacc grammar rejects `GENERATED ... AS (SELECT ...)` right at `SELECT`,
+    // whereas sqlparser consumes `SELECT` before failing on the following token.
+    let prefix = line_slice[..byte_off].trim_end();
+    let adjusted_off = if prefix.len() >= 6
+        && prefix.as_bytes()[prefix.len() - 6..].eq_ignore_ascii_case(b"SELECT")
+        && prefix[..prefix.len() - 6].trim_end().ends_with('(')
+    {
+        let before_sel = prefix[..prefix.len() - 6].trim_end();
+        let before_paren = before_sel[..before_sel.len() - 1].trim_end();
+        if before_paren.len() >= 2
+            && before_paren.as_bytes()[before_paren.len() - 2..].eq_ignore_ascii_case(b"AS")
+        {
+            prefix.len() - 6
+        } else {
+            byte_off
+        }
+    } else {
+        byte_off
+    };
+    let rest = &line_slice[adjusted_off..];
+    if rest.len() <= 80 {
+        rest
+    } else {
+        let mut end = 80;
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        &rest[..end]
+    }
+}
+
+/// Rewrite table-level `) charset <name>` (only when `)` closes back to paren
+/// depth 0) into `) DEFAULT CHARSET=<name>`, leaving column-level
+/// `VARCHAR(20) charset latin1` untouched for `RE_COL_CHARSET`.
+fn rewrite_table_charset_outside_parens(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && q != b'`' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    if i < len && bytes[i] == q {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = (depth - 1).max(0);
+            if depth == 0 {
+                let mut p = i + 1;
+                while p < len && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p > i + 1
+                    && p + 7 <= len
+                    && bytes[p..p + 7].eq_ignore_ascii_case(b"CHARSET")
+                    && (p + 7 == len || !bytes[p + 7].is_ascii_alphanumeric())
+                {
+                    let mut q = p + 7;
+                    while q < len && bytes[q].is_ascii_whitespace() {
+                        q += 1;
+                    }
+                    let name_start = q;
+                    while q < len && (bytes[q].is_ascii_alphanumeric() || bytes[q] == b'_') {
+                        q += 1;
+                    }
+                    if q > name_start {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(len + 16));
+                        buf.push_str(&sql[last..i]);
+                        buf.push_str(") DEFAULT CHARSET=");
+                        buf.push_str(&sql[name_start..q]);
+                        last = q;
+                        i = q;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
+/// Convert double-quoted member literals inside `ENUM("a","b")` and `SET("a","b")`
+/// to single-quoted strings so `sqlparser` 0.61 parses them cleanly.
+fn rewrite_enum_set_double_quotes(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && q != b'`' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    if i < len && bytes[i] == q {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if !word.eq_ignore_ascii_case("ENUM") && !word.eq_ignore_ascii_case("SET") {
+                continue;
+            }
+            let mut p = i;
+            while p < len && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= len || bytes[p] != b'(' {
+                continue;
+            }
+            // Scan inside `ENUM(...)` / `SET(...)` converting `"..."` -> `'...'`.
+            let open = p;
+            p += 1;
+            let mut has_dq = false;
+            let mut inner = String::new();
+            let mut ok = true;
+            while p < len && bytes[p] != b')' {
+                if bytes[p] == b'"' {
+                    has_dq = true;
+                    p += 1;
+                    inner.push('\'');
+                    while p < len {
+                        if bytes[p] == b'\\' && p + 1 < len {
+                            let next_ch = sql[p + 1..].chars().next().unwrap();
+                            if next_ch == '"' {
+                                inner.push('"');
+                            } else {
+                                inner.push('\\');
+                                inner.push(next_ch);
+                            }
+                            p += 1 + next_ch.len_utf8();
+                            continue;
+                        }
+                        if bytes[p] == b'"' {
+                            p += 1;
+                            if p < len && bytes[p] == b'"' {
+                                inner.push('"');
+                                p += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        if bytes[p] == b'\'' {
+                            inner.push_str("''");
+                            p += 1;
+                            continue;
+                        }
+                        let ch = sql[p..].chars().next().unwrap();
+                        inner.push(ch);
+                        p += ch.len_utf8();
+                    }
+                    inner.push('\'');
+                } else if bytes[p] == b'\'' {
+                    let s = p;
+                    p += 1;
+                    while p < len {
+                        if bytes[p] == b'\\' && p + 1 < len {
+                            let next_ch = sql[p + 1..].chars().next().unwrap();
+                            p += 1 + next_ch.len_utf8();
+                            continue;
+                        }
+                        if bytes[p] == b'\'' {
+                            p += 1;
+                            if p < len && bytes[p] == b'\'' {
+                                p += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        p += 1;
+                    }
+                    inner.push_str(&sql[s..p]);
+                } else if bytes[p] == b'(' {
+                    ok = false;
+                    break;
+                } else {
+                    let ch = sql[p..].chars().next().unwrap();
+                    inner.push(ch);
+                    p += ch.len_utf8();
+                }
+            }
+            if ok && has_dq && p < len && bytes[p] == b')' {
+                let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                buf.push_str(&sql[last..=open]);
+                buf.push_str(&inner);
+                buf.push(')');
+                last = p + 1;
+                i = p + 1;
+                continue;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
 }
 
 /// Wrap MySQL JSON path shorthand `col -> 'path'` and `col ->> 'path'` in
@@ -1097,7 +1568,8 @@ impl Parser {
                 ));
             }
         }
-        let mut ast = parse_statements(&normalized)?;
+        let mut ast = parse_statements(&normalized)
+            .map_err(|e| SqlError::Parse(format_mysql_syntax_error(&normalized, &e)))?;
 
         // Fix DIV associativity: sqlparser's MySQL dialect makes DIV right-associative
         // (parses `A DIV B / C` as `A DIV (B / C)` instead of `(A DIV B) / C`).
@@ -1234,10 +1706,12 @@ impl Parser {
         static RE_LONG_BYTE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bLONG\s+BYTE\b").unwrap());
         static RE_LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bLONG\b").unwrap());
-        static RE_CHARSET: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)\)\s+charset\s+(\w+)").unwrap());
         static RE_SERIAL_DEFAULT_VALUE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bSERIAL\s+DEFAULT\s+VALUE\b").unwrap());
+        static RE_DOUBLE_PRECISION_PARENS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bDOUBLE\s+PRECISION\s*\(").unwrap());
+        static RE_REAL_PARENS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bREAL\s*\(").unwrap());
         static RE_COL_CHARSET: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bCHARSET\s+([A-Za-z0-9_]+)\b").unwrap());
         static RE_QUOTED_CHARSET: LazyLock<Regex> = LazyLock::new(|| {
@@ -1253,9 +1727,48 @@ impl Parser {
             Regex::new(r"(?i)^(\s*(?:EXPLAIN|DESC|DESCRIBE)\s+)FORMAT\s*(?:=\s*|\s+)TRADITIONAL\b")
                 .unwrap()
         });
+        static RE_SELECT_BUFFER_RESULT: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\b(SELECT\s+)SQL_BUFFER_RESULT\s+").unwrap());
+        static RE_SOUNDS_LIKE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)([A-Za-z0-9_`.]+|'[^']*')\s+SOUNDS\s+LIKE\s+([A-Za-z0-9_`.]+|'[^']*')")
+                .unwrap()
+        });
+        static RE_WEIGHT_STRING_AS: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(
+                r"(?i)\bWEIGHT_STRING\s*\(([^(),]+)\s+AS\s+(?:CHAR|BINARY)\s*\(\s*(\d+)\s*\)\s*\)",
+            )
+            .unwrap()
+        });
 
         // Process conditional comments first, before any other normalization
         let mut cur = Self::normalize_conditional_comments(sql);
+
+        // MySQL `WEIGHT_STRING(expr AS CHAR(n)|BINARY(n))` -> `WEIGHT_STRING(expr, n)`.
+        if contains_ascii_ci(&cur, "WEIGHT_STRING") {
+            if let Cow::Owned(s) =
+                replace_regex_outside_quotes(&cur, &RE_WEIGHT_STRING_AS, "WEIGHT_STRING($1, $2)")
+            {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL `a SOUNDS LIKE b` is equivalent to `SOUNDEX(a) = SOUNDEX(b)`.
+        if contains_ascii_ci(&cur, "SOUNDS") && contains_ascii_ci(&cur, "LIKE") {
+            if let Cow::Owned(s) =
+                replace_regex_outside_quotes(&cur, &RE_SOUNDS_LIKE, "(SOUNDEX($1) = SOUNDEX($2))")
+            {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // Strip MySQL SELECT SQL_BUFFER_RESULT optimizer hint
+        if contains_ascii_ci(&cur, "SQL_BUFFER_RESULT") {
+            if let Cow::Owned(s) =
+                replace_regex_outside_quotes(&cur, &RE_SELECT_BUFFER_RESULT, "$1")
+            {
+                cur = Cow::Owned(s);
+            }
+        }
 
         // sqlparser 0.61 parses FORMAT=TREE / FORMAT=JSON but rejects FORMAT=TRADITIONAL.
         if contains_ascii_ci(&cur, "TRADITIONAL") {
@@ -1436,9 +1949,29 @@ impl Parser {
             }
         }
 
-        // Replace bare `) charset <name>` and column-level `charset <name>`
+        // MySQL DDL numeric type aliases: `DOUBLE PRECISION(M,D)` -> `DOUBLE(M,D)`,
+        // `REAL(M,D)` -> `DOUBLE(M,D)`, and `FIXED[(M[,D])]` -> `DECIMAL[(M[,D])]`.
+        if contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER") {
+            if contains_ascii_ci(&cur, "DOUBLE") && contains_ascii_ci(&cur, "PRECISION") {
+                if let Cow::Owned(s) =
+                    replace_regex_outside_quotes(&cur, &RE_DOUBLE_PRECISION_PARENS, "DOUBLE(")
+                {
+                    cur = Cow::Owned(s);
+                }
+            }
+            if contains_ascii_ci(&cur, "REAL") {
+                if let Cow::Owned(s) =
+                    replace_regex_outside_quotes(&cur, &RE_REAL_PARENS, "DOUBLE(")
+                {
+                    cur = Cow::Owned(s);
+                }
+            }
+        }
+
+        // Replace table-level `) charset <name>` (at paren depth 0) and
+        // column-level `charset <name>` (inside column definitions).
         if contains_ascii_ci(&cur, "CHARSET") {
-            if let Cow::Owned(s) = RE_CHARSET.replace_all(&cur, ") DEFAULT CHARSET=$1") {
+            if let Cow::Owned(s) = rewrite_table_charset_outside_parens(&cur) {
                 cur = Cow::Owned(s);
             }
             if contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER") {
@@ -1447,6 +1980,16 @@ impl Parser {
                 {
                     cur = Cow::Owned(s);
                 }
+            }
+        }
+
+        // MySQL allows double-quoted member strings inside `ENUM("a","b")` / `SET("a","b")`.
+        if (contains_ascii_ci(&cur, "ENUM") || contains_ascii_ci(&cur, "SET"))
+            && cur.contains('"')
+            && (contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER"))
+        {
+            if let Cow::Owned(s) = rewrite_enum_set_double_quotes(&cur) {
+                cur = Cow::Owned(s);
             }
         }
 
@@ -1481,7 +2024,9 @@ impl Parser {
                     || contains_ascii_ci(&cur, "BINARY")
                     || contains_ascii_ci(&cur, "ADD")
                     || contains_ascii_ci(&cur, "COMMENT")
-                    || contains_ascii_ci(&cur, "ORDER")))
+                    || contains_ascii_ci(&cur, "ORDER")
+                    || contains_ascii_ci(&cur, "SIGNED")
+                    || contains_ascii_ci(&cur, "FIXED")))
             || (contains_ascii_ci(&cur, "DROP") && contains_ascii_ci(&cur, "INDEX"))
             || (contains_ascii_ci(&cur, "SHOW")
                 && (contains_ascii_ci(&cur, "INDEX") || contains_ascii_ci(&cur, "KEYS")))
@@ -1491,6 +2036,13 @@ impl Parser {
             || contains_ascii_ci(&cur, "DELETE")
         {
             if let Cow::Owned(s) = Self::normalize_index_syntax(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL compound INTERVAL units (`DAY_SECOND`, `YEAR_MONTH`, etc.) -> SQL `DAY TO SECOND`.
+        if contains_ascii_ci(&cur, "INTERVAL") {
+            if let Cow::Owned(s) = normalize_mysql_compound_intervals(&cur) {
                 cur = Cow::Owned(s);
             }
         }
@@ -2331,6 +2883,12 @@ impl Parser {
             }
         }
 
+        // MySQL `CREATE SCHEMA ...` is an exact synonym for `CREATE DATABASE ...`,
+        // and sqlparser only accepts `CHARACTER SET`/`COLLATE` options on `CREATE DATABASE`.
+        if word_eq(0, "CREATE") && word_eq(1, "SCHEMA") {
+            return Cow::Owned(format!("CREATE DATABASE{}", &sql[toks[1].end..]));
+        }
+
         // Top-level `ALTER DATABASE|SCHEMA [db] [DEFAULT] CHARACTER SET|CHARSET [=] cs [[DEFAULT] COLLATE [=] col]`
         if word_eq(0, "ALTER") && (word_eq(1, "DATABASE") || word_eq(1, "SCHEMA")) {
             let mut k = 2usize;
@@ -2771,11 +3329,12 @@ impl Parser {
                             || (t.kind == TokKind::Other
                                 && sql.as_bytes().get(t.start) == Some(&b'"'))
                     }) {
-                        let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                        let sentinel = quote_backtick(ALTER_TBL_COMMENT_SENTINEL);
+                        let raw_lit = &sql[toks[k].start..toks[k].end];
                         edits.push((
                             toks[idx].start,
                             toks[k].end,
-                            format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                            format!("ALTER COLUMN {sentinel} SET DEFAULT {raw_lit}"),
                         ));
                         idx = k + 1;
                         continue;
@@ -2787,14 +3346,22 @@ impl Parser {
                 {
                     let mut k = idx + 2;
                     let mut end_tok = None;
+                    let mut items: Vec<String> = Vec::new();
                     while k < toks.len() {
                         if is_ident_tok(k) {
+                            let col = unquote_ident(&toks[k]);
+                            let mut dir = "A";
                             end_tok = Some(k);
                             k += 1;
-                            if word_eq(k, "ASC") || word_eq(k, "DESC") {
+                            if word_eq(k, "ASC") {
+                                end_tok = Some(k);
+                                k += 1;
+                            } else if word_eq(k, "DESC") {
+                                dir = "D";
                                 end_tok = Some(k);
                                 k += 1;
                             }
+                            items.push(format!("{col}\x1e{dir}"));
                             if toks.get(k).is_some_and(|t| t.kind == TokKind::Comma)
                                 && is_ident_tok(k + 1)
                                 && !(word_eq(k + 1, "ADD")
@@ -2821,11 +3388,12 @@ impl Parser {
                         break;
                     }
                     if let Some(et) = end_tok {
-                        let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                        let sentinel = quote_backtick(ALTER_TBL_ORDER_BY_SENTINEL);
+                        let spec = items.join("\x1f").replace('\'', "''");
                         edits.push((
                             toks[idx].start,
                             toks[et].end,
-                            format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                            format!("ALTER COLUMN {sentinel} SET DEFAULT '{spec}'"),
                         ));
                         idx = k;
                         continue;
@@ -2918,26 +3486,64 @@ impl Parser {
                     idx += 2;
                     continue;
                 }
-                // MySQL `NUMERIC [ (p[,s]) ] UNSIGNED` -> `DECIMAL ... UNSIGNED`
-                // (`sqlparser` 0.61 parses `DECIMAL UNSIGNED` but not `NUMERIC UNSIGNED`).
-                if text.eq_ignore_ascii_case("NUMERIC") {
+                // SIGNED is the default numeric column attribute, and FIXED is
+                // a MySQL synonym for DECIMAL. Limit these normalizations to
+                // column type positions so CAST AS SIGNED and columns/indexes
+                // named `fixed` survive untouched.
+                let type_position = if in_create_body {
+                    clause_start_idx.is_some_and(|start| {
+                        idx == start + 1
+                            && !(word_eq(start, "PRIMARY")
+                                || word_eq(start, "UNIQUE")
+                                || word_eq(start, "KEY")
+                                || word_eq(start, "INDEX")
+                                || word_eq(start, "CONSTRAINT")
+                                || word_eq(start, "FOREIGN")
+                                || word_eq(start, "CHECK")
+                                || word_eq(start, "FULLTEXT")
+                                || word_eq(start, "SPATIAL"))
+                    })
+                } else {
+                    alter_clause_start_idx.is_some_and(|start| {
+                        let change = word_eq(start, "CHANGE");
+                        let column = word_eq(start + 1, "COLUMN");
+                        let is_col_op = change
+                            || word_eq(start, "MODIFY")
+                            || (word_eq(start, "ADD")
+                                && !(word_eq(start + 1, "PRIMARY")
+                                    || word_eq(start + 1, "UNIQUE")
+                                    || word_eq(start + 1, "KEY")
+                                    || word_eq(start + 1, "INDEX")
+                                    || word_eq(start + 1, "CONSTRAINT")
+                                    || word_eq(start + 1, "FOREIGN")
+                                    || word_eq(start + 1, "CHECK")
+                                    || word_eq(start + 1, "FULLTEXT")
+                                    || word_eq(start + 1, "SPATIAL")
+                                    || word_eq(start + 1, "PARTITION")));
+                        is_col_op && idx == start + 2 + usize::from(change) + usize::from(column)
+                    })
+                };
+                if type_position && is_numeric_column_type(text) {
                     let mut after = idx + 1;
-                    if toks.get(after).is_some_and(|t| t.kind == TokKind::LParen) {
-                        let mut pdepth = 1i32;
+                    if word_eq(idx, "DOUBLE") && word_eq(after, "PRECISION") {
                         after += 1;
-                        while after < toks.len() && pdepth > 0 {
-                            match toks[after].kind {
-                                TokKind::LParen => pdepth += 1,
-                                TokKind::RParen => pdepth -= 1,
-                                _ => {}
-                            }
+                    }
+                    if toks.get(after).is_some_and(|t| t.kind == TokKind::LParen) {
+                        while after < toks.len() && toks[after].kind != TokKind::RParen {
                             after += 1;
                         }
+                        after += 1;
                     }
-                    if word_eq(after, "UNSIGNED") {
+                    if word_eq(after, "SIGNED") {
+                        edits.push((toks[after].start, toks[after].end, String::new()));
+                    }
+                    // sqlparser does not support MySQL's FIXED synonym, and only
+                    // accepts UNSIGNED on the DECIMAL spelling.
+                    if word_eq(idx, "FIXED")
+                        || ((word_eq(idx, "NUMERIC") || word_eq(idx, "DEC"))
+                            && word_eq(after, "UNSIGNED"))
+                    {
                         edits.push((tok.start, tok.end, "DECIMAL".to_string()));
-                        idx += 1;
-                        continue;
                     }
                 }
                 // MySQL column shorthand `CHAR ASCII` / `VARCHAR(n) ASCII` -> `CHARACTER SET latin1`
@@ -3437,7 +4043,7 @@ impl Parser {
             if let (Some(bin_start), Some(op_start), Some(op_end)) = (bin_start, op_start, op_end) {
                 if bin_start < op_start && op_start < op_end && op_end <= sql.len() {
                     let operand_sql = &sql[op_start..op_end];
-                    edits.push((bin_start, op_end, format!("CAST({operand_sql} AS BINARY)")));
+                    edits.push((bin_start, op_end, format!("__BINARY_EXPR({operand_sql})")));
                     i = end_idx + 1;
                     continue;
                 }
@@ -4314,5 +4920,76 @@ mod tests {
             "CREATE TABLE tb3 (f119 CHAR BINARY NOT NULL DEFAULT b'101', f120 CHAR ASCII NOT NULL DEFAULT b'101', f121 VARCHAR(10) UNICODE BINARY, f171 NUMERIC UNSIGNED, f172 NUMERIC(10, 2) UNSIGNED)"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn mysql_syntax_error_matches_standard_near_line_format() {
+        let err = Parser::parse_one("UPDATE t4 SET c1=11:11:11 WHERE c2=NULL").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "You have an error in your SQL syntax; check the manual that corresponds to \
+             your MySQL server version for the right syntax to use near ':11:11 WHERE c2=NULL' at line 1"
+        );
+    }
+
+    #[test]
+    fn mysql_string_backslash_escapes() {
+        let stmts =
+            parse_statements(r"SELECT '\a', '\f', '\v', '\n', '\t', '\%', '\_', '\\', ''''")
+                .unwrap();
+        let Statement::Query(q) = &stmts[0] else {
+            panic!("expected query");
+        };
+        let sp::SetExpr::Select(sel) = q.body.as_ref() else {
+            panic!("expected select");
+        };
+        let vals: Vec<String> = sel
+            .projection
+            .iter()
+            .map(|p| match p {
+                sp::SelectItem::UnnamedExpr(sp::Expr::Value(v)) => match &v.value {
+                    sp::Value::SingleQuotedString(s) => s.clone(),
+                    other => panic!("unexpected value: {other:?}"),
+                },
+                other => panic!("unexpected proj: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            vals,
+            vec!["a", "f", "v", "\n", "\t", r"\%", r"\_", r"\", "'"]
+        );
+    }
+
+    #[test]
+    fn mysql_backtick_escaped_user_variable() {
+        let stmts = parse_statements("SELECT @`i``j`, @\"i`j\"").unwrap();
+        let Statement::Query(q) = &stmts[0] else {
+            panic!("expected query");
+        };
+        let sp::SetExpr::Select(sel) = q.body.as_ref() else {
+            panic!("expected select");
+        };
+        let names: Vec<String> = sel
+            .projection
+            .iter()
+            .map(|p| match p {
+                sp::SelectItem::UnnamedExpr(sp::Expr::Identifier(id)) => {
+                    user_variable_key(id.value.strip_prefix('@').unwrap())
+                }
+                other => panic!("unexpected proj: {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, vec!["i`j", "i`j"]);
+    }
+
+    #[test]
+    fn sql_excerpt_after_non_ascii_does_not_panic() {
+        let err = Parser::parse_one("INSERT INTO t VALUES ('日本' 5)").unwrap_err();
+        assert!(err.to_string().contains("syntax"), "got: {err}");
+    }
+
+    #[test]
+    fn enum_double_quote_backslash_before_non_ascii_does_not_panic() {
+        assert!(Parser::parse_one(r#"CREATE TABLE t (a ENUM("\é"), b ENUM('\é'))"#).is_ok());
     }
 }

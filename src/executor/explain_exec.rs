@@ -32,6 +32,7 @@ pub struct ExplainExecutor {
     temp: Option<Arc<SessionStorage>>,
     rows: Vec<Row>,
     cursor: usize,
+    diagnostics: Vec<crate::sql::DiagnosticCondition>,
 }
 
 impl ExplainExecutor {
@@ -48,6 +49,7 @@ impl ExplainExecutor {
             temp,
             rows: Vec::new(),
             cursor: 0,
+            diagnostics: Vec::new(),
         }
     }
 }
@@ -59,6 +61,7 @@ impl Executor for ExplainExecutor {
         let catalog_guard = self.catalog.read();
         let view = SchemaView::with_temp(&catalog_guard, temp_map.as_ref());
 
+        self.diagnostics.clear();
         match self.format {
             ExplainFormat::Traditional => {
                 self.rows = walk_plan(&self.inner, view);
@@ -77,6 +80,14 @@ impl Executor for ExplainExecutor {
                         "NULL",
                         "No tables used",
                     ]));
+                }
+                if let Some(note) = format_explain_note_1003(&self.inner) {
+                    self.diagnostics.push(crate::sql::DiagnosticCondition {
+                        level: crate::sql::DiagnosticLevel::Note,
+                        code: 1003,
+                        sqlstate: "01000".to_string(),
+                        message: note,
+                    });
                 }
             }
             ExplainFormat::Tree => {
@@ -107,6 +118,10 @@ impl Executor for ExplainExecutor {
 
     async fn close(&mut self) -> ExecutorResult<()> {
         Ok(())
+    }
+
+    fn take_diagnostics(&mut self) -> Vec<crate::sql::DiagnosticCondition> {
+        std::mem::take(&mut self.diagnostics)
     }
 }
 
@@ -248,12 +263,12 @@ fn public_visible_schemas(def: &TableDef) -> Vec<KeySchema> {
             }
         }
         if valid && !parts.is_empty() {
-            out.push(KeySchema {
-                index_id: idx.id,
-                index_name: idx.name.clone(),
-                unique: idx.unique,
+            out.push(KeySchema::for_index(
+                idx.id,
+                idx.name.clone(),
                 parts,
-            });
+                idx.unique,
+            ));
         }
     }
     out
@@ -298,8 +313,8 @@ fn table_row_estimate(table: &TableName, view: SchemaView<'_>) -> u64 {
 }
 
 /// Estimate `filtered` percentage (`"100.00"` when no residual filter; reduced
-/// per top-level AND conjunct otherwise).
-fn filtered_pct(filter: Option<&ResolvedExpr>) -> String {
+/// per top-level AND conjunct otherwise, floored at `1 / est_rows` as in MySQL).
+fn filtered_pct(filter: Option<&ResolvedExpr>, est_rows: u64) -> String {
     let Some(f) = filter else {
         return "100.00".to_string();
     };
@@ -317,7 +332,9 @@ fn filtered_pct(filter: Option<&ResolvedExpr>) -> String {
         }
     }
     let n = count_and(f).min(4) as i32;
-    let pct = (100.0 * 0.1_f64.powi(n)).clamp(1.0, 100.0);
+    let rows = est_rows.max(1) as f64;
+    let min_pct = (100.0 / rows).min(100.0);
+    let pct = (100.0 * 0.1_f64.powi(n)).max(min_pct).clamp(1.0, 100.0);
     format!("{pct:.2}")
 }
 
@@ -406,8 +423,9 @@ fn collect_explain_rows(
                 push_extra(&mut e, "Using where");
             }
             let possible = compute_possible_keys(table, None, filter.as_ref(), ctx.view);
-            let rows_est = table_row_estimate(table, ctx.view).to_string();
-            let filtered = filtered_pct(filter.as_ref());
+            let est_rows = table_row_estimate(table, ctx.view);
+            let rows_est = est_rows.to_string();
+            let filtered = filtered_pct(filter.as_ref(), est_rows);
             rows.push(make_explain_row([
                 &qid,
                 sel_type,
@@ -449,7 +467,7 @@ fn collect_explain_rows(
                         .and_then(|idx| index_key_len(def, idx, idx.parts.len()))
                 })
                 .map_or_else(|| "NULL".to_string(), |n| n.to_string());
-            let filtered = filtered_pct(remaining_filter.as_ref());
+            let filtered = filtered_pct(remaining_filter.as_ref(), 1);
             rows.push(make_explain_row([
                 &qid,
                 sel_type,
@@ -493,8 +511,9 @@ fn collect_explain_rows(
                 })
                 .map_or_else(|| "NULL".to_string(), |n| n.to_string());
             let table_rows = table_row_estimate(table, ctx.view);
-            let rows_est = (keys.len() as u64).min(table_rows).max(1).to_string();
-            let filtered = filtered_pct(remaining_filter.as_ref());
+            let est_rows = (keys.len() as u64).min(table_rows).max(1);
+            let rows_est = est_rows.to_string();
+            let filtered = filtered_pct(remaining_filter.as_ref(), est_rows);
             rows.push(make_explain_row([
                 &qid,
                 sel_type,
@@ -546,11 +565,11 @@ fn collect_explain_rows(
                 })
                 .map_or_else(|| "NULL".to_string(), |n| n.to_string());
             let table_rows = table_row_estimate(table, ctx.view);
-            let rows_est = ((table_rows as f64 * 0.25).round() as u64)
+            let est_rows = ((table_rows as f64 * 0.25).round() as u64)
                 .max(1)
-                .min(table_rows)
-                .to_string();
-            let filtered = filtered_pct(remaining_filter.as_ref());
+                .min(table_rows);
+            let rows_est = est_rows.to_string();
+            let filtered = filtered_pct(remaining_filter.as_ref(), est_rows);
             rows.push(make_explain_row([
                 &qid,
                 sel_type,
@@ -604,10 +623,10 @@ fn collect_explain_rows(
                 .get_table(table)
                 .and_then(|def| schema_key_len(def, key_schema, used_parts))
                 .map_or_else(|| "NULL".to_string(), |n| n.to_string());
-            let rows_est =
-                estimate_range_rows(table, key_schema, range_source, *covering, ctx.view)
-                    .to_string();
-            let filtered = filtered_pct(remaining_filter.as_ref());
+            let est_rows =
+                estimate_range_rows(table, key_schema, range_source, *covering, ctx.view);
+            let rows_est = est_rows.to_string();
+            let filtered = filtered_pct(remaining_filter.as_ref(), est_rows);
             rows.push(make_explain_row([
                 &qid,
                 sel_type,
@@ -829,7 +848,8 @@ fn collect_explain_rows(
             if !order_by.is_empty() {
                 push_extra(&mut e, "Using filesort");
             }
-            let filtered = filtered_pct(filter.as_ref());
+            let est_rows = rows_est.parse::<u64>().unwrap_or(1);
+            let filtered = filtered_pct(filter.as_ref(), est_rows);
             rows.push(make_explain_row([
                 &qid,
                 dml_type,
@@ -1686,4 +1706,399 @@ fn format_explain_json_block(
 fn format_explain_json(plan: &PhysicalPlan, view: SchemaView<'_>) -> String {
     let root = serde_json::json!({ "query_block": format_explain_json_block(plan, view, 1) });
     serde_json::to_string_pretty(&root).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// Format MySQL 8.0 `Note 1003` (`/* select#1 */ select ...`) for traditional
+/// `EXPLAIN` output.
+fn format_explain_note_1003(plan: &PhysicalPlan) -> Option<String> {
+    let mut tables: Vec<TableName> = Vec::new();
+    let mut filters: Vec<&ResolvedExpr> = Vec::new();
+    let mut projections: Option<&[(ResolvedExpr, String)]> = None;
+    collect_note_parts(plan, &mut tables, &mut filters, &mut projections);
+
+    let default_db = tables
+        .first()
+        .map(|t| t.database.as_str())
+        .unwrap_or("test");
+
+    let mut out = String::from("/* select#1 */ select ");
+    if let Some(exprs) = projections {
+        for (idx, (expr, alias)) in exprs.iter().enumerate() {
+            if idx > 0 {
+                out.push(',');
+            }
+            let rendered = format_note_expr(expr, default_db, &tables);
+            let _ = write!(out, "{rendered} AS `{alias}`");
+        }
+    } else if let Some(first) = tables.first() {
+        let _ = write!(out, "`{}`.`{}`.*", first.database, first.table);
+    } else {
+        out.push('1');
+    }
+
+    if !tables.is_empty() {
+        out.push_str(" from ");
+        if let Some(from_clause) = render_note_from(plan, default_db, &tables) {
+            out.push_str(&from_clause);
+        } else {
+            for (idx, tbl) in tables.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(" join ");
+                }
+                let _ = write!(out, "`{}`.`{}`", tbl.database, tbl.table);
+            }
+        }
+    }
+
+    if !filters.is_empty() {
+        out.push_str(" where ");
+        if filters.len() == 1 {
+            out.push_str(&format_note_expr(filters[0], default_db, &tables));
+        } else {
+            out.push('(');
+            for (idx, f) in filters.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(" and ");
+                }
+                out.push_str(&format_note_expr(f, default_db, &tables));
+            }
+            out.push(')');
+        }
+    }
+    Some(out)
+}
+
+fn collect_note_parts<'a>(
+    plan: &'a PhysicalPlan,
+    tables: &mut Vec<TableName>,
+    filters: &mut Vec<&'a ResolvedExpr>,
+    projections: &mut Option<&'a [(ResolvedExpr, String)]>,
+) {
+    match plan {
+        PhysicalPlan::Project { input, expressions } => {
+            if projections.is_none() {
+                *projections = Some(expressions.as_slice());
+            }
+            collect_note_parts(input, tables, filters, projections);
+        }
+        PhysicalPlan::Filter { input, predicate } => {
+            filters.push(predicate);
+            collect_note_parts(input, tables, filters, projections);
+        }
+        PhysicalPlan::TableScan { table, filter, .. } => {
+            tables.push(table.clone());
+            if let Some(f) = filter {
+                filters.push(f);
+            }
+        }
+        PhysicalPlan::PointGet {
+            table,
+            remaining_filter,
+            ..
+        }
+        | PhysicalPlan::MultiGet {
+            table,
+            remaining_filter,
+            ..
+        }
+        | PhysicalPlan::RangeScan {
+            table,
+            remaining_filter,
+            ..
+        }
+        | PhysicalPlan::MultiRange {
+            table,
+            remaining_filter,
+            ..
+        } => {
+            tables.push(table.clone());
+            if let Some(f) = remaining_filter {
+                filters.push(f);
+            }
+        }
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::NestedLoopJoin { left, right, .. } => {
+            collect_note_parts(left, tables, filters, projections);
+            collect_note_parts(right, tables, filters, projections);
+        }
+        PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::HashDistinct { input }
+        | PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::Window { input, .. } => {
+            collect_note_parts(input, tables, filters, projections);
+        }
+        PhysicalPlan::Explain { inner, .. } => {
+            collect_note_parts(inner, tables, filters, projections);
+        }
+        _ => {}
+    }
+}
+
+fn find_col_table(plan: &PhysicalPlan, col_idx: usize) -> Option<&TableName> {
+    match plan {
+        PhysicalPlan::TableScan { table, .. }
+        | PhysicalPlan::PointGet { table, .. }
+        | PhysicalPlan::MultiGet { table, .. }
+        | PhysicalPlan::RangeScan { table, .. }
+        | PhysicalPlan::MultiRange { table, .. } => Some(table),
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::NestedLoopJoin { left, right, .. } => {
+            let lw = left.output_columns().len();
+            if col_idx < lw {
+                find_col_table(left, col_idx)
+            } else {
+                find_col_table(right, col_idx - lw)
+            }
+        }
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::HashDistinct { input } => find_col_table(input, col_idx),
+        PhysicalPlan::Explain { inner, .. } => find_col_table(inner, col_idx),
+        _ => None,
+    }
+}
+
+fn render_note_from(plan: &PhysicalPlan, default_db: &str, tables: &[TableName]) -> Option<String> {
+    use crate::planner::logical::JoinType;
+    match plan {
+        PhysicalPlan::TableScan { table, .. }
+        | PhysicalPlan::PointGet { table, .. }
+        | PhysicalPlan::MultiGet { table, .. }
+        | PhysicalPlan::RangeScan { table, .. }
+        | PhysicalPlan::MultiRange { table, .. } => {
+            Some(format!("`{}`.`{}`", table.database, table.table))
+        }
+        PhysicalPlan::HashJoin {
+            left,
+            right,
+            join_type,
+            left_keys,
+            right_keys,
+            condition,
+            ..
+        } => {
+            let l_str = render_note_from(left, default_db, tables)?;
+            let r_str = render_note_from(right, default_db, tables)?;
+            let kw = match join_type {
+                JoinType::Left => "left join",
+                JoinType::Right => "right join",
+                JoinType::Full => "full join",
+                JoinType::Inner | JoinType::Cross => "join",
+            };
+            let l_cols = left.output_columns();
+            let r_cols = right.output_columns();
+            let mut on_parts = Vec::new();
+            let qual = |side: &PhysicalPlan, idx: usize, col_name: &str| -> String {
+                match find_col_table(side, idx) {
+                    Some(tn) => format!("`{}`.`{}`.`{col_name}`", tn.database, tn.table),
+                    None => format!("`{col_name}`"),
+                }
+            };
+            for (&lk, &rk) in left_keys.iter().zip(right_keys.iter()) {
+                if let (Some(lc), Some(rc)) = (l_cols.get(lk), r_cols.get(rk)) {
+                    let l_qual = qual(left, lk, &lc.name);
+                    let r_qual = qual(right, rk, &rc.name);
+                    on_parts.push(format!("({l_qual} = {r_qual})"));
+                }
+            }
+            if let Some(cond) = condition {
+                on_parts.push(format_note_expr(cond, default_db, tables));
+            }
+            if on_parts.is_empty() {
+                Some(format!("{l_str} {kw} {r_str}"))
+            } else {
+                Some(format!(
+                    "{l_str} {kw} {r_str} on({})",
+                    on_parts.join(" and ")
+                ))
+            }
+        }
+        PhysicalPlan::NestedLoopJoin {
+            left,
+            right,
+            join_type,
+            condition,
+        } => {
+            let l_str = render_note_from(left, default_db, tables)?;
+            let r_str = render_note_from(right, default_db, tables)?;
+            let kw = match join_type {
+                JoinType::Left => "left join",
+                JoinType::Right => "right join",
+                JoinType::Full => "full join",
+                JoinType::Inner | JoinType::Cross => "join",
+            };
+            if let Some(cond) = condition {
+                let rendered = format_note_expr(cond, default_db, tables);
+                Some(format!("{l_str} {kw} {r_str} on({rendered})"))
+            } else {
+                Some(format!("{l_str} {kw} {r_str}"))
+            }
+        }
+        PhysicalPlan::Project { input, .. }
+        | PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::HashDistinct { input }
+        | PhysicalPlan::HashAggregate { input, .. }
+        | PhysicalPlan::Window { input, .. } => render_note_from(input, default_db, tables),
+        PhysicalPlan::Explain { inner, .. } => render_note_from(inner, default_db, tables),
+        _ => None,
+    }
+}
+
+fn format_note_expr(expr: &ResolvedExpr, default_db: &str, tables: &[TableName]) -> String {
+    use crate::planner::logical::{BinaryOp, Literal, UnaryOp};
+    match expr {
+        ResolvedExpr::Column(c) => {
+            let db = tables
+                .iter()
+                .find(|t| t.table.eq_ignore_ascii_case(&c.table))
+                .map(|t| t.database.as_str())
+                .unwrap_or(default_db);
+            if c.table.is_empty() {
+                format!("`{}`", c.name)
+            } else {
+                format!("`{db}`.`{}`.`{}`", c.table, c.name)
+            }
+        }
+        ResolvedExpr::Literal(lit) => match lit {
+            Literal::Null => "NULL".to_string(),
+            Literal::Boolean(b) => {
+                if *b {
+                    "1".to_string()
+                } else {
+                    "0".to_string()
+                }
+            }
+            Literal::Integer(n) => n.to_string(),
+            Literal::UnsignedInteger(n) => n.to_string(),
+            Literal::Float(f) => format!("{f}"),
+            Literal::Decimal(value, scale) => {
+                crate::executor::datum::format_decimal(*value, *scale)
+            }
+            Literal::String(s) => format!("'{}'", s.replace('\'', "''")),
+            Literal::Blob(b) => format!(
+                "0x{}",
+                b.iter().map(|x| format!("{x:02x}")).collect::<String>()
+            ),
+            Literal::Placeholder(_) => "?".to_string(),
+        },
+        ResolvedExpr::BinaryOp {
+            left, op, right, ..
+        } => {
+            let op_str = match op {
+                BinaryOp::Eq => "=",
+                BinaryOp::NotEq => "<>",
+                BinaryOp::Lt => "<",
+                BinaryOp::LtEq => "<=",
+                BinaryOp::Gt => ">",
+                BinaryOp::GtEq => ">=",
+                BinaryOp::Spaceship => "<=>",
+                BinaryOp::And => "and",
+                BinaryOp::Or => "or",
+                BinaryOp::Xor => "xor",
+                BinaryOp::Add => "+",
+                BinaryOp::Sub => "-",
+                BinaryOp::Mul => "*",
+                BinaryOp::Div => "/",
+                BinaryOp::IntDiv => "div",
+                BinaryOp::Mod => "%",
+                BinaryOp::Like => "like",
+                BinaryOp::NotLike => "not like",
+                BinaryOp::BitwiseAnd => "&",
+                BinaryOp::BitwiseOr => "|",
+                BinaryOp::BitwiseXor => "^",
+                BinaryOp::ShiftLeft => "<<",
+                BinaryOp::ShiftRight => ">>",
+                BinaryOp::Assign => ":=",
+            };
+            format!(
+                "({} {} {})",
+                format_note_expr(left, default_db, tables),
+                op_str,
+                format_note_expr(right, default_db, tables)
+            )
+        }
+        ResolvedExpr::UnaryOp {
+            op, expr: inner, ..
+        } => {
+            let op_str = match op {
+                UnaryOp::Not => "not ",
+                UnaryOp::Neg => "-",
+                UnaryOp::BitwiseNot => "~",
+                UnaryOp::Plus => "+",
+            };
+            format!("({op_str}{})", format_note_expr(inner, default_db, tables))
+        }
+        ResolvedExpr::IsNull {
+            expr: inner,
+            negated,
+        } => {
+            let s = format_note_expr(inner, default_db, tables);
+            if *negated {
+                format!("({s} is not null)")
+            } else {
+                format!("({s} is null)")
+            }
+        }
+        ResolvedExpr::Function { name, args, .. } => {
+            // Unwrap internal comparison coercion helpers so Note 1003 reflects
+            // the user-visible column reference.
+            if args.len() == 1
+                && (name.eq_ignore_ascii_case("__ENUM_TO_INT")
+                    || name.eq_ignore_ascii_case("__TIME_TO_NUM")
+                    || name.eq_ignore_ascii_case("__YEAR_CMP"))
+            {
+                return format_note_expr(&args[0], default_db, tables);
+            }
+            let display_name = if name.eq_ignore_ascii_case("__ROUND_VARSCALE") {
+                "round".to_string()
+            } else if name.eq_ignore_ascii_case("__TRUNCATE_VARSCALE") {
+                "truncate".to_string()
+            } else if name.eq_ignore_ascii_case("__HEX_SINGLE_BYTE") {
+                "hex".to_string()
+            } else {
+                name.to_ascii_lowercase()
+            };
+            let rendered_args: Vec<String> = args
+                .iter()
+                .map(|a| format_note_expr(a, default_db, tables))
+                .collect();
+            format!("{display_name}({})", rendered_args.join(","))
+        }
+        ResolvedExpr::Between {
+            expr: inner,
+            low,
+            high,
+            negated,
+        } => {
+            let neg = if *negated { " not" } else { "" };
+            format!(
+                "({}{neg} between {} and {})",
+                format_note_expr(inner, default_db, tables),
+                format_note_expr(low, default_db, tables),
+                format_note_expr(high, default_db, tables)
+            )
+        }
+        ResolvedExpr::InList {
+            expr: inner,
+            list,
+            negated,
+        } => {
+            let neg = if *negated { " not" } else { "" };
+            let items: Vec<String> = list
+                .iter()
+                .map(|x| format_note_expr(x, default_db, tables))
+                .collect();
+            format!(
+                "({}{neg} in ({}))",
+                format_note_expr(inner, default_db, tables),
+                items.join(",")
+            )
+        }
+        ResolvedExpr::Collate { expr: inner, .. } => format_note_expr(inner, default_db, tables),
+        _ => "?".to_string(),
+    }
 }

@@ -2,6 +2,8 @@
 //!
 //! Encodes query results into RooDB wire protocol format.
 
+use crate::catalog::DataType;
+use crate::executor::datum::Datum;
 use crate::executor::row::Row;
 use crate::planner::logical::OutputColumn;
 
@@ -249,28 +251,160 @@ pub fn encode_text_row(row: &Row) -> Vec<u8> {
     buf
 }
 
-/// Encode a result set row (text protocol), applying `ZEROFILL` zero-padding
-/// when any column carries `type_meta.zerofill`.
+/// Format a single-precision `FLOAT` column value to match MySQL `my_gcvt`
+/// (6 significant digits, fixed notation when it fits within 12 characters).
+fn format_mysql_float32(val: f32) -> String {
+    if !val.is_finite() {
+        return val.to_string();
+    }
+    if val == 0.0 {
+        return "0".to_string();
+    }
+    let neg = val.is_sign_negative();
+    let abs = val.abs() as f64;
+    // Format to 6 significant digits using scientific notation first, then
+    // render in fixed decimal if within MySQL's 12-char fixed display window.
+    let sci = format!("{abs:.5e}");
+    let (mantissa, exp_str) = sci.split_once('e').unwrap_or((&sci, "0"));
+    let exp: i32 = exp_str.parse().unwrap_or(0);
+    let digits: String = mantissa.chars().filter(|c| c.is_ascii_digit()).collect();
+    let trimmed = digits.trim_end_matches('0');
+    let sig = if trimmed.is_empty() { "0" } else { trimmed };
+
+    let fixed_opt = if exp >= 0 {
+        let int_len = (exp + 1) as usize;
+        if int_len <= 11 {
+            if sig.len() <= int_len {
+                Some(format!("{}{}", sig, "0".repeat(int_len - sig.len())))
+            } else {
+                let s = format!("{}.{}", &sig[..int_len], &sig[int_len..]);
+                (s.len() <= 12).then_some(s)
+            }
+        } else {
+            None
+        }
+    } else {
+        let zeros = (-exp - 1) as usize;
+        let s = format!("0.{}{}", "0".repeat(zeros), sig);
+        (s.len() <= 12).then_some(s)
+    };
+
+    let body = match fixed_opt {
+        Some(fixed) => fixed,
+        None => {
+            let m = if sig.len() == 1 {
+                sig.to_string()
+            } else {
+                format!("{}.{}", &sig[..1], &sig[1..])
+            };
+            let sign = if exp >= 0 { "" } else { "-" };
+            format!("{m}e{sign}{}", exp.abs())
+        }
+    };
+    if neg {
+        format!("-{body}")
+    } else {
+        body
+    }
+}
+
+/// Format a `Datum::Float` value according to column type metadata
+/// (`FLOAT(M, D)` / `DOUBLE(M, D)` fixed scale or `FLOAT` 6-sig-digit formatting).
+fn format_column_float(f: f64, col: &OutputColumn) -> Option<String> {
+    if !matches!(col.data_type, DataType::Float | DataType::Double) {
+        return None;
+    }
+    let clean = if f == 0.0 { 0.0 } else { f };
+    if let Some(scale) = col.type_meta.float_scale {
+        let s = format!("{:.prec$}", clean, prec = scale as usize);
+        if let Some(rest) = s.strip_prefix('-') {
+            if rest.bytes().all(|b| b == b'0' || b == b'.') {
+                return Some(rest.to_string());
+            }
+        }
+        return Some(s);
+    }
+    if matches!(col.data_type, DataType::Float) {
+        return Some(format_mysql_float32(clean as f32));
+    }
+    None
+}
+
+/// Format a non-NULL `Datum` into its raw MySQL text-protocol payload bytes
+/// (without length-encoding prefix), applying `YEAR`, `FLOAT(M, D)` / `DOUBLE(M, D)`,
+/// single-precision `FLOAT`, and `ZEROFILL` formatting when column metadata is present.
+/// Returns `None` for `Datum::Null`.
+pub fn format_datum_raw_bytes(datum: &Datum, col: Option<&OutputColumn>) -> Option<Vec<u8>> {
+    if datum.is_null() {
+        return None;
+    }
+    if let Some(col) = col {
+        if col.type_meta.is_year {
+            match datum {
+                Datum::Int(i) if *i >= 0 => return Some(format!("{:04}", i).into_bytes()),
+                Datum::UnsignedInt(u) => return Some(format!("{:04}", u).into_bytes()),
+                _ => {}
+            }
+        }
+        let formatted_float = match datum {
+            Datum::Float(f) => format_column_float(*f, col),
+            _ => None,
+        };
+        if let Some(width) = col.type_meta.effective_zerofill_width(&col.data_type) {
+            let s = formatted_float.unwrap_or_else(|| datum.to_display_string());
+            let w = width as usize;
+            if s.len() < w && !s.starts_with('-') {
+                return Some(format!("{}{}", "0".repeat(w - s.len()), s).into_bytes());
+            }
+            return Some(s.into_bytes());
+        } else if let Some(s) = formatted_float {
+            return Some(s.into_bytes());
+        }
+    }
+    let bytes = match datum {
+        Datum::Null => return None,
+        Datum::Bool(b) => (if *b { b"1" } else { b"0" }).to_vec(),
+        Datum::Int(i) => i.to_string().into_bytes(),
+        Datum::UnsignedInt(u) => u.to_string().into_bytes(),
+        Datum::Float(f) => {
+            let clean = if *f == 0.0 { 0.0 } else { *f };
+            let abs = clean.abs();
+            let s = if abs != 0.0 && !(1e-15..=1e15).contains(&abs) {
+                format!("{:e}", clean)
+            } else {
+                clean.to_string()
+            };
+            s.into_bytes()
+        }
+        Datum::String(s) => s.as_bytes().to_vec(),
+        Datum::Bytes(b) | Datum::Geometry(b) => b.clone(),
+        Datum::Bit { value, width } => {
+            let byte_len = (*width as usize).div_ceil(8);
+            value.to_be_bytes()[8 - byte_len..].to_vec()
+        }
+        Datum::Timestamp(ts) => super::types::format_timestamp(*ts).into_bytes(),
+        Datum::Decimal { value, scale } => {
+            crate::executor::datum::format_decimal(*value, *scale).into_bytes()
+        }
+        Datum::Json(v) => crate::executor::json::format_mysql_json(v).into_bytes(),
+    };
+    Some(bytes)
+}
+
+/// Encode a result set row (text protocol), applying `FLOAT(M, D)` / `DOUBLE(M, D)`
+/// scale formatting, single-precision `FLOAT` formatting, and `ZEROFILL` zero-padding.
 pub fn encode_text_row_with_columns(row: &Row, columns: &[OutputColumn]) -> Vec<u8> {
     if columns.is_empty() {
         return encode_text_row(row);
     }
     let mut buf = Vec::new();
     for (idx, datum) in row.iter().enumerate() {
-        if let Some(col) = columns.get(idx) {
-            if let Some(width) = col.type_meta.effective_zerofill_width(&col.data_type) {
-                if !datum.is_null() {
-                    let s = datum.to_display_string();
-                    let w = width as usize;
-                    if s.len() < w && !s.starts_with('-') {
-                        let padded = format!("{}{}", "0".repeat(w - s.len()), s);
-                        buf.extend_from_slice(&encode_length_encoded_string(&padded));
-                        continue;
-                    }
-                }
+        match format_datum_raw_bytes(datum, columns.get(idx)) {
+            None => buf.push(0xfb),
+            Some(bytes) => {
+                buf.extend_from_slice(&super::packet::encode_length_encoded_bytes(&bytes))
             }
         }
-        buf.extend_from_slice(&datum_to_text_bytes(datum));
     }
     buf
 }
@@ -290,6 +424,17 @@ mod tests {
     use super::*;
     use crate::catalog::DataType;
     use crate::executor::datum::Datum;
+
+    #[test]
+    fn test_format_mysql_float32() {
+        assert_eq!(format_mysql_float32(0.0), "0");
+        assert_eq!(format_mysql_float32(-0.0), "0");
+        assert_eq!(format_mysql_float32(100.05_f32), "100.05");
+        assert_eq!(format_mysql_float32(-0.1_f32), "-0.1");
+        assert_eq!(format_mysql_float32(1.0e-5_f32), "0.00001");
+        assert_eq!(format_mysql_float32(111111111.11_f32), "111111000");
+        assert_eq!(format_mysql_float32(9999.999999_f32), "10000");
+    }
 
     #[test]
     fn test_column_definition_encode() {

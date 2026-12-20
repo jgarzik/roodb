@@ -21,7 +21,10 @@ python3 scripts/test-gate.py heavy
 # Pre-push release gate: full LTO --release build + tests + posix I/O + MySQL/MTR
 python3 scripts/test-gate.py release
 
-# Official Ubuntu mysql-testsuite-8.0 parallel sweep (tracks % pass toward 99%)
+# Full upstream qualification in an isolated environment (see mtesting.md)
+nice python3 scripts/test-gate.py conformance
+
+# Diagnose an individual suite
 python3 scripts/test-gate.py mtr-sweep --suite main
 ```
 

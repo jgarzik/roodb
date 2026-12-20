@@ -151,8 +151,16 @@ impl QueryEngine {
             | SysVar::HaveQueryCache
             | SysVar::HaveSymlink => Datum::String("NO".to_string()),
             SysVar::LogBin => bool_datum(false),
-            SysVar::Identity | SysVar::LastInsertId | SysVar::InsertId => {
+            SysVar::Identity | SysVar::LastInsertId => {
                 let val = self.session.get_user_variable("__sys_last_insert_id");
+                match val {
+                    Datum::Int(i) if i >= 0 => Datum::UnsignedInt(i as u64),
+                    Datum::UnsignedInt(u) => Datum::UnsignedInt(u),
+                    _ => Datum::UnsignedInt(0),
+                }
+            }
+            SysVar::InsertId => {
+                let val = self.session.get_user_variable("__sys_insert_id");
                 match val {
                     Datum::Int(i) if i >= 0 => Datum::UnsignedInt(i as u64),
                     Datum::UnsignedInt(u) => Datum::UnsignedInt(u),
@@ -765,6 +773,23 @@ impl QueryEngine {
                 } else {
                     self.session.set_sql_mode_flags(new_mode);
                 }
+                let strict = new_mode.is_strict();
+                let all_three = new_mode.contains(SqlMode::NO_ZERO_DATE)
+                    && new_mode.contains(SqlMode::NO_ZERO_IN_DATE)
+                    && new_mode.contains(SqlMode::ERROR_FOR_DIVISION_BY_ZERO);
+                let any_three = new_mode.intersects(
+                    SqlMode::NO_ZERO_DATE
+                        | SqlMode::NO_ZERO_IN_DATE
+                        | SqlMode::ERROR_FOR_DIVISION_BY_ZERO,
+                );
+                if (strict && !all_three) || (!strict && any_three) {
+                    self.session.diagnostics.push_warning(
+                        3135,
+                        "'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' \
+                         sql modes should be used with strict mode. They will be merged with \
+                         strict mode in a future release.",
+                    );
+                }
                 Ok(())
             }
             SysVar::ActivateAllRolesOnLogin => {
@@ -894,6 +919,7 @@ impl QueryEngine {
                 Ok(())
             }
             SysVar::CollationConnection | SysVar::CollationServer | SysVar::CollationDatabase => {
+                let mut explicit_non_default = false;
                 let col = match rhs {
                     RhsValue::Default => {
                         if global {
@@ -910,11 +936,23 @@ impl QueryEngine {
                         }
                     }
                     other => {
+                        explicit_non_default = true;
                         let s = rhs_to_string(var.sql_name(), other)?;
                         CollationId::from_name(&s)
                             .ok_or_else(|| (1273, "HY000", format!("Unknown collation: '{s}'")))?
                     }
                 };
+                if explicit_non_default && col.charset() == crate::collation::CharsetId::Utf8mb3 {
+                    self.session.add_warning(
+                        "Warning",
+                        3778,
+                        format!(
+                            "'{}' is a collation of the deprecated character set UTF8MB3. \
+                             Please consider using UTF8MB4 with an appropriate collation instead.",
+                            col.sql_name()
+                        ),
+                    );
+                }
                 match var {
                     SysVar::CollationConnection => {
                         if global {
@@ -1109,10 +1147,16 @@ impl QueryEngine {
                 }
                 Ok(())
             }
-            SysVar::LastInsertId | SysVar::Identity | SysVar::InsertId => {
+            SysVar::LastInsertId | SysVar::Identity => {
                 let v = parse_uint_rhs(var.sql_name(), rhs, 0, 0, u64::MAX, &mut self.session)?;
                 self.session
                     .set_user_variable("__sys_last_insert_id", Datum::UnsignedInt(v));
+                Ok(())
+            }
+            SysVar::InsertId => {
+                let v = parse_uint_rhs(var.sql_name(), rhs, 0, 0, u64::MAX, &mut self.session)?;
+                self.session
+                    .set_user_variable("__sys_insert_id", Datum::UnsignedInt(v));
                 Ok(())
             }
             SysVar::RandSeed1 | SysVar::RandSeed2 | SysVar::PseudoThreadId => {

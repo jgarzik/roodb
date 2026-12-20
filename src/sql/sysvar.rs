@@ -207,6 +207,7 @@ pub enum SysVar {
     OptimizerPruneLevel,
     OptimizerSearchDepth,
     OptimizerSwitch,
+    EndMarkersInJson,
     OptimizerTrace,
     OptimizerTraceMaxMemSize,
     ParserMaxMemSize,
@@ -327,6 +328,7 @@ impl SysVar {
         Self::DefaultTmpStorageEngine,
         Self::DefaultWeekFormat,
         Self::DivPrecisionIncrement,
+        Self::EndMarkersInJson,
         Self::EnforceGtidConsistency,
         Self::ErrorCount,
         Self::EventScheduler,
@@ -680,6 +682,7 @@ impl SysVar {
             "log_replica_updates" | "log_slave_updates" => Some(Self::LogReplicaUpdates),
             "master_info_repository" => Some(Self::MasterInfoRepository),
             "new" => Some(Self::New),
+            "end_markers_in_json" => Some(Self::EndMarkersInJson),
             "optimizer_trace" => Some(Self::OptimizerTrace),
             "pseudo_replica_mode" | "pseudo_slave_mode" => Some(Self::PseudoReplicaMode),
             "relay_log" => Some(Self::RelayLog),
@@ -1899,6 +1902,12 @@ impl SysVar {
                 mutability: Dynamic,
                 kind: Bool,
             },
+            Self::EndMarkersInJson => SysVarSpec {
+                name: "end_markers_in_json",
+                scope: Both,
+                mutability: Dynamic,
+                kind: Bool,
+            },
             Self::OptimizerTrace => SysVarSpec {
                 name: "optimizer_trace",
                 scope: Both,
@@ -2326,6 +2335,7 @@ impl SysVar {
                 SysVarValue::String("TABLE".to_string())
             }
             Self::New => SysVarValue::Bool(false),
+            Self::EndMarkersInJson => SysVarValue::Bool(false),
             Self::OptimizerTrace => SysVarValue::String("enabled=off,one_line=off".to_string()),
             Self::PseudoReplicaMode => SysVarValue::Bool(false),
             Self::RelayLogInfoFile => SysVarValue::String("relay-log.info".to_string()),

@@ -10,7 +10,7 @@ Runs either:
 
 Runs tests in parallel across a pool of lightweight RooDB workers, checks
 outcomes against a versioned baseline/xfail manifest (failing on regressions
-and warning on newly passing XPASS tests), and tracks pass % toward 99%.
+and warning on newly passing XPASS tests), and reports executed pass rates.
 
 Usage:
     python3 tests/mysql_compat/run_mtr_tests.py                     # curated tiers (parallel)
@@ -27,6 +27,7 @@ import argparse
 import glob
 import json
 import os
+from pathlib import Path
 import sys
 import time
 from typing import Dict, List, Tuple
@@ -411,13 +412,15 @@ def discover_installed_suites() -> Dict[str, Tuple[str, str]]:
     suites: Dict[str, Tuple[str, str]] = {}
     if os.path.isdir(MYSQL_TEST_T) and os.path.isdir(MYSQL_TEST_R):
         suites["main"] = (MYSQL_TEST_T, MYSQL_TEST_R)
-    if os.path.isdir(MYSQL_SUITES_DIR):
-        for entry in sorted(os.listdir(MYSQL_SUITES_DIR)):
-            suite_root = os.path.join(MYSQL_SUITES_DIR, entry)
-            t_dir = os.path.join(suite_root, "t")
-            r_dir = os.path.join(suite_root, "r")
-            if os.path.isdir(t_dir) and os.path.isdir(r_dir):
-                suites[entry] = (t_dir, r_dir)
+    root = Path(MYSQL_SUITES_DIR)
+    for directory in sorted(root.rglob("t")):
+        if directory.is_dir() and any(directory.glob("*.test")):
+            name = directory.parent.relative_to(root).as_posix()
+            suites[name] = (str(directory), str(directory.parent / "r"))
+    # Some NDB suites keep their tests and expectations side by side.
+    for directory in sorted(root.glob("*")):
+        if directory.is_dir() and any(directory.glob("*.test")):
+            suites[directory.name] = (str(directory), str(directory))
     return suites
 
 
@@ -505,17 +508,25 @@ def write_json_report(
     elapsed: float,
     outcomes: List[TestOutcome],
     baseline_diff,
+    metadata=None,
 ) -> None:
     counts = {"pass": 0, "mismatch": 0, "error": 0, "skip": 0, "recorded": 0}
     for o in outcomes:
-        counts[o.status] += 1
+        counts[o.status] = counts.get(o.status, 0) + 1
     executed = counts["pass"] + counts["mismatch"] + counts["error"]
     payload = {
+        **(metadata or {}),
         "suite": suite_label,
         "profile": resolved_profile,
         "workers": workers,
         "elapsed_s": round(elapsed, 2),
         "total": len(outcomes),
+        "cases": {
+            o.test.test_id: {
+                "status": o.reason or o.status, "detail": o.detail,
+                "duration_s": round(o.duration, 3), "reject": o.reject_path,
+            } for o in sorted(outcomes, key=lambda o: o.test.test_id)
+        },
         "executed": executed,
         "counts": counts,
         "pass_pct": round((100.0 * counts["pass"] / executed) if executed else 0.0, 2),
@@ -591,6 +602,8 @@ def main():
     )
     args = parser.parse_args()
 
+    if args.suite and args.record:
+        parser.error("cannot record over upstream MySQL expectations")
     if args.list_suites:
         installed = discover_installed_suites()
         if not installed:
@@ -651,6 +664,23 @@ def main():
     os.makedirs(MTR_RESULTS_DIR, exist_ok=True)
 
     baseline = {} if (args.no_baseline or args.record or not baseline_path) else load_baseline(baseline_path)
+    if baseline_path and not baseline and not (args.update_baseline or args.record):
+        parser.error(f"empty or missing baseline: {baseline_path}")
+    if baseline and not (args.filter or args.tier or args.limit):
+        missing = set(baseline) - {case.test_id for case in cases}
+        if missing:
+            parser.error(f"tests disappeared from selection: {sorted(missing)}")
+    disabled = []
+    if official_mode:
+        from conformance import upstream_disabled
+        reasons = upstream_disabled()
+        # Keep running cases already covered by regression baselines.
+        disabled = [
+            TestOutcome(c, "skip", reasons[c.test_id], 0, reason="disabled")
+            for c in cases if c.test_id in reasons and c.test_id not in baseline
+        ]
+        omitted = {o.test.test_id for o in disabled}
+        cases = [c for c in cases if c.test_id not in omitted]
     effective_workers = max(1, min(args.jobs, len(cases)))
 
     symbols = {
@@ -705,10 +735,11 @@ def main():
         print(f"ERROR: {e}", file=sys.stderr)
         return 1
 
+    outcomes.extend(disabled)
     elapsed = time.monotonic() - t0
     counts = {"pass": 0, "mismatch": 0, "error": 0, "skip": 0, "recorded": 0}
     for o in outcomes:
-        counts[o.status] += 1
+        counts[o.status] = counts.get(o.status, 0) + 1
 
     executed = counts["pass"] + counts["mismatch"] + counts["error"]
     pass_pct = (100.0 * counts["pass"] / executed) if executed else 0.0
@@ -716,6 +747,9 @@ def main():
     diff = evaluate_baseline(outcomes, baseline) if baseline else None
 
     if args.update_baseline:
+        if diff and diff.regressions:
+            print("Refusing to replace passing results with failures or skips.")
+            return 1
         save_baseline(baseline_path, outcomes, suite_label)
         print(f"\nUpdated baseline manifest: {baseline_path}")
 

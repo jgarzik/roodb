@@ -630,6 +630,15 @@ pub enum SubqueryTest {
         negated: bool,
         collation: CollationId,
     },
+    /// Whether the row-value constructor `exprs` satisfies
+    /// `exprs <op> (SELECT ...)` (or `(SELECT ...) <op> exprs` when
+    /// `subquery_on_left` is `true`).
+    RowCmp {
+        exprs: Vec<ExecExpr>,
+        op: BinaryOp,
+        subquery_on_left: bool,
+        collation: CollationId,
+    },
     /// Whether `expr <op> ANY|ALL (values)` holds.
     Quantified {
         expr: Box<ExecExpr>,
@@ -710,6 +719,142 @@ impl ExecExpr {
                 );
                 let mut l = Self::compile_with_collation(left, conn_col);
                 let mut r = Self::compile_with_collation(right, conn_col);
+                let is_cmp = matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Spaceship
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                );
+                if is_cmp {
+                    let is_float_col = |e: &ResolvedExpr| matches!(e, ResolvedExpr::Column(c) if c.data_type == DataType::Float);
+                    let is_time_col = |e: &ResolvedExpr| {
+                        matches!(
+                            e,
+                            ResolvedExpr::Column(c)
+                                if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                        ) || matches!(
+                            e,
+                            ResolvedExpr::Function { name, .. } if name == "__CAST_TIME"
+                        )
+                    };
+                    let is_year_col = |e: &ResolvedExpr| matches!(e, ResolvedExpr::Column(c) if c.type_meta.is_year);
+                    let is_temporal_col = |e: &ResolvedExpr| {
+                        matches!(e, ResolvedExpr::Column(c) if c.data_type == DataType::Timestamp)
+                            || matches!(
+                                e,
+                                ResolvedExpr::Function { name, .. }
+                                    if name == "__CAST_DATETIME" || name == "__CAST_DATE"
+                            )
+                    };
+                    let is_float_approx_literal = |e: &ResolvedExpr| match e {
+                        ResolvedExpr::Literal(
+                            Literal::Float(_)
+                            | Literal::String(_)
+                            | Literal::Decimal(_, _)
+                            | Literal::Placeholder(_),
+                        )
+                        | ResolvedExpr::UserVariable { .. } => true,
+                        ResolvedExpr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            expr,
+                            ..
+                        } => matches!(
+                            expr.as_ref(),
+                            ResolvedExpr::Literal(
+                                Literal::Float(_)
+                                    | Literal::String(_)
+                                    | Literal::Decimal(_, _)
+                                    | Literal::Placeholder(_)
+                            )
+                        ),
+                        _ => false,
+                    };
+                    let wrap_fn = |name: &str, arg: ExecExpr| ExecExpr::Function {
+                        name: name.to_string(),
+                        name_upper: name.to_string(),
+                        args: vec![arg],
+                        collation,
+                    };
+                    fn enum_members(e: &ResolvedExpr) -> Option<(&[String], CollationId)> {
+                        match e {
+                            ResolvedExpr::Column(c) => match c.enum_set.as_deref() {
+                                Some(crate::catalog::EnumSetDef::Enum(m)) => {
+                                    Some((m.as_slice(), c.collation))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    }
+                    let is_invalid_time_str_lit = |e: &ResolvedExpr| {
+                        matches!(
+                            e,
+                            ResolvedExpr::Literal(Literal::String(s))
+                                if crate::executor::coerce::parse_mysql_time_micros(s).is_none()
+                        )
+                    };
+                    if (is_time_col(left) && !is_invalid_time_str_lit(right))
+                        || (is_time_col(right) && !is_invalid_time_str_lit(left))
+                    {
+                        let l_peer = r.clone();
+                        let r_peer = l.clone();
+                        l = ExecExpr::Function {
+                            name: "__TIME_TO_SORT_INT".to_string(),
+                            name_upper: "__TIME_TO_SORT_INT".to_string(),
+                            args: vec![l, l_peer],
+                            collation,
+                        };
+                        r = ExecExpr::Function {
+                            name: "__TIME_TO_SORT_INT".to_string(),
+                            name_upper: "__TIME_TO_SORT_INT".to_string(),
+                            args: vec![r, r_peer],
+                            collation,
+                        };
+                    } else if let (Some((members, ecol)), true) =
+                        (enum_members(left), right.data_type().is_numeric())
+                    {
+                        let mut args = Vec::with_capacity(members.len() + 1);
+                        args.push(l);
+                        for m in members {
+                            args.push(ExecExpr::Literal(Datum::String(m.clone())));
+                        }
+                        l = ExecExpr::Function {
+                            name: "__ENUM_TO_INT".to_string(),
+                            name_upper: "__ENUM_TO_INT".to_string(),
+                            args,
+                            collation: ecol,
+                        };
+                    } else if let (Some((members, ecol)), true) =
+                        (enum_members(right), left.data_type().is_numeric())
+                    {
+                        let mut args = Vec::with_capacity(members.len() + 1);
+                        args.push(r);
+                        for m in members {
+                            args.push(ExecExpr::Literal(Datum::String(m.clone())));
+                        }
+                        r = ExecExpr::Function {
+                            name: "__ENUM_TO_INT".to_string(),
+                            name_upper: "__ENUM_TO_INT".to_string(),
+                            args,
+                            collation: ecol,
+                        };
+                    } else if is_year_col(left) && !is_year_col(right) {
+                        r = wrap_fn("__YEAR_COERCE", r);
+                    } else if is_year_col(right) && !is_year_col(left) {
+                        l = wrap_fn("__YEAR_COERCE", l);
+                    } else if is_temporal_col(left) || is_temporal_col(right) {
+                        l = wrap_fn("__TEMPORAL_CMP_NORM", l);
+                        r = wrap_fn("__TEMPORAL_CMP_NORM", r);
+                    } else if is_float_col(left) && is_float_approx_literal(right) {
+                        r = wrap_fn("__FLOAT32_ROUND", r);
+                    } else if is_float_col(right) && is_float_approx_literal(left) {
+                        l = wrap_fn("__FLOAT32_ROUND", l);
+                    }
+                }
                 if is_arith
                     && left.data_type() == DataType::Timestamp
                     && (right.data_type().is_numeric() || right.data_type() == DataType::Timestamp)
@@ -732,6 +877,34 @@ impl ExecExpr {
                         collation,
                     };
                 }
+                if is_arith
+                    && matches!(
+                        &**left,
+                        ResolvedExpr::Column(c)
+                            if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                    )
+                {
+                    l = ExecExpr::Function {
+                        name: "__TIME_TO_HHMMSS".to_string(),
+                        name_upper: "__TIME_TO_HHMMSS".to_string(),
+                        args: vec![l],
+                        collation,
+                    };
+                }
+                if is_arith
+                    && matches!(
+                        &**right,
+                        ResolvedExpr::Column(c)
+                            if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                    )
+                {
+                    r = ExecExpr::Function {
+                        name: "__TIME_TO_HHMMSS".to_string(),
+                        name_upper: "__TIME_TO_HHMMSS".to_string(),
+                        args: vec![r],
+                        collation,
+                    };
+                }
                 ExecExpr::BinaryOp {
                     left: Box::new(l),
                     op: *op,
@@ -745,10 +918,52 @@ impl ExecExpr {
                 expr: Box::new(Self::compile_with_collation(expr, conn_col)),
             },
 
-            ResolvedExpr::IsNull { expr, negated } => ExecExpr::IsNull {
-                expr: Box::new(Self::compile_with_collation(expr, conn_col)),
-                negated: *negated,
-            },
+            ResolvedExpr::IsNull { expr, negated } => {
+                // MySQL ODBC quirk: `DATE NOT NULL` / `DATETIME NOT NULL`
+                // columns match `'0000-00-00'` / `'0000-00-00 00:00:00'` on
+                // `IS NULL` (but `IS NOT NULL` still returns them too).
+                if !*negated {
+                    if let ResolvedExpr::Column(c) = expr.as_ref() {
+                        if !c.nullable
+                            && c.data_type == DataType::Timestamp
+                            && matches!(
+                                c.type_meta.temporal_kind,
+                                crate::catalog::TemporalKind::Date
+                                    | crate::catalog::TemporalKind::DateTime
+                            )
+                        {
+                            let zero = if c.type_meta.temporal_kind
+                                == crate::catalog::TemporalKind::Date
+                            {
+                                "0000-00-00"
+                            } else {
+                                "0000-00-00 00:00:00"
+                            };
+                            let compiled = Self::compile_with_collation(expr, conn_col);
+                            return ExecExpr::BinaryOp {
+                                left: Box::new(ExecExpr::IsNull {
+                                    expr: Box::new(compiled.clone()),
+                                    negated: false,
+                                }),
+                                op: BinaryOp::Or,
+                                right: Box::new(ExecExpr::BinaryOp {
+                                    left: Box::new(compiled),
+                                    op: BinaryOp::Eq,
+                                    right: Box::new(ExecExpr::Literal(Datum::String(
+                                        zero.to_string(),
+                                    ))),
+                                    collation: conn_col,
+                                }),
+                                collation: conn_col,
+                            };
+                        }
+                    }
+                }
+                ExecExpr::IsNull {
+                    expr: Box::new(Self::compile_with_collation(expr, conn_col)),
+                    negated: *negated,
+                }
+            }
 
             ResolvedExpr::BooleanTest { expr, test } => ExecExpr::BooleanTest {
                 expr: Box::new(Self::compile_with_collation(expr, conn_col)),
@@ -772,10 +987,46 @@ impl ExecExpr {
                 )
                 .map(|a| a.collation)
                 .unwrap_or(conn_col);
+                let is_time_expr = matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                );
+                let is_year_expr =
+                    matches!(expr.as_ref(), ResolvedExpr::Column(c) if c.type_meta.is_year);
+                let is_temporal_expr = matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Column(c) if c.data_type == DataType::Timestamp
+                ) || matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Function { name, .. }
+                        if name == "__CAST_DATETIME" || name == "__CAST_DATE"
+                );
+                let wrap_fn = |name: &str, arg: ExecExpr| ExecExpr::Function {
+                    name: name.to_string(),
+                    name_upper: name.to_string(),
+                    args: vec![arg],
+                    collation,
+                };
+                let mut e_c = Self::compile_with_collation(expr, conn_col);
+                let mut lo_c = Self::compile_with_collation(low, conn_col);
+                let mut hi_c = Self::compile_with_collation(high, conn_col);
+                if is_time_expr {
+                    e_c = wrap_fn("__TIME_TO_SORT_INT", e_c);
+                    lo_c = wrap_fn("__TIME_TO_SORT_INT", lo_c);
+                    hi_c = wrap_fn("__TIME_TO_SORT_INT", hi_c);
+                } else if is_year_expr {
+                    lo_c = wrap_fn("__YEAR_COERCE", lo_c);
+                    hi_c = wrap_fn("__YEAR_COERCE", hi_c);
+                } else if is_temporal_expr {
+                    e_c = wrap_fn("__TEMPORAL_CMP_NORM", e_c);
+                    lo_c = wrap_fn("__TEMPORAL_CMP_NORM", lo_c);
+                    hi_c = wrap_fn("__TEMPORAL_CMP_NORM", hi_c);
+                }
                 ExecExpr::Between {
-                    expr: Box::new(Self::compile_with_collation(expr, conn_col)),
-                    low: Box::new(Self::compile_with_collation(low, conn_col)),
-                    high: Box::new(Self::compile_with_collation(high, conn_col)),
+                    expr: Box::new(e_c),
+                    low: Box::new(lo_c),
+                    high: Box::new(hi_c),
                     negated: *negated,
                     collation,
                 }
@@ -796,6 +1047,61 @@ impl ExecExpr {
                     .map(|a| a.collation)
                     .unwrap_or(conn_col);
                 let compiled_lhs = Box::new(Self::compile_with_collation(expr, conn_col));
+
+                // TIME columns normalize list members dynamically so
+                // `c1 IN ('000009', ...)` uses MySQL TIME comparison rules.
+                // (MySQL does NOT expand 2-digit years inside `YEAR IN (...)`.)
+                let lhs_is_time = matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                );
+                if lhs_is_time {
+                    let wrap_fn = |arg: ExecExpr| ExecExpr::Function {
+                        name: "__TIME_TO_SORT_INT".to_string(),
+                        name_upper: "__TIME_TO_SORT_INT".to_string(),
+                        args: vec![arg],
+                        collation,
+                    };
+                    let lhs_expr = Box::new(wrap_fn(*compiled_lhs));
+                    let compiled_items: Vec<ExecExpr> = list
+                        .iter()
+                        .map(|e| wrap_fn(Self::compile_with_collation(e, conn_col)))
+                        .collect();
+                    return ExecExpr::InDynamic {
+                        expr: lhs_expr,
+                        list: compiled_items,
+                        negated: *negated,
+                        collation,
+                    };
+                }
+                let lhs_is_temporal = matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Column(c) if c.data_type == DataType::Timestamp
+                ) || matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Function { name, .. }
+                        if name == "__CAST_DATETIME" || name == "__CAST_DATE"
+                );
+                if lhs_is_temporal {
+                    let wrap_fn = |arg: ExecExpr| ExecExpr::Function {
+                        name: "__TEMPORAL_CMP_NORM".to_string(),
+                        name_upper: "__TEMPORAL_CMP_NORM".to_string(),
+                        args: vec![arg],
+                        collation,
+                    };
+                    let lhs_expr = Box::new(wrap_fn(*compiled_lhs));
+                    let compiled_items: Vec<ExecExpr> = list
+                        .iter()
+                        .map(|e| wrap_fn(Self::compile_with_collation(e, conn_col)))
+                        .collect();
+                    return ExecExpr::InDynamic {
+                        expr: lhs_expr,
+                        list: compiled_items,
+                        negated: *negated,
+                        collation,
+                    };
+                }
 
                 // JSON comparisons promote SQL scalars to JSON values via `Datum::sql_eq`;
                 // bypass `PreparedInSet`'s typed `CanonicalKey` fast path so `JSON IN (...)`
@@ -1184,9 +1490,11 @@ impl ExecExpr {
                     SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                         expr.contains_stored_function(is_stored_fn)
                     }
-                    SubqueryTest::TupleIn { exprs, .. } => exprs
-                        .iter()
-                        .any(|e| e.contains_stored_function(is_stored_fn)),
+                    SubqueryTest::TupleIn { exprs, .. } | SubqueryTest::RowCmp { exprs, .. } => {
+                        exprs
+                            .iter()
+                            .any(|e| e.contains_stored_function(is_stored_fn))
+                    }
                     SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
                 };
                 in_expr || resolved_query_has_stored_function(query, is_stored_fn)
@@ -1439,7 +1747,9 @@ impl ExecExpr {
                 SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                     expr.contains_param_in()
                 }
-                SubqueryTest::TupleIn { exprs, .. } => exprs.iter().any(Self::contains_param_in),
+                SubqueryTest::TupleIn { exprs, .. } | SubqueryTest::RowCmp { exprs, .. } => {
+                    exprs.iter().any(Self::contains_param_in)
+                }
                 SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
             },
             ExecExpr::Awaits(expr) => expr.contains_param_in(),
@@ -1516,7 +1826,7 @@ impl ExecExpr {
                     SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                         expr.collect_columns(out);
                     }
-                    SubqueryTest::TupleIn { exprs, .. } => {
+                    SubqueryTest::TupleIn { exprs, .. } | SubqueryTest::RowCmp { exprs, .. } => {
                         for e in exprs {
                             e.collect_columns(out);
                         }
@@ -1628,7 +1938,7 @@ impl ExecExpr {
                     SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                         expr.collect_sysvars(out);
                     }
-                    SubqueryTest::TupleIn { exprs, .. } => {
+                    SubqueryTest::TupleIn { exprs, .. } | SubqueryTest::RowCmp { exprs, .. } => {
                         for e in exprs {
                             e.collect_sysvars(out);
                         }
@@ -1926,6 +2236,20 @@ impl ExecExpr {
                             .map(|e| e.bind_param_in_ctx(ctx))
                             .collect::<ExecutorResult<Vec<_>>>()?,
                         negated: *negated,
+                        collation: *collation,
+                    },
+                    SubqueryTest::RowCmp {
+                        exprs,
+                        op,
+                        subquery_on_left,
+                        collation,
+                    } => SubqueryTest::RowCmp {
+                        exprs: exprs
+                            .iter()
+                            .map(|e| e.bind_param_in_ctx(ctx))
+                            .collect::<ExecutorResult<Vec<_>>>()?,
+                        op: *op,
+                        subquery_on_left: *subquery_on_left,
                         collation: *collation,
                     },
                     other => other.clone(),
@@ -2793,6 +3117,42 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                     let rows = env.tuple_rows(query, ctx.row).await?;
                     Ok(eval_tuple_in_rows(&lhs, &rows, *negated, *collation))
                 }
+                SubqueryTest::RowCmp {
+                    exprs,
+                    op,
+                    subquery_on_left,
+                    collation,
+                } => {
+                    let mut tuple_vals = Vec::with_capacity(exprs.len());
+                    for e in exprs {
+                        tuple_vals.push(eval_part(e, ctx).await?);
+                    }
+                    let rows = env.tuple_rows(query, ctx.row).await?;
+                    if rows.len() > 1 {
+                        return Err(ExecutorError::mysql(
+                            1242,
+                            "21000",
+                            "Subquery returns more than 1 row",
+                        ));
+                    }
+                    let sub_vals: Vec<Datum> = if let Some(row) = rows.into_iter().next() {
+                        row
+                    } else {
+                        vec![Datum::Null; tuple_vals.len()]
+                    };
+                    let (lhs, rhs) = if *subquery_on_left {
+                        (&sub_vals, &tuple_vals)
+                    } else {
+                        (&tuple_vals, &sub_vals)
+                    };
+                    let l_exprs: Vec<ExecExpr> =
+                        lhs.iter().cloned().map(ExecExpr::Literal).collect();
+                    let r_exprs: Vec<ExecExpr> =
+                        rhs.iter().cloned().map(ExecExpr::Literal).collect();
+                    let cmp_expr =
+                        super::engine::lower_exec_tuple_cmp(&l_exprs, *op, &r_exprs, *collation);
+                    evaluate(&cmp_expr, ctx)
+                }
                 SubqueryTest::In {
                     expr,
                     negated,
@@ -3417,7 +3777,21 @@ fn compile_plan_exprs(
         } => {
             compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
             for (expr, _) in order_by {
-                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+                if matches!(
+                    expr,
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                ) {
+                    let compiled = ExecExpr::Function {
+                        name: "__TIME_TO_SORT_INT".to_string(),
+                        name_upper: "__TIME_TO_SORT_INT".to_string(),
+                        args: vec![ExecExpr::compile_with_collation(expr, conn_col)],
+                        collation: conn_col,
+                    };
+                    out.push(Arc::new(compiled));
+                } else {
+                    push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+                }
             }
         }
         PhysicalPlan::Limit { input, .. }
@@ -3508,7 +3882,21 @@ fn compile_plan_exprs(
                 });
             }
             for (o, _) in order_by {
-                push_compiled(o, conn_col, out, has_subqueries, has_param_in);
+                if matches!(
+                    o,
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                ) {
+                    let compiled = ExecExpr::Function {
+                        name: "__TIME_TO_SORT_INT".to_string(),
+                        name_upper: "__TIME_TO_SORT_INT".to_string(),
+                        args: vec![ExecExpr::compile_with_collation(o, conn_col)],
+                        collation: conn_col,
+                    };
+                    out.push(Arc::new(compiled));
+                } else {
+                    push_compiled(o, conn_col, out, has_subqueries, has_param_in);
+                }
             }
         }
         PhysicalPlan::Delete {
@@ -3536,7 +3924,21 @@ fn compile_plan_exprs(
                 });
             }
             for (o, _) in order_by {
-                push_compiled(o, conn_col, out, has_subqueries, has_param_in);
+                if matches!(
+                    o,
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                ) {
+                    let compiled = ExecExpr::Function {
+                        name: "__TIME_TO_SORT_INT".to_string(),
+                        name_upper: "__TIME_TO_SORT_INT".to_string(),
+                        args: vec![ExecExpr::compile_with_collation(o, conn_col)],
+                        collation: conn_col,
+                    };
+                    out.push(Arc::new(compiled));
+                } else {
+                    push_compiled(o, conn_col, out, has_subqueries, has_param_in);
+                }
             }
         }
         PhysicalPlan::MultiDelete { source, .. } => {

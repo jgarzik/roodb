@@ -49,7 +49,7 @@ Warning	1681	Specifying number of digits for floating point data types is deprec
 insert into t1 values (144.54);
 select sum(if(num is null,0.00,num)) from t1;
 sum(if(num is null,0.00,num))
-144.539999999999992
+144.54
 drop table t1;
 create table t1 (x int, y int);
 insert into t1 values (0,6),(10,16),(20,26),(30,10),(40,46),(50,56);

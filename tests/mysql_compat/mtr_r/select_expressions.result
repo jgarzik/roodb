@@ -62,14 +62,14 @@ price - (SELECT AVG(price) FROM products) AS diff_from_avg,
 ROUND(price / (SELECT MAX(price) FROM products) * 100, 1) AS pct_of_max
 FROM products ORDER BY id;
 id	name	price	diff_from_avg	pct_of_max
-1	Laptop	999.99	686.563750000000027	100
-2	Phone	699.50	386.073750000000018	70
-3	Novel	14.99	-298.436249999999973	1.5
-4	Textbook	89.95	-223.476249999999993	9
-5	Jacket	149.00	-164.426249999999982	14.9
-6	T-Shirt	29.99	-283.436249999999973	3
-7	Tablet	499.00	185.573750000000018	49.899999999999999
-8	Biography	24.99	-288.436249999999973	2.5
+1	Laptop	999.99	686.563750	100.0
+2	Phone	699.50	386.073750	70.0
+3	Novel	14.99	-298.436250	1.5
+4	Textbook	89.95	-223.476250	9.0
+5	Jacket	149.00	-164.426250	14.9
+6	T-Shirt	29.99	-283.436250	3.0
+7	Tablet	499.00	185.573750	49.9
+8	Biography	24.99	-288.436250	2.5
 # --- String functions with subquery results ---
 SELECT id, name,
 CONCAT(name, ' ($', price, ')') AS display,
@@ -91,9 +91,9 @@ WHERE price > (SELECT MIN(price) FROM products)
 GROUP BY cat_id
 ORDER BY cat_id;
 cat_id	product_count	total_price	avg_price
-1	3	2198.489999999999782	732.830000000000041
-2	2	114.939999999999998	57.469999999999999
-3	2	178.990000000000009	89.5
+1	3	2198.49	732.83
+2	2	114.94	57.47
+3	2	178.99	89.50
 # --- IN subquery with JOIN ---
 SELECT p.id, p.name, p.price
 FROM products p
@@ -124,7 +124,7 @@ JOIN categories c ON d.cat_id = c.id
 WHERE d.avg_price > (SELECT AVG(price) FROM products)
 ORDER BY d.cat_id;
 cat_id	category	cnt	avg_price
-1	Electronics	3	732.830000000000041
+1	Electronics	3	732.83
 # --- Complex WHERE combining subqueries ---
 SELECT p.id, p.name, p.price, p.stock
 FROM products p

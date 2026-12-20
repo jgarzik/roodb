@@ -22,7 +22,7 @@ SELECT (SELECT SUM(val) FROM t1);
 150
 SELECT (SELECT AVG(val) FROM t1);
 (SELECT AVG(val) FROM t1)
-30
+30.0000
 # Scalar subquery alongside regular columns
 SELECT id, val, (SELECT MAX(val) FROM t1) AS max_val FROM t1 ORDER BY id;
 id	val	max_val
@@ -40,11 +40,11 @@ min_v	max_v	cnt
 # Scalar subquery with arithmetic
 SELECT id, val, val - (SELECT AVG(val) FROM t1) AS diff_from_avg FROM t1 ORDER BY id;
 id	val	diff_from_avg
-1	10	-20
-2	20	-10
-3	30	0
-4	40	10
-5	50	20
+1	10	-20.0000
+2	20	-10.0000
+3	30	0.0000
+4	40	10.0000
+5	50	20.0000
 # --- Scalar subquery in WHERE clause ---
 SELECT id, val FROM t1 WHERE val = (SELECT MAX(val) FROM t1);
 id	val
@@ -119,6 +119,8 @@ above	4
 above	5
 # --- Scalar subquery returning NULL ---
 DROP TABLE IF EXISTS t_empty;
+Warnings:
+Note	1051	Unknown table 'test.t_empty'
 CREATE TABLE t_empty (a INT NOT NULL PRIMARY KEY);
 SELECT (SELECT MAX(a) FROM t_empty);
 (SELECT MAX(a) FROM t_empty)

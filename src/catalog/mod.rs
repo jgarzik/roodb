@@ -257,6 +257,10 @@ pub struct ColumnTypeMeta {
     /// Column is declared `UNSIGNED` (or `ZEROFILL`, which implies `UNSIGNED`).
     #[serde(default)]
     pub unsigned: bool,
+    /// True when `UNSIGNED` was explicitly specified in DDL (as opposed to being
+    /// implied solely by `ZEROFILL`), used for MySQL 8.0 deprecation warning 1681.
+    #[serde(default)]
+    pub explicit_unsigned: bool,
     /// Column is `MEDIUMINT` (24-bit integer: `-8388608..=8388607` signed, `0..=16777215` unsigned).
     #[serde(default)]
     pub medium_int: bool,
@@ -269,9 +273,16 @@ pub struct ColumnTypeMeta {
     /// True for fixed-length `BINARY(n)` (zero-padded to `binary_len`), false for `VARBINARY(n)`.
     #[serde(default)]
     pub fixed_binary: bool,
-    /// Explicit display width specified on an integer column (e.g. `INT(5)` -> `Some(5)`).
+    /// Explicit display width specified on an integer column (e.g. `INT(5)` -> `Some(5)`),
+    /// or total digits `M` on `FLOAT(M, D)` / `DOUBLE(M, D)`.
     #[serde(default)]
     pub display_width: Option<u8>,
+    /// Explicit decimal scale `D` on `FLOAT(M, D)` / `DOUBLE(M, D)`.
+    #[serde(default)]
+    pub float_scale: Option<u8>,
+    /// Explicit fractional seconds precision `fsp` (`0..=6`) on `TIME`/`DATETIME`/`TIMESTAMP`.
+    #[serde(default)]
+    pub fsp: Option<u8>,
     /// Column declared `ZEROFILL` (implies `unsigned` and left-pads output with `'0'`).
     #[serde(default)]
     pub zerofill: bool,
@@ -414,6 +425,17 @@ impl ColumnTypeMeta {
     pub const fn has_deprecated_float_digits(&self, data_type: &DataType) -> bool {
         self.display_width.is_some() && matches!(data_type, DataType::Float | DataType::Double)
     }
+
+    /// Whether `UNSIGNED` was declared on `DECIMAL`, `FLOAT`, or `DOUBLE`
+    /// (MySQL 8.0 warning 1681).
+    pub const fn has_deprecated_float_decimal_unsigned(&self, data_type: &DataType) -> bool {
+        self.unsigned
+            && (!self.zerofill || self.explicit_unsigned)
+            && matches!(
+                data_type,
+                DataType::Decimal { .. } | DataType::Float | DataType::Double
+            )
+    }
 }
 
 /// Persisted member list for MySQL `ENUM(...)` and `SET(...)` columns.
@@ -516,6 +538,13 @@ pub struct ColumnDef {
     /// Generated column metadata (`GENERATED ALWAYS AS (expr) [VIRTUAL | STORED]`).
     #[serde(default)]
     pub generated: Option<GeneratedColumnDef>,
+    /// Column comment declared via `COMMENT '...'`.
+    #[serde(default)]
+    pub comment: Option<String>,
+    /// `true` after `ALTER TABLE ... ALTER col DROP DEFAULT`, which removes even
+    /// an implicit `DEFAULT NULL` on nullable columns (MySQL 1364 on omitted insert).
+    #[serde(default)]
+    pub default_dropped: bool,
 }
 
 fn default_schema_collation() -> CollationId {
@@ -547,6 +576,8 @@ impl ColumnDef {
             default_is_expr: false,
             on_update_current_timestamp: false,
             generated: None,
+            comment: None,
+            default_dropped: false,
         }
     }
 
@@ -848,6 +879,7 @@ pub struct IndexSpec {
     pub unique: bool,
     pub visible: bool,
     pub comment: String,
+    pub explicit_using_btree: bool,
 }
 
 /// Lifecycle state of an index within its table.
@@ -877,6 +909,9 @@ pub struct IndexDef {
     pub visible: bool,
     /// Optional index comment.
     pub comment: String,
+    /// Whether `USING BTREE` was explicitly specified in DDL (shown in `SHOW CREATE TABLE`).
+    #[serde(default)]
+    pub explicit_using_btree: bool,
     /// Online DDL lifecycle state.
     pub state: IndexState,
 }
@@ -957,6 +992,9 @@ pub struct TableDef {
     /// Default table collation (inherited by new string columns without explicit COLLATE).
     #[serde(default = "default_schema_collation")]
     pub default_collation: CollationId,
+    /// Table comment declared via `COMMENT = '...'`.
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 impl TableDef {
@@ -975,6 +1013,7 @@ impl TableDef {
             indexes: Vec::new(),
             is_temporary: false,
             default_collation: DEFAULT_SCHEMA_COLLATION,
+            comment: None,
         }
     }
 
@@ -1301,6 +1340,7 @@ impl TableDef {
                                 unique: true,
                                 visible: true,
                                 comment: String::new(),
+                                explicit_using_btree: false,
                                 state: IndexState::Public,
                             },
                         );
@@ -1329,6 +1369,7 @@ impl TableDef {
                             unique: true,
                             visible: true,
                             comment: String::new(),
+                            explicit_using_btree: false,
                             state: IndexState::Public,
                         });
                         return;
@@ -1614,6 +1655,7 @@ impl TableDef {
             unique,
             visible,
             comment,
+            explicit_using_btree: false,
             state,
         });
         Ok(id)
@@ -1671,19 +1713,26 @@ impl TableDef {
                     unique: true,
                     visible: true,
                     comment: spec.comment.clone(),
+                    explicit_using_btree: spec.explicit_using_btree,
                     state: IndexState::Public,
                 },
             );
             Ok(crate::executor::encoding::ROWS)
         } else {
-            self.add_index_def(
+            let id = self.add_index_def(
                 spec.name.clone(),
                 parts,
                 spec.unique,
                 spec.visible,
                 spec.comment.clone(),
                 IndexState::Public,
-            )
+            )?;
+            if spec.explicit_using_btree {
+                if let Some(idx) = self.indexes.last_mut() {
+                    idx.explicit_using_btree = true;
+                }
+            }
+            Ok(id)
         }
     }
 

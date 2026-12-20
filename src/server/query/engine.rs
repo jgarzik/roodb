@@ -540,9 +540,11 @@ impl QueryEngine {
             session.writes().clone(),
         );
         let mdl = ctx.txn_manager.metadata_locks().session(connection_id);
-        // GET_LOCK in this connection's expressions takes its locks here.
+        // GET_LOCK and LOAD_FILE in this connection's expressions read immutable
+        // connection-scoped state from `interrupt` (never mutable user variables).
         interrupt.set_user_locks(&mdl);
-        Self {
+        interrupt.set_secure_file_priv(ctx.secure_file_priv.clone());
+        let engine = Self {
             interrupt,
             connections: ctx.connections.clone(),
             registration,
@@ -579,7 +581,8 @@ impl QueryEngine {
             bind_address: ctx.bind_address.clone(),
             ddl_jobs: ctx.ddl_jobs.clone(),
             routine_locals: None,
-        }
+        };
+        engine
     }
 
     /// This connection's interruption state: its protocol raises the
@@ -1376,6 +1379,10 @@ impl QueryEngine {
             let (code, state, msg) = executor_error_code_and_state(&e);
             self.emit_error(&QueryError::new(code, state, msg));
         } else {
+            for diag in executor.take_diagnostics() {
+                self.session
+                    .push_diagnostic(diag.level, diag.code, diag.sqlstate, diag.message);
+            }
             self.drain_eval_warnings();
             let status = self.status();
             self.end_rows(status);
@@ -1692,6 +1699,9 @@ impl QueryEngine {
         if starts_with_ci("LOAD DATA ") {
             return self.handle_load_data(sql).await;
         }
+        if let Some(()) = self.try_handle_select_into_outfile(sql).await? {
+            return Ok(());
+        }
 
         // Handle CREATE TEMPORARY TABLE
         if let Some(()) = self.try_handle_create_temporary_table(sql).await? {
@@ -1975,10 +1985,27 @@ impl QueryEngine {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
 
+            let sql_auto_is_null_id = {
+                use crate::sql::{SysVar, SysVarScope};
+                let enabled = matches!(
+                    self.read_sysvar(SysVarScope::Session, SysVar::SqlAutoIsNull),
+                    Datum::Int(1) | Datum::UnsignedInt(1) | Datum::Bool(true)
+                );
+                if enabled {
+                    match self.session.get_user_variable("__sys_last_insert_id") {
+                        Datum::Int(i) if i > 0 => Some(i as u64),
+                        Datum::UnsignedInt(u) if u > 0 => Some(u),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
                 .with_connection_collation(self.session.collation_connection)
                 .with_sql_mode(self.session.sql_mode())
+                .with_sql_auto_is_null_id(sql_auto_is_null_id)
                 .with_routine_locals(self.routine_locals.as_ref())
                 .with_raw_sql(effective_trimmed);
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
@@ -2361,6 +2388,7 @@ impl QueryEngine {
                         )
                         .await?;
                         self.after_locked_schema_change(plan).await;
+                        self.emit_ddl_deprecation_warnings(plan);
                         return self.send_ok().await;
                     }
                     if !took_exclusive_for_alter {
@@ -2388,6 +2416,7 @@ impl QueryEngine {
                             .await?;
                         // A RENAME among the operations moves the table's lock.
                         self.after_locked_schema_change(plan).await;
+                        self.emit_ddl_deprecation_warnings(plan);
                         return self.send_ok().await;
                     }
                 }
@@ -2479,6 +2508,16 @@ impl QueryEngine {
                 plan_use.used.iter().map(|(name, _)| name.clone()).collect();
             let trigger_host = self.make_trigger_host(active_tables);
 
+            // Always clear `SET insert_id = n` when an INSERT / INSERT ... SELECT
+            // finishes, whether it succeeds or fails with an error.
+            let _reset_insert_id = ResetInsertIdGuard::new(
+                self.session.user_variables(),
+                matches!(
+                    plan,
+                    PhysicalPlan::Insert { .. } | PhysicalPlan::InsertSelect { .. }
+                ),
+            );
+
             // DML/DDL - execute and count affected rows
             let engine = ExecutorEngine::with_raft(
                 mvcc.clone(),
@@ -2501,6 +2540,7 @@ impl QueryEngine {
             executor.open().await?;
             let mut affected = 0u64;
             let mut last_insert_id = 0u64;
+            let mut matched_rows: Option<u64> = None;
             let mut batch = Vec::with_capacity(4);
             loop {
                 batch.clear();
@@ -2520,6 +2560,10 @@ impl QueryEngine {
                         Some(Datum::Int(id)) => last_insert_id = *id as u64,
                         Some(Datum::UnsignedInt(id)) => last_insert_id = *id,
                         _ => {}
+                    }
+                    // Optional third datum carries matched row count (e.g. MultiUpdate)
+                    if let Some(Datum::Int(m)) = row.get_opt(2) {
+                        matched_rows = Some(matched_rows.unwrap_or(0) + *m as u64);
                     }
                 }
             }
@@ -2575,6 +2619,13 @@ impl QueryEngine {
                     affected,
                     self.session.diagnostics.warning_count()
                 ))
+            } else if matches!(plan, PhysicalPlan::MultiUpdate { .. }) {
+                Some(format!(
+                    "Rows matched: {}  Changed: {}  Warnings: {}",
+                    matched_rows.unwrap_or(affected),
+                    affected,
+                    self.session.diagnostics.warning_count()
+                ))
             } else {
                 None
             };
@@ -2624,12 +2675,43 @@ impl QueryEngine {
                         .to_string(),
                 );
             }
+            if meta.has_deprecated_float_decimal_unsigned(data_type) {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release."
+                        .to_string(),
+                );
+            }
         };
 
         match plan {
             PhysicalPlan::CreateTable { columns, .. } => {
                 for col in columns {
                     emit_for(&col.data_type, &col.type_meta);
+                }
+                drop(emit_for);
+                for col in columns {
+                    if let Some(crate::catalog::EnumSetDef::Set(members)) = &col.enum_set {
+                        let col_coll = col.effective_collation();
+                        let mut seen: Vec<&str> = Vec::new();
+                        for m in members {
+                            let trimmed = m.trim_end_matches(' ');
+                            if seen.iter().any(|prev| {
+                                col_coll.cmp_str(prev, trimmed) == std::cmp::Ordering::Equal
+                            }) {
+                                self.session.diagnostics.push_note(
+                                    1291,
+                                    format!(
+                                        "Column '{}' has duplicated value '{}' in SET",
+                                        col.name, m
+                                    ),
+                                );
+                            } else {
+                                seen.push(trimmed);
+                            }
+                        }
+                    }
                 }
             }
             PhysicalPlan::AlterTable { ops, .. } => {
@@ -3045,6 +3127,7 @@ impl QueryEngine {
                             unique: existing.unique,
                             visible: existing.visible,
                             comment: existing.comment,
+                            explicit_using_btree: existing.explicit_using_btree,
                             state: IndexState::WriteOnly { job_id },
                         });
                     }
@@ -3384,6 +3467,7 @@ impl QueryEngine {
                 interrupt: Some(&self.interrupt),
                 foreign_key_checks: self.session.foreign_key_checks,
                 fks_to_validate,
+                order_by: outcome.order_by,
             })
             .await
             .map_err(ddl_job_to_proto)?;
@@ -3543,7 +3627,7 @@ impl QueryEngine {
                 Datum::String(def.default_collation.sql_name().to_string()),
                 Datum::Null,
                 Datum::String(String::new()),
-                Datum::String(String::new()),
+                Datum::String(def.comment.clone().unwrap_or_default()),
             ]));
         }
         for vname in views_snapshot {
@@ -4296,7 +4380,13 @@ impl QueryEngine {
                 temporary,
             } => {
                 if temporary {
-                    if self.drop_own_temp_table(&name) || if_exists {
+                    if self.drop_own_temp_table(&name) {
+                        TempDrop::Done
+                    } else if if_exists {
+                        self.session.diagnostics.push_note(
+                            1051,
+                            format!("Unknown table '{}.{}'", name.database, name.table),
+                        );
                         TempDrop::Done
                     } else {
                         TempDrop::Error(crate::executor::ExecutorError::TableNotFound(
@@ -4306,6 +4396,12 @@ impl QueryEngine {
                 } else if self.drop_own_temp_table(&name) {
                     TempDrop::Done
                 } else {
+                    if if_exists && self.catalog.read().get_table(&name).is_none() {
+                        self.session.diagnostics.push_note(
+                            1051,
+                            format!("Unknown table '{}.{}'", name.database, name.table),
+                        );
+                    }
                     TempDrop::Plan(Box::new(PhysicalPlan::DropTable {
                         name,
                         if_exists,
@@ -4329,7 +4425,12 @@ impl QueryEngine {
                         }
                     }
                     for name in names {
-                        self.drop_own_temp_table(&name);
+                        if !self.drop_own_temp_table(&name) && if_exists {
+                            self.session.diagnostics.push_note(
+                                1051,
+                                format!("Unknown table '{}.{}'", name.database, name.table),
+                            );
+                        }
                     }
                     return TempDrop::Done;
                 }
@@ -4360,6 +4461,18 @@ impl QueryEngine {
                                 name.to_string(),
                             ));
                         }
+                    }
+                } else {
+                    let missing: Vec<String> = {
+                        let catalog = self.catalog.read();
+                        ordinary
+                            .iter()
+                            .filter(|name| catalog.get_table(name).is_none())
+                            .map(|name| format!("Unknown table '{}.{}'", name.database, name.table))
+                            .collect()
+                    };
+                    for msg in missing {
+                        self.session.diagnostics.push_note(1051, msg);
                     }
                 }
                 TempDrop::PlanWithDeferredTemps {
@@ -6257,11 +6370,7 @@ impl QueryEngine {
         let stmt = match crate::sql::Parser::parse_one(&rewritten) {
             Ok(s) => s,
             Err(e) => {
-                return Ok(Some(Err(QueryError::new(
-                    1064,
-                    "42000",
-                    format!("Parse error: {}", e),
-                ))));
+                return Ok(Some(Err(QueryError::new(1064, "42000", e.to_string()))));
             }
         };
 
@@ -6339,6 +6448,7 @@ impl QueryEngine {
             auto_increment,
             if_not_exists,
             default_collation,
+            table_comment,
             source_opt,
         ) = match resolved {
             crate::planner::logical::ResolvedStatement::CreateTable {
@@ -6351,6 +6461,7 @@ impl QueryEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
             } => (
                 name,
                 columns,
@@ -6361,6 +6472,7 @@ impl QueryEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 None,
             ),
             crate::planner::logical::ResolvedStatement::CreateTableAs {
@@ -6373,6 +6485,7 @@ impl QueryEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source,
             } => (
                 name,
@@ -6384,6 +6497,7 @@ impl QueryEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 Some(*source),
             ),
             _ => {
@@ -6447,6 +6561,7 @@ impl QueryEngine {
             .default_collation(default_collation)
             .with_id(table_id);
         table_def.is_temporary = true;
+        table_def.comment = table_comment;
         for col in &columns {
             table_def = table_def.column(col.clone());
         }
@@ -6671,6 +6786,17 @@ impl QueryEngine {
                         .to_string(),
                 );
             }
+            if col
+                .type_meta
+                .has_deprecated_float_decimal_unsigned(&col.data_type)
+            {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release."
+                        .to_string(),
+                );
+            }
         }
 
         Ok(Some(Ok(affected)))
@@ -6695,10 +6821,24 @@ impl QueryEngine {
         let upper = trimmed.to_ascii_uppercase();
 
         if upper.starts_with("PREPARE ") {
-            // PREPARE stmt_name FROM 'sql_text'
+            // PREPARE stmt_name FROM 'sql_text' (FROM may be followed by space or newline)
             let rest = trimmed[8..].trim();
-            if let Some(from_pos) = rest.to_ascii_uppercase().find(" FROM ") {
-                let name_text = &rest[..from_pos];
+            let from_span = {
+                let bytes = rest.as_bytes();
+                let mut found = None;
+                for i in 1..bytes.len().saturating_sub(5) {
+                    if bytes[i - 1].is_ascii_whitespace()
+                        && bytes[i..i + 4].eq_ignore_ascii_case(b"FROM")
+                        && bytes[i + 4].is_ascii_whitespace()
+                    {
+                        found = Some((i - 1, i + 5));
+                        break;
+                    }
+                }
+                found
+            };
+            if let Some((from_start, from_end)) = from_span {
+                let name_text = &rest[..from_start];
                 let Some(stmt_name) = prepare_name(name_text) else {
                     self.send_error(
                         codes::ER_PARSE_ERROR,
@@ -6711,7 +6851,7 @@ impl QueryEngine {
                     .await?;
                     return Ok(Some(()));
                 };
-                let source = rest[from_pos + 6..].trim().trim_end_matches(';').trim();
+                let source = rest[from_end..].trim().trim_end_matches(';').trim();
                 // A string literal, read as MySQL reads it, or a user
                 // variable holding the text.
                 let sql_text = match prepare_source(source) {
@@ -6737,6 +6877,29 @@ impl QueryEngine {
                 if let Err(e) = self.check_prepare_read_only(sql_text) {
                     self.send_error(e.code, &e.sqlstate, &e.message).await?;
                     return Ok(Some(()));
+                }
+                // Validate resolve-time JSON schema argument type checks (MySQL Bug#30622327).
+                if sql_text.to_ascii_uppercase().contains("JSON_SCHEMA_VALID") {
+                    let resolve_err =
+                        crate::sql::Parser::parse_one(sql_text)
+                            .ok()
+                            .and_then(|stmt| {
+                                let temp_map = self.temp.table_defs_snapshot();
+                                let catalog_guard = self.catalog.read();
+                                let resolver = crate::sql::Resolver::new(&catalog_guard)
+                                    .for_session(temp_map.as_ref(), self.session.database.clone())
+                                    .with_connection_collation(self.session.collation_connection);
+                                match resolver.resolve(stmt) {
+                                    Err(e @ crate::sql::SqlError::Mysql { code: 3146, .. }) => {
+                                        Some(e)
+                                    }
+                                    _ => None,
+                                }
+                            });
+                    if let Some(e) = resolve_err {
+                        self.send_sql_error(&e).await?;
+                        return Ok(Some(()));
+                    }
                 }
                 self.session
                     .sql_prepared_stmts
@@ -6902,8 +7065,24 @@ impl QueryEngine {
         }
 
         // Extract database name (strip quotes if present)
-        let db_name = sql_trimmed[4..]
-            .trim()
+        let raw_arg = sql_trimmed[4..].trim().trim_end_matches(';').trim();
+        let is_quoted = (raw_arg.starts_with('`') && raw_arg.ends_with('`'))
+            || (raw_arg.starts_with('\'') && raw_arg.ends_with('\''))
+            || (raw_arg.starts_with('"') && raw_arg.ends_with('"'));
+        if !is_quoted && raw_arg.contains(char::is_whitespace) {
+            return self
+                .send_error(
+                    codes::ER_SYNTAX_ERROR,
+                    states::SYNTAX_ERROR,
+                    &format!(
+                        "You have an error in your SQL syntax; check the manual that corresponds \
+                         to your MySQL server version for the right syntax to use near '{raw_arg}' at line 1"
+                    ),
+                )
+                .await
+                .map(|_| Some(()));
+        }
+        let db_name = raw_arg
             .trim_matches('`')
             .trim_matches('\'')
             .trim_matches('"')
@@ -7251,8 +7430,19 @@ impl QueryEngine {
                     .map(Some),
             };
         }
-        // SHOW DATABASES
+        // SHOW DATABASES [LIKE 'pattern']
         if sql_upper.starts_with("SHOW DATABASES") || sql_upper.starts_with("SHOW SCHEMAS") {
+            let prefix_len = if sql_upper.starts_with("SHOW DATABASES") {
+                "SHOW DATABASES".len()
+            } else {
+                "SHOW SCHEMAS".len()
+            };
+            let rest = sql_trimmed[prefix_len..]
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            let like_pattern: Option<String> = strip_prefix_ci_ws(rest, "LIKE")
+                .map(|p| p.trim().trim_matches('\'').trim_matches('"').to_string());
             let eff = self.session.effective_privileges(&self.acl_store).clone();
             let databases: Vec<String> = {
                 let catalog = self.catalog.read();
@@ -7269,9 +7459,17 @@ impl QueryEngine {
             let rows: Vec<Vec<String>> = databases
                 .into_iter()
                 .filter(|db| eff.can_see_all_databases() || eff.has_any_on_database(db))
+                .filter(|db| match &like_pattern {
+                    Some(pat) => admin_ddl::like_match_ci(pat, db),
+                    None => true,
+                })
                 .map(|db| vec![db])
                 .collect();
-            self.send_custom_result_set(&["Database"], &rows)
+            let col_header = match &like_pattern {
+                Some(pat) => format!("Database ({pat})"),
+                None => "Database".to_string(),
+            };
+            self.send_custom_result_set(&[col_header.as_str()], &rows)
                 .await
                 .map(Some)
         }
@@ -8668,6 +8866,11 @@ impl QueryEngine {
         {
             return self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await;
         }
+        // Validate NEW/OLD row availability (MySQL 1363) and disallow
+        // `SET NEW.<col> = ...` in AFTER triggers (MySQL 1362).
+        if let Err((code, msg)) = validate_trigger_row_refs(&def) {
+            return self.send_error(code, "HY000", &msg).await;
+        }
         // The table as the catalog knows it: in the session's database
         // unless the statement names another.
         def.table_name = self.table_name(&def.table_name.table)?;
@@ -9056,6 +9259,9 @@ impl QueryEngine {
             return Err(lock_tables::global_read_lock_conflict());
         }
         self.check_locked_write(&table)?;
+        // Always clear `SET insert_id = n` at the end of LOAD DATA regardless of success/failure.
+        let _reset_insert_id = ResetInsertIdGuard::new(self.session.user_variables(), true);
+
         if !is_temp && self.statement_read_only() {
             return Err(read_only_transaction_error());
         }
@@ -9108,6 +9314,116 @@ impl QueryEngine {
         result
     }
 
+    /// Handle `SELECT ... INTO OUTFILE '...'` statements, enforcing `FILE`
+    /// privilege and `--secure-file-priv`.
+    async fn try_handle_select_into_outfile(&mut self, sql: &str) -> ProtocolResult<Option<()>> {
+        use crate::sql::load_data::{
+            extract_select_into_outfile, format_outfile_row, resolve_secure_outfile_path,
+            SecureOutfileError,
+        };
+        use std::io::Write;
+
+        let extracted = match extract_select_into_outfile(sql) {
+            Ok(Some(v)) => v,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                self.send_error(e.code, e.sqlstate, &e.message).await?;
+                return Ok(Some(()));
+            }
+        };
+        let (clean_sql, spec) = extracted;
+
+        let privs: Vec<crate::sql::PrivilegeRequirement> =
+            vec![RequiredPrivilege::global(Privilege::File).into()];
+        if let Err(e) = self.authorize_requirements(&privs) {
+            self.send_authz_error(&e).await?;
+            return Ok(Some(()));
+        }
+
+        if let Some(ref cs_name) = spec.charset {
+            if crate::collation::CharsetId::from_name(cs_name).is_none() {
+                self.send_error(
+                    1115,
+                    states::SYNTAX_ERROR,
+                    &format!("Unknown character set: '{cs_name}'"),
+                )
+                .await?;
+                return Ok(Some(()));
+            }
+        }
+
+        let out_path = match resolve_secure_outfile_path(
+            self.secure_file_priv.as_deref(),
+            Some(self.data_dir.as_str()),
+            &spec.file_path,
+        ) {
+            Ok(p) => p,
+            Err(SecureOutfileError::PreventedByOption) => {
+                self.send_error(
+                    1290,
+                    states::GENERAL_ERROR,
+                    "The MySQL server is running with the --secure-file-priv option so it cannot execute this statement",
+                )
+                .await?;
+                return Ok(Some(()));
+            }
+            Err(SecureOutfileError::AlreadyExists) => {
+                self.send_error(
+                    1086,
+                    states::GENERAL_ERROR,
+                    &format!("File '{}' already exists", spec.file_path),
+                )
+                .await?;
+                return Ok(Some(()));
+            }
+            Err(SecureOutfileError::Io(e)) => {
+                self.send_error(
+                    1,
+                    states::GENERAL_ERROR,
+                    &format!("Can't create/write to file '{}' ({})", spec.file_path, e),
+                )
+                .await?;
+                return Ok(Some(()));
+            }
+        };
+
+        let (cols, rows) = match self.execute_select_buffered_typed(&clean_sql).await {
+            Ok(res) => res,
+            Err(e) => {
+                self.send_error(e.code, &e.sqlstate, &e.message).await?;
+                return Ok(Some(()));
+            }
+        };
+
+        let mut buf = Vec::new();
+        for row in &rows {
+            format_outfile_row(row, &cols, &spec, &mut buf);
+        }
+
+        if let Err(e) = write_outfile_new_or_cleanup(&out_path, |f| f.write_all(&buf)) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
+                self.send_error(
+                    1086,
+                    states::GENERAL_ERROR,
+                    &format!("File '{}' already exists", spec.file_path),
+                )
+                .await?;
+            } else {
+                self.send_error(
+                    1,
+                    states::GENERAL_ERROR,
+                    &format!("Can't create/write to file '{}' ({})", spec.file_path, e),
+                )
+                .await?;
+            }
+            return Ok(Some(()));
+        }
+
+        self.send_row_count(OkCommand::None, rows.len() as u64, 0)
+            .await?;
+        Ok(Some(()))
+    }
+
     /// Handle `LOAD DATA INFILE` via the hand-written parser (`src/sql/load_data.rs`)
     /// and chunked streaming executor (`src/executor/load_data.rs`), enforcing
     /// `--secure-file-priv` (default `NULL` → error 1290).
@@ -9125,7 +9441,8 @@ impl QueryEngine {
         use crate::executor::load_data::{execute_load_data, execute_load_data_reader};
         use crate::executor::rowcodec::TableLayout;
         use crate::sql::load_data::{
-            parse_load_data, resolve_secure_file_path, LoadDataDuplicate, SecureFileError,
+            parse_load_data, resolve_secure_file_path_with_datadir, LoadDataDuplicate,
+            SecureFileError,
         };
 
         let stmt = match parse_load_data(sql) {
@@ -9193,7 +9510,11 @@ impl QueryEngine {
         let resolved_path = if stmt.local {
             None
         } else {
-            match resolve_secure_file_path(self.secure_file_priv.as_deref(), &stmt.file_path) {
+            match resolve_secure_file_path_with_datadir(
+                self.secure_file_priv.as_deref(),
+                Some(self.data_dir.as_str()),
+                &stmt.file_path,
+            ) {
                 Ok(p) => Some(p),
                 Err(SecureFileError::PreventedByOption) => {
                     return self
@@ -9215,6 +9536,9 @@ impl QueryEngine {
                 }
             }
         };
+
+        // Always clear `SET insert_id = n` at the end of LOAD DATA regardless of success/failure.
+        let _reset_insert_id = ResetInsertIdGuard::new(self.session.user_variables(), true);
 
         if !is_temp && self.statement_read_only() {
             let e = read_only_transaction_error();
@@ -9408,8 +9732,8 @@ impl QueryEngine {
         }
 
         self.session.clear_warnings();
-        for (code, msg) in &report.warnings {
-            self.session.add_warning("Warning", *code, msg.clone());
+        for (level, code, msg) in &report.warnings {
+            self.session.add_warning(level, *code, msg.clone());
         }
         if report.last_insert_id != 0 {
             self.session.set_user_variable(
@@ -10499,7 +10823,7 @@ fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::ro
                 default,
                 Datum::String(extra),
                 Datum::String("select,insert,update,references".to_string()),
-                Datum::String(String::new()),
+                Datum::String(col.comment.clone().unwrap_or_default()),
             ])
         })
         .collect()
@@ -10648,6 +10972,30 @@ fn ddl_job_to_proto(e: crate::server::ddl_jobs::DdlJobError) -> ProtocolError {
         DdlJobError::Executor(err) => err,
         DdlJobError::Internal(msg) => ExecutorError::Internal(msg),
     })
+}
+
+/// Drop guard that unconditionally resets `SET insert_id = n` (`__sys_insert_id`)
+/// when an `INSERT`, `INSERT ... SELECT`, or `LOAD DATA` finishes (whether it
+/// succeeds or returns an error).
+struct ResetInsertIdGuard {
+    vars: crate::server::session::UserVariables,
+    active: bool,
+}
+
+impl ResetInsertIdGuard {
+    fn new(vars: crate::server::session::UserVariables, active: bool) -> Self {
+        Self { vars, active }
+    }
+}
+
+impl Drop for ResetInsertIdGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.vars
+                .write()
+                .insert("__sys_insert_id".to_string(), Datum::UnsignedInt(0));
+        }
+    }
 }
 
 /// Extract all privileges required to execute `stmt` (shared between
@@ -11348,6 +11696,9 @@ fn expr_privileges(
             ..
         } => {
             let lower = name.to_ascii_lowercase();
+            if lower == "load_file" {
+                required.push(RequiredPrivilege::global(Privilege::File).into());
+            }
             let (fn_db, fn_name) = match lower.split_once('.') {
                 Some((d, n)) => (d, n),
                 None => (session_db, lower.as_str()),
@@ -12057,5 +12408,157 @@ fn prepare_name(text: &str) -> Option<String> {
     match first {
         Token::Word(w) if matches!(w.quote_style, None | Some('`')) => Some(w.value.to_lowercase()),
         _ => None,
+    }
+}
+
+/// Validate MySQL trigger `NEW`/`OLD` row references at `CREATE TRIGGER` time.
+///
+/// Rejects `NEW.<col>` in `DELETE` triggers (1363), `OLD.<col>` in `INSERT`
+/// triggers (1363), `SET NEW.<col> = ...` in `AFTER` triggers (1362), and
+/// `SET OLD.<col> = ...` in any trigger (1362).
+fn validate_trigger_row_refs(def: &crate::catalog::TriggerDef) -> Result<(), (u16, String)> {
+    use crate::catalog::{TriggerEvent, TriggerTiming};
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let Ok(raw_tokens) = Tokenizer::new(&dialect, &def.body_sql).tokenize() else {
+        return Ok(());
+    };
+    let sig: Vec<Token> = raw_tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+
+    let is_unquoted_kw = |tok: &Token, kw: &str| -> bool {
+        matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw))
+    };
+    let is_stmt_boundary = |tok: &Token| -> bool {
+        matches!(tok, Token::SemiColon)
+            || is_unquoted_kw(tok, "BEGIN")
+            || is_unquoted_kw(tok, "THEN")
+            || is_unquoted_kw(tok, "ELSE")
+            || is_unquoted_kw(tok, "DO")
+            || is_unquoted_kw(tok, "REPEAT")
+    };
+
+    let mut in_set_stmt = false;
+    let mut expect_assign_lhs = false;
+    let mut paren_depth: usize = 0;
+
+    for (i, tok) in sig.iter().enumerate() {
+        match tok {
+            Token::LParen => paren_depth += 1,
+            Token::RParen => paren_depth = paren_depth.saturating_sub(1),
+            Token::SemiColon => {
+                in_set_stmt = false;
+                expect_assign_lhs = false;
+            }
+            Token::Comma if in_set_stmt && paren_depth == 0 => {
+                expect_assign_lhs = true;
+            }
+            _ => {}
+        }
+
+        if paren_depth == 0 && is_unquoted_kw(tok, "SET") {
+            let at_stmt_start = i == 0 || is_stmt_boundary(&sig[i - 1]);
+            if at_stmt_start {
+                in_set_stmt = true;
+                expect_assign_lhs = true;
+                continue;
+            }
+        }
+
+        let preceded_by_dot = i > 0 && matches!(sig[i - 1], Token::Period);
+        let followed_by_dot_col = matches!(sig.get(i + 1), Some(Token::Period))
+            && matches!(sig.get(i + 2), Some(Token::Word(_)));
+
+        if !preceded_by_dot && followed_by_dot_col {
+            let is_new = is_unquoted_kw(tok, "NEW");
+            let is_old = is_unquoted_kw(tok, "OLD");
+            if is_new && def.event == TriggerEvent::Delete {
+                return Err((1363, "There is no NEW row in on DELETE trigger".to_string()));
+            }
+            if is_old && def.event == TriggerEvent::Insert {
+                return Err((1363, "There is no OLD row in on INSERT trigger".to_string()));
+            }
+            let is_assign = expect_assign_lhs
+                && matches!(sig.get(i + 3), Some(Token::Eq) | Some(Token::Assignment));
+            if is_assign {
+                if is_new && def.timing == TriggerTiming::After {
+                    return Err((
+                        1362,
+                        "Updating of NEW row is not allowed in after trigger".to_string(),
+                    ));
+                }
+                if is_old {
+                    return Err((
+                        1362,
+                        "Updating of OLD row is not allowed in trigger".to_string(),
+                    ));
+                }
+            }
+        }
+
+        if expect_assign_lhs
+            && !matches!(tok, Token::Comma | Token::Period)
+            && !is_unquoted_kw(tok, "NEW")
+            && !is_unquoted_kw(tok, "OLD")
+        {
+            expect_assign_lhs = false;
+        }
+    }
+    Ok(())
+}
+
+/// Create `out_path` exclusively (`create_new`) and run `write_fn` on the open
+/// file. If `write_fn` fails, close the handle and delete the newly created
+/// partial file so subsequent retries are not blocked by error 1086.
+fn write_outfile_new_or_cleanup(
+    out_path: &std::path::Path,
+    write_fn: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_path)?;
+    if let Err(e) = write_fn(&mut file) {
+        drop(file);
+        let _ = std::fs::remove_file(out_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod outfile_cleanup_tests {
+    use super::write_outfile_new_or_cleanup;
+    use std::io::Write;
+
+    #[test]
+    fn failed_outfile_write_removes_partial_file_so_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.tsv");
+
+        let err = write_outfile_new_or_cleanup(&path, |f| {
+            f.write_all(b"partial")?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "disk full",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert!(
+            !path.exists(),
+            "partial file must be removed after failed write"
+        );
+
+        // Retry with the same path succeeds instead of failing with AlreadyExists.
+        write_outfile_new_or_cleanup(&path, |f| f.write_all(b"complete\n")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete\n");
+
+        // Existing completed file is still protected by create_new (AlreadyExists).
+        let exists_err = write_outfile_new_or_cleanup(&path, |_| Ok(())).unwrap_err();
+        assert_eq!(exists_err.kind(), std::io::ErrorKind::AlreadyExists);
     }
 }

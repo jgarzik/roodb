@@ -87,6 +87,86 @@ impl PredicatePushdown {
                         include_storage_key,
                         scan_lock,
                     },
+                    // Push conjuncts into Cross / Inner joins so Scan filters
+                    // and HashJoin equi-keys are unlocked for comma-joins
+                    // (including MultiUpdate and MultiDelete).
+                    LogicalPlan::Join {
+                        left,
+                        right,
+                        join_type: join_type @ (JoinType::Cross | JoinType::Inner),
+                        condition,
+                    } => {
+                        let left_width = left.output_columns().len();
+                        let right_width = right.output_columns().len();
+                        let total_width = left_width + right_width;
+                        let mut conjuncts = Vec::new();
+                        split_and_conjuncts(predicate, &mut conjuncts);
+
+                        let mut left_preds = Vec::new();
+                        let mut right_preds = Vec::new();
+                        let mut join_preds = Vec::new();
+                        let mut remaining_preds = Vec::new();
+
+                        for c in conjuncts {
+                            match classify_join_conjunct(&c, left_width, total_width) {
+                                JoinConjunctSide::LeftOnly => left_preds.push(c),
+                                JoinConjunctSide::RightOnly => {
+                                    let mut shifted = c;
+                                    shift_expr_cols_down(&mut shifted, left_width);
+                                    right_preds.push(shifted);
+                                }
+                                JoinConjunctSide::Both => join_preds.push(c),
+                                JoinConjunctSide::KeepAbove => remaining_preds.push(c),
+                            }
+                        }
+
+                        let new_left = if let Some(lp) = combine_and_conjuncts(left_preds) {
+                            Box::new(self.transform(LogicalPlan::Filter {
+                                input: left,
+                                predicate: lp,
+                            }))
+                        } else {
+                            left
+                        };
+                        let new_right = if let Some(rp) = combine_and_conjuncts(right_preds) {
+                            Box::new(self.transform(LogicalPlan::Filter {
+                                input: right,
+                                predicate: rp,
+                            }))
+                        } else {
+                            right
+                        };
+                        let new_join_type = if !join_preds.is_empty() {
+                            JoinType::Inner
+                        } else {
+                            join_type
+                        };
+                        let new_condition = match (condition, combine_and_conjuncts(join_preds)) {
+                            (Some(a), Some(b)) => Some(ResolvedExpr::BinaryOp {
+                                left: Box::new(a),
+                                op: BinaryOp::And,
+                                right: Box::new(b),
+                                result_type: DataType::Boolean,
+                            }),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        };
+                        let join_plan = LogicalPlan::Join {
+                            left: new_left,
+                            right: new_right,
+                            join_type: new_join_type,
+                            condition: new_condition,
+                        };
+                        if let Some(rem) = combine_and_conjuncts(remaining_preds) {
+                            LogicalPlan::Filter {
+                                input: Box::new(join_plan),
+                                predicate: rem,
+                            }
+                        } else {
+                            join_plan
+                        }
+                    }
                     // Otherwise keep the filter
                     other => LogicalPlan::Filter {
                         input: Box::new(other),
@@ -211,6 +291,7 @@ impl PredicatePushdown {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source,
             } => LogicalPlan::CreateTableAs {
                 name,
@@ -222,6 +303,7 @@ impl PredicatePushdown {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source: Box::new(self.transform(*source)),
             },
 
@@ -259,6 +341,193 @@ impl PredicatePushdown {
             // Leaf nodes and other DML/DDL pass through unchanged
             other => other,
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JoinConjunctSide {
+    LeftOnly,
+    RightOnly,
+    Both,
+    KeepAbove,
+}
+
+fn split_and_conjuncts(expr: ResolvedExpr, out: &mut Vec<ResolvedExpr>) {
+    match expr {
+        ResolvedExpr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => {
+            split_and_conjuncts(*left, out);
+            split_and_conjuncts(*right, out);
+        }
+        other => out.push(other),
+    }
+}
+
+fn combine_and_conjuncts(conjuncts: Vec<ResolvedExpr>) -> Option<ResolvedExpr> {
+    conjuncts
+        .into_iter()
+        .reduce(|acc, c| ResolvedExpr::BinaryOp {
+            left: Box::new(acc),
+            op: BinaryOp::And,
+            right: Box::new(c),
+            result_type: DataType::Boolean,
+        })
+}
+
+fn classify_join_conjunct(
+    expr: &ResolvedExpr,
+    left_width: usize,
+    total_width: usize,
+) -> JoinConjunctSide {
+    struct Scan {
+        left: bool,
+        right: bool,
+        unpushable: bool,
+    }
+    fn walk(e: &ResolvedExpr, lw: usize, tw: usize, s: &mut Scan) {
+        if s.unpushable {
+            return;
+        }
+        match e {
+            ResolvedExpr::Column(c) => {
+                if c.is_outer_ref || c.index >= tw {
+                    s.unpushable = true;
+                } else if c.index < lw {
+                    s.left = true;
+                } else {
+                    s.right = true;
+                }
+            }
+            ResolvedExpr::Literal(_) => {}
+            ResolvedExpr::BinaryOp { left, right, .. } => {
+                walk(left, lw, tw, s);
+                walk(right, lw, tw, s);
+            }
+            ResolvedExpr::UnaryOp { expr, .. }
+            | ResolvedExpr::Cast { expr, .. }
+            | ResolvedExpr::IsNull { expr, .. }
+            | ResolvedExpr::BooleanTest { expr, .. }
+            | ResolvedExpr::Collate { expr, .. } => walk(expr, lw, tw, s),
+            ResolvedExpr::Between {
+                expr, low, high, ..
+            } => {
+                walk(expr, lw, tw, s);
+                walk(low, lw, tw, s);
+                walk(high, lw, tw, s);
+            }
+            ResolvedExpr::InList { expr, list, .. } => {
+                walk(expr, lw, tw, s);
+                for item in list {
+                    walk(item, lw, tw, s);
+                }
+            }
+            ResolvedExpr::Function { args, order_by, .. } => {
+                for a in args {
+                    walk(a, lw, tw, s);
+                }
+                for (o, _) in order_by {
+                    walk(o, lw, tw, s);
+                }
+            }
+            ResolvedExpr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+                ..
+            } => {
+                if let Some(op) = operand {
+                    walk(op, lw, tw, s);
+                }
+                for c in conditions.iter().chain(results) {
+                    walk(c, lw, tw, s);
+                }
+                if let Some(el) = else_result {
+                    walk(el, lw, tw, s);
+                }
+            }
+            // Subqueries, user-variable assignments, window functions, etc. stay above the join.
+            _ => s.unpushable = true,
+        }
+    }
+    let mut scan = Scan {
+        left: false,
+        right: false,
+        unpushable: false,
+    };
+    walk(expr, left_width, total_width, &mut scan);
+    if scan.unpushable {
+        JoinConjunctSide::KeepAbove
+    } else if scan.left && scan.right {
+        JoinConjunctSide::Both
+    } else if scan.left {
+        JoinConjunctSide::LeftOnly
+    } else if scan.right {
+        JoinConjunctSide::RightOnly
+    } else {
+        JoinConjunctSide::KeepAbove
+    }
+}
+
+fn shift_expr_cols_down(expr: &mut ResolvedExpr, delta: usize) {
+    match expr {
+        ResolvedExpr::Column(c) => {
+            if !c.is_outer_ref {
+                c.index -= delta;
+            }
+        }
+        ResolvedExpr::BinaryOp { left, right, .. } => {
+            shift_expr_cols_down(left, delta);
+            shift_expr_cols_down(right, delta);
+        }
+        ResolvedExpr::UnaryOp { expr, .. }
+        | ResolvedExpr::Cast { expr, .. }
+        | ResolvedExpr::IsNull { expr, .. }
+        | ResolvedExpr::BooleanTest { expr, .. }
+        | ResolvedExpr::Collate { expr, .. } => shift_expr_cols_down(expr, delta),
+        ResolvedExpr::Between {
+            expr, low, high, ..
+        } => {
+            shift_expr_cols_down(expr, delta);
+            shift_expr_cols_down(low, delta);
+            shift_expr_cols_down(high, delta);
+        }
+        ResolvedExpr::InList { expr, list, .. } => {
+            shift_expr_cols_down(expr, delta);
+            for item in list {
+                shift_expr_cols_down(item, delta);
+            }
+        }
+        ResolvedExpr::Function { args, order_by, .. } => {
+            for a in args {
+                shift_expr_cols_down(a, delta);
+            }
+            for (o, _) in order_by {
+                shift_expr_cols_down(o, delta);
+            }
+        }
+        ResolvedExpr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+            ..
+        } => {
+            if let Some(op) = operand {
+                shift_expr_cols_down(op, delta);
+            }
+            for c in conditions.iter_mut().chain(results) {
+                shift_expr_cols_down(c, delta);
+            }
+            if let Some(el) = else_result {
+                shift_expr_cols_down(el, delta);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -420,6 +689,7 @@ impl FilterMerge {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source,
             } => LogicalPlan::CreateTableAs {
                 name,
@@ -431,6 +701,7 @@ impl FilterMerge {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source: Box::new(self.transform(*source)),
             },
 
@@ -659,6 +930,7 @@ impl PredicateNormalize {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source,
             } => LogicalPlan::CreateTableAs {
                 name,
@@ -670,6 +942,7 @@ impl PredicateNormalize {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source: Box::new(self.transform(*source)),
             },
 
@@ -2971,5 +3244,118 @@ mod tests {
             "AND with non-error-free conjunct must not prepend Literal(false), got {terms:?}"
         );
         assert_eq!(terms.len(), 3);
+    }
+
+    #[test]
+    fn test_predicate_pushdown_into_cross_join() {
+        use crate::planner::logical::OutputColumn;
+
+        let make_col = |id: usize, name: &str| OutputColumn {
+            id,
+            name: name.to_string(),
+            data_type: DataType::Int,
+            nullable: false,
+            collation: CollationId::DEFAULT,
+            type_meta: Default::default(),
+        };
+        let left_scan = LogicalPlan::Scan {
+            table: "mt1".into(),
+            columns: vec![make_col(0, "id1")],
+            filter: None,
+            index_hints: Vec::new(),
+            include_storage_key: false,
+            scan_lock: None,
+        };
+        let right_scan = LogicalPlan::Scan {
+            table: "mt2".into(),
+            columns: vec![make_col(0, "id2")],
+            filter: None,
+            index_hints: Vec::new(),
+            include_storage_key: false,
+            scan_lock: None,
+        };
+        let col_ref = |table: &str, name: &str, index: usize| {
+            ResolvedExpr::Column(ResolvedColumn {
+                table: table.to_string(),
+                name: name.to_string(),
+                index,
+                data_type: DataType::Int,
+                nullable: false,
+                default_value: None,
+                is_outer_ref: false,
+                collation: CollationId::DEFAULT,
+                type_meta: Default::default(),
+                enum_set: None,
+            })
+        };
+        // WHERE mt1.id1 = mt2.id2 AND mt1.id1 > 90 AND mt2.id2 < 100
+        let pred = ResolvedExpr::BinaryOp {
+            left: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(ResolvedExpr::BinaryOp {
+                    left: Box::new(col_ref("mt1", "id1", 0)),
+                    op: BinaryOp::Eq,
+                    right: Box::new(col_ref("mt2", "id2", 1)),
+                    result_type: DataType::Boolean,
+                }),
+                op: BinaryOp::And,
+                right: Box::new(ResolvedExpr::BinaryOp {
+                    left: Box::new(col_ref("mt1", "id1", 0)),
+                    op: BinaryOp::Gt,
+                    right: Box::new(ResolvedExpr::Literal(Literal::Integer(90))),
+                    result_type: DataType::Boolean,
+                }),
+                result_type: DataType::Boolean,
+            }),
+            op: BinaryOp::And,
+            right: Box::new(ResolvedExpr::BinaryOp {
+                left: Box::new(col_ref("mt2", "id2", 1)),
+                op: BinaryOp::Lt,
+                right: Box::new(ResolvedExpr::Literal(Literal::Integer(100))),
+                result_type: DataType::Boolean,
+            }),
+            result_type: DataType::Boolean,
+        };
+        let plan = LogicalPlan::Filter {
+            input: Box::new(LogicalPlan::Join {
+                left: Box::new(left_scan),
+                right: Box::new(right_scan),
+                join_type: JoinType::Cross,
+                condition: None,
+            }),
+            predicate: pred,
+        };
+
+        let optimized = PredicatePushdown.apply(plan);
+        match optimized {
+            LogicalPlan::Join {
+                left,
+                right,
+                join_type,
+                condition,
+            } => {
+                assert_eq!(join_type, JoinType::Inner);
+                assert!(condition.is_some());
+                match *left {
+                    LogicalPlan::Scan { filter, .. } => assert!(filter.is_some()),
+                    other => panic!("expected pushed Scan on left, got {other:?}"),
+                }
+                match *right {
+                    LogicalPlan::Scan {
+                        filter:
+                            Some(ResolvedExpr::BinaryOp {
+                                left: col_e,
+                                op: BinaryOp::Lt,
+                                ..
+                            }),
+                        ..
+                    } => {
+                        // Right-side column index must be shifted from 1 down to 0.
+                        assert!(matches!(*col_e, ResolvedExpr::Column(c) if c.index == 0));
+                    }
+                    other => panic!("expected shifted Scan filter on right, got {other:?}"),
+                }
+            }
+            other => panic!("expected Join after pushdown, got {other:?}"),
+        }
     }
 }

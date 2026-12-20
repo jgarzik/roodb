@@ -53,6 +53,10 @@ pub struct KeyColumnSpec {
     pub prefix: Option<usize>,
     /// Collation used to encode string sort keys.
     pub collation: CollationId,
+    /// Temporal subtype (`Date`, `DateTime`, `Timestamp`) for `DataType::Timestamp` keys.
+    pub temporal_kind: crate::catalog::TemporalKind,
+    /// Fractional seconds precision (`0..=6`) for `DATETIME(n)` / `TIMESTAMP(n)` keys.
+    pub temporal_fsp: u8,
 }
 
 impl std::fmt::Debug for KeyColumnSpec {
@@ -78,7 +82,16 @@ impl KeyColumnSpec {
             descending: false,
             prefix: None,
             collation: CollationId::Binary,
+            temporal_kind: crate::catalog::TemporalKind::Default,
+            temporal_fsp: 0,
         }
+    }
+
+    #[must_use]
+    pub fn with_temporal(mut self, kind: crate::catalog::TemporalKind, fsp: u8) -> Self {
+        self.temporal_kind = kind;
+        self.temporal_fsp = fsp.min(6);
+        self
     }
 
     #[must_use]
@@ -137,16 +150,23 @@ pub struct KeySchema {
     /// SQL index name (`"PRIMARY"` or secondary index name).
     pub index_name: String,
     pub parts: Vec<KeyColumnSpec>,
+    /// Number of leading `parts` eligible for predicate bound extraction and
+    /// key-order satisfaction (less than `parts.len()` when a later key column
+    /// is `TIME` or `YEAR`, while `parts` retains the full stored key layout
+    /// for decoding and splitting index keys).
+    pub usable_prefix_len: usize,
     /// Whether a full key (all parts fixed, non-NULL) uniquely identifies at most one row.
     pub unique: bool,
 }
 
 impl KeySchema {
     pub fn new(parts: Vec<KeyColumnSpec>, unique: bool) -> Self {
+        let usable_prefix_len = parts.len();
         Self {
             index_id: ROWS,
             index_name: "PRIMARY".to_string(),
             parts,
+            usable_prefix_len,
             unique,
         }
     }
@@ -157,12 +177,20 @@ impl KeySchema {
         parts: Vec<KeyColumnSpec>,
         unique: bool,
     ) -> Self {
+        let usable_prefix_len = parts.len();
         Self {
             index_id,
             index_name,
             parts,
+            usable_prefix_len,
             unique,
         }
+    }
+
+    #[must_use]
+    pub fn with_usable_prefix(mut self, len: usize) -> Self {
+        self.usable_prefix_len = len.min(self.parts.len());
+        self
     }
 
     pub fn single(col_index: usize, data_type: DataType, unique: bool) -> Self {
@@ -170,6 +198,7 @@ impl KeySchema {
             index_id: ROWS,
             index_name: "PRIMARY".to_string(),
             parts: vec![KeyColumnSpec::plain(col_index, data_type)],
+            usable_prefix_len: 1,
             unique,
         }
     }
@@ -187,7 +216,9 @@ impl KeySchema {
     }
 
     pub fn part_position(&self, col_index: usize) -> Option<usize> {
-        self.parts.iter().position(|p| p.col_index == col_index)
+        self.parts[..self.usable_prefix_len]
+            .iter()
+            .position(|p| p.col_index == col_index)
     }
 }
 
@@ -317,10 +348,22 @@ impl PartInterval {
         if datum.is_null() {
             return (None, true);
         }
-        // Prefix-truncated string/bytes columns cannot prove exactness from
-        // the truncated index key alone.
-        let exact = !spec.is_prefix_truncated();
-        let bound = for_bound(datum, inclusive, Some(&spec.data_type), lower);
+        // Prefix-truncated string/bytes columns and single-precision FLOAT
+        // columns (whose f32 index bound can round an f64 literal like
+        // '99999.99999' up to 100000.0) cannot prove inequality exactness from
+        // the index bound alone.
+        let exact = !spec.is_prefix_truncated() && !matches!(spec.data_type, DataType::Float);
+        let bound = if matches!(spec.data_type, DataType::Timestamp) {
+            crate::executor::key::for_bound_temporal(
+                datum,
+                inclusive,
+                spec.temporal_kind,
+                spec.temporal_fsp,
+                lower,
+            )
+        } else {
+            for_bound(datum, inclusive, Some(&spec.data_type), lower)
+        };
         match bound {
             Bound::Nothing => (None, true),
             Bound::Open => {
@@ -359,7 +402,12 @@ impl PartInterval {
         if datum.is_null() {
             return (None, true);
         }
-        match for_lookup(datum, &spec.data_type, Toward::Above) {
+        let lookup = if matches!(spec.data_type, DataType::Timestamp) {
+            crate::executor::key::for_lookup_temporal(datum, spec.temporal_kind, spec.temporal_fsp)
+        } else {
+            for_lookup(datum, &spec.data_type, Toward::Above)
+        };
+        match lookup {
             Lookup::Exact(v) => (Some(Self::point(v)), !spec.is_prefix_truncated()),
             Lookup::Nearest(_) | Lookup::Beyond(_) => (None, true),
         }
@@ -1172,25 +1220,18 @@ pub fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
 }
 
 fn is_volatile_function(name: &str) -> bool {
+    // Statement-constant clock functions (`NOW`, `CURDATE`, `CURTIME`,
+    // `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `UTC_*`,
+    // `LOCALTIME`, `LOCALTIMESTAMP`, `UNIX_TIMESTAMP`) are evaluated once per
+    // statement in `Executor::open()` (never folded at plan-cache time), so
+    // they are safe for `RangeSource::Dynamic` index lookups just like in MySQL.
     matches!(
         name.to_ascii_uppercase().as_str(),
         "RAND"
             | "UUID"
             | "UUID_SHORT"
             | "RANDOM_BYTES"
-            | "NOW"
-            | "CURRENT_TIMESTAMP"
             | "SYSDATE"
-            | "LOCALTIME"
-            | "LOCALTIMESTAMP"
-            | "CURDATE"
-            | "CURRENT_DATE"
-            | "CURTIME"
-            | "CURRENT_TIME"
-            | "UTC_DATE"
-            | "UTC_TIME"
-            | "UTC_TIMESTAMP"
-            | "UNIX_TIMESTAMP"
             | "CONNECTION_ID"
             | "LAST_INSERT_ID"
             | "FOUND_ROWS"
@@ -2088,6 +2129,19 @@ fn extract_atomic_part_constraint(
                 return None;
             };
             if c.is_outer_ref {
+                return None;
+            }
+            // MySQL ODBC quirk: `date_not_null_col IS NULL` matches `'0000-00-00'`
+            // (and `datetime_not_null_col IS NULL` matches `'0000-00-00 00:00:00'`).
+            // Do not prune the index range to empty for these columns.
+            if !*negated
+                && !c.nullable
+                && c.data_type == DataType::Timestamp
+                && matches!(
+                    c.type_meta.temporal_kind,
+                    crate::catalog::TemporalKind::Date | crate::catalog::TemporalKind::DateTime
+                )
+            {
                 return None;
             }
             let part_idx = schema.part_position(c.index)?;
@@ -3068,22 +3122,8 @@ mod tests {
         // Composite key (a INT DESC, name VARCHAR(64) PREFIX 4)
         let schema = KeySchema::new(
             vec![
-                KeyColumnSpec {
-                    col_index: 0,
-                    data_type: DataType::Int,
-                    nullable: false,
-                    descending: true,
-                    prefix: None,
-                    collation: CollationId::Binary,
-                },
-                KeyColumnSpec {
-                    col_index: 1,
-                    data_type: DataType::Varchar(64),
-                    nullable: false,
-                    descending: false,
-                    prefix: Some(4),
-                    collation: CollationId::Binary,
-                },
+                KeyColumnSpec::plain(0, DataType::Int).with_descending(true),
+                KeyColumnSpec::plain(1, DataType::Varchar(64)).with_prefix(Some(4)),
             ],
             false,
         );

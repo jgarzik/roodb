@@ -28,7 +28,7 @@ ORDER BY g, v;
 g	v	s	sp	vp	vs
 a	10	10	0	0	NULL
 a	20	30	5	25	50
-a	30	60	8.164999999999999	66.666700000000006	100
+a	30	60	8.165	66.6667	100
 b	100	100	0	0	NULL
 b	200	300	50	2500	5000
 SELECT g, v, ROW_NUMBER() OVER w2 AS rn
@@ -61,8 +61,12 @@ SELECT @@SESSION.sql_mode;
 
 SET SESSION sql_mode = @w2_saved_mode;
 DROP SCHEMA IF EXISTS w2_schema;
+Warnings:
+Note	1008	Can't drop database 'w2_schema'; database doesn't exist
 CREATE SCHEMA w2_schema;
 CREATE SCHEMA IF NOT EXISTS w2_schema;
+Warnings:
+Note	1007	Can't create database 'w2_schema'; database exists
 SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = 'w2_schema';
 SCHEMA_NAME
 w2_schema

@@ -10,10 +10,28 @@ multi-core machines.
 
 | Code | Phase |
 |------|-------|
+| SQL | MySQL 8.0 conformance |
 | REL | Release packaging, CI upgrade verification & signing |
 | OPT | Deep CPU and adaptive performance |
 
 ---
+
+## SQL — MySQL 8.0 conformance
+
+Require every applicable official case to pass in the
+[conformance gate](../mtesting.md#conformance-gate). Review self-skips and
+mixed cases individually. Preserve portable assertions against MySQL
+where an engine-specific section needs an exception. Keep the original
+whole-file outcome visible. Missing SQL behavior remains in scope.
+
+Close shared causes first, starting with test prerequisites, diagnostics,
+metadata and system variables. Cover type conversion and expressions,
+DDL and writes, query execution, JSON and stored programs, transactions,
+concurrency, access control and protocol behavior. Add Rust unit and
+server tests alongside each fix.
+
+Qualify with three consecutive full passes including serial and parallel
+execution, both Linux I/O backends and the regular project tests.
 
 ## REL — Release packaging, CI upgrade verification & signing
 

@@ -15,7 +15,7 @@ use openraft::storage::{EntryResponder, RaftSnapshotBuilder, RaftStateMachine};
 use openraft::{EntryPayload, OptionalSend};
 use parking_lot::RwLock;
 
-use crate::catalog::store::{decode_table, table_of_key, TableRecord};
+use crate::catalog::store::{decode_table_for_format, table_of_key, TableRecord};
 use crate::catalog::system_tables::{
     is_system_table_id, row_to_procedure_def, row_to_trigger_def, row_to_view_def, system_table_id,
     SYSTEM_DATABASES, SYSTEM_PROCEDURES, SYSTEM_TABLES, SYSTEM_TRIGGERS, SYSTEM_VIEWS,
@@ -200,6 +200,19 @@ impl LsmRaftStorage {
         storage: Arc<dyn StorageEngine>,
         catalog: Arc<RwLock<Catalog>>,
     ) -> Result<Self, StorageError> {
+        Self::new_with_expected_format(
+            storage,
+            catalog,
+            crate::storage::schema_version::DATA_FORMAT_VERSION,
+        )
+        .await
+    }
+
+    async fn new_with_expected_format(
+        storage: Arc<dyn StorageEngine>,
+        catalog: Arc<RwLock<Catalog>>,
+        expected_format: u32,
+    ) -> Result<Self, StorageError> {
         let this = Self {
             storage,
             catalog,
@@ -209,7 +222,7 @@ impl LsmRaftStorage {
             acl_store: Arc::new(crate::sql::AclStore::new()),
             xa_registry: Arc::new(crate::txn::XaRegistry::new()),
             table_versions: Default::default(),
-            expected_format: crate::storage::schema_version::DATA_FORMAT_VERSION,
+            expected_format,
         };
 
         // Load existing state from LSM into caches
@@ -340,9 +353,7 @@ impl LsmRaftStorage {
         catalog: Arc<RwLock<Catalog>>,
         expected_format: u32,
     ) -> Result<Self, StorageError> {
-        let mut sm = Self::new(storage, catalog).await?;
-        sm.expected_format = expected_format;
-        Ok(sm)
+        Self::new_with_expected_format(storage, catalog, expected_format).await
     }
 
     /// Apply a batch of committed Raft entries directly to the state machine
@@ -375,7 +386,7 @@ impl LsmRaftStorage {
             .await
             .map_err(read_err)?
         {
-            match decode_table(&stored.data) {
+            match decode_table_for_format(&stored.data, self.expected_format) {
                 Some(record) => records.push(record),
                 None => {
                     return Err(read_err(format!(
@@ -609,7 +620,7 @@ impl LsmRaftStorage {
         let Some(value) = self.storage.get(key).await.map_err(read_err)? else {
             return Ok(None);
         };
-        Ok(decode_table(&value))
+        Ok(decode_table_for_format(&value, self.expected_format))
     }
 
     /// What to call a change's table in a message: its name, if the
@@ -955,7 +966,7 @@ impl LsmRaftStorage {
                         // the table and changed it would otherwise undo
                         // one another, the later one silently.
                         if change.op == ChangeOp::Update {
-                            let meant = decode_table(value);
+                            let meant = decode_table_for_format(value, self.expected_format);
                             let there = self.stored_table(&change.key).await?;
                             let follows = match (&meant, &there) {
                                 (Some(meant), Some(there)) => {
@@ -971,7 +982,7 @@ impl LsmRaftStorage {
                                 )));
                             }
                         }
-                        match decode_table(value) {
+                        match decode_table_for_format(value, self.expected_format) {
                             // A temporary table belongs to one session on
                             // one node. Its definition is never stored.
                             Some(record) if record.def.is_temporary => {
@@ -1021,7 +1032,7 @@ impl LsmRaftStorage {
                             "SwitchTable change is only valid for a table record".to_string()
                         ));
                     }
-                    let meant = decode_table(value);
+                    let meant = decode_table_for_format(value, self.expected_format);
                     let there = self.stored_table(&change.key).await?;
                     let valid = match (&meant, &there) {
                         (Some(meant), Some(there)) => {
@@ -1427,7 +1438,11 @@ impl LsmRaftStorage {
                 continue;
             };
             if change.table() == Some(system_table_id(SYSTEM_TABLES)) {
-                if let Some(record) = change.value.as_deref().and_then(decode_table) {
+                if let Some(record) = change
+                    .value
+                    .as_deref()
+                    .and_then(|v| decode_table_for_format(v, self.expected_format))
+                {
                     explicit_counters.insert(record.def.id, next.max(1));
                 }
             } else if let Some(table) = table_of_row_key(&change.key) {
@@ -2307,6 +2322,7 @@ mod tests {
             unique: true,
             visible: true,
             comment: String::new(),
+            explicit_using_btree: false,
             state: IndexState::Public,
         });
 

@@ -1049,6 +1049,7 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
         unique: true,
         visible: true,
         comment: String::new(),
+        explicit_using_btree: false,
     })
     .unwrap();
     def.apply_index_spec(&IndexSpec {
@@ -1062,6 +1063,7 @@ async fn raft_apply_enforces_secondary_unique_constraint() {
         unique: true,
         visible: true,
         comment: String::new(),
+        explicit_using_btree: false,
     })
     .unwrap();
 

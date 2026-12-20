@@ -48,10 +48,10 @@ GROUP BY t1.id, t1.val, t3.category
 ORDER BY t1.id;
 id	val	category	total
 1	one	A	31.25
-2	two	B	30
+2	two	B	30.00
 3	three	A	40.25
 4	four	B	NULL
-5	five	A	50
+5	five	A	50.00
 SELECT a.id AS id1, b.id AS id2, a.val AS val1, b.val AS val2
 FROM t1 a JOIN t1 b ON a.id < b.id
 WHERE a.id <= 3 AND b.id <= 3
@@ -66,9 +66,9 @@ WHERE d.total > 25
 ORDER BY d.ref_id;
 ref_id	total
 1	31.25
-2	30
+2	30.00
 3	40.25
-5	50
+5	50.00
 SELECT t1.id, t1.val, COUNT(t2.id) AS order_count, SUM(t2.amount) AS total
 FROM t1
 LEFT JOIN t2 ON t1.id = t2.ref_id
@@ -77,9 +77,9 @@ HAVING COUNT(t2.id) > 0
 ORDER BY t1.id;
 id	val	order_count	total
 1	one	2	31.25
-2	two	1	30
+2	two	1	30.00
 3	three	1	40.25
-5	five	1	50
+5	five	1	50.00
 CREATE TABLE t4 (id INT PRIMARY KEY, total_amount DECIMAL(10,2));
 INSERT INTO t4 SELECT t2.ref_id, SUM(t2.amount)
 FROM t2 GROUP BY t2.ref_id;
