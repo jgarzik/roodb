@@ -2748,9 +2748,24 @@ pub fn eval_check_constraint(
     row: &Row,
     user_variables: &UserVariables,
 ) -> ExecutorResult<()> {
+    let snap = super::eval::snapshot_eval_warnings_len(user_variables);
     let ctx = EvalCtx::for_check_constraint(row, &[], user_variables);
     let val = evaluate(&check.expr, &ctx)?;
+    // If JSON_SCHEMA_VALID encountered an unsupported `$ref` (Error 1235),
+    // fail the CHECK constraint even if wrapped in `NOT (...)`.
+    if super::eval::has_eval_error_since(user_variables, snap, 1235) {
+        return Err(ExecutorError::mysql(
+            3819,
+            "HY000",
+            format!("Check constraint '{}' is violated.", check.name),
+        ));
+    }
     if matches!(val, Datum::Null) || val.as_bool().unwrap_or(true) {
+        // Discard any per-call Error 3934 diagnostics when the overall CHECK
+        // predicate passed (e.g. `CHECK (JSON_SCHEMA_VALID(s, j) OR x > 0)`).
+        if super::eval::has_eval_error_since(user_variables, snap, 3934) {
+            super::eval::truncate_eval_warnings(user_variables, snap);
+        }
         Ok(())
     } else {
         Err(ExecutorError::mysql(

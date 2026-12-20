@@ -553,6 +553,7 @@ impl<'a> RowMutator<'a> {
         }
 
         // 6. Enforce CHECK and child-side FOREIGN KEY constraints
+        let eval_snap = super::eval::snapshot_eval_warnings_len(&self.constraints.user_variables);
         if let Err(e) = self
             .check_write_constraints(None, &row, opts.prefetched_parents, ctx)
             .await
@@ -567,6 +568,10 @@ impl<'a> RowMutator<'a> {
                     ..
                 } = e
                 {
+                    super::eval::downgrade_eval_errors_since(
+                        &self.constraints.user_variables,
+                        eval_snap,
+                    );
                     if opts.collect_warnings {
                         warnings.push(crate::sql::DiagnosticCondition {
                             level: crate::sql::DiagnosticLevel::Warning,
@@ -1038,6 +1043,8 @@ impl<'a> RowMutator<'a> {
             }
 
             // 4. Enforce CHECK and child-side FOREIGN KEY constraints
+            let eval_snap =
+                super::eval::snapshot_eval_warnings_len(&self.constraints.user_variables);
             if let Err(e) = self
                 .check_write_constraints(Some(old_row), &new_row, None, ctx)
                 .await
@@ -1052,6 +1059,10 @@ impl<'a> RowMutator<'a> {
                         ..
                     } = e
                     {
+                        super::eval::downgrade_eval_errors_since(
+                            &self.constraints.user_variables,
+                            eval_snap,
+                        );
                         warnings.push(crate::sql::DiagnosticCondition {
                             level: crate::sql::DiagnosticLevel::Warning,
                             code,
@@ -1162,6 +1173,8 @@ impl<'a> RowMutator<'a> {
             }
 
             // 4. Enforce CHECK and child-side FOREIGN KEY constraints
+            let eval_snap =
+                super::eval::snapshot_eval_warnings_len(&self.constraints.user_variables);
             if let Err(e) = self
                 .check_write_constraints(Some(old_row), &new_row, None, ctx)
                 .await
@@ -1173,6 +1186,10 @@ impl<'a> RowMutator<'a> {
                         ..
                     } = e
                     {
+                        super::eval::downgrade_eval_errors_since(
+                            &self.constraints.user_variables,
+                            eval_snap,
+                        );
                         warnings.push(crate::sql::DiagnosticCondition {
                             level: crate::sql::DiagnosticLevel::Warning,
                             code,

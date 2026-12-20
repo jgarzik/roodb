@@ -5359,8 +5359,13 @@ impl<'a> Resolver<'a> {
                             } => &table_with_joins.relation,
                             other => other,
                         };
+                        let lateral = if matches!(join_type, JoinType::Right | JoinType::Full) {
+                            None
+                        } else {
+                            Some(&scope)
+                        };
                         let table_ref =
-                            self.resolve_table_factor_in_scope(join_relation, Some(&scope))?;
+                            self.resolve_table_factor_in_scope(join_relation, lateral)?;
 
                         let alias = table_ref
                             .alias
@@ -6122,7 +6127,6 @@ impl<'a> Resolver<'a> {
                     json_expr: resolved_json_expr,
                     root_path,
                     columns: resolved_cols,
-                    output_columns: flat_cols.clone(),
                 };
                 Ok(ResolvedTableRef {
                     name: alias_name.clone(),
@@ -8893,12 +8897,13 @@ impl<'a> Resolver<'a> {
             None => Scope::new(),
         };
 
-        let base_ref = self.resolve_table_factor(base_factor)?;
+        let base_ref = self.resolve_table_factor_in_scope(base_factor, outer_scope)?;
         let base_alias = base_ref
             .alias
             .clone()
             .unwrap_or_else(|| base_ref.name.clone());
         if base_ref.inner_query.is_some()
+            || base_ref.json_table.is_some()
             || base_ref
                 .table
                 .as_ref()
@@ -8957,9 +8962,15 @@ impl<'a> Resolver<'a> {
                     } => &table_with_joins.relation,
                     other => other,
                 };
-                let tr = self.resolve_table_factor(rel)?;
+                let lateral = if matches!(join_type, JoinType::Right | JoinType::Full) {
+                    None
+                } else {
+                    Some(&inner_scope)
+                };
+                let tr = self.resolve_table_factor_in_scope(rel, lateral)?;
                 let alias = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
                 if tr.inner_query.is_some()
+                    || tr.json_table.is_some()
                     || tr
                         .table
                         .as_ref()

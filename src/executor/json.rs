@@ -785,6 +785,22 @@ fn validate_json_text_and_depth(
             None => Expect::Done,
         }
     };
+    let parse_hex4 = |bytes: &[u8], start: usize| -> Result<u16, usize> {
+        let mut val = 0u16;
+        for offset in 0..4 {
+            let Some(&b) = bytes.get(start + offset) else {
+                return Err(start + offset);
+            };
+            let digit = match b {
+                b'0'..=b'9' => (b - b'0') as u16,
+                b'a'..=b'f' => (b - b'a' + 10) as u16,
+                b'A'..=b'F' => (b - b'A' + 10) as u16,
+                _ => return Err(start + offset),
+            };
+            val = (val << 4) | digit;
+        }
+        Ok(val)
+    };
     let scan_string = |bytes: &[u8], start: usize| -> Result<usize, ExecutorError> {
         let mut p = start + 1;
         while p < bytes.len() {
@@ -798,15 +814,45 @@ fn validate_json_text_and_depth(
                     match bytes[p] {
                         b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => p += 1,
                         b'u' => {
-                            if p + 4 >= bytes.len()
-                                || !bytes[p + 1..=p + 4].iter().all(|b| b.is_ascii_hexdigit())
-                            {
+                            let code = match parse_hex4(bytes, p + 1) {
+                                Ok(c) => c,
+                                Err(bad_pos) => {
+                                    return Err(parse_err(
+                                        "Incorrect hex digit after \\u escape in string.",
+                                        bad_pos,
+                                    ));
+                                }
+                            };
+                            p += 5;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if bytes.get(p) != Some(&b'\\') || bytes.get(p + 1) != Some(&b'u') {
+                                    return Err(parse_err(
+                                        "The surrogate pair in string is invalid.",
+                                        p,
+                                    ));
+                                }
+                                let low = match parse_hex4(bytes, p + 2) {
+                                    Ok(c) => c,
+                                    Err(bad_pos) => {
+                                        return Err(parse_err(
+                                            "Incorrect hex digit after \\u escape in string.",
+                                            bad_pos,
+                                        ));
+                                    }
+                                };
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(parse_err(
+                                        "The surrogate pair in string is invalid.",
+                                        p + 2,
+                                    ));
+                                }
+                                p += 6;
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
                                 return Err(parse_err(
-                                    "Incorrect hex digit after \\u escape in string.",
-                                    p,
+                                    "The surrogate pair in string is invalid.",
+                                    p - 4,
                                 ));
                             }
-                            p += 5;
                         }
                         _ => {
                             return Err(parse_err("Invalid escape character in string.", p));
@@ -1099,84 +1145,83 @@ pub fn parse_json_return_type(
         return Ok(JsonReturnType::Char(Some(512)));
     }
     let upper = s.to_ascii_uppercase();
-    let parse_paren_nums = |tail: &str| -> Vec<u32> {
-        tail.trim()
-            .trim_start_matches('(')
-            .trim_end_matches(')')
+    // Split `<BASE_NAME> [ ( <args> ) [trailing modifiers] ]` cleanly so
+    // whitespace before `(` and trailing modifiers like `UNSIGNED` or `ASCII` work.
+    let (base_raw, paren_inner) = if let Some(lp) = upper.find('(') {
+        let base = upper[..lp].trim();
+        let after_lp = &upper[lp + 1..];
+        let inner = match after_lp.find(')') {
+            Some(rp) => after_lp[..rp].trim(),
+            None => after_lp.trim(),
+        };
+        (base, Some(inner))
+    } else {
+        (upper.as_str(), None)
+    };
+    let parse_fsp = |inner: Option<&str>| -> crate::executor::error::ExecutorResult<u8> {
+        let Some(raw) = inner else {
+            return Ok(0);
+        };
+        let first = raw.split(',').next().unwrap_or("").trim();
+        if first.is_empty() {
+            return Ok(0);
+        }
+        match first.parse::<u64>() {
+            Ok(n) if n <= 6 => Ok(n as u8),
+            Ok(n) => Err(ExecutorError::mysql(
+                1426,
+                "42000",
+                format!("Too-big precision {n} specified for 'CAST'. Maximum is 6."),
+            )),
+            Err(_) => Err(ExecutorError::mysql(
+                1426,
+                "42000",
+                format!("Too-big precision {first} specified for 'CAST'. Maximum is 6."),
+            )),
+        }
+    };
+    let parse_paren_nums = |inner: &str| -> Vec<u32> {
+        inner
             .split(',')
             .filter_map(|p| p.trim().parse::<u32>().ok())
             .collect()
     };
-    if upper == "JSON" {
-        Ok(JsonReturnType::Json)
-    } else if upper == "SIGNED" || upper == "SIGNED INTEGER" || upper == "SIGNED INT" {
-        Ok(JsonReturnType::Signed)
-    } else if upper == "UNSIGNED" || upper == "UNSIGNED INTEGER" || upper == "UNSIGNED INT" {
-        Ok(JsonReturnType::Unsigned)
-    } else if upper == "FLOAT" || upper.starts_with("FLOAT(") {
-        Ok(JsonReturnType::Float)
-    } else if upper == "DOUBLE" || upper == "REAL" || upper.starts_with("DOUBLE(") {
-        Ok(JsonReturnType::Double)
-    } else if upper == "DATE" {
-        Ok(JsonReturnType::Date)
-    } else if upper == "YEAR" {
-        Ok(JsonReturnType::Year)
-    } else if upper == "TIME" || upper.starts_with("TIME(") {
-        let fsp = if let Some(rest) = upper.strip_prefix("TIME(") {
-            let n = parse_paren_nums(rest).first().copied().unwrap_or(0);
-            if n > 6 {
-                return Err(ExecutorError::mysql(
-                    1426,
-                    "42000",
-                    format!("Too-big precision {n} specified for 'CAST'. Maximum is 6."),
-                ));
+    match base_raw {
+        "JSON" => Ok(JsonReturnType::Json),
+        "SIGNED" | "SIGNED INTEGER" | "SIGNED INT" => Ok(JsonReturnType::Signed),
+        "UNSIGNED" | "UNSIGNED INTEGER" | "UNSIGNED INT" => Ok(JsonReturnType::Unsigned),
+        "FLOAT" => Ok(JsonReturnType::Float),
+        "DOUBLE" | "REAL" => Ok(JsonReturnType::Double),
+        "DATE" => Ok(JsonReturnType::Date),
+        "YEAR" => Ok(JsonReturnType::Year),
+        "TIME" => Ok(JsonReturnType::Time(parse_fsp(paren_inner)?)),
+        "DATETIME" => Ok(JsonReturnType::DateTime(parse_fsp(paren_inner)?)),
+        "DECIMAL" | "DEC" | "NUMERIC" => {
+            if let Some(inner) = paren_inner {
+                let nums = parse_paren_nums(inner);
+                let precision = nums.first().copied().unwrap_or(10).min(65) as u8;
+                let scale = nums.get(1).copied().unwrap_or(0).min(30) as u8;
+                Ok(JsonReturnType::Decimal { precision, scale })
+            } else {
+                Ok(JsonReturnType::Decimal {
+                    precision: 10,
+                    scale: 0,
+                })
             }
-            n as u8
-        } else {
-            0
-        };
-        Ok(JsonReturnType::Time(fsp))
-    } else if upper == "DATETIME" || upper.starts_with("DATETIME(") {
-        let fsp = if let Some(rest) = upper.strip_prefix("DATETIME(") {
-            let n = parse_paren_nums(rest).first().copied().unwrap_or(0);
-            if n > 6 {
-                return Err(ExecutorError::mysql(
-                    1426,
-                    "42000",
-                    format!("Too-big precision {n} specified for 'CAST'. Maximum is 6."),
-                ));
-            }
-            n as u8
-        } else {
-            0
-        };
-        Ok(JsonReturnType::DateTime(fsp))
-    } else if upper == "DECIMAL" || upper.starts_with("DECIMAL(") {
-        if let Some(rest) = upper.strip_prefix("DECIMAL(") {
-            let nums = parse_paren_nums(rest);
-            let precision = nums.first().copied().unwrap_or(10).min(65) as u8;
-            let scale = nums.get(1).copied().unwrap_or(0).min(30) as u8;
-            Ok(JsonReturnType::Decimal { precision, scale })
-        } else {
-            Ok(JsonReturnType::Decimal {
-                precision: 10,
-                scale: 0,
-            })
         }
-    } else if upper == "BINARY" || upper.starts_with("BINARY(") {
-        let len = upper
-            .strip_prefix("BINARY(")
-            .and_then(|r| parse_paren_nums(r).first().copied())
-            .map(|n| n as usize);
-        Ok(JsonReturnType::Binary(len))
-    } else if upper == "CHAR" || upper.starts_with("CHAR(") || upper.starts_with("VARCHAR(") {
-        let len = upper
-            .find('(')
-            .and_then(|idx| parse_paren_nums(&upper[idx + 1..]).first().copied())
-            .map(|n| n as usize);
-        Ok(JsonReturnType::Char(len))
-    } else {
-        Ok(JsonReturnType::Char(Some(512)))
+        "BINARY" | "VARBINARY" => {
+            let len = paren_inner
+                .and_then(|r| parse_paren_nums(r).first().copied())
+                .map(|n| n as usize);
+            Ok(JsonReturnType::Binary(len))
+        }
+        "CHAR" | "VARCHAR" | "CHARACTER" | "NCHAR" => {
+            let len = paren_inner
+                .and_then(|r| parse_paren_nums(r).first().copied())
+                .map(|n| n as usize);
+            Ok(JsonReturnType::Char(len))
+        }
+        _ => Ok(JsonReturnType::Char(Some(512))),
     }
 }
 
@@ -1188,6 +1233,318 @@ pub enum JsonOnBehavior {
     Default(super::datum::Datum),
 }
 
+/// Format/round fractional seconds digits to exact `fsp` places (0..=6),
+/// returning `(formatted_frac_suffix, carry_into_seconds)`.
+fn format_fsp_fraction(frac: Option<&str>, fsp: u8) -> Result<(String, bool), ()> {
+    let fsp = usize::from(fsp.min(6));
+    let Some(raw) = frac else {
+        if fsp == 0 {
+            return Ok((String::new(), false));
+        }
+        return Ok((format!(".{}", "0".repeat(fsp)), false));
+    };
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(());
+    }
+    if fsp == 0 {
+        let round_up = raw.as_bytes().first().is_some_and(|&b| b >= b'5');
+        return Ok((String::new(), round_up));
+    }
+    let mut digits: Vec<u8> = raw.bytes().take(fsp).collect();
+    while digits.len() < fsp {
+        digits.push(b'0');
+    }
+    let mut carry = raw.as_bytes().get(fsp).is_some_and(|&b| b >= b'5');
+    if carry {
+        for d in digits.iter_mut().rev() {
+            if *d < b'9' {
+                *d += 1;
+                carry = false;
+                break;
+            }
+            *d = b'0';
+        }
+    }
+    let frac_str = String::from_utf8(digits).unwrap_or_default();
+    Ok((format!(".{frac_str}"), carry))
+}
+
+/// Parse and format a MySQL `TIME(fsp)` literal (`[-][D ]HH:MM:SS[.fff]` or
+/// `YYYY-MM-DD HH:MM:SS[.fff]`), rejecting invalid prefixes and honoring `fsp`.
+fn format_mysql_time_with_fsp(s: &str, fsp: u8) -> Result<String, String> {
+    let trimmed = s.trim();
+    let (neg, days, time_part) = if let Some((prefix, rest)) = trimmed.split_once(' ') {
+        let p = prefix.trim();
+        let t = rest.trim();
+        // Either a valid `YYYY-MM-DD` date prefix or an optional signed day count `[-+]D`.
+        if p.contains('-') && !p.starts_with('-') {
+            if super::coerce::normalize_mysql_temporal(
+                p,
+                crate::sql::SqlMode::DEFAULT,
+                crate::catalog::TemporalKind::Date,
+            )
+            .is_none()
+            {
+                return Err(format!("Invalid TIME value: '{s}'"));
+            }
+            (false, 0u32, t)
+        } else {
+            let is_neg = p.starts_with('-');
+            let p_abs = p
+                .strip_prefix('-')
+                .or_else(|| p.strip_prefix('+'))
+                .unwrap_or(p);
+            let d: u32 = p_abs
+                .parse()
+                .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
+            if d > 34 || t.starts_with('-') || t.starts_with('+') {
+                return Err(format!("Invalid TIME value: '{s}'"));
+            }
+            (is_neg, d, t)
+        }
+    } else {
+        let is_neg = trimmed.starts_with('-');
+        let body = trimmed
+            .strip_prefix('-')
+            .or_else(|| trimmed.strip_prefix('+'))
+            .unwrap_or(trimmed);
+        (is_neg, 0u32, body)
+    };
+    let (hms, frac) = time_part
+        .split_once('.')
+        .map_or((time_part, None), |(a, b)| (a, Some(b)));
+    let parts: Vec<&str> = hms.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!("Invalid TIME value: '{s}'"));
+    }
+    let h_raw: u32 = parts[0]
+        .parse()
+        .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
+    let mut m: u32 = parts[1]
+        .parse()
+        .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
+    let mut sec: u32 = parts[2]
+        .parse()
+        .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
+    let mut h = days
+        .checked_mul(24)
+        .and_then(|dh| dh.checked_add(h_raw))
+        .ok_or_else(|| format!("Invalid TIME value: '{s}'"))?;
+    if h > 838 || m > 59 || sec > 59 {
+        return Err(format!("Invalid TIME value: '{s}'"));
+    }
+    let (frac_suffix, carry) =
+        format_fsp_fraction(frac, fsp).map_err(|()| format!("Invalid TIME value: '{s}'"))?;
+    if carry {
+        sec += 1;
+        if sec == 60 {
+            sec = 0;
+            m += 1;
+            if m == 60 {
+                m = 0;
+                h += 1;
+            }
+        }
+        if h > 838 || (h == 838 && (m > 59 || sec > 59)) {
+            return Err(format!("Invalid TIME value: '{s}'"));
+        }
+    }
+    let sign = if neg
+        && (h > 0 || m > 0 || sec > 0 || frac_suffix.bytes().any(|b| b != b'0' && b != b'.'))
+    {
+        "-"
+    } else {
+        ""
+    };
+    Ok(format!("{sign}{h:02}:{m:02}:{sec:02}{frac_suffix}"))
+}
+
+/// Parse and format a MySQL `DATETIME(fsp)` literal, honoring `fsp` rounding/padding.
+fn format_mysql_datetime_with_fsp(s: &str, fsp: u8) -> Result<String, String> {
+    let trimmed = s.trim();
+    let (base_part, frac_part) = trimmed
+        .split_once('.')
+        .map_or((trimmed, None), |(a, b)| (a, Some(b)));
+    let norm = super::coerce::normalize_mysql_temporal(
+        base_part,
+        crate::sql::SqlMode::DEFAULT,
+        crate::catalog::TemporalKind::Default,
+    )
+    .ok_or_else(|| format!("Invalid DATETIME value: '{s}'"))?;
+    let (frac_suffix, carry) = format_fsp_fraction(frac_part, fsp)
+        .map_err(|()| format!("Invalid DATETIME value: '{s}'"))?;
+    if !carry {
+        return Ok(format!("{norm}{frac_suffix}"));
+    }
+    // Propagate 1-second carry across `YYYY-MM-DD HH:MM:SS` without external crates.
+    let (d_str, t_str) = norm
+        .split_once(' ')
+        .ok_or_else(|| format!("Invalid DATETIME value: '{s}'"))?;
+    let d_parts: Vec<&str> = d_str.split('-').collect();
+    let t_parts: Vec<&str> = t_str.split(':').collect();
+    if d_parts.len() != 3 || t_parts.len() != 3 {
+        return Err(format!("Invalid DATETIME value: '{s}'"));
+    }
+    let mut y: u32 = d_parts[0]
+        .parse()
+        .map_err(|_| format!("Invalid DATETIME value: '{s}'"))?;
+    let mut mo: u32 = d_parts[1]
+        .parse()
+        .map_err(|_| format!("Invalid DATETIME value: '{s}'"))?;
+    let mut day: u32 = d_parts[2]
+        .parse()
+        .map_err(|_| format!("Invalid DATETIME value: '{s}'"))?;
+    let mut h: u32 = t_parts[0]
+        .parse()
+        .map_err(|_| format!("Invalid DATETIME value: '{s}'"))?;
+    let mut mi: u32 = t_parts[1]
+        .parse()
+        .map_err(|_| format!("Invalid DATETIME value: '{s}'"))?;
+    let mut sec: u32 = t_parts[2]
+        .parse()
+        .map_err(|_| format!("Invalid DATETIME value: '{s}'"))?;
+    sec += 1;
+    if sec == 60 {
+        sec = 0;
+        mi += 1;
+        if mi == 60 {
+            mi = 0;
+            h += 1;
+            if h == 24 {
+                h = 0;
+                day += 1;
+                let dim = match mo {
+                    1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+                    4 | 6 | 9 | 11 => 30,
+                    2 => {
+                        if (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400)
+                        {
+                            29
+                        } else {
+                            28
+                        }
+                    }
+                    _ => 31,
+                };
+                if day > dim {
+                    day = 1;
+                    mo += 1;
+                    if mo > 12 {
+                        mo = 1;
+                        y += 1;
+                        if y > 9999 {
+                            return Err(format!("Invalid DATETIME value: '{s}'"));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(format!(
+        "{y:04}-{mo:02}-{day:02} {h:02}:{mi:02}:{sec:02}{frac_suffix}"
+    ))
+}
+
+/// Parse an exact decimal string (including optional scientific notation) into
+/// scaled `i128` for `DECIMAL(precision, scale)` with round-half-away-from-zero
+/// and exact overflow checks (no `f64` precision loss or silent saturation).
+fn parse_exact_decimal(raw: &str, precision: u8, scale: u8) -> Result<i128, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(format!("Invalid DECIMAL value: '{raw}'"));
+    }
+    let (neg, rest) = if let Some(r) = s.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = s.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, s)
+    };
+    let (mantissa, exp10): (&str, i32) = if let Some(pos) = rest.find(['e', 'E']) {
+        let e: i32 = rest[pos + 1..]
+            .parse()
+            .map_err(|_| format!("Invalid DECIMAL value: '{raw}'"))?;
+        (&rest[..pos], e)
+    } else {
+        (rest, 0)
+    };
+    let (int_part, frac_part) = mantissa
+        .split_once('.')
+        .map_or((mantissa, ""), |(a, b)| (a, b));
+    if (int_part.is_empty() && frac_part.is_empty())
+        || !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("Invalid DECIMAL value: '{raw}'"));
+    }
+    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
+    digits.push_str(int_part);
+    digits.push_str(frac_part);
+    // Value is `digits * 10^(exp10 - frac_part.len())`.
+    // Target scaled integer is `digits * 10^(exp10 - frac_part.len() + scale)`.
+    let shift = i64::from(exp10) - (frac_part.len() as i64) + i64::from(scale);
+    let trimmed_digits = digits.trim_start_matches('0');
+    if trimmed_digits.is_empty() {
+        return Ok(0);
+    }
+    let eff_prec = precision.min(38);
+    let max_i128: i128 = 10_i128
+        .checked_pow(u32::from(eff_prec))
+        .map(|p| p - 1)
+        .unwrap_or(i128::MAX);
+    let mut abs_val: i128 = 0;
+    if shift >= 0 {
+        if (trimmed_digits.len() as i64) + shift > i64::from(eff_prec) + 1 {
+            return Err(format!(
+                "Out of range value for DECIMAL({precision},{scale})"
+            ));
+        }
+        for b in trimmed_digits.bytes() {
+            abs_val = abs_val
+                .checked_mul(10)
+                .and_then(|v| v.checked_add(i128::from(b - b'0')))
+                .ok_or_else(|| format!("Out of range value for DECIMAL({precision},{scale})"))?;
+        }
+        for _ in 0..shift {
+            abs_val = abs_val
+                .checked_mul(10)
+                .ok_or_else(|| format!("Out of range value for DECIMAL({precision},{scale})"))?;
+        }
+    } else {
+        let drop_cnt = (-shift) as usize;
+        if drop_cnt > trimmed_digits.len() {
+            // All digits shifted past scale -> rounds to 0 unless drop_cnt == len and first >= 5.
+            abs_val = 0;
+        } else {
+            let keep_len = trimmed_digits.len() - drop_cnt;
+            let keep = &trimmed_digits[..keep_len];
+            let round_up = trimmed_digits
+                .as_bytes()
+                .get(keep_len)
+                .is_some_and(|&b| b >= b'5');
+            for b in keep.bytes() {
+                abs_val = abs_val
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add(i128::from(b - b'0')))
+                    .ok_or_else(|| {
+                        format!("Out of range value for DECIMAL({precision},{scale})")
+                    })?;
+            }
+            if round_up {
+                abs_val = abs_val.checked_add(1).ok_or_else(|| {
+                    format!("Out of range value for DECIMAL({precision},{scale})")
+                })?;
+            }
+        }
+    }
+    if abs_val > max_i128 {
+        return Err(format!(
+            "Out of range value for DECIMAL({precision},{scale})"
+        ));
+    }
+    Ok(if neg { -abs_val } else { abs_val })
+}
+
 /// Coerce a default datum to `target` for `DEFAULT expr ON EMPTY/ON ERROR`.
 pub fn coerce_json_default_datum(
     d: &super::datum::Datum,
@@ -1195,6 +1552,7 @@ pub fn coerce_json_default_datum(
 ) -> crate::executor::error::ExecutorResult<super::datum::Datum> {
     use super::datum::Datum;
     use crate::catalog::DataType;
+    use crate::executor::error::ExecutorError;
     if d.is_null() {
         return Ok(Datum::Null);
     }
@@ -1204,11 +1562,35 @@ pub fn coerce_json_default_datum(
             Datum::String(s) => parse_json_str_strict(s, 1, "json_value").map(Datum::Json),
             other => Ok(Datum::Json(datum_to_json(other))),
         },
-        JsonReturnType::Char(_) => Ok(Datum::String(d.to_display_string())),
-        JsonReturnType::Binary(_) => match d {
-            Datum::Bytes(_) => Ok(d.clone()),
-            other => Ok(Datum::Bytes(other.to_display_string().into_bytes())),
-        },
+        JsonReturnType::Char(max_len) => {
+            let s = d.to_display_string();
+            if let Some(limit) = *max_len {
+                if s.chars().count() > limit {
+                    return Err(ExecutorError::mysql(
+                        1406,
+                        "22001",
+                        "Data too long for column 'json_value' at row 1",
+                    ));
+                }
+            }
+            Ok(Datum::String(s))
+        }
+        JsonReturnType::Binary(max_len) => {
+            let b = match d {
+                Datum::Bytes(b) => b.clone(),
+                other => other.to_display_string().into_bytes(),
+            };
+            if let Some(limit) = *max_len {
+                if b.len() > limit {
+                    return Err(ExecutorError::mysql(
+                        1406,
+                        "22001",
+                        "Data too long for column 'json_value' at row 1",
+                    ));
+                }
+            }
+            Ok(Datum::Bytes(b))
+        }
         JsonReturnType::Signed => super::eval::eval_cast(d, &DataType::BigInt),
         JsonReturnType::Unsigned => super::eval::eval_cast(d, &DataType::BigIntUnsigned),
         JsonReturnType::Decimal { precision, scale } => super::eval::eval_cast(
@@ -1227,11 +1609,23 @@ pub fn coerce_json_default_datum(
                 crate::sql::SqlMode::DEFAULT,
                 crate::catalog::TemporalKind::Date,
             )
-            .unwrap_or(s);
+            .ok_or_else(|| {
+                ExecutorError::mysql(1292, "22007", format!("Incorrect date value: '{s}'"))
+            })?;
             Ok(Datum::String(norm))
         }
-        JsonReturnType::Time(_) => Ok(Datum::String(d.to_display_string())),
-        JsonReturnType::DateTime(_) => super::eval::eval_cast(d, &DataType::Timestamp),
+        JsonReturnType::Time(fsp) => {
+            let s = d.to_display_string();
+            format_mysql_time_with_fsp(&s, *fsp)
+                .map(Datum::String)
+                .map_err(|msg| ExecutorError::mysql(1292, "22007", msg))
+        }
+        JsonReturnType::DateTime(fsp) => {
+            let s = d.to_display_string();
+            format_mysql_datetime_with_fsp(&s, *fsp)
+                .map(Datum::String)
+                .map_err(|msg| ExecutorError::mysql(1292, "22007", msg))
+        }
         JsonReturnType::Year => super::eval::eval_cast(d, &DataType::BigInt),
     }
 }
@@ -1312,7 +1706,8 @@ pub fn convert_json_to_return_type(
                         .map_err(|_| "BIGINT value is out of range".to_string())
                 } else if let Some(f) = n.as_f64() {
                     let r = f.round();
-                    if r.is_finite() && r >= i64::MIN as f64 && r <= i64::MAX as f64 {
+                    // `i64::MAX as f64` rounds up to 2^63, so strict `<` prevents saturation.
+                    if r.is_finite() && r >= i64::MIN as f64 && r < i64::MAX as f64 {
                         Ok(Datum::Int(r as i64))
                     } else {
                         Err("BIGINT value is out of range".to_string())
@@ -1327,7 +1722,7 @@ pub fn convert_json_to_return_type(
                     Ok(Datum::Int(i))
                 } else if let Ok(f) = t.parse::<f64>() {
                     let r = f.round();
-                    if r.is_finite() && r >= i64::MIN as f64 && r <= i64::MAX as f64 {
+                    if r.is_finite() && r >= i64::MIN as f64 && r < i64::MAX as f64 {
                         Ok(Datum::Int(r as i64))
                     } else {
                         Err("BIGINT value is out of range".to_string())
@@ -1351,7 +1746,8 @@ pub fn convert_json_to_return_type(
                     }
                 } else if let Some(f) = n.as_f64() {
                     let r = f.round();
-                    if r.is_finite() && r >= 0.0 && r <= u64::MAX as f64 {
+                    // `u64::MAX as f64` rounds up to 2^64, so strict `<` prevents saturation.
+                    if r.is_finite() && r >= 0.0 && r < u64::MAX as f64 {
                         Ok(Datum::UnsignedInt(r as u64))
                     } else {
                         Err("BIGINT UNSIGNED value is out of range".to_string())
@@ -1366,7 +1762,7 @@ pub fn convert_json_to_return_type(
                     Ok(Datum::UnsignedInt(u))
                 } else if let Ok(f) = t.parse::<f64>() {
                     let r = f.round();
-                    if r.is_finite() && r >= 0.0 && r <= u64::MAX as f64 {
+                    if r.is_finite() && r >= 0.0 && r < u64::MAX as f64 {
                         Ok(Datum::UnsignedInt(r as u64))
                     } else {
                         Err("BIGINT UNSIGNED value is out of range".to_string())
@@ -1384,22 +1780,9 @@ pub fn convert_json_to_return_type(
                 Value::String(s) => s.trim().to_string(),
                 _ => return Err("Invalid JSON value for CAST to DECIMAL".to_string()),
             };
-            let parsed_f = num_str
-                .parse::<f64>()
-                .map_err(|_| format!("Invalid DECIMAL value: '{num_str}'"))?;
-            if !parsed_f.is_finite() {
-                return Err("DECIMAL overflow".to_string());
-            }
-            let mult = 10_f64.powi(i32::from(*scale));
-            let scaled = (parsed_f * mult).round();
-            let max_abs = 10_f64.powi(i32::from(*precision));
-            if scaled.abs() >= max_abs {
-                return Err(format!(
-                    "Out of range value for DECIMAL({precision},{scale})"
-                ));
-            }
+            let value = parse_exact_decimal(&num_str, *precision, *scale)?;
             Ok(Datum::Decimal {
-                value: scaled as i128,
+                value,
                 scale: *scale,
             })
         }
@@ -1485,62 +1868,23 @@ pub fn convert_json_to_return_type(
             .ok_or_else(|| format!("Invalid DATE value: '{s}'"))?;
             Ok(Datum::String(norm))
         }
-        JsonReturnType::Time(_fsp) => {
+        JsonReturnType::Time(fsp) => {
             let s = match val {
                 Value::String(st) => st.trim().to_string(),
                 Value::Number(n) => n.to_string(),
                 _ => return Err("Invalid JSON value for CAST to TIME".to_string()),
             };
-            // Accept `[-][D ]HH:MM:SS[.fff]` or datetime's time portion.
-            let time_part = if let Some((_, t)) = s.split_once(' ') {
-                t.trim()
-            } else {
-                s.as_str()
-            };
-            let neg = time_part.starts_with('-');
-            let body = time_part.strip_prefix('-').unwrap_or(time_part);
-            let (hms, frac) = body
-                .split_once('.')
-                .map_or((body, None), |(a, b)| (a, Some(b)));
-            let parts: Vec<&str> = hms.split(':').collect();
-            if parts.len() != 3 {
-                return Err(format!("Invalid TIME value: '{s}'"));
-            }
-            let h: u32 = parts[0]
-                .parse()
-                .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
-            let m: u32 = parts[1]
-                .parse()
-                .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
-            let sec: u32 = parts[2]
-                .parse()
-                .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
-            if h > 838 || m > 59 || sec > 59 {
-                return Err(format!("Invalid TIME value: '{s}'"));
-            }
-            let sign = if neg { "-" } else { "" };
-            let formatted = match frac {
-                Some(f) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
-                    format!("{sign}{h:02}:{m:02}:{sec:02}.{f}")
-                }
-                None => format!("{sign}{h:02}:{m:02}:{sec:02}"),
-                _ => return Err(format!("Invalid TIME value: '{s}'")),
-            };
+            let formatted = format_mysql_time_with_fsp(&s, *fsp)?;
             Ok(Datum::String(formatted))
         }
-        JsonReturnType::DateTime(_fsp) => {
+        JsonReturnType::DateTime(fsp) => {
             let s = match val {
                 Value::String(st) => st.clone(),
                 Value::Number(n) => n.to_string(),
                 _ => return Err("Invalid JSON value for CAST to DATETIME".to_string()),
             };
-            let norm = super::coerce::normalize_mysql_temporal(
-                &s,
-                crate::sql::SqlMode::DEFAULT,
-                crate::catalog::TemporalKind::Default,
-            )
-            .ok_or_else(|| format!("Invalid DATETIME value: '{s}'"))?;
-            Ok(Datum::String(norm))
+            let formatted = format_mysql_datetime_with_fsp(&s, *fsp)?;
+            Ok(Datum::String(formatted))
         }
     }
 }
@@ -1558,6 +1902,11 @@ pub fn eval_json_value(
     use crate::executor::error::ExecutorError;
 
     let target = parse_json_return_type(type_spec)?;
+    // Validate JSON path syntax before returning early on NULL / invalid doc
+    // so invalid path expressions always raise error 3143.
+    let Some(path) = parse_json_path_arg(path_arg)? else {
+        return Ok(Datum::Null);
+    };
     let doc = match parse_json_arg_strict(doc_arg, 1, "json_value") {
         Ok(Some(v)) => v,
         Ok(None) => return Ok(Datum::Null),
@@ -1579,9 +1928,6 @@ pub fn eval_json_value(
             }
         },
         Err(e) => return Err(e),
-    };
-    let Some(path) = parse_json_path_arg(path_arg)? else {
-        return Ok(Datum::Null);
     };
 
     let matches = json_extract_all(&doc, &path);
@@ -1764,55 +2110,52 @@ fn validate_schema_at(
         }
     }
 
-    // enum
+    // enum (mathematical numeric equality per JSON Schema Draft-4)
     if let Some(enum_vals) = s_obj.get("enum").and_then(Value::as_array) {
-        if !enum_vals.iter().any(|v| v == doc) {
+        if !enum_vals.iter().any(|v| json_schema_eq(v, doc)) {
             return Err(fail("enum"));
         }
     }
 
-    // Numeric constraints
-    if let Some(n) = doc.as_f64() {
-        if let Some(mult) = s_obj.get("multipleOf").and_then(Value::as_f64) {
-            if mult > 0.0 {
-                let quotient = n / mult;
-                if (quotient - quotient.round()).abs() > 1e-9 {
-                    return Err(fail("multipleOf"));
-                }
+    // Numeric constraints (exact 64-bit integer comparisons when applicable)
+    if let Value::Number(doc_num) = doc {
+        if let Some(Value::Number(mult_num)) = s_obj.get("multipleOf") {
+            if !json_is_multiple_of(doc_num, mult_num) {
+                return Err(fail("multipleOf"));
             }
         }
-        if let Some(min) = s_obj.get("minimum").and_then(Value::as_f64) {
+        if let Some(Value::Number(min_num)) = s_obj.get("minimum") {
             let exclusive = s_obj
                 .get("exclusiveMinimum")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if exclusive {
-                if n <= min {
-                    return Err(fail(if n == min {
-                        "exclusiveMinimum"
-                    } else {
-                        "minimum"
-                    }));
+            if let Some(ord) = json_num_cmp(doc_num, min_num) {
+                if exclusive {
+                    match ord {
+                        std::cmp::Ordering::Equal => return Err(fail("exclusiveMinimum")),
+                        std::cmp::Ordering::Less => return Err(fail("minimum")),
+                        std::cmp::Ordering::Greater => {}
+                    }
+                } else if ord == std::cmp::Ordering::Less {
+                    return Err(fail("minimum"));
                 }
-            } else if n < min {
-                return Err(fail("minimum"));
             }
         }
-        if let Some(max) = s_obj.get("maximum").and_then(Value::as_f64) {
+        if let Some(Value::Number(max_num)) = s_obj.get("maximum") {
             let exclusive = s_obj
                 .get("exclusiveMaximum")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            if exclusive {
-                if n >= max {
-                    return Err(fail(if n == max {
-                        "exclusiveMaximum"
-                    } else {
-                        "maximum"
-                    }));
+            if let Some(ord) = json_num_cmp(doc_num, max_num) {
+                if exclusive {
+                    match ord {
+                        std::cmp::Ordering::Equal => return Err(fail("exclusiveMaximum")),
+                        std::cmp::Ordering::Greater => return Err(fail("maximum")),
+                        std::cmp::Ordering::Less => {}
+                    }
+                } else if ord == std::cmp::Ordering::Greater {
+                    return Err(fail("maximum"));
                 }
-            } else if n > max {
-                return Err(fail("maximum"));
             }
         }
     }
@@ -1820,12 +2163,12 @@ fn validate_schema_at(
     // String constraints
     if let Some(s) = doc.as_str() {
         let char_len = s.chars().count() as u64;
-        if let Some(min_len) = s_obj.get("minLength").and_then(Value::as_u64) {
+        if let Some(min_len) = s_obj.get("minLength").and_then(json_as_nonneg_int) {
             if char_len < min_len {
                 return Err(fail("minLength"));
             }
         }
-        if let Some(max_len) = s_obj.get("maxLength").and_then(Value::as_u64) {
+        if let Some(max_len) = s_obj.get("maxLength").and_then(json_as_nonneg_int) {
             if char_len > max_len {
                 return Err(fail("maxLength"));
             }
@@ -1842,12 +2185,12 @@ fn validate_schema_at(
 
     // Array constraints
     if let Some(arr) = doc.as_array() {
-        if let Some(min_items) = s_obj.get("minItems").and_then(Value::as_u64) {
+        if let Some(min_items) = s_obj.get("minItems").and_then(json_as_nonneg_int) {
             if (arr.len() as u64) < min_items {
                 return Err(fail("minItems"));
             }
         }
-        if let Some(max_items) = s_obj.get("maxItems").and_then(Value::as_u64) {
+        if let Some(max_items) = s_obj.get("maxItems").and_then(json_as_nonneg_int) {
             if (arr.len() as u64) > max_items {
                 return Err(fail("maxItems"));
             }
@@ -1859,7 +2202,7 @@ fn validate_schema_at(
         {
             for i in 0..arr.len() {
                 for j in (i + 1)..arr.len() {
-                    if arr[i] == arr[j] {
+                    if json_schema_eq(&arr[i], &arr[j]) {
                         return Err(fail("uniqueItems"));
                     }
                 }
@@ -1905,12 +2248,12 @@ fn validate_schema_at(
 
     // Object constraints
     if let Some(obj) = doc.as_object() {
-        if let Some(min_props) = s_obj.get("minProperties").and_then(Value::as_u64) {
+        if let Some(min_props) = s_obj.get("minProperties").and_then(json_as_nonneg_int) {
             if (obj.len() as u64) < min_props {
                 return Err(fail("minProperties"));
             }
         }
-        if let Some(max_props) = s_obj.get("maxProperties").and_then(Value::as_u64) {
+        if let Some(max_props) = s_obj.get("maxProperties").and_then(json_as_nonneg_int) {
             if (obj.len() as u64) > max_props {
                 return Err(fail("maxProperties"));
             }
@@ -1931,6 +2274,19 @@ fn validate_schema_at(
         let pat_props_loc = join_pointer(schema_loc, "patternProperties");
         let add_props_loc = join_pointer(schema_loc, "additionalProperties");
 
+        // Precompile `patternProperties` regexes once per object (not per key).
+        let compiled_pat_props: Vec<(&str, regex::Regex, &Value)> = pat_props
+            .map(|pp| {
+                pp.iter()
+                    .filter_map(|(pat, pat_schema)| {
+                        regex::Regex::new(pat)
+                            .ok()
+                            .map(|re| (pat.as_str(), re, pat_schema))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
         for (k, v) in obj {
             let child_doc_loc = join_pointer(doc_loc, k);
             let mut matched_prop = false;
@@ -1939,15 +2295,11 @@ fn validate_schema_at(
                 let sub_loc = join_pointer(&props_loc, k);
                 validate_schema_at(prop_schema, v, &sub_loc, &child_doc_loc)?;
             }
-            if let Some(pp) = pat_props {
-                for (pat, pat_schema) in pp {
-                    if let Ok(re) = regex::Regex::new(pat) {
-                        if re.is_match(k) {
-                            matched_prop = true;
-                            let sub_loc = join_pointer(&pat_props_loc, pat);
-                            validate_schema_at(pat_schema, v, &sub_loc, &child_doc_loc)?;
-                        }
-                    }
+            for (pat, re, pat_schema) in &compiled_pat_props {
+                if re.is_match(k) {
+                    matched_prop = true;
+                    let sub_loc = join_pointer(&pat_props_loc, pat);
+                    validate_schema_at(pat_schema, v, &sub_loc, &child_doc_loc)?;
                 }
             }
             if !matched_prop {
@@ -2065,6 +2417,113 @@ pub fn parse_json_path_arg(
             }
         }
     }
+}
+
+/// Extract a non-negative integer from a JSON value (accepting integral floats
+/// like `2.0` per JSON Schema Draft-4).
+fn json_as_nonneg_int(v: &Value) -> Option<u64> {
+    if let Some(u) = v.as_u64() {
+        Some(u)
+    } else if let Some(i) = v.as_i64() {
+        u64::try_from(i).ok()
+    } else if let Some(f) = v.as_f64() {
+        if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f < (u64::MAX as f64) {
+            Some(f as u64)
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// Compare two JSON numbers exactly across `i64` / `u64` / `f64` (preserving
+/// 64-bit integer precision above 2^53).
+fn json_num_cmp(a: &serde_json::Number, b: &serde_json::Number) -> Option<std::cmp::Ordering> {
+    if let (Some(ai), Some(bi)) = (a.as_i64(), b.as_i64()) {
+        return Some(ai.cmp(&bi));
+    }
+    if let (Some(au), Some(bu)) = (a.as_u64(), b.as_u64()) {
+        return Some(au.cmp(&bu));
+    }
+    if let (Some(ai), Some(bu)) = (a.as_i64(), b.as_u64()) {
+        return Some(if ai < 0 {
+            std::cmp::Ordering::Less
+        } else {
+            (ai as u64).cmp(&bu)
+        });
+    }
+    if let (Some(au), Some(bi)) = (a.as_u64(), b.as_i64()) {
+        return Some(if bi < 0 {
+            std::cmp::Ordering::Greater
+        } else {
+            au.cmp(&(bi as u64))
+        });
+    }
+    let af = a.as_f64()?;
+    let bf = b.as_f64()?;
+    af.partial_cmp(&bf)
+}
+
+/// Recursive JSON Schema Draft-4 value equality (treating mathematically equal
+/// numbers such as `1` and `1.0` or `0` and `-0.0` as equal).
+fn json_schema_eq(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Null, Value::Null) => true,
+        (Value::Bool(x), Value::Bool(y)) => x == y,
+        (Value::String(x), Value::String(y)) => x == y,
+        (Value::Number(x), Value::Number(y)) => {
+            json_num_cmp(x, y) == Some(std::cmp::Ordering::Equal)
+        }
+        (Value::Array(xs), Value::Array(ys)) => {
+            xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| json_schema_eq(x, y))
+        }
+        (Value::Object(xo), Value::Object(yo)) => {
+            xo.len() == yo.len()
+                && xo
+                    .iter()
+                    .all(|(k, xv)| yo.get(k).is_some_and(|yv| json_schema_eq(xv, yv)))
+        }
+        _ => false,
+    }
+}
+
+/// Check JSON Schema Draft-4 `multipleOf` accurately across exact 64-bit
+/// integers and floating-point numbers (avoiding small-number false positives
+/// and `inf`/`NaN` overflow).
+fn json_is_multiple_of(doc_num: &serde_json::Number, mult_num: &serde_json::Number) -> bool {
+    let Some(mf) = mult_num.as_f64() else {
+        return true;
+    };
+    if !mf.is_finite() || mf <= 0.0 {
+        return true;
+    }
+    // Exact integer check when both operands are exact 64-bit integers.
+    if let (Some(di), Some(mi)) = (doc_num.as_i64(), mult_num.as_i64()) {
+        return mi > 0 && di.rem_euclid(mi) == 0;
+    }
+    if let (Some(du), Some(mu)) = (doc_num.as_u64(), mult_num.as_u64()) {
+        return mu > 0 && du % mu == 0;
+    }
+    if let (Some(di), Some(mu)) = (doc_num.as_i64(), mult_num.as_u64()) {
+        return mu > 0 && (di.unsigned_abs() % mu == 0);
+    }
+    let Some(nf) = doc_num.as_f64() else {
+        return false;
+    };
+    if !nf.is_finite() {
+        return false;
+    }
+    if nf == 0.0 {
+        return true;
+    }
+    let quotient = nf / mf;
+    if !quotient.is_finite() {
+        return false;
+    }
+    let nearest = quotient.round();
+    let remainder = (nf - nearest * mf).abs();
+    remainder <= 1e-9 * nf.abs().max(1e-12)
 }
 
 #[cfg(test)]
@@ -2335,5 +2794,120 @@ mod tests {
             .unwrap(),
             Datum::Null
         );
+
+        // Bad JSON path raises 3143 even when doc is NULL or invalid JSON.
+        let bad_path = eval_json_value(
+            &Datum::Null,
+            &Datum::String("bad_path".to_string()),
+            "",
+            &JsonOnBehavior::Null,
+            &JsonOnBehavior::Null,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            bad_path,
+            crate::executor::error::ExecutorError::Mysql { code: 3143, .. }
+        ));
+    }
+
+    #[test]
+    fn test_surrogates_decimal_time_and_schema_edge_cases() {
+        use super::super::datum::Datum;
+
+        // Lone surrogates rejected with RapidJSON message; valid surrogate pairs accepted.
+        let err = parse_json_str_strict(r#""\uD800""#, 1, "test").unwrap_err();
+        assert!(err.to_string().contains("surrogate pair"), "got: {err}");
+        let err = parse_json_str_strict(r#""\uDC00""#, 1, "test").unwrap_err();
+        assert!(err.to_string().contains("surrogate pair"), "got: {err}");
+        assert!(parse_json_str_strict(r#""\uD83D\uDE00""#, 1, "test").is_ok());
+
+        // Exact hex-digit error position on invalid `\u` escape.
+        let err = parse_json_str_strict(r#""\u123g""#, 1, "test").unwrap_err();
+        assert!(err.to_string().contains("position 6"), "got: {err}");
+
+        // Float-to-int boundary (2^63 / 2^64 must error, not saturate).
+        let big_f = serde_json::json!(9223372036854775808.0_f64);
+        assert!(convert_json_to_return_type(&big_f, &JsonReturnType::Signed, true).is_err());
+
+        // Exact DECIMAL preserves 64-bit integer precision (> 2^53).
+        let big_i = serde_json::json!(9007199254740993_i64);
+        assert_eq!(
+            convert_json_to_return_type(
+                &big_i,
+                &JsonReturnType::Decimal {
+                    precision: 20,
+                    scale: 0
+                },
+                true
+            )
+            .unwrap(),
+            Datum::Decimal {
+                value: 9007199254740993,
+                scale: 0
+            }
+        );
+
+        // TIME(fsp) day prefix, negative sign, garbage rejection, and fsp formatting.
+        assert_eq!(
+            convert_json_to_return_type(
+                &serde_json::json!("-2 10:20:30.456"),
+                &JsonReturnType::Time(2),
+                true
+            )
+            .unwrap(),
+            Datum::String("-58:20:30.46".to_string())
+        );
+        assert!(convert_json_to_return_type(
+            &serde_json::json!("garbage 10:20:30"),
+            &JsonReturnType::Time(0),
+            true
+        )
+        .is_err());
+
+        // parse_json_return_type handles space before `(` and overflowing precision -> 1426.
+        assert_eq!(
+            parse_json_return_type("DECIMAL (10, 2) UNSIGNED").unwrap(),
+            JsonReturnType::Decimal {
+                precision: 10,
+                scale: 2
+            }
+        );
+        assert!(matches!(
+            parse_json_return_type("TIME (99999999999999999999)"),
+            Err(crate::executor::error::ExecutorError::Mysql { code: 1426, .. })
+        ));
+
+        // JSON Schema Draft-4 edge cases: multipleOf small values & >2^53, enum/uniqueItems 1 == 1.0, integral float minItems.
+        assert!(validate_json_schema_detailed(
+            &serde_json::json!({"multipleOf": 10000000000_i64}),
+            &serde_json::json!(1)
+        )
+        .is_err());
+        assert!(validate_json_schema_detailed(
+            &serde_json::json!({"multipleOf": 2}),
+            &serde_json::json!(9007199254740993_i64)
+        )
+        .is_err());
+        assert!(validate_json_schema_detailed(
+            &serde_json::json!({"maximum": 9007199254740992_i64}),
+            &serde_json::json!(9007199254740993_i64)
+        )
+        .is_err());
+        assert!(validate_json_schema_detailed(
+            &serde_json::json!({"enum": [1]}),
+            &serde_json::json!(1.0)
+        )
+        .is_ok());
+        assert!(validate_json_schema_detailed(
+            &serde_json::json!({"uniqueItems": true}),
+            &serde_json::json!([1, 1.0])
+        )
+        .is_err());
+        assert!(validate_json_schema_detailed(
+            &serde_json::json!({"minItems": 2.0}),
+            &serde_json::json!([1])
+        )
+        .is_err());
     }
 }

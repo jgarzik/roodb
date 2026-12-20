@@ -66,7 +66,8 @@ Other suites at baseline (`2bb35d4`):
   `CollationId::Cp932JapaneseCi` (95), and `CollationId::Cp932Bin` (96) to
   preserve existing enum discriminants, implemented `Cp932` inbound decoding in
   `CharsetId::decode_wire_sql` and outbound transcoding via
-  `ResponseSink::set_result_charset` + `encode_text_row_with_columns_and_charset`.
+  `ResponseSink::set_result_charset` and
+  `encode_text_row_with_columns_and_charset`.
 - **Result:** Confirmed. All 4 `jp_comment_*` tests (`jp_comment_column`,
   `jp_comment_index`, `jp_comment_table`, `jp_comment_older_compatibility1`)
   passed immediately (`engines/funcs`: 286/291, 98.3%; 4-suite total: 304/340,
@@ -75,13 +76,14 @@ Other suites at baseline (`2bb35d4`):
 - **Next experiment:** Investigate `engines/funcs/db_alter_*` (3 tests) and
   CTAS type preservation (`MEDIUMINT`/`CHAR(n)`).
 
-## Experiment 2: `CREATE/ALTER VIEW ... WITH [CASCADED|LOCAL] CHECK OPTION` (`gcol`)
+## Experiment 2: View `WITH [CASCADED|LOCAL] CHECK OPTION` (`gcol`)
 
-- **Hypothesis:** Supporting `WITH [CASCADED|LOCAL] CHECK OPTION` in `CREATE VIEW`
-  and `ALTER VIEW`, persisting it in `system.views`, and enforcing MySQL error
-  1369 (warning + skip under `IGNORE`) on `INSERT`, `INSERT ... SELECT`, and
-  `UPDATE` after generated-column evaluation will clear the line-212 syntax
-  failure in `gcol/gcol_view_innodb` and let the entire test execute cleanly.
+- **Hypothesis:** Supporting `WITH [CASCADED|LOCAL] CHECK OPTION` in
+  `CREATE VIEW` and `ALTER VIEW`, persisting it in `system.views`, and enforcing
+  MySQL error 1369 (warning + skip under `IGNORE`) on `INSERT`,
+  `INSERT ... SELECT`, and `UPDATE` after generated-column evaluation will clear
+  the line-212 syntax failure in `gcol/gcol_view_innodb` and let the entire test
+  execute cleanly.
 - **Changes:** Added `ViewCheckOption` (`None`, `Local`, `Cascaded`) to
   `ViewDef`, `system.views`, `INFORMATION_SCHEMA.VIEWS`, and `SHOW CREATE VIEW`.
   Extracted trailing `WITH [CASCADED|LOCAL] CHECK OPTION` in
@@ -103,7 +105,7 @@ Other suites at baseline (`2bb35d4`):
   and depth limit (3157) (`json_schema`, `json_schema_validation_report`) and
   `json_ddl_innodb` (`CHECKSUM TABLE`).
 
-## Experiment 3: `GET DIAGNOSTICS`, Draft-4 `JSON_SCHEMA_VALID*`, and SQL `EXECUTE` binding (`json`)
+## Experiment 3: `GET DIAGNOSTICS`, JSON Schema, and `EXECUTE` binding (`json`)
 
 - **Hypothesis:** Implementing top-level `GET [CURRENT | STACKED] DIAGNOSTICS`,
   non-recursive JSON max depth `100` (error `3157`) and RapidJSON-compatible
@@ -131,7 +133,7 @@ Other suites at baseline (`2bb35d4`):
   `json_prep_stmts`, `json_no_table`, `json_value`, `json_insert_innodb`,
   `json_gcol_innodb`, `json_functions_innodb`, `json_table`).
 
-## Experiment 4: Column JSON coercion, SQL `PREPARE` parameter latching, JSON path errors, and `CONVERT USING` (`json`)
+## Experiment 4: JSON coercion, `PREPARE` latching, and `CONVERT USING` (`json`)
 
 - **Hypothesis:** Qualifying column JSON coercion errors with `{table}.{col}`
   (and `#sql-0.{col}` on `ALTER TABLE`), using the RapidJSON text/depth
@@ -187,7 +189,7 @@ Other suites at baseline (`2bb35d4`):
   (`gcol_bugfixes_latin1`, `gcol_select_innodb`, `gcol_keys_innodb`,
   `type_bit_iuds`, `insert_calendar`, `update_delete_calendar`).
 
-## Experiment 6: UTF-8/sort regression fixes, `latin1` wire encoding, 5-digit `DATE`, and `WITH/WITHOUT VALIDATION` (`gcol`, `engines/iuds`)
+## Experiment 6: Regressions, `latin1`, 5-digit `DATE`, `VALIDATION` (`gcol`)
 
 - **Hypothesis:** Fixing the UTF-8 char-boundary panic in
   `extract_view_check_option`, restoring ASCII sort order in
@@ -196,8 +198,9 @@ Other suites at baseline (`2bb35d4`):
   5-digit positive integers for `DATE` coercion, and supporting `ALTER TABLE
   ... WITH/WITHOUT VALIDATION` (with MySQL error `1221` when not paired with
   column ADD/CHANGE/MODIFY) will resolve the `gcol_bugfixes_latin1` timeout and
-  `strings_charsets_update_delete` regression while advancing `gcol_keys_innodb`,
-  `gcol_select_innodb`, and `gcol_supported_sql_funcs_innodb`.
+  `strings_charsets_update_delete` regression while advancing
+  `gcol_keys_innodb`, `gcol_select_innodb`, and
+  `gcol_supported_sql_funcs_innodb`.
 - **Changes:** Byte-sliced suffix check in `src/sql/acl_stmt.rs` (+ unit test);
   moved `_ROODB_CONVERT_USING` / `_ROODB_JSON_VALUE` into ASCII-sorted position
   in `BUILTIN_FUNCTIONS`; restricted resolve-time `Literal::Blob` decoding in

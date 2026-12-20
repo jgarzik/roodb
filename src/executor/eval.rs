@@ -37,8 +37,16 @@ pub(crate) fn push_eval_diagnostic(
         crate::sql::DiagnosticLevel::Warning => 'W',
         crate::sql::DiagnosticLevel::Note => 'N',
     };
+    // Sanitize internal record/field delimiters so untrusted JSON keys or
+    // messages can never forge extra diagnostic records.
+    let safe_msg: std::borrow::Cow<'_, str> =
+        if message.contains('\x1e') || message.contains('\x1f') {
+            std::borrow::Cow::Owned(message.replace(['\x1e', '\x1f'], " "))
+        } else {
+            std::borrow::Cow::Borrowed(message)
+        };
     let mut w = v.write();
-    let entry = format!("{level_tag}\x1f{code}\x1f{sqlstate}\x1f{message}");
+    let entry = format!("{level_tag}\x1f{code}\x1f{sqlstate}\x1f{safe_msg}");
     match w.get_mut(EVAL_WARNINGS_VAR) {
         Some(Datum::String(existing)) => {
             existing.push('\x1e');
@@ -48,6 +56,84 @@ pub(crate) fn push_eval_diagnostic(
             w.insert(EVAL_WARNINGS_VAR.to_string(), Datum::String(entry));
         }
     }
+}
+
+/// Snapshot the current serialized eval diagnostics length so callers like
+/// `CHECK` constraint evaluation can inspect, discard, or downgrade diagnostics
+/// pushed during a single expression evaluation.
+pub(crate) fn snapshot_eval_warnings_len(vars: &UserVariables) -> usize {
+    match vars.read().get(EVAL_WARNINGS_VAR) {
+        Some(Datum::String(s)) => s.len(),
+        _ => 0,
+    }
+}
+
+/// Truncate eval diagnostics back to a previous byte length from
+/// [`snapshot_eval_warnings_len`].
+pub(crate) fn truncate_eval_warnings(vars: &UserVariables, prev_len: usize) {
+    let mut w = vars.write();
+    if prev_len == 0 {
+        w.remove(EVAL_WARNINGS_VAR);
+    } else if let Some(Datum::String(s)) = w.get_mut(EVAL_WARNINGS_VAR) {
+        if prev_len < s.len() && s.is_char_boundary(prev_len) {
+            s.truncate(prev_len);
+        }
+    }
+}
+
+/// Inspect whether any `Error`-level eval diagnostic with `target_code` was
+/// pushed since `prev_len`.
+pub(crate) fn has_eval_error_since(
+    vars: &UserVariables,
+    prev_len: usize,
+    target_code: u16,
+) -> bool {
+    let r = vars.read();
+    let Some(Datum::String(s)) = r.get(EVAL_WARNINGS_VAR) else {
+        return false;
+    };
+    let tail = if prev_len == 0 {
+        s.as_str()
+    } else if prev_len < s.len() && s.is_char_boundary(prev_len) {
+        s[prev_len..].trim_start_matches('\x1e')
+    } else {
+        return false;
+    };
+    let needle = format!("E\x1f{target_code}\x1f");
+    tail.split('\x1e').any(|rec| rec.starts_with(&needle))
+}
+
+/// Downgrade any `Error`-level eval diagnostics pushed since `prev_len` to
+/// `Warning` level (used when `INSERT IGNORE` / `UPDATE IGNORE` downgrades a
+/// failed `CHECK` constraint).
+pub(crate) fn downgrade_eval_errors_since(vars: &UserVariables, prev_len: usize) {
+    let mut w = vars.write();
+    let Some(Datum::String(s)) = w.get_mut(EVAL_WARNINGS_VAR) else {
+        return;
+    };
+    if prev_len >= s.len() || !s.is_char_boundary(prev_len) {
+        return;
+    }
+    let head = s[..prev_len].to_string();
+    let tail = &s[prev_len..];
+    let has_leading_sep = tail.starts_with('\x1e');
+    let body = tail.trim_start_matches('\x1e');
+    let mut rebuilt = head;
+    if has_leading_sep {
+        rebuilt.push('\x1e');
+    }
+    for (idx, rec) in body.split('\x1e').enumerate() {
+        if idx > 0 {
+            rebuilt.push('\x1e');
+        }
+        if let Some(rest) = rec.strip_prefix("E\x1f") {
+            rebuilt.push_str("W\x1f");
+            rebuilt.push_str(rest);
+        } else {
+            rebuilt.push_str(rec);
+        }
+    }
+    *s = rebuilt;
 }
 
 /// Record a runtime warning produced during scalar expression evaluation.

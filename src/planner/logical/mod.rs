@@ -701,7 +701,6 @@ pub struct ResolvedJsonTable {
     pub json_expr: ResolvedExpr,
     pub root_path: String,
     pub columns: Vec<ResolvedJsonTableColumn>,
-    pub output_columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
 }
 
 /// Resolved table reference

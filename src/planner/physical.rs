@@ -627,6 +627,22 @@ impl PhysicalPlan {
                 tables.extend(right.output_table_names());
                 tables
             }
+            PhysicalPlan::JsonTable { table, columns } => {
+                vec![table.alias.clone(); columns.len()]
+            }
+            PhysicalPlan::JsonTableJoin {
+                left,
+                table,
+                right_columns,
+                ..
+            } => {
+                let mut tables = left.output_table_names();
+                tables.extend(std::iter::repeat_n(
+                    table.alias.clone(),
+                    right_columns.len(),
+                ));
+                tables
+            }
             _ => Vec::new(),
         }
     }
@@ -1425,6 +1441,16 @@ impl PhysicalPlan {
                 acc
             }
             PhysicalPlan::Delete { filter, .. } => filter.as_ref().and_then(expr_lock_mode),
+            PhysicalPlan::JsonTable { table, .. } => expr_lock_mode(&table.json_expr),
+            PhysicalPlan::JsonTableJoin {
+                left,
+                table,
+                condition,
+                ..
+            } => {
+                let acc = merge(left.max_scan_lock_mode(), expr_lock_mode(&table.json_expr));
+                merge(acc, condition.as_ref().and_then(expr_lock_mode))
+            }
             _ => None,
         }
     }
@@ -1531,6 +1557,10 @@ impl PhysicalPlan {
         ) {
             if let Some(ref inner) = t.inner_query {
                 collect_query(inner, out);
+                return;
+            }
+            if let Some(ref jt) = t.json_table {
+                collect_expr(&jt.json_expr, out);
                 return;
             }
             if t.scan_lock.is_some_and(|l| l.mode == LockMode::Exclusive) {
@@ -1770,6 +1800,21 @@ impl PhysicalPlan {
                         }
                     }
                 }
+                PhysicalPlan::JsonTable { table, .. } => {
+                    collect_expr(&table.json_expr, out);
+                }
+                PhysicalPlan::JsonTableJoin {
+                    left,
+                    table,
+                    condition,
+                    ..
+                } => {
+                    collect_plan(left, out);
+                    collect_expr(&table.json_expr, out);
+                    if let Some(cond) = condition {
+                        collect_expr(cond, out);
+                    }
+                }
                 PhysicalPlan::Insert { values, .. } => {
                     for row in values {
                         for e in row {
@@ -1998,6 +2043,17 @@ impl PhysicalPlan {
             PhysicalPlan::RecursiveCte {
                 seed, recursive, ..
             } => seed.has_unlocked_scan() || recursive.has_unlocked_scan(),
+            PhysicalPlan::JsonTable { table, .. } => expr_has_unlocked(&table.json_expr),
+            PhysicalPlan::JsonTableJoin {
+                left,
+                table,
+                condition,
+                ..
+            } => {
+                left.has_unlocked_scan()
+                    || expr_has_unlocked(&table.json_expr)
+                    || condition.as_ref().is_some_and(expr_has_unlocked)
+            }
             _ => false,
         }
     }
@@ -3638,39 +3694,45 @@ impl PhysicalPlanner {
                 join_type,
                 condition,
             } => {
-                if let LogicalPlan::JsonTable {
-                    table: jt,
-                    columns: right_columns,
-                } = *right
-                {
-                    let left_width = left.output_columns().len();
-                    let left_needed = needed.map(|set| {
-                        let mut ln = BTreeSet::new();
-                        for idx in set {
-                            if idx < left_width {
-                                ln.insert(idx);
-                            }
-                        }
-                        let mut expr_cols = BTreeSet::new();
-                        collect_resolved_expr_columns(&jt.json_expr, &mut expr_cols);
-                        if let Some(ref cond) = condition {
-                            collect_resolved_expr_columns(cond, &mut expr_cols);
-                        }
-                        for idx in expr_cols {
-                            if idx < left_width {
-                                ln.insert(idx);
-                            }
-                        }
-                        ln
-                    });
-                    let left_plan = Box::new(Self::plan_node(*left, catalog, left_needed, None)?);
-                    return Ok(PhysicalPlan::JsonTableJoin {
-                        left: left_plan,
+                if matches!(
+                    join_type,
+                    JoinType::Cross | JoinType::Inner | JoinType::Left
+                ) {
+                    if let LogicalPlan::JsonTable {
                         table: jt,
-                        right_columns,
-                        join_type,
-                        condition,
-                    });
+                        columns: right_columns,
+                    } = *right
+                    {
+                        let left_width = left.output_columns().len();
+                        let left_needed = needed.map(|set| {
+                            let mut ln = BTreeSet::new();
+                            for idx in set {
+                                if idx < left_width {
+                                    ln.insert(idx);
+                                }
+                            }
+                            let mut expr_cols = BTreeSet::new();
+                            collect_resolved_expr_columns(&jt.json_expr, &mut expr_cols);
+                            if let Some(ref cond) = condition {
+                                collect_resolved_expr_columns(cond, &mut expr_cols);
+                            }
+                            for idx in expr_cols {
+                                if idx < left_width {
+                                    ln.insert(idx);
+                                }
+                            }
+                            ln
+                        });
+                        let left_plan =
+                            Box::new(Self::plan_node(*left, catalog, left_needed, None)?);
+                        return Ok(PhysicalPlan::JsonTableJoin {
+                            left: left_plan,
+                            table: jt,
+                            right_columns,
+                            join_type,
+                            condition,
+                        });
+                    }
                 }
                 let left_width = left.output_columns().len();
                 let (left_needed, right_needed) = match needed {
