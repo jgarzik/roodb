@@ -542,7 +542,7 @@ impl QueryEngine {
         let mdl = ctx.txn_manager.metadata_locks().session(connection_id);
         // GET_LOCK in this connection's expressions takes its locks here.
         interrupt.set_user_locks(&mdl);
-        Self {
+        let engine = Self {
             interrupt,
             connections: ctx.connections.clone(),
             registration,
@@ -579,7 +579,20 @@ impl QueryEngine {
             bind_address: ctx.bind_address.clone(),
             ddl_jobs: ctx.ddl_jobs.clone(),
             routine_locals: None,
-        }
+        };
+        engine.sync_secure_file_priv_var();
+        engine
+    }
+
+    fn sync_secure_file_priv_var(&self) {
+        let datum = match &self.secure_file_priv {
+            Some(dir) => Datum::String(dir.clone()),
+            None => Datum::Null,
+        };
+        self.session
+            .user_variables()
+            .write()
+            .insert("__sys_secure_file_priv".to_string(), datum);
     }
 
     /// This connection's interruption state: its protocol raises the
@@ -10173,6 +10186,7 @@ impl QueryEngine {
         self.release_table_locks();
         self.release_global_read_lock();
         self.session.reset();
+        self.sync_secure_file_priv_var();
         // Restore default login roles (never leak elevated SET ROLE state across pooled borrowers).
         if let Some(ref acct) = self.session.account.clone() {
             let snap = self.acl_store.snapshot();

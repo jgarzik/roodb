@@ -985,6 +985,12 @@ fn types_compatible(target: &DataType, source: &DataType) -> bool {
         (a, DataType::Boolean) if a.is_numeric() || a.is_string() => true,
         // Numeric literals/expressions (e.g. YYYYMMDD or CURRENT_TIMESTAMP) into timestamps
         (DataType::Timestamp, b) if b.is_numeric() => true,
+        // Temporal values (NOW(), CURDATE(), DATE/DATETIME columns) into numeric/string/blob columns
+        (a, DataType::Timestamp)
+            if a.is_numeric() || a.is_string() || matches!(a, DataType::Blob) =>
+        {
+            true
+        }
 
         // Bit is numeric-compatible and accepts Blob (hex literals)
         (DataType::Bit(_), b) if b.is_numeric() => true,

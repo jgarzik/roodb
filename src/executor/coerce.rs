@@ -326,6 +326,9 @@ pub fn coerce_for_column(
         }
         DataType::Float | DataType::Double => coerce_float(datum, data_type, meta, ctx),
         DataType::Varchar(max_chars) => coerce_string(datum, Some(*max_chars), ctx),
+        DataType::Text if meta.text_kind == crate::catalog::TextKind::Time => {
+            coerce_time(datum, meta, ctx)
+        }
         DataType::Text => coerce_string(datum, None, ctx),
         DataType::Blob => coerce_blob(datum, meta, ctx),
         DataType::Bit(width) => coerce_bit(datum, *width, ctx),
@@ -879,6 +882,25 @@ fn coerce_year(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionO
                     1901..=2155 => Some(v),
                     _ => None,
                 }
+            } else if let Some(norm) = normalize_mysql_temporal(
+                trimmed,
+                SqlMode::from_bits_truncate(0),
+                crate::catalog::TemporalKind::Date,
+            ) {
+                norm[0..4]
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|&y| y == 0 || (1901..=2155).contains(&y))
+            } else {
+                None
+            }
+        }
+        Datum::Timestamp(ms) => {
+            let secs = ms.div_euclid(1000);
+            let days = secs.div_euclid(86400);
+            let (y, _, _) = days_to_ymd_year(days);
+            if y == 0 || (1901..=2155).contains(&y) {
+                Some(y)
             } else {
                 None
             }
@@ -1666,6 +1688,275 @@ fn coerce_json(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionO
     }
 }
 
+fn days_to_ymd_year(days: i64) -> (i64, u32, u32) {
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u32;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    (y, m, d)
+}
+
+/// MySQL TIME range: `-838:59:59` to `+838:59:59` (`3_020_399` seconds).
+const MAX_TIME_SECS: i64 = 838 * 3600 + 59 * 60 + 59;
+
+enum ParsedTime {
+    Ok {
+        neg: bool,
+        total_secs: i64,
+        frac_us: u32,
+    },
+    OutOfRange {
+        neg: bool,
+    },
+    Invalid,
+}
+
+fn format_mysql_time(neg: bool, total_secs: i64, frac_us: u32, fsp: u8) -> String {
+    let mut secs = total_secs;
+    let mut rounded_frac = 0u32;
+    if fsp == 0 {
+        if frac_us >= 500_000 {
+            secs += 1;
+        }
+    } else {
+        let div = 10u32.pow(6 - u32::from(fsp));
+        let q = (frac_us + div / 2) / div;
+        let max_q = 10u32.pow(u32::from(fsp));
+        if q >= max_q {
+            secs += 1;
+            rounded_frac = 0;
+        } else {
+            rounded_frac = q;
+        }
+    }
+    let clamped = secs.min(MAX_TIME_SECS);
+    let sign = if neg && (clamped > 0 || rounded_frac > 0) {
+        "-"
+    } else {
+        ""
+    };
+    let h = clamped / 3600;
+    let m = (clamped % 3600) / 60;
+    let s = clamped % 60;
+    if fsp == 0 {
+        format!("{sign}{h:02}:{m:02}:{s:02}")
+    } else {
+        format!(
+            "{sign}{h:02}:{m:02}:{s:02}.{:0width$}",
+            rounded_frac,
+            width = fsp as usize
+        )
+    }
+}
+
+fn parse_frac_micros(frac: &str) -> Option<u32> {
+    if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut padded = String::with_capacity(6);
+    for ch in frac.chars().take(6) {
+        padded.push(ch);
+    }
+    while padded.len() < 6 {
+        padded.push('0');
+    }
+    padded.parse::<u32>().ok()
+}
+
+fn parse_mysql_time_str(raw: &str) -> ParsedTime {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return ParsedTime::Invalid;
+    }
+    // Check full datetime string first (e.g. '2009-01-21 12:34:56' -> extract time part).
+    if trimmed.len() >= 19
+        && trimmed.as_bytes()[4] == b'-'
+        && trimmed.as_bytes()[7] == b'-'
+        && (trimmed.as_bytes()[10] == b' ' || trimmed.as_bytes()[10] == b'T')
+    {
+        return parse_mysql_time_str(&trimmed[11..]);
+    }
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r.trim_start())
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r.trim_start())
+    } else {
+        (false, trimmed)
+    };
+    if rest.is_empty() {
+        return ParsedTime::Invalid;
+    }
+
+    let (main, frac_us) = if let Some(dot) = rest.rfind('.') {
+        let after = &rest[dot + 1..];
+        if !after.is_empty() && after.bytes().all(|b| b.is_ascii_digit()) {
+            match parse_frac_micros(after) {
+                Some(us) => (&rest[..dot], us),
+                None => return ParsedTime::Invalid,
+            }
+        } else {
+            (rest, 0)
+        }
+    } else {
+        (rest, 0)
+    };
+
+    let (days, hms_part) = if let Some((d_str, after_sp)) = main.split_once(char::is_whitespace) {
+        let d_str = d_str.trim();
+        let after_sp = after_sp.trim_start();
+        if d_str.is_empty() || !d_str.bytes().all(|b| b.is_ascii_digit()) {
+            return ParsedTime::Invalid;
+        }
+        let Ok(d) = d_str.parse::<i64>() else {
+            return ParsedTime::OutOfRange { neg };
+        };
+        (Some(d), after_sp)
+    } else {
+        (None, main)
+    };
+
+    let (hours, minutes, seconds) = if hms_part.contains(':') {
+        let parts: Vec<&str> = hms_part.split(':').collect();
+        if parts.len() < 2 || parts.len() > 3 {
+            return ParsedTime::Invalid;
+        }
+        if parts
+            .iter()
+            .any(|p| p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return ParsedTime::Invalid;
+        }
+        let Ok(h) = parts[0].parse::<i64>() else {
+            return ParsedTime::OutOfRange { neg };
+        };
+        let Ok(m) = parts[1].parse::<i64>() else {
+            return ParsedTime::Invalid;
+        };
+        let s = if parts.len() == 3 {
+            let Ok(sv) = parts[2].parse::<i64>() else {
+                return ParsedTime::Invalid;
+            };
+            sv
+        } else {
+            0
+        };
+        (h, m, s)
+    } else if days.is_some() {
+        if hms_part.is_empty() || !hms_part.bytes().all(|b| b.is_ascii_digit()) {
+            return ParsedTime::Invalid;
+        }
+        let Ok(h) = hms_part.parse::<i64>() else {
+            return ParsedTime::OutOfRange { neg };
+        };
+        (h, 0, 0)
+    } else {
+        if !hms_part.bytes().all(|b| b.is_ascii_digit()) {
+            return ParsedTime::Invalid;
+        }
+        let Ok(num) = hms_part.parse::<i64>() else {
+            return ParsedTime::OutOfRange { neg };
+        };
+        let s = num % 100;
+        let m = (num / 100) % 100;
+        let h = num / 10000;
+        (h, m, s)
+    };
+
+    if minutes >= 60 || seconds >= 60 {
+        return ParsedTime::Invalid;
+    }
+    let total_hours = match days {
+        Some(d) => match d.checked_mul(24).and_then(|dh| dh.checked_add(hours)) {
+            Some(v) => v,
+            None => return ParsedTime::OutOfRange { neg },
+        },
+        None => hours,
+    };
+    let Some(total_secs) = total_hours
+        .checked_mul(3600)
+        .and_then(|v| v.checked_add(minutes * 60 + seconds))
+    else {
+        return ParsedTime::OutOfRange { neg };
+    };
+    if total_secs > MAX_TIME_SECS {
+        return ParsedTime::OutOfRange { neg };
+    }
+    ParsedTime::Ok {
+        neg,
+        total_secs,
+        frac_us,
+    }
+}
+
+fn coerce_time(
+    datum: Datum,
+    meta: &ColumnTypeMeta,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
+    let fsp = meta.fsp.unwrap_or(0).min(6);
+    let raw_str = match datum {
+        Datum::String(ref s) => s.clone(),
+        Datum::Int(n) => n.to_string(),
+        Datum::UnsignedInt(u) => u.to_string(),
+        Datum::Decimal { value, scale } => crate::executor::datum::format_decimal(value, scale),
+        Datum::Float(f) if f.is_finite() => format!("{f}"),
+        Datum::Timestamp(ms) => {
+            let secs = ms.div_euclid(1000);
+            let tod = secs.rem_euclid(86400);
+            format!("{:02}:{:02}:{:02}", tod / 3600, (tod % 3600) / 60, tod % 60)
+        }
+        other => other.to_display_string(),
+    };
+    match parse_mysql_time_str(&raw_str) {
+        ParsedTime::Ok {
+            neg,
+            total_secs,
+            frac_us,
+        } => Ok(CoercionOutcome::clean(Datum::String(format_mysql_time(
+            neg, total_secs, frac_us, fsp,
+        )))),
+        ParsedTime::OutOfRange { neg } => {
+            let msg = format!(
+                "Truncated incorrect time value: '{}' for column '{}' at row {}",
+                raw_str, ctx.col_name, ctx.row_num
+            );
+            if ctx.is_strict() {
+                Err(ExecutorError::mysql(1292, "22007", msg))
+            } else {
+                let clamped = format_mysql_time(neg, MAX_TIME_SECS, 0, fsp);
+                Ok(CoercionOutcome::with_diag(
+                    Datum::String(clamped),
+                    DiagnosticLevel::Warning,
+                    1292,
+                    msg,
+                ))
+            }
+        }
+        ParsedTime::Invalid => {
+            let msg = format!(
+                "Incorrect time value: '{}' for column '{}' at row {}",
+                raw_str, ctx.col_name, ctx.row_num
+            );
+            if ctx.is_strict() {
+                Err(ExecutorError::mysql(1292, "22007", msg))
+            } else {
+                Ok(CoercionOutcome::with_diag(
+                    Datum::String(format_mysql_time(false, 0, 0, fsp)),
+                    DiagnosticLevel::Warning,
+                    1292,
+                    msg,
+                ))
+            }
+        }
+    }
+}
+
 fn coerce_timestamp(
     datum: Datum,
     meta: &ColumnTypeMeta,
@@ -1673,38 +1964,64 @@ fn coerce_timestamp(
 ) -> ExecutorResult<CoercionOutcome> {
     use crate::catalog::TemporalKind;
     match datum {
-        Datum::Timestamp(_) | Datum::Int(_) | Datum::UnsignedInt(_) => {
-            Ok(CoercionOutcome::clean(datum))
+        Datum::Timestamp(ms) => {
+            let secs = ms.div_euclid(1000);
+            let days = secs.div_euclid(86400);
+            let tod = secs.rem_euclid(86400);
+            let (y, m, d) = days_to_ymd_year(days);
+            let formatted = match meta.temporal_kind {
+                TemporalKind::Date => format!("{y:04}-{m:02}-{d:02}"),
+                _ => format!(
+                    "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+                    tod / 3600,
+                    (tod % 3600) / 60,
+                    tod % 60
+                ),
+            };
+            Ok(CoercionOutcome::clean(Datum::String(formatted)))
+        }
+        Datum::Int(n) => {
+            if let Some(formatted) =
+                normalize_mysql_temporal(&n.to_string(), ctx.sql_mode, meta.temporal_kind)
+            {
+                Ok(CoercionOutcome::clean(Datum::String(formatted)))
+            } else {
+                let msg = format!(
+                    "Incorrect datetime value: '{}' for column '{}' at row {}",
+                    n, ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    Err(ExecutorError::mysql(1292, "22007", msg))
+                } else {
+                    let zero = if matches!(meta.temporal_kind, TemporalKind::Date) {
+                        "0000-00-00"
+                    } else {
+                        "0000-00-00 00:00:00"
+                    };
+                    Ok(CoercionOutcome::with_diag(
+                        Datum::String(zero.to_string()),
+                        DiagnosticLevel::Warning,
+                        1292,
+                        msg,
+                    ))
+                }
+            }
+        }
+        Datum::UnsignedInt(n) => {
+            if let Some(formatted) =
+                normalize_mysql_temporal(&n.to_string(), ctx.sql_mode, meta.temporal_kind)
+            {
+                Ok(CoercionOutcome::clean(Datum::String(formatted)))
+            } else {
+                Ok(CoercionOutcome::clean(datum))
+            }
         }
         Datum::String(ref s) => {
             let trimmed = s.trim();
-            // Accept ISO/MySQL date & datetime strings; check basic validity.
-            if is_plausible_temporal_string(trimmed, ctx.sql_mode) {
-                let normalized = match meta.temporal_kind {
-                    TemporalKind::DateTime | TemporalKind::Timestamp => {
-                        if trimmed.len() == 10
-                            && trimmed.as_bytes()[4] == b'-'
-                            && trimmed.as_bytes()[7] == b'-'
-                        {
-                            Datum::String(format!("{trimmed} 00:00:00"))
-                        } else {
-                            datum
-                        }
-                    }
-                    TemporalKind::Date => {
-                        if trimmed.len() > 10
-                            && trimmed.as_bytes()[4] == b'-'
-                            && trimmed.as_bytes()[7] == b'-'
-                            && (trimmed.as_bytes()[10] == b' ' || trimmed.as_bytes()[10] == b'T')
-                        {
-                            Datum::String(trimmed[..10].to_string())
-                        } else {
-                            datum
-                        }
-                    }
-                    TemporalKind::Default => datum,
-                };
-                Ok(CoercionOutcome::clean(normalized))
+            if let Some(formatted) =
+                normalize_mysql_temporal(trimmed, ctx.sql_mode, meta.temporal_kind)
+            {
+                Ok(CoercionOutcome::clean(Datum::String(formatted)))
             } else {
                 let msg = format!(
                     "Incorrect datetime value: '{}' for column '{}' at row {}",
@@ -1713,8 +2030,13 @@ fn coerce_timestamp(
                 if ctx.is_strict() {
                     Err(ExecutorError::mysql(1292, "22007", msg))
                 } else {
+                    let zero = if matches!(meta.temporal_kind, TemporalKind::Date) {
+                        "0000-00-00"
+                    } else {
+                        "0000-00-00 00:00:00"
+                    };
                     Ok(CoercionOutcome::with_diag(
-                        Datum::String("0000-00-00 00:00:00".to_string()),
+                        Datum::String(zero.to_string()),
                         DiagnosticLevel::Warning,
                         1292,
                         msg,
@@ -1726,124 +2048,216 @@ fn coerce_timestamp(
     }
 }
 
-pub(crate) fn is_plausible_temporal_string(s: &str, sql_mode: SqlMode) -> bool {
-    if s.is_empty() {
-        return false;
+fn expand_two_digit_year(y: u32) -> u32 {
+    if y < 70 {
+        2000 + y
+    } else if y < 100 {
+        1900 + y
+    } else {
+        y
     }
-    // Must start with ASCII digits (YYYY-MM-DD, YYYYMMDD, YY-MM-DD, etc.)
-    let bytes = s.as_bytes();
-    if bytes.len() < 6 || !bytes[0].is_ascii_digit() {
-        return false;
+}
+
+/// Parse a MySQL date/datetime string (accepting any ASCII punctuation
+/// delimiter, 2-digit years, and compact 6/8/12/14-digit forms) and return
+/// its canonical string for `kind`.
+pub(crate) fn normalize_mysql_temporal(
+    s: &str,
+    sql_mode: SqlMode,
+    kind: crate::catalog::TemporalKind,
+) -> Option<String> {
+    use crate::catalog::TemporalKind;
+    let trimmed = s.trim();
+    if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_digit() {
+        return None;
     }
-    // Check YYYY-MM-DD [HH:MM:SS[.fff]] calendar and clock bounds when separated
-    let mut split_dt = s.splitn(2, [' ', 'T']);
-    let date_part = split_dt.next().unwrap_or(s);
-    let time_part = split_dt.next();
-    let parts: Vec<&str> = date_part.split(['-', '/', '.']).collect();
-    if parts.len() == 3 {
-        let Ok(year) = parts[0].parse::<u32>() else {
-            return false;
-        };
-        let Ok(month) = parts[1].parse::<u32>() else {
-            return false;
-        };
-        let Ok(day) = parts[2].parse::<u32>() else {
-            return false;
-        };
-        if let Some(tp) = time_part {
-            let tp = tp.trim();
-            if !tp.is_empty() {
-                let hms = tp.split('.').next().unwrap_or(tp);
-                let tparts: Vec<&str> = hms.split(':').collect();
-                if tparts.len() != 3 {
-                    return false;
+
+    let (main_str, _frac_str) = match trimmed.split_once('.') {
+        Some((m, f))
+            if m.bytes().all(|b| b.is_ascii_digit()) && f.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            (m, Some(f))
+        }
+        _ => (trimmed, None),
+    };
+    let (year, month, day, hour, minute, second, has_time) =
+        if main_str.bytes().all(|b| b.is_ascii_digit()) {
+            match main_str.len() {
+                6 => {
+                    let y = main_str[0..2].parse::<u32>().ok()?;
+                    let m = main_str[2..4].parse::<u32>().ok()?;
+                    let d = main_str[4..6].parse::<u32>().ok()?;
+                    let y = if y == 0 && m == 0 && d == 0 {
+                        0
+                    } else {
+                        expand_two_digit_year(y)
+                    };
+                    (y, m, d, 0, 0, 0, false)
                 }
-                let Ok(h) = tparts[0].parse::<u32>() else {
-                    return false;
-                };
-                let Ok(m) = tparts[1].parse::<u32>() else {
-                    return false;
-                };
-                let Ok(sec) = tparts[2].parse::<u32>() else {
-                    return false;
-                };
-                if h > 23 || m > 59 || sec > 59 {
-                    return false;
+                8 => (
+                    main_str[0..4].parse::<u32>().ok()?,
+                    main_str[4..6].parse::<u32>().ok()?,
+                    main_str[6..8].parse::<u32>().ok()?,
+                    0,
+                    0,
+                    0,
+                    false,
+                ),
+                12 => {
+                    let y = main_str[0..2].parse::<u32>().ok()?;
+                    let m = main_str[2..4].parse::<u32>().ok()?;
+                    let d = main_str[4..6].parse::<u32>().ok()?;
+                    let y = if y == 0 && m == 0 && d == 0 {
+                        0
+                    } else {
+                        expand_two_digit_year(y)
+                    };
+                    (
+                        y,
+                        m,
+                        d,
+                        main_str[6..8].parse::<u32>().ok()?,
+                        main_str[8..10].parse::<u32>().ok()?,
+                        main_str[10..12].parse::<u32>().ok()?,
+                        true,
+                    )
+                }
+                14 => (
+                    main_str[0..4].parse::<u32>().ok()?,
+                    main_str[4..6].parse::<u32>().ok()?,
+                    main_str[6..8].parse::<u32>().ok()?,
+                    main_str[8..10].parse::<u32>().ok()?,
+                    main_str[10..12].parse::<u32>().ok()?,
+                    main_str[12..14].parse::<u32>().ok()?,
+                    true,
+                ),
+                _ => return None,
+            }
+        } else {
+            let mut groups: Vec<&str> = Vec::with_capacity(7);
+            let mut cur_start: Option<usize> = None;
+            let bytes = trimmed.as_bytes();
+            for (idx, &b) in bytes.iter().enumerate() {
+                if b.is_ascii_digit() {
+                    if cur_start.is_none() {
+                        cur_start = Some(idx);
+                    }
+                } else if b.is_ascii_punctuation() || b == b' ' || b == b'T' || b == b't' {
+                    if let Some(st) = cur_start.take() {
+                        groups.push(&trimmed[st..idx]);
+                    }
+                } else {
+                    return None;
                 }
             }
+            if let Some(st) = cur_start {
+                groups.push(&trimmed[st..]);
+            }
+            if groups.len() < 3 || groups.len() > 7 {
+                return None;
+            }
+            let raw_y = groups[0].parse::<u32>().ok()?;
+            let m = groups[1].parse::<u32>().ok()?;
+            let d = groups[2].parse::<u32>().ok()?;
+            let y = if groups[0].len() <= 2 && !(raw_y == 0 && m == 0 && d == 0) {
+                expand_two_digit_year(raw_y)
+            } else {
+                raw_y
+            };
+            let (h, min, sec, ht) = match groups.len() {
+                3 => (0, 0, 0, false),
+                4 => (groups[3].parse::<u32>().ok()?, 0, 0, true),
+                5 => (
+                    groups[3].parse::<u32>().ok()?,
+                    groups[4].parse::<u32>().ok()?,
+                    0,
+                    true,
+                ),
+                6 | 7 => (
+                    groups[3].parse::<u32>().ok()?,
+                    groups[4].parse::<u32>().ok()?,
+                    groups[5].parse::<u32>().ok()?,
+                    true,
+                ),
+                _ => return None,
+            };
+            (y, m, d, h, min, sec, ht)
+        };
+
+    if year > 9999 || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    if year == 0 && month == 0 && day == 0 {
+        if sql_mode.contains(SqlMode::NO_ZERO_DATE) {
+            return None;
         }
-        if year == 0 && month == 0 && day == 0 {
-            return !sql_mode.contains(SqlMode::NO_ZERO_DATE);
-        }
+    } else {
         if (month == 0 || day == 0) && sql_mode.contains(SqlMode::NO_ZERO_IN_DATE) {
-            return false;
+            return None;
         }
         if month > 12 || day > 31 {
-            return false;
+            return None;
         }
         if month > 0 && day > 0 && !sql_mode.contains(SqlMode::ALLOW_INVALID_DATES) {
             let max_day = days_in_month(year, month);
             if day > max_day {
-                return false;
+                return None;
             }
         }
-        return true;
     }
-    // Compact numeric YYMMDD / YYYYMMDD / YYYYMMDDHHMMSS
-    if !s.bytes().all(|b| b.is_ascii_digit()) {
-        return false;
-    }
-    let (year, month, day, time_digits) = match s.len() {
-        6 => (
-            s[0..2].parse::<u32>().unwrap_or(0),
-            s[2..4].parse::<u32>().unwrap_or(99),
-            s[4..6].parse::<u32>().unwrap_or(99),
-            "",
-        ),
-        8 => (
-            s[0..4].parse::<u32>().unwrap_or(0),
-            s[4..6].parse::<u32>().unwrap_or(99),
-            s[6..8].parse::<u32>().unwrap_or(99),
-            "",
-        ),
-        12 => (
-            s[0..2].parse::<u32>().unwrap_or(0),
-            s[2..4].parse::<u32>().unwrap_or(99),
-            s[4..6].parse::<u32>().unwrap_or(99),
-            &s[6..12],
-        ),
-        14 => (
-            s[0..4].parse::<u32>().unwrap_or(0),
-            s[4..6].parse::<u32>().unwrap_or(99),
-            s[6..8].parse::<u32>().unwrap_or(99),
-            &s[8..14],
-        ),
-        _ => return false,
-    };
-    if !time_digits.is_empty() {
-        let h = time_digits[0..2].parse::<u32>().unwrap_or(99);
-        let m = time_digits[2..4].parse::<u32>().unwrap_or(99);
-        let sec = time_digits[4..6].parse::<u32>().unwrap_or(99);
-        if h > 23 || m > 59 || sec > 59 {
-            return false;
+
+    match kind {
+        TemporalKind::Date => Some(format!("{year:04}-{month:02}-{day:02}")),
+        TemporalKind::DateTime | TemporalKind::Timestamp => Some(format!(
+            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
+        )),
+        TemporalKind::Default => {
+            if has_time {
+                Some(format!(
+                    "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
+                ))
+            } else {
+                Some(format!("{year:04}-{month:02}-{day:02}"))
+            }
         }
     }
-    if year == 0 && month == 0 && day == 0 {
-        return !sql_mode.contains(SqlMode::NO_ZERO_DATE);
+}
+
+/// Return the MySQL implicit default value for a column when omitted in
+/// non-strict mode or `INSERT IGNORE`, honoring `ColumnTypeMeta` subtypes
+/// (`TIME`, `DATE`, `DATETIME`/`TIMESTAMP`, `ENUM`, `SET`, `YEAR`).
+pub fn implicit_default_for_resolved_column(
+    col: &crate::planner::logical::ResolvedColumn,
+) -> Datum {
+    use crate::catalog::{DataType, EnumSetDef, TemporalKind, TextKind};
+    if let Some(ref es) = col.enum_set {
+        return match &**es {
+            EnumSetDef::Enum(members) => {
+                Datum::String(members.first().cloned().unwrap_or_default())
+            }
+            EnumSetDef::Set(_) => Datum::String(String::new()),
+        };
     }
-    if (month == 0 || day == 0) && sql_mode.contains(SqlMode::NO_ZERO_IN_DATE) {
-        return false;
-    }
-    if month > 12 || day > 31 {
-        return false;
-    }
-    if month > 0 && day > 0 && !sql_mode.contains(SqlMode::ALLOW_INVALID_DATES) {
-        let max_day = days_in_month(year, month);
-        if day > max_day {
-            return false;
+    match &col.data_type {
+        DataType::Text if col.type_meta.text_kind == TextKind::Time => {
+            let fsp = col.type_meta.fsp.unwrap_or(0).min(6);
+            Datum::String(format_mysql_time(false, 0, 0, fsp))
         }
+        DataType::Timestamp => match col.type_meta.temporal_kind {
+            TemporalKind::Date => Datum::String("0000-00-00".to_string()),
+            _ => Datum::String("0000-00-00 00:00:00".to_string()),
+        },
+        DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt
+            if col.type_meta.unsigned =>
+        {
+            Datum::Int(0)
+        }
+        other => Datum::default_for_type(other),
     }
-    true
+}
+
+pub(crate) fn is_plausible_temporal_string(s: &str, sql_mode: SqlMode) -> bool {
+    normalize_mysql_temporal(s, sql_mode, crate::catalog::TemporalKind::Default).is_some()
 }
 
 fn days_in_month(year: u32, month: u32) -> u32 {

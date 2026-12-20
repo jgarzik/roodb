@@ -12,6 +12,93 @@ use sqlparser::tokenizer::{Token, TokenWithSpan, Tokenizer, Word};
 use crate::sql::error::{SqlError, SqlResult};
 
 /// Zero-allocation ASCII case-insensitive substring check (`needle_upper` must be ASCII uppercase).
+/// Rewrite MySQL compound INTERVAL units (`DAY_SECOND`, `YEAR_MONTH`, etc.)
+/// outside quotes into standard `DAY TO SECOND` / `YEAR TO MONTH` so
+/// `sqlparser` 0.61 parses them into `Expr::Interval { leading_field, last_field }`.
+fn normalize_mysql_compound_intervals(sql: &str) -> Cow<'_, str> {
+    const COMPOUND_UNITS: [(&str, &str); 11] = [
+        ("SECOND_MICROSECOND", "SECOND TO MICROSECOND"),
+        ("MINUTE_MICROSECOND", "MINUTE TO MICROSECOND"),
+        ("MINUTE_SECOND", "MINUTE TO SECOND"),
+        ("HOUR_MICROSECOND", "HOUR TO MICROSECOND"),
+        ("HOUR_SECOND", "HOUR TO SECOND"),
+        ("HOUR_MINUTE", "HOUR TO MINUTE"),
+        ("DAY_MICROSECOND", "DAY TO MICROSECOND"),
+        ("DAY_SECOND", "DAY TO SECOND"),
+        ("DAY_MINUTE", "DAY TO MINUTE"),
+        ("DAY_HOUR", "DAY TO HOUR"),
+        ("YEAR_MONTH", "YEAR TO MONTH"),
+    ];
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && q != b'`' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    if i + 1 < len && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'-' && i + 1 < len && bytes[i + 1] == b'-' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if let Some((_, replacement)) = COMPOUND_UNITS
+                .iter()
+                .find(|(u, _)| word.eq_ignore_ascii_case(u))
+            {
+                let buf = out.get_or_insert_with(|| String::with_capacity(sql.len() + 16));
+                buf.push_str(&sql[last..start]);
+                buf.push_str(replacement);
+                last = i;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
 fn contains_ascii_ci(haystack: &str, needle_upper: &str) -> bool {
     let h = haystack.as_bytes();
     let n = needle_upper.as_bytes();
@@ -1516,6 +1603,13 @@ impl Parser {
             || contains_ascii_ci(&cur, "DELETE")
         {
             if let Cow::Owned(s) = Self::normalize_index_syntax(&cur) {
+                cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL compound INTERVAL units (`DAY_SECOND`, `YEAR_MONTH`, etc.) -> SQL `DAY TO SECOND`.
+        if contains_ascii_ci(&cur, "INTERVAL") {
+            if let Cow::Owned(s) = normalize_mysql_compound_intervals(&cur) {
                 cur = Cow::Owned(s);
             }
         }

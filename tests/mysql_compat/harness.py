@@ -367,6 +367,9 @@ class RooDbWorker:
         srv_env = os.environ.copy()
         for k, v in WORKER_SERVER_ENV.items():
             srv_env.setdefault(k, v)
+        if self.init_mtr_db:
+            # Match upstream mysql-test-run.pl default server timezone (GMT-3 / +03:00).
+            srv_env["TZ"] = "GMT-3"
 
         log_path = os.path.join(self.worker_dir, f"server_{self._generation}.log")
         self._log_fh = open(log_path, "ab")
@@ -907,6 +910,7 @@ def run_test_on_worker(
             errors="replace",
             timeout=case.timeout,
             env=test_env,
+            cwd=MYSQL_TEST_DIR if os.path.isdir(MYSQL_TEST_DIR) else None,
         )
     except subprocess.TimeoutExpired:
         worker.mark_dirty()

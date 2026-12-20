@@ -2125,7 +2125,20 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
                 }
             }
         }
-        _ => Ok(Datum::String(val.to_display_string())),
+        DataType::Timestamp => match val {
+            Datum::Timestamp(_) => Ok(val.clone()),
+            other => {
+                let s = other.to_display_string();
+                match super::coerce::normalize_mysql_temporal(
+                    &s,
+                    crate::sql::SqlMode::from_bits_truncate(0),
+                    crate::catalog::TemporalKind::Default,
+                ) {
+                    Some(norm) => Ok(Datum::String(norm)),
+                    None => Ok(Datum::Null),
+                }
+            }
+        },
     }
 }
 
@@ -3833,6 +3846,8 @@ pub(crate) fn eval_function_upper(
             Ok(Datum::Int(i64::from(super::cancel::wait(duration))))
         }
 
+        "__ROODB_OMITTED_NOT_NULL" => Ok(Datum::Null),
+
         "__FLOAT32_ROUND" => {
             let f = match &args[0] {
                 Datum::Null => return Ok(Datum::Null),
@@ -3845,6 +3860,36 @@ pub(crate) fn eval_function_upper(
             };
             let v = (f as f32) as f64;
             Ok(Datum::Float(if v == 0.0 { 0.0 } else { v }))
+        }
+
+        "LOAD_FILE" => {
+            if args.len() != 1 {
+                return Err(ExecutorError::InvalidOperation(
+                    "LOAD_FILE requires 1 argument".to_string(),
+                ));
+            }
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let path = args[0].to_display_string();
+            let priv_dir = vars.and_then(|v| match v.read().get("__sys_secure_file_priv") {
+                Some(Datum::String(s)) => Some(s.clone()),
+                _ => None,
+            });
+            let resolved =
+                match crate::sql::load_data::resolve_secure_file_path(priv_dir.as_deref(), &path) {
+                    Ok(p) => p,
+                    Err(_) => return Ok(Datum::Null),
+                };
+            let meta = match std::fs::metadata(&resolved) {
+                Ok(m) if m.is_file() && m.len() <= 64 * 1024 * 1024 => m,
+                _ => return Ok(Datum::Null),
+            };
+            let _ = meta;
+            match std::fs::read(&resolved) {
+                Ok(bytes) => Ok(Datum::Bytes(bytes)),
+                Err(_) => Ok(Datum::Null),
+            }
         }
 
         "CONNECTION_ID" => Ok(Datum::Int(get_connection_id(vars) as i64)),
@@ -4307,17 +4352,17 @@ pub(crate) fn eval_function_upper(
             Ok(Datum::String(p.format_time_fsp(fsp)))
         }
         "UTC_DATE" => {
-            let p = session_now_parts(vars);
+            let p = session_now_utc_parts(vars);
             Ok(Datum::String(p.format_date()))
         }
         "UTC_TIME" => {
             let fsp = parse_fsp_arg(args, name)?;
-            let p = session_now_parts(vars);
+            let p = session_now_utc_parts(vars);
             Ok(Datum::String(p.format_time_fsp(fsp)))
         }
         "UTC_TIMESTAMP" => {
             let fsp = parse_fsp_arg(args, name)?;
-            let p = session_now_parts(vars);
+            let p = session_now_utc_parts(vars);
             Ok(Datum::String(p.format_datetime_fsp(fsp)))
         }
 
@@ -6636,6 +6681,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "LEFT",
     "LEN",
     "LENGTH",
+    "LOAD_FILE",
     "LN",
     "LOCALTIME",
     "LOCALTIMESTAMP",
@@ -7131,13 +7177,53 @@ fn session_time_zone_offset_secs(vars: Option<&UserVariables>) -> i64 {
     parse_tz_offset_secs(tz).unwrap_or(0)
 }
 
-/// Parse a MySQL time zone string (`UTC`, `SYSTEM`, `+HH:MM`, `-HH:MM`, `GMT+N`, `GMT-N`).
-fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
+/// Parse a POSIX `TZ` string (such as `GMT-3` -> `+03:00`, `GMT+5:30` -> `-05:30`).
+/// Note POSIX signs are inverted relative to UTC east offsets.
+fn parse_posix_tz_offset_secs(tz: &str) -> Option<i64> {
     let s = tz.trim();
     if s.eq_ignore_ascii_case("UTC")
         || s.eq_ignore_ascii_case("GMT")
-        || s.eq_ignore_ascii_case("SYSTEM")
+        || s.eq_ignore_ascii_case("GMT0")
+        || s.eq_ignore_ascii_case("UTC0")
     {
+        return Some(0);
+    }
+    let upper = s.to_ascii_uppercase();
+    let rest = upper
+        .strip_prefix("GMT")
+        .or_else(|| upper.strip_prefix("UTC"))?;
+    let (sign, digits) = if let Some(r) = rest.strip_prefix('+') {
+        (-1i64, r)
+    } else {
+        (1i64, rest.strip_prefix('-')?)
+    };
+    let (h, m) = if let Some((hh, mm)) = digits.split_once(':') {
+        (hh.parse::<i64>().ok()?, mm.parse::<i64>().ok()?)
+    } else {
+        (digits.parse::<i64>().ok()?, 0)
+    };
+    if (0..=14).contains(&h) && (0..60).contains(&m) {
+        Some(sign * (h * 3600 + m * 60))
+    } else {
+        None
+    }
+}
+
+/// Parse a MySQL time zone string (`UTC`, `SYSTEM`, `+HH:MM`, `-HH:MM`, `GMT+N`, `GMT-N`).
+fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
+    let s = tz.trim();
+    if s.eq_ignore_ascii_case("UTC") || s.eq_ignore_ascii_case("GMT") {
+        return Some(0);
+    }
+    if s.eq_ignore_ascii_case("SYSTEM") {
+        if let Ok(env_tz) = std::env::var("TZ") {
+            if let Some(off) = parse_posix_tz_offset_secs(&env_tz) {
+                return Some(off);
+            }
+            if let Some(off) = parse_tz_offset_secs(&env_tz) {
+                return Some(off);
+            }
+        }
         return Some(0);
     }
     if let Some(rest) = s.strip_prefix('+').or_else(|| s.strip_prefix('-')) {
@@ -7149,7 +7235,7 @@ fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
             return Some(sign * (h * 3600 + m * 60));
         }
     }
-    None
+    parse_posix_tz_offset_secs(s)
 }
 
 /// Compile a MySQL 8.0 regex pattern with optional `match_type` flags (`c`, `i`, `m`, `n`, `u`).
@@ -7513,7 +7599,7 @@ fn session_now_unix_secs(vars: Option<&UserVariables>) -> i64 {
         .as_secs() as i64
 }
 
-fn session_now_parts(vars: Option<&UserVariables>) -> DateTimeParts {
+fn session_now_utc_parts(vars: Option<&UserVariables>) -> DateTimeParts {
     if let Some(micros) = session_fixed_unix_micros(vars) {
         let secs = micros.div_euclid(1_000_000);
         let sub_micros = micros.rem_euclid(1_000_000) as u32;
@@ -7522,6 +7608,21 @@ fn session_now_parts(vars: Option<&UserVariables>) -> DateTimeParts {
         return parts;
     }
     system_now_parts()
+}
+
+fn session_now_parts(vars: Option<&UserVariables>) -> DateTimeParts {
+    let tz_offset = session_time_zone_offset_secs(vars);
+    let micros = session_fixed_unix_micros(vars).unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_micros() as i64
+    });
+    let secs = micros.div_euclid(1_000_000).saturating_add(tz_offset);
+    let sub_micros = micros.rem_euclid(1_000_000) as u32;
+    let mut parts = DateTimeParts::from_unix_seconds(secs);
+    parts.microsecond = sub_micros;
+    parts
 }
 
 /// Evaluate a stored column DEFAULT string at runtime, resolving dynamic
@@ -8583,16 +8684,163 @@ fn add_seconds_preserving_micros(parts: &DateTimeParts, delta_secs: i64) -> Date
 
 /// Evaluate DATE_ADD/DATE_SUB with an interval string like "1 DAY".
 /// Returns the resulting date/datetime string, or None for NULL.
+/// Split a compound MySQL interval value string (e.g. `"-1 02:03:04.5"`)
+/// into `(is_negative, numeric_parts)`.
+fn parse_compound_interval_parts(s: &str) -> Option<(bool, Vec<i64>)> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let (neg, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r.trim_start())
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r.trim_start())
+    } else {
+        (false, trimmed)
+    };
+    let mut parts = Vec::new();
+    let mut cur = String::new();
+    for ch in rest.chars() {
+        if ch.is_ascii_digit() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            parts.push(cur.parse::<i64>().ok()?);
+            cur.clear();
+        }
+    }
+    if !cur.is_empty() {
+        parts.push(cur.parse::<i64>().ok()?);
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some((neg, parts))
+    }
+}
+
 fn eval_date_add_sub(date_str: &str, interval_str: &str, is_sub: bool) -> Option<String> {
     let parts = parse_to_parts(date_str)?;
     let has_time = date_str.contains(' ') || (date_str.contains(':') && date_str.contains('-'));
 
-    // Parse interval: "N UNIT" e.g. "1 DAY", "3 MONTH", "-2 YEAR"
+    // Parse interval: "<value> <UNIT>" e.g. "1 DAY", "'1 1:1:1' DAY_SECOND", "-2 YEAR"
     let interval_str = interval_str.trim();
     let (amount_str, unit) = interval_str.rsplit_once(' ')?;
+    let unit_upper = unit.to_uppercase();
+
+    // Compound MySQL interval units (right-aligned components per MySQL spec).
+    if unit_upper.contains('_') {
+        let (val_neg, nums) = parse_compound_interval_parts(amount_str)?;
+        let sign: i64 = if val_neg ^ is_sub { -1 } else { 1 };
+        let get_rev = |from_end: usize| -> i64 {
+            if from_end < nums.len() {
+                nums[nums.len() - 1 - from_end]
+            } else {
+                0
+            }
+        };
+        let scale_micros = |raw_str: &str, raw_val: i64| -> i64 {
+            // Fractional microseconds right-padded to 6 digits if separated by '.'
+            if let Some((_, frac)) = raw_str.rsplit_once('.') {
+                let digits: String = frac.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if !digits.is_empty() {
+                    let mut padded = digits;
+                    while padded.len() < 6 {
+                        padded.push('0');
+                    }
+                    padded.truncate(6);
+                    if let Ok(v) = padded.parse::<i64>() {
+                        return v;
+                    }
+                }
+            }
+            raw_val
+        };
+        return match unit_upper.as_str() {
+            "YEAR_MONTH" => {
+                let months = get_rev(0);
+                let years = get_rev(1);
+                let delta_months = sign * (years * 12 + months);
+                let total_months = parts.year * 12 + parts.month as i64 - 1 + delta_months;
+                let new_year = total_months.div_euclid(12);
+                let new_month = (total_months.rem_euclid(12) + 1) as u32;
+                let new_day = parts.day.min(days_in_month(new_year, new_month));
+                let result = DateTimeParts {
+                    year: new_year,
+                    month: new_month,
+                    day: new_day,
+                    microsecond: parts.microsecond,
+                    ..parts
+                };
+                Some(result.format_with_time(has_time))
+            }
+            "DAY_HOUR" => {
+                let secs = sign * (get_rev(1) * 86400 + get_rev(0) * 3600);
+                Some(add_seconds_preserving_micros(&parts, secs).format_with_time(true))
+            }
+            "DAY_MINUTE" => {
+                let secs = sign * (get_rev(2) * 86400 + get_rev(1) * 3600 + get_rev(0) * 60);
+                Some(add_seconds_preserving_micros(&parts, secs).format_with_time(true))
+            }
+            "DAY_SECOND" => {
+                let secs =
+                    sign * (get_rev(3) * 86400 + get_rev(2) * 3600 + get_rev(1) * 60 + get_rev(0));
+                Some(add_seconds_preserving_micros(&parts, secs).format_with_time(true))
+            }
+            "HOUR_MINUTE" => {
+                let secs = sign * (get_rev(1) * 3600 + get_rev(0) * 60);
+                Some(add_seconds_preserving_micros(&parts, secs).format_with_time(true))
+            }
+            "HOUR_SECOND" => {
+                let secs = sign * (get_rev(2) * 3600 + get_rev(1) * 60 + get_rev(0));
+                Some(add_seconds_preserving_micros(&parts, secs).format_with_time(true))
+            }
+            "MINUTE_SECOND" => {
+                let secs = sign * (get_rev(1) * 60 + get_rev(0));
+                Some(add_seconds_preserving_micros(&parts, secs).format_with_time(true))
+            }
+            "DAY_MICROSECOND" => {
+                let us = scale_micros(amount_str.trim(), get_rev(0));
+                let secs =
+                    sign * (get_rev(4) * 86400 + get_rev(3) * 3600 + get_rev(2) * 60 + get_rev(1));
+                let total_us = parts.microsecond as i64 + sign * us;
+                let extra_secs = total_us.div_euclid(1_000_000);
+                let mut result = add_seconds_preserving_micros(&parts, secs + extra_secs);
+                result.microsecond = total_us.rem_euclid(1_000_000) as u32;
+                Some(result.format_with_time(true))
+            }
+            "HOUR_MICROSECOND" => {
+                let us = scale_micros(amount_str.trim(), get_rev(0));
+                let secs = sign * (get_rev(3) * 3600 + get_rev(2) * 60 + get_rev(1));
+                let total_us = parts.microsecond as i64 + sign * us;
+                let extra_secs = total_us.div_euclid(1_000_000);
+                let mut result = add_seconds_preserving_micros(&parts, secs + extra_secs);
+                result.microsecond = total_us.rem_euclid(1_000_000) as u32;
+                Some(result.format_with_time(true))
+            }
+            "MINUTE_MICROSECOND" => {
+                let us = scale_micros(amount_str.trim(), get_rev(0));
+                let secs = sign * (get_rev(2) * 60 + get_rev(1));
+                let total_us = parts.microsecond as i64 + sign * us;
+                let extra_secs = total_us.div_euclid(1_000_000);
+                let mut result = add_seconds_preserving_micros(&parts, secs + extra_secs);
+                result.microsecond = total_us.rem_euclid(1_000_000) as u32;
+                Some(result.format_with_time(true))
+            }
+            "SECOND_MICROSECOND" => {
+                let us = scale_micros(amount_str.trim(), get_rev(0));
+                let secs = sign * get_rev(1);
+                let total_us = parts.microsecond as i64 + sign * us;
+                let extra_secs = total_us.div_euclid(1_000_000);
+                let mut result = add_seconds_preserving_micros(&parts, secs + extra_secs);
+                result.microsecond = total_us.rem_euclid(1_000_000) as u32;
+                Some(result.format_with_time(true))
+            }
+            _ => None,
+        };
+    }
+
     let amount: i64 = amount_str.trim().parse().ok()?;
     let amount = if is_sub { -amount } else { amount };
-    let unit_upper = unit.to_uppercase();
 
     match unit_upper.as_str() {
         "SECOND" | "SECONDS" => {

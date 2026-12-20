@@ -47,12 +47,21 @@ impl KeyPart {
 
 const ABSENT: u8 = 0x00;
 const PRESENT: u8 = 0x01;
+/// Presence tag for 8-byte integer `Datum::Timestamp(i64)` keys so
+/// `DataType::Timestamp` columns that store canonical `Datum::String`
+/// (`YYYY-MM-DD[ HH:MM:SS]`, tag `PRESENT`) remain unambiguously distinguishable
+/// in `decode_part` and `skip_part`.
+const PRESENT_TIMESTAMP: u8 = 0x02;
 
 /// Append `datum` to `key` as one part.
 pub fn encode_part(key: &mut Vec<u8>, datum: &Datum, part: &KeyPart) {
     let start = key.len();
     match datum {
         Datum::Null => key.push(ABSENT),
+        Datum::Timestamp(_) => {
+            key.push(PRESENT_TIMESTAMP);
+            encode_value(key, datum, part);
+        }
         _ => {
             key.push(PRESENT);
             encode_value(key, datum, part);
@@ -241,7 +250,8 @@ pub fn decode_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Opti
     if presence == ABSENT {
         return Some((Datum::Null, 1));
     }
-    if presence != PRESENT {
+    if presence != PRESENT && !(presence == PRESENT_TIMESTAMP && *data_type == DataType::Timestamp)
+    {
         return None;
     }
     let read_u64 = || -> Option<u64> {
@@ -262,8 +272,28 @@ pub fn decode_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Opti
         }
         DataType::BigIntUnsigned => Some((Datum::UnsignedInt(read_u64()?), 9)),
         DataType::Timestamp => {
-            let v = (read_u64()? ^ (1 << 63)) as i64;
-            Some((Datum::Timestamp(v), 9))
+            if presence == PRESENT_TIMESTAMP {
+                let v = (read_u64()? ^ (1 << 63)) as i64;
+                Some((Datum::Timestamp(v), 9))
+            } else {
+                let mut raw = Vec::new();
+                let mut i = 1;
+                loop {
+                    let b = norm(*bytes.get(i)?);
+                    i += 1;
+                    if b != 0x00 {
+                        raw.push(b);
+                        continue;
+                    }
+                    let next = norm(*bytes.get(i)?);
+                    i += 1;
+                    match next {
+                        0x01 => return Some((Datum::String(String::from_utf8(raw).ok()?), i)),
+                        0xFF => raw.push(0x00),
+                        _ => return None,
+                    }
+                }
+            }
         }
         DataType::Bit(width) => Some((
             Datum::Bit {
@@ -413,7 +443,8 @@ pub fn skip_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Option
     if presence == ABSENT {
         return Some((1, true));
     }
-    if presence != PRESENT {
+    if presence != PRESENT && !(presence == PRESENT_TIMESTAMP && *data_type == DataType::Timestamp)
+    {
         return None;
     }
     match data_type {
@@ -425,8 +456,29 @@ pub fn skip_part(bytes: &[u8], data_type: &DataType, descending: bool) -> Option
         | DataType::BigIntUnsigned
         | DataType::Float
         | DataType::Double
-        | DataType::Timestamp
         | DataType::Bit(_) => (bytes.len() >= 9).then_some((9, false)),
+        DataType::Timestamp => {
+            if presence == PRESENT_TIMESTAMP {
+                (bytes.len() >= 9).then_some((9, false))
+            } else {
+                let mut i = 1;
+                while i < bytes.len() {
+                    let b = norm(bytes[i]);
+                    i += 1;
+                    if b != 0x00 {
+                        continue;
+                    }
+                    let next = norm(*bytes.get(i)?);
+                    i += 1;
+                    match next {
+                        0x01 => return Some((i, false)),
+                        0xFF => continue,
+                        _ => return None,
+                    }
+                }
+                None
+            }
+        }
         DataType::Decimal { .. } => {
             let sign = norm(*bytes.get(1)?);
             match sign {
@@ -1575,5 +1627,44 @@ mod tests {
             CollationId::Utf8mb40900AiCi
         ));
         assert!(!is_decodable(&DataType::Text, CollationId::Utf8mb4Bin));
+    }
+
+    #[test]
+    fn string_encoded_timestamp_key_skips_and_decodes_without_truncation() {
+        let mut k1 = Vec::new();
+        let mut k2 = Vec::new();
+        encode_part(
+            &mut k1,
+            &Datum::String("1998-12-31".to_string()),
+            &KeyPart::PLAIN,
+        );
+        encode_part(
+            &mut k2,
+            &Datum::String("1998-12-30".to_string()),
+            &KeyPart::PLAIN,
+        );
+        let (len1, is_null1) = skip_part(&k1, &DataType::Timestamp, false).unwrap();
+        let (len2, is_null2) = skip_part(&k2, &DataType::Timestamp, false).unwrap();
+        assert!(!is_null1 && !is_null2);
+        assert_eq!(len1, k1.len());
+        assert_eq!(len2, k2.len());
+        assert_ne!(&k1[..len1], &k2[..len2]);
+        assert_eq!(
+            decode_part(&k1, &DataType::Timestamp, false).unwrap().0,
+            Datum::String("1998-12-31".to_string())
+        );
+
+        let mut k_ts = Vec::new();
+        encode_part(
+            &mut k_ts,
+            &Datum::Timestamp(1_700_000_000_000),
+            &KeyPart::PLAIN,
+        );
+        let (len_ts, is_null_ts) = skip_part(&k_ts, &DataType::Timestamp, false).unwrap();
+        assert!(!is_null_ts && len_ts == 9);
+        assert_eq!(
+            decode_part(&k_ts, &DataType::Timestamp, false).unwrap().0,
+            Datum::Timestamp(1_700_000_000_000)
+        );
     }
 }

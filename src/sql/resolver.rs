@@ -1849,10 +1849,16 @@ impl<'a> Resolver<'a> {
                         // Apply column DEFAULT for unspecified columns
                         full_row[idx] = resolve_column_default_expr(col_def);
                     } else if !col_def.nullable && !defer_not_null && col_def.generated.is_none() {
-                        return Err(SqlError::InvalidOperation(format!(
-                            "Column '{}' cannot be NULL and was not specified",
-                            col_def.name
-                        )));
+                        // Defer omitted NOT NULL check to execution where sql_mode is known
+                        // (strict -> Error 1364; non-strict/IGNORE -> Warning 1364 + implicit default).
+                        full_row[idx] = ResolvedExpr::Function {
+                            name: "__ROODB_OMITTED_NOT_NULL".to_string(),
+                            args: Vec::new(),
+                            distinct: false,
+                            result_type: col_def.data_type.clone(),
+                            separator: None,
+                            order_by: Vec::new(),
+                        };
                     }
                 }
             }
@@ -2151,12 +2157,30 @@ impl<'a> Resolver<'a> {
         }
 
         // Apply defaults for unspecified columns
+        let is_temp = self.temp_tables.is_some_and(|m| m.contains_key(table));
+        let has_before_insert = !is_temp
+            && !self
+                .catalog
+                .get_triggers(
+                    table,
+                    crate::catalog::TriggerTiming::Before,
+                    crate::catalog::TriggerEvent::Insert,
+                )
+                .is_empty();
         for (idx, col_def) in table_def.columns.iter().enumerate() {
-            if !col_def.auto_increment
-                && !specified_indices.contains(&idx)
-                && col_def.default.is_some()
-            {
-                full_row[idx] = resolve_column_default_expr(col_def);
+            if !col_def.auto_increment && !specified_indices.contains(&idx) {
+                if col_def.default.is_some() {
+                    full_row[idx] = resolve_column_default_expr(col_def);
+                } else if !col_def.nullable && !has_before_insert && col_def.generated.is_none() {
+                    full_row[idx] = ResolvedExpr::Function {
+                        name: "__ROODB_OMITTED_NOT_NULL".to_string(),
+                        args: Vec::new(),
+                        distinct: false,
+                        result_type: col_def.data_type.clone(),
+                        separator: None,
+                        order_by: Vec::new(),
+                    };
+                }
             }
         }
 
@@ -7219,11 +7243,11 @@ impl<'a> Resolver<'a> {
 
             sp::Expr::Interval(interval) => {
                 let value = self.resolve_expr(&interval.value, scope)?;
-                let unit = interval
-                    .leading_field
-                    .as_ref()
-                    .map(|f| f.to_string())
-                    .unwrap_or_else(|| "DAY".to_string());
+                let unit = match (&interval.leading_field, &interval.last_field) {
+                    (Some(l), Some(r)) => format!("{l}_{r}"),
+                    (Some(l), None) => l.to_string(),
+                    _ => "DAY".to_string(),
+                };
                 // Encode as a function so we preserve both pieces
                 Ok(ResolvedExpr::Function {
                     name: "__INTERVAL".to_string(),
@@ -9846,7 +9870,12 @@ fn validate_index_spec_with_binary_bounds(
         let mut bounded_len: Option<u32> = None;
         match &col_def.data_type {
             DataType::Text | DataType::Blob => {
-                if let Some(&max_col_len) =
+                if col_def.type_meta.text_kind == crate::catalog::TextKind::Time
+                    || col_def.enum_set.is_some()
+                {
+                    // MySQL TIME, ENUM, and SET are fixed-size indexable types;
+                    // they do not require a key prefix length (error 1170).
+                } else if let Some(&max_col_len) =
                     bounded_binary.and_then(|m| m.get(&col_def.name.to_ascii_lowercase()))
                 {
                     if let Some(p) = part.prefix_len {
@@ -11658,6 +11687,7 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
         | "CHARACTER_LENGTH"
         | "LENGTH"
         | "LEN"
+        | "LOAD_FILE"
         | "OCTET_LENGTH"
         | "LOWER"
         | "LCASE"
@@ -11984,6 +12014,7 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         }
         "WEIGHT_STRING" => Ok(DataType::Blob),
         "CRC32" => Ok(DataType::BigInt),
+        "LOAD_FILE" => Ok(DataType::Blob),
         "CONNECTION_ID" | "LAST_INSERT_ID" => Ok(DataType::BigInt),
         "USER" | "CURRENT_USER" | "CURRENT_ROLE" | "SESSION_USER" | "SYSTEM_USER" | "VERSION"
         | "DATABASE" | "SCHEMA" => Ok(DataType::Text),

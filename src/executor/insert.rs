@@ -342,6 +342,30 @@ impl Executor for Insert {
             let mut current_row = Row::new(default_row.clone());
             let mut skip_row = false;
             for (col_idx, expr) in value_row.iter().enumerate() {
+                if let Some(col) = self.columns.get(col_idx) {
+                    if matches!(
+                        &**expr,
+                        super::exec_expr::ExecExpr::Function { name_upper, .. }
+                            if name_upper == "__ROODB_OMITTED_NOT_NULL"
+                    ) {
+                        let msg = format!("Field '{}' doesn't have a default value", col.name);
+                        if sql_mode.is_strict() && !self.ignore {
+                            return Err(super::error::ExecutorError::mysql(1364, "HY000", msg));
+                        }
+                        self.diagnostics.push(crate::sql::DiagnosticCondition {
+                            level: crate::sql::DiagnosticLevel::Warning,
+                            code: 1364,
+                            sqlstate: "HY000".to_string(),
+                            message: msg,
+                        });
+                        let datum = super::coerce::implicit_default_for_resolved_column(col);
+                        if col_idx < current_row.len() {
+                            let _ = current_row.set(col_idx, datum.clone());
+                        }
+                        datums.push(datum);
+                        continue;
+                    }
+                }
                 let eval_ctx =
                     EvalCtx::with_strict(&current_row, &self.params, &self.user_variables, strict);
                 let datum = match eval!(expr, &eval_ctx) {
