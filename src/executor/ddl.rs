@@ -1951,6 +1951,7 @@ pub(crate) fn convert_datum_for_rebuild(
                         col,
                         super::coerce::CoerceContext {
                             col_name: &col.name,
+                            table_name: Some("#sql-0"),
                             row_num,
                             sql_mode: crate::sql::SqlMode::EMPTY,
                             ignore: false,
@@ -1980,6 +1981,7 @@ pub(crate) fn convert_datum_for_rebuild(
         col,
         super::coerce::CoerceContext {
             col_name: &col.name,
+            table_name: Some("#sql-0"),
             row_num,
             sql_mode,
             ignore: false,

@@ -194,6 +194,7 @@ impl InsertSelect {
                         col,
                         super::coerce::CoerceContext {
                             col_name: &col.name,
+                            table_name: Some(self.table.table.as_str()),
                             row_num,
                             sql_mode,
                             ignore: self.ignore,
@@ -216,6 +217,7 @@ impl InsertSelect {
                     col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
+                        table_name: Some(self.table.table.as_str()),
                         row_num,
                         sql_mode,
                         ignore: self.ignore,

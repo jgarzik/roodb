@@ -6929,9 +6929,13 @@ impl QueryEngine {
                         return Ok(Some(()));
                     }
                 }
-                self.session
-                    .sql_prepared_stmts
-                    .insert(stmt_name, sql_text.to_string());
+                self.session.sql_prepared_stmts.insert(
+                    stmt_name,
+                    crate::server::session::SqlPreparedStmt {
+                        sql: sql_text.to_string(),
+                        param_types: Vec::new(),
+                    },
+                );
                 self.send_ok().await?;
                 return Ok(Some(()));
             }
@@ -6950,7 +6954,12 @@ impl QueryEngine {
                     return Ok(Some(()));
                 }
                 Some(Ok(SqlPsCommand::Execute { name, vars })) => {
-                    let Some(sql_text) = self.session.sql_prepared_stmts.get(&name).cloned() else {
+                    let Some(sql_text) = self
+                        .session
+                        .sql_prepared_stmts
+                        .get(&name)
+                        .map(|entry| entry.sql.clone())
+                    else {
                         self.send_error(
                             codes::ER_UNKNOWN_STMT_HANDLER,
                             states::GENERAL_ERROR,
@@ -7087,6 +7096,81 @@ impl QueryEngine {
                                 if let Err(e) = self.check_locked_tables(&stmt) {
                                     self.send_error(e.code, &e.sqlstate, &e.message).await?;
                                     return Ok(Some(()));
+                                }
+                                // Match MySQL 8.0 SQL prepared statement parameter type
+                                // latching: the first non-NULL EXECUTE establishes each
+                                // `?` slot's inferred type, so subsequent string arguments
+                                // coerce to a previously latched numeric type.
+                                let mut params = params;
+                                if let Some(entry) = self.session.sql_prepared_stmts.get_mut(&name)
+                                {
+                                    if entry.param_types.len() < params.len() {
+                                        entry.param_types.resize(params.len(), None);
+                                    }
+                                    for (i, p) in params.iter_mut().enumerate() {
+                                        if p.is_null() {
+                                            continue;
+                                        }
+                                        if let Some(ref latched) = entry.param_types[i] {
+                                            if let Datum::String(s) = p {
+                                                let trimmed = s.trim();
+                                                match latched {
+                                                    crate::catalog::DataType::BigInt => {
+                                                        if let Ok(v) = trimmed.parse::<i64>() {
+                                                            *p = Datum::Int(v);
+                                                        }
+                                                    }
+                                                    crate::catalog::DataType::BigIntUnsigned => {
+                                                        if let Ok(v) = trimmed.parse::<u64>() {
+                                                            *p = Datum::UnsignedInt(v);
+                                                        }
+                                                    }
+                                                    crate::catalog::DataType::Double => {
+                                                        if let Ok(v) = trimmed.parse::<f64>() {
+                                                            *p = Datum::Float(v);
+                                                        }
+                                                    }
+                                                    crate::catalog::DataType::Decimal {
+                                                        ..
+                                                    } => {
+                                                        if let Ok(d) =
+                                                            crate::executor::eval::eval_cast(
+                                                                p, latched,
+                                                            )
+                                                        {
+                                                            *p = d;
+                                                        }
+                                                    }
+                                                    _ => {}
+                                                }
+                                            }
+                                        } else {
+                                            entry.param_types[i] = match p {
+                                                Datum::Int(_) => {
+                                                    Some(crate::catalog::DataType::BigInt)
+                                                }
+                                                Datum::UnsignedInt(_) => {
+                                                    Some(crate::catalog::DataType::BigIntUnsigned)
+                                                }
+                                                Datum::Float(_) => {
+                                                    Some(crate::catalog::DataType::Double)
+                                                }
+                                                Datum::Decimal { scale, .. } => {
+                                                    Some(crate::catalog::DataType::Decimal {
+                                                        precision: 38,
+                                                        scale: *scale,
+                                                    })
+                                                }
+                                                Datum::String(_) => {
+                                                    Some(crate::catalog::DataType::Text)
+                                                }
+                                                Datum::Json(_) => {
+                                                    Some(crate::catalog::DataType::Json)
+                                                }
+                                                _ => None,
+                                            };
+                                        }
+                                    }
                                 }
                                 let bound_params: Arc<[Datum]> = if params.is_empty() {
                                     crate::executor::exec_expr::empty_params()

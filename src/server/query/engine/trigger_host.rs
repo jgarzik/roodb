@@ -486,6 +486,7 @@ impl EngineTriggerHost {
                                     col,
                                     crate::executor::coerce::CoerceContext {
                                         col_name: &col.name,
+                                        table_name: None,
                                         row_num: 1,
                                         sql_mode,
                                         ignore: false,

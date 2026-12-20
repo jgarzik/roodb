@@ -173,15 +173,15 @@ DROP TABLE t_g_dml, t_g_dml2;
 CREATE TABLE t_json_w5 (id INT PRIMARY KEY, j JSON);
 INSERT INTO t_json_w5 VALUES (1, '{"k": 1}'), (2, '[1, 2]'), (3, 'null'), (4, NULL);
 INSERT INTO t_json_w5 VALUES (5, 'not valid json');
-ERROR 22032: Invalid JSON text: "Invalid value." at position 0 in value for column 'j'.
+ERROR 22032: Invalid JSON text: "Invalid value." at position 1 in value for column 't_json_w5.j'.
 INSERT INTO t_json_w5 VALUES (6, 123);
-ERROR 22032: Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 'j'.
+ERROR 22032: Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't_json_w5.j'.
 INSERT INTO t_json_w5 VALUES (7, x'cafe');
 ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
 SET @j_int = 42;
 PREPARE ps_j FROM 'INSERT INTO t_json_w5 VALUES (8, ?)';
 EXECUTE ps_j USING @j_int;
-ERROR 22032: Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 'j'.
+ERROR 22032: Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 't_json_w5.j'.
 DEALLOCATE PREPARE ps_j;
 SELECT id, j FROM t_json_w5 ORDER BY id;
 id	j
@@ -192,7 +192,7 @@ id	j
 CREATE TABLE t_json_alt (txt TEXT);
 INSERT INTO t_json_alt VALUES ('not json');
 ALTER TABLE t_json_alt MODIFY COLUMN txt JSON;
-ERROR 22032: Invalid JSON text: "Invalid value." at position 0 in value for column 'txt'.
+ERROR 22032: Invalid JSON text: "Invalid value." at position 1 in value for column '#sql-0.txt'.
 DROP TABLE t_json_w5, t_json_alt;
 # === 8. CAST temporal & binary AS JSON ===
 SELECT CAST(DATE'2025-01-15' AS JSON);

@@ -7541,8 +7541,41 @@ impl<'a> Resolver<'a> {
                     })?;
                 self.warn_deprecated_charset_collation(Some(cs_name), None);
                 let inner = self.resolve_expr(value, scope)?;
+                let decoded = if cs != crate::collation::CharsetId::Binary {
+                    if let ResolvedExpr::Literal(Literal::Blob(ref b)) = inner {
+                        let s = match cs {
+                            crate::collation::CharsetId::Ucs2
+                            | crate::collation::CharsetId::Utf16 => {
+                                encoding_rs::UTF_16BE.decode(b).0.into_owned()
+                            }
+                            crate::collation::CharsetId::Utf16le => {
+                                encoding_rs::UTF_16LE.decode(b).0.into_owned()
+                            }
+                            crate::collation::CharsetId::Utf32 => {
+                                let mut out = String::new();
+                                for &chunk in b.as_chunks::<4>().0 {
+                                    let cp = u32::from_be_bytes(chunk);
+                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                }
+                                out
+                            }
+                            crate::collation::CharsetId::Cp932 => {
+                                encoding_rs::SHIFT_JIS.decode(b).0.into_owned()
+                            }
+                            crate::collation::CharsetId::Latin1 => {
+                                encoding_rs::WINDOWS_1252.decode(b).0.into_owned()
+                            }
+                            _ => String::from_utf8_lossy(b).into_owned(),
+                        };
+                        ResolvedExpr::Literal(Literal::String(s))
+                    } else {
+                        inner
+                    }
+                } else {
+                    inner
+                };
                 Ok(ResolvedExpr::Collate {
-                    expr: Box::new(inner),
+                    expr: Box::new(decoded),
                     collation: cs.default_collation(),
                     coercibility: crate::collation::Coercibility::Coercible,
                 })
@@ -7886,8 +7919,26 @@ impl<'a> Resolver<'a> {
                             "'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.",
                         );
                     }
+                    let converted = if cs == crate::collation::CharsetId::Binary {
+                        ResolvedExpr::Cast {
+                            expr: Box::new(resolved_expr),
+                            target_type: DataType::Blob,
+                        }
+                    } else {
+                        ResolvedExpr::Function {
+                            name: "_ROODB_CONVERT_USING".to_string(),
+                            args: vec![
+                                resolved_expr,
+                                ResolvedExpr::Literal(Literal::String(cs_name)),
+                            ],
+                            distinct: false,
+                            result_type: DataType::Text,
+                            separator: None,
+                            order_by: Vec::new(),
+                        }
+                    };
                     Ok(ResolvedExpr::Collate {
-                        expr: Box::new(resolved_expr),
+                        expr: Box::new(converted),
                         collation: cs.default_collation(),
                         coercibility: crate::collation::Coercibility::Implicit,
                     })

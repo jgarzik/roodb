@@ -130,3 +130,29 @@ Other suites at baseline (`2bb35d4`):
 - **Next experiment:** Drive remaining core `json` tests (`json_ddl_innodb`,
   `json_prep_stmts`, `json_no_table`, `json_value`, `json_insert_innodb`,
   `json_gcol_innodb`, `json_functions_innodb`, `json_table`).
+
+## Experiment 4: Column JSON coercion, SQL `PREPARE` parameter latching, JSON path errors, and `CONVERT USING` (`json`)
+
+- **Hypothesis:** Qualifying column JSON coercion errors with `{table}.{col}`
+  (and `#sql-0.{col}` on `ALTER TABLE`), using the RapidJSON text/depth
+  validator for column inserts, latching SQL `PREPARE` `?` parameter types on
+  first non-NULL `EXECUTE`, rejecting vacuous `$` (3153) and wildcards (3149)
+  in JSON mutators, and decoding binary hex literals in `CONVERT(... USING cs)`
+  and charset introducers (`_ucs2 0x...`) will pass `json/json_prep_stmts`
+  (+1 -> 307/340) and unblock `json_insert_innodb` and `json_no_table`.
+- **Changes:** Added `table_name` to `CoerceContext` across DML/DDL callers
+  and `parse_json_for_column` in `src/executor/json.rs`; upgraded
+  `Session::sql_prepared_stmts` to `SqlPreparedStmt` latching numeric `?`
+  types; added `3153` and `3149` checks in `src/executor/eval.rs`; added
+  `_ROODB_CONVERT_USING` and charset-introducer hex decoding in
+  `src/sql/resolver.rs` and `BIN()` string integer parsing in `eval.rs`.
+  Refreshed `mts_official_suite_wave5` and `mts_official_suite_wave6` snapshots
+  to match qualified `{table}.{col}` error output.
+- **Result:** Confirmed. `json/json_prep_stmts` passes 100% verbatim (`json`:
+  5/17 applicable, 29.4%; 4-suite total: **307/340, 90.3%**).
+  `json/json_insert_innodb` now runs to completion (0 SQL errors; all UTF-8,
+  Latin1, and UCS-2 hex conversions match MySQL 8.0 verbatim), and
+  `json/json_ddl_innodb` cleared all `ALTER TABLE MODIFY COLUMN` diffs.
+  Curated MTR passes 215/215 (100%).
+- **Next experiment:** Implement `JSON_VALUE(... RETURNING ... ON EMPTY | ON
+  ERROR)`, `JSON_TABLE(...)`, and drive `gcol` + `engines/iuds` high-ROI fixes.

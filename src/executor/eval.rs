@@ -3844,10 +3844,16 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            Ok(Datum::String(format!(
-                "{:b}",
-                args[0].as_int().unwrap_or(0)
-            )))
+            let n: i64 = match &args[0] {
+                Datum::String(s) => s.trim().parse::<i64>().unwrap_or_else(|_| {
+                    s.trim()
+                        .parse::<u64>()
+                        .map(|u| u as i64)
+                        .unwrap_or_else(|_| args[0].as_int().unwrap_or(0))
+                }),
+                other => other.as_int().unwrap_or(0),
+            };
+            Ok(Datum::String(format!("{:b}", n)))
         }
 
         "OCT" => {
@@ -6698,6 +6704,13 @@ pub(crate) fn eval_function_upper(
                 let Some(path) = crate::executor::json::parse_json_path_arg(&pair[0])? else {
                     return Ok(Datum::Null);
                 };
+                if crate::executor::json::path_has_wildcard(&path) {
+                    return Err(ExecutorError::mysql(
+                        3149,
+                        "42000",
+                        "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+                    ));
+                }
                 let value = crate::executor::json::datum_to_json(&pair[1]);
                 match name_upper {
                     "JSON_SET" => crate::executor::json::json_set(&mut doc, &path, value),
@@ -6724,6 +6737,20 @@ pub(crate) fn eval_function_upper(
                 let Some(path) = crate::executor::json::parse_json_path_arg(arg)? else {
                     return Ok(Datum::Null);
                 };
+                if path.is_empty() {
+                    return Err(ExecutorError::mysql(
+                        3153,
+                        "42000",
+                        "The path expression '$' is not allowed in this context.",
+                    ));
+                }
+                if crate::executor::json::path_has_wildcard(&path) {
+                    return Err(ExecutorError::mysql(
+                        3149,
+                        "42000",
+                        "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+                    ));
+                }
                 crate::executor::json::json_remove(&mut doc, &path);
             }
             Ok(Datum::Json(doc))
@@ -6744,6 +6771,13 @@ pub(crate) fn eval_function_upper(
                 let Some(path) = crate::executor::json::parse_json_path_arg(&pair[0])? else {
                     return Ok(Datum::Null);
                 };
+                if crate::executor::json::path_has_wildcard(&path) {
+                    return Err(ExecutorError::mysql(
+                        3149,
+                        "42000",
+                        "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+                    ));
+                }
                 let value = crate::executor::json::datum_to_json(&pair[1]);
                 crate::executor::json::json_array_append(&mut doc, &path, value);
             }
@@ -6765,6 +6799,13 @@ pub(crate) fn eval_function_upper(
                 let Some(path) = crate::executor::json::parse_json_path_arg(&pair[0])? else {
                     return Ok(Datum::Null);
                 };
+                if crate::executor::json::path_has_wildcard(&path) {
+                    return Err(ExecutorError::mysql(
+                        3149,
+                        "42000",
+                        "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+                    ));
+                }
                 let value = crate::executor::json::datum_to_json(&pair[1]);
                 // The last leg must be an array index
                 if path.is_empty() {
@@ -6973,6 +7014,68 @@ pub(crate) fn eval_function_upper(
                 _ => a == b,
             };
             Ok(Datum::Int(if overlaps { 1 } else { 0 }))
+        }
+
+        "_ROODB_CONVERT_USING" => {
+            if args.len() != 2 {
+                return Err(ExecutorError::InvalidOperation(
+                    "_ROODB_CONVERT_USING requires 2 arguments".to_string(),
+                ));
+            }
+            let target_cs = args[1].to_display_string();
+            let cs = crate::collation::CharsetId::from_compat_name(&target_cs)
+                .unwrap_or(crate::collation::CharsetId::Utf8mb4);
+            match &args[0] {
+                Datum::Null => Ok(Datum::Null),
+                Datum::Bytes(b) => {
+                    if cs == crate::collation::CharsetId::Binary {
+                        return Ok(Datum::Bytes(b.clone()));
+                    }
+                    let decoded = match cs {
+                        crate::collation::CharsetId::Ucs2 | crate::collation::CharsetId::Utf16 => {
+                            let (cow, _, _) = encoding_rs::UTF_16BE.decode(b);
+                            cow.into_owned()
+                        }
+                        crate::collation::CharsetId::Utf16le => {
+                            let (cow, _, _) = encoding_rs::UTF_16LE.decode(b);
+                            cow.into_owned()
+                        }
+                        crate::collation::CharsetId::Utf32 => {
+                            let mut s = String::new();
+                            for &chunk in b.as_chunks::<4>().0 {
+                                let cp = u32::from_be_bytes(chunk);
+                                s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                            }
+                            s
+                        }
+                        crate::collation::CharsetId::Cp932 => {
+                            let (cow, _, _) = encoding_rs::SHIFT_JIS.decode(b);
+                            cow.into_owned()
+                        }
+                        crate::collation::CharsetId::Latin1 => {
+                            let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(b);
+                            cow.into_owned()
+                        }
+                        _ => String::from_utf8_lossy(b).into_owned(),
+                    };
+                    Ok(Datum::String(decoded))
+                }
+                Datum::String(s) => {
+                    if cs == crate::collation::CharsetId::Binary {
+                        Ok(Datum::Bytes(s.as_bytes().to_vec()))
+                    } else {
+                        Ok(Datum::String(s.clone()))
+                    }
+                }
+                other => {
+                    let s = other.to_display_string();
+                    if cs == crate::collation::CharsetId::Binary {
+                        Ok(Datum::Bytes(s.into_bytes()))
+                    } else {
+                        Ok(Datum::String(s))
+                    }
+                }
+            }
         }
 
         "JSON_SCHEMA_VALID" | "JSON_SCHEMA_VALIDATION_REPORT" => {
@@ -7216,6 +7319,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "JSON_QUOTE",
     "JSON_REMOVE",
     "JSON_REPLACE",
+    "_ROODB_CONVERT_USING",
     "JSON_SCHEMA_VALID",
     "JSON_SCHEMA_VALIDATION_REPORT",
     "JSON_SEARCH",

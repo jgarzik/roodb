@@ -60,6 +60,7 @@ pub fn sql_mode_from_vars(vars: &UserVariables) -> SqlMode {
 #[derive(Debug, Clone, Copy)]
 pub struct CoerceContext<'a> {
     pub col_name: &'a str,
+    pub table_name: Option<&'a str>,
     pub row_num: u64,
     pub sql_mode: SqlMode,
     pub ignore: bool,
@@ -71,6 +72,14 @@ impl<'a> CoerceContext<'a> {
     #[inline]
     pub const fn is_strict(&self) -> bool {
         self.sql_mode.is_strict() && !self.ignore
+    }
+
+    /// Return `"{table}.{col}"` when `table_name` is set, otherwise `col_name`.
+    pub fn qualified_col_name(&self) -> std::borrow::Cow<'a, str> {
+        match self.table_name {
+            Some(t) if !t.is_empty() => std::borrow::Cow::Owned(format!("{t}.{}", self.col_name)),
+            _ => std::borrow::Cow::Borrowed(self.col_name),
+        }
     }
 }
 
@@ -1844,25 +1853,16 @@ fn coerce_boolean(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<Coerci
 }
 
 fn coerce_json(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionOutcome> {
+    let col_display = ctx.qualified_col_name();
     match datum {
         Datum::Json(v) => {
             super::json::validate_json_key_lengths(&v)?;
             Ok(CoercionOutcome::clean(Datum::Json(v)))
         }
-        Datum::String(s) => match serde_json::from_str::<serde_json::Value>(&s) {
-            Ok(v) => {
-                super::json::validate_json_key_lengths(&v)?;
-                Ok(CoercionOutcome::clean(Datum::Json(v)))
-            }
-            Err(_) => Err(ExecutorError::mysql(
-                3140,
-                "22032",
-                format!(
-                    "Invalid JSON text: \"Invalid value.\" at position 0 in value for column '{}'.",
-                    ctx.col_name
-                ),
-            )),
-        },
+        Datum::String(s) => {
+            let v = super::json::parse_json_for_column(&s, &col_display)?;
+            Ok(CoercionOutcome::clean(Datum::Json(v)))
+        }
         Datum::Bytes(_) | Datum::Geometry(_) => Err(ExecutorError::mysql(
             3144,
             "22032",
@@ -1872,8 +1872,7 @@ fn coerce_json(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionO
             3140,
             "22032",
             format!(
-                "Invalid JSON text: \"not a JSON text, may need CAST\" at position 0 in value for column '{}'.",
-                ctx.col_name
+                "Invalid JSON text: \"not a JSON text, may need CAST\" at position 0 in value for column '{col_display}'."
             ),
         )),
     }
@@ -3010,6 +3009,7 @@ mod tests {
     fn strict_ctx() -> CoerceContext<'static> {
         CoerceContext {
             col_name: "c",
+            table_name: None,
             row_num: 1,
             sql_mode: SqlMode::DEFAULT,
             ignore: false,
@@ -3019,6 +3019,7 @@ mod tests {
     fn non_strict_ctx() -> CoerceContext<'static> {
         CoerceContext {
             col_name: "c",
+            table_name: None,
             row_num: 1,
             sql_mode: SqlMode::EMPTY,
             ignore: false,

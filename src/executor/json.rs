@@ -753,8 +753,8 @@ fn validate_json_value_inner(
 /// messages, 0-based byte offsets, and `ER_JSON_DOCUMENT_TOO_DEEP` (3157).
 fn validate_json_text_and_depth(
     s: &str,
-    arg_idx: usize,
-    fn_name: &str,
+    err_code: u16,
+    format_msg: impl Fn(&str, usize) -> String,
 ) -> crate::executor::error::ExecutorResult<()> {
     use crate::executor::error::ExecutorError;
 
@@ -776,13 +776,7 @@ fn validate_json_text_and_depth(
     }
 
     let parse_err = |msg: &str, pos: usize| -> ExecutorError {
-        ExecutorError::mysql(
-            3141,
-            "22032",
-            format!(
-                "Invalid JSON text in argument {arg_idx} to function {fn_name}: \"{msg}\" at position {pos}."
-            ),
-        )
+        ExecutorError::mysql(err_code, "22032", format_msg(msg, pos))
     };
     let after_value = |stack: &[Frame]| -> Expect {
         match stack.last() {
@@ -1021,7 +1015,11 @@ pub fn parse_json_str_strict(
     fn_name: &str,
 ) -> crate::executor::error::ExecutorResult<Value> {
     use crate::executor::error::ExecutorError;
-    validate_json_text_and_depth(s, arg_idx, fn_name)?;
+    validate_json_text_and_depth(s, 3141, |msg, pos| {
+        format!(
+            "Invalid JSON text in argument {arg_idx} to function {fn_name}: \"{msg}\" at position {pos}."
+        )
+    })?;
     match serde_json::from_str::<Value>(s) {
         Ok(v) => {
             validate_json_key_lengths(&v)?;
@@ -1035,6 +1033,42 @@ pub fn parse_json_str_strict(
             ),
         )),
     }
+}
+
+/// Strictly parse a JSON text string being stored into a table column (error 3140).
+pub fn parse_json_for_column(
+    s: &str,
+    col_display: &str,
+) -> crate::executor::error::ExecutorResult<Value> {
+    use crate::executor::error::ExecutorError;
+    validate_json_text_and_depth(s, 3140, |msg, pos| {
+        format!(
+            "Invalid JSON text: \"{msg}\" at position {pos} in value for column '{col_display}'."
+        )
+    })?;
+    match serde_json::from_str::<Value>(s) {
+        Ok(v) => {
+            validate_json_key_lengths(&v)?;
+            Ok(v)
+        }
+        Err(_) => Err(ExecutorError::mysql(
+            3140,
+            "22032",
+            format!(
+                "Invalid JSON text: \"Invalid value.\" at position 0 in value for column '{col_display}'."
+            ),
+        )),
+    }
+}
+
+/// Return `true` if `path` contains any wildcard (`*`) or double-asterisk (`**`) leg.
+pub fn path_has_wildcard(path: &[PathLeg]) -> bool {
+    path.iter().any(|leg| {
+        matches!(
+            leg,
+            PathLeg::ObjectWildcard | PathLeg::ArrayWildcard | PathLeg::DoubleWildcard
+        )
+    })
 }
 
 /// Strictly parse a JSON function argument per MySQL 8.0:

@@ -110,7 +110,7 @@ CREATE TABLE w6_jbad (j JSON NOT NULL PRIMARY KEY);
 ERROR 42000: JSON column 'j' supports indexing only via generated columns on a specified JSON path.
 CREATE TABLE w6_jval (j JSON);
 INSERT INTO w6_jval VALUES (123);
-ERROR 22032: Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 'j'.
+ERROR 22032: Invalid JSON text: "not a JSON text, may need CAST" at position 0 in value for column 'w6_jval.j'.
 INSERT INTO w6_jval VALUES (x'cafe');
 ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
 INSERT INTO w6_jval VALUES (CONCAT('{"', REPEAT('a', 65536), '": 1}'));

@@ -759,6 +759,7 @@ impl Executor for MultiUpdate {
                         col,
                         super::coerce::CoerceContext {
                             col_name: &col.name,
+                            table_name: Some(target.table.table.as_str()),
                             row_num: matched_row_num,
                             sql_mode,
                             ignore: self.ignore,

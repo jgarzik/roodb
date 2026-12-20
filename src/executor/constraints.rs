@@ -2690,6 +2690,7 @@ pub fn eval_compiled_generated_columns(
             &g.col_def,
             super::coerce::CoerceContext {
                 col_name: &g.col_def.name,
+                table_name: None,
                 row_num,
                 sql_mode,
                 ignore,

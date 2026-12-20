@@ -326,6 +326,7 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
                         col_def,
                         super::coerce::CoerceContext {
                             col_name: &col_def.name,
+                            table_name: Some(table_def.name.table.as_str()),
                             row_num,
                             sql_mode,
                             ignore: is_ignore,
@@ -514,6 +515,7 @@ fn field_bytes_to_datum(
         meta,
         super::coerce::CoerceContext {
             col_name,
+            table_name: None,
             row_num,
             sql_mode,
             ignore: is_ignore,

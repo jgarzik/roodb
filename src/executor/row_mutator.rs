@@ -682,6 +682,7 @@ impl<'a> RowMutator<'a> {
                     col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
+                        table_name: Some(self.table.table.as_str()),
                         row_num: 1,
                         sql_mode,
                         ignore: opts.ignore,
