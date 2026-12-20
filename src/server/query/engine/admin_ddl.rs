@@ -103,7 +103,7 @@ pub(super) fn is_admin_implicit_commit(sql: &str) -> bool {
 }
 
 /// Simple SQL LIKE matcher (`%` and `_`, case-insensitive ASCII) for `SHOW ... LIKE`.
-fn like_match_ci(pattern: &str, text: &str) -> bool {
+pub(super) fn like_match_ci(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.to_lowercase().chars().collect();
     let t: Vec<char> = text.to_lowercase().chars().collect();
     let mut dp = vec![vec![false; t.len() + 1]; p.len() + 1];

@@ -424,7 +424,8 @@ impl Executor for Insert {
                 if idx >= datums.len() {
                     continue;
                 }
-                let generate = datums[idx].is_null()
+                let col_nullable = self.columns.get(idx).is_some_and(|c| c.nullable);
+                let generate = (datums[idx].is_null() && !col_nullable)
                     || (!no_auto_on_zero
                         && matches!(
                             datums[idx],

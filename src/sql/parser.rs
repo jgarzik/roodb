@@ -1462,6 +1462,14 @@ impl Parser {
             LazyLock::new(|| Regex::new(r"(?i)\)\s+charset\s+(\w+)").unwrap());
         static RE_SERIAL_DEFAULT_VALUE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bSERIAL\s+DEFAULT\s+VALUE\b").unwrap());
+        static RE_DOUBLE_PRECISION_PARENS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bDOUBLE\s+PRECISION\s*\(").unwrap());
+        static RE_REAL_PARENS: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\bREAL\s*\(").unwrap());
+        static RE_FIXED_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r"(?i)(^|[^=\w])FIXED(\s*(?:\(|UNSIGNED\b|SIGNED\b|ZEROFILL\b|NOT\s+NULL\b|NULL\b|DEFAULT\b|COMMENT\b|PRIMARY\b|UNIQUE\b|KEY\b|,|\)))")
+                .unwrap()
+        });
         static RE_COL_CHARSET: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bCHARSET\s+([A-Za-z0-9_]+)\b").unwrap());
         static RE_QUOTED_CHARSET: LazyLock<Regex> = LazyLock::new(|| {
@@ -1657,6 +1665,32 @@ impl Parser {
                 "NOT NULL AUTO_INCREMENT UNIQUE",
             ) {
                 cur = Cow::Owned(s);
+            }
+        }
+
+        // MySQL DDL numeric type aliases: `DOUBLE PRECISION(M,D)` -> `DOUBLE(M,D)`,
+        // `REAL(M,D)` -> `DOUBLE(M,D)`, and `FIXED[(M[,D])]` -> `DECIMAL[(M[,D])]`.
+        if contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER") {
+            if contains_ascii_ci(&cur, "DOUBLE") && contains_ascii_ci(&cur, "PRECISION") {
+                if let Cow::Owned(s) =
+                    replace_regex_outside_quotes(&cur, &RE_DOUBLE_PRECISION_PARENS, "DOUBLE(")
+                {
+                    cur = Cow::Owned(s);
+                }
+            }
+            if contains_ascii_ci(&cur, "REAL") {
+                if let Cow::Owned(s) =
+                    replace_regex_outside_quotes(&cur, &RE_REAL_PARENS, "DOUBLE(")
+                {
+                    cur = Cow::Owned(s);
+                }
+            }
+            if contains_ascii_ci(&cur, "FIXED") {
+                if let Cow::Owned(s) =
+                    replace_regex_outside_quotes(&cur, &RE_FIXED_TYPE, "${1}DECIMAL${2}")
+                {
+                    cur = Cow::Owned(s);
+                }
             }
         }
 

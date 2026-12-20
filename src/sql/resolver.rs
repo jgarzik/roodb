@@ -837,9 +837,15 @@ impl<'a> Resolver<'a> {
                 }
                 _ => {}
             }
+            let is_serial = matches!(
+                &col.data_type,
+                sp::DataType::Custom(n, _) if n.to_string().eq_ignore_ascii_case("SERIAL")
+            );
+            let mut has_inline_key = false;
             for opt_def in &col.options {
                 match &opt_def.option {
                     sp::ColumnOption::PrimaryKey(_) => {
+                        has_inline_key = true;
                         pk_count += 1;
                         raw_indexes.push(RawIndexSpec::Inline {
                             is_primary: true,
@@ -848,6 +854,7 @@ impl<'a> Resolver<'a> {
                         });
                     }
                     sp::ColumnOption::Unique(_) => {
+                        has_inline_key = true;
                         raw_indexes.push(RawIndexSpec::Inline {
                             is_primary: false,
                             column: col_def.name.clone(),
@@ -865,7 +872,14 @@ impl<'a> Resolver<'a> {
                     _ => {}
                 }
             }
-            columns.push(col_def);
+            columns.push(col_def.clone());
+            if is_serial && !has_inline_key {
+                raw_indexes.push(RawIndexSpec::Inline {
+                    is_primary: false,
+                    column: col_def.name.clone(),
+                    unique: true,
+                });
+            }
         }
 
         for constraint in &create.constraints {
@@ -1615,7 +1629,7 @@ impl<'a> Resolver<'a> {
                         name: col_def.name.clone(),
                         index: idx,
                         data_type: col_def.data_type.clone(),
-                        nullable: col_def.nullable || col_def.auto_increment,
+                        nullable: col_def.nullable,
                         default_value: col_def.default.clone(),
                         is_outer_ref: false,
                         collation: col_def.effective_collation(),
@@ -1749,9 +1763,9 @@ impl<'a> Resolver<'a> {
         // Build scope for expression resolution
         let scope = Scope::single_table(&table.table, table_def);
 
-        // Resolve all columns for the output (always includes all table columns)
-        // Auto-increment columns are treated as nullable for INSERT purposes
-        // since NULL values will be replaced with auto-generated values.
+        // Resolve all columns for the output (always includes all table columns),
+        // preserving true column nullability so nullable AUTO_INCREMENT columns
+        // store explicit NULL while NOT NULL AUTO_INCREMENT columns generate IDs.
         let mut resolved_columns = Vec::new();
         for (idx, col_def) in table_def.columns.iter().enumerate() {
             resolved_columns.push(ResolvedColumn {
@@ -1759,7 +1773,7 @@ impl<'a> Resolver<'a> {
                 name: col_def.name.clone(),
                 index: idx,
                 data_type: col_def.data_type.clone(),
-                nullable: col_def.nullable || col_def.auto_increment,
+                nullable: col_def.nullable,
                 default_value: col_def.default.clone(),
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
@@ -2100,7 +2114,7 @@ impl<'a> Resolver<'a> {
                 name: col_def.name.clone(),
                 index: idx,
                 data_type: col_def.data_type.clone(),
-                nullable: col_def.nullable || col_def.auto_increment,
+                nullable: col_def.nullable,
                 default_value: col_def.default.clone(),
                 is_outer_ref: false,
                 collation: col_def.effective_collation(),
@@ -9021,9 +9035,16 @@ fn convert_column_def_with_default(
     let (data_type, type_meta) = convert_data_type_with_meta(&col.data_type, zerofill, &name)?;
     let enum_set = extract_enum_set_def(&col.data_type, &name)?;
 
+    let is_serial_type = matches!(
+        &col.data_type,
+        sp::DataType::Custom(n, _) if n.to_string().eq_ignore_ascii_case("SERIAL")
+    );
     let mut col_def = ColumnDef::new(name, data_type.clone())
         .type_meta(type_meta)
         .enum_set(enum_set);
+    if is_serial_type {
+        col_def = col_def.nullable(false).auto_increment();
+    }
     let mut col_charset: Option<String> = None;
     let mut col_collation: Option<String> = None;
 
@@ -9303,6 +9324,12 @@ fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
             unsigned: true,
             ..Default::default()
         },
+        sp::DataType::Custom(n, _) if n.to_string().eq_ignore_ascii_case("SERIAL") => {
+            ColumnTypeMeta {
+                unsigned: true,
+                ..Default::default()
+            }
+        }
         sp::DataType::Binary(len) => ColumnTypeMeta {
             binary_len: Some(len.unwrap_or(1) as u32),
             fixed_binary: true,
@@ -9539,10 +9566,8 @@ fn resolve_data_type(dt: &sp::DataType, column: &str) -> SqlResult<DataType> {
             }
             Ok(DataType::Float)
         }
-        sp::DataType::Real
-        | sp::DataType::Float4
-        | sp::DataType::Float32
-        | sp::DataType::RealUnsigned => Ok(DataType::Float),
+        sp::DataType::Float4 | sp::DataType::Float32 => Ok(DataType::Float),
+        sp::DataType::Real | sp::DataType::RealUnsigned => Ok(DataType::Double),
         // Double — validate precision
         sp::DataType::Double(info) | sp::DataType::DoubleUnsigned(info) => {
             if let sp::ExactNumberInfo::PrecisionAndScale(p, s) = info {
@@ -9686,7 +9711,7 @@ fn resolve_data_type(dt: &sp::DataType, column: &str) -> SqlResult<DataType> {
         sp::DataType::Custom(name, _) => {
             let upper = name.to_string().to_uppercase();
             match upper.as_str() {
-                "SERIAL" => Ok(DataType::BigInt),
+                "SERIAL" => Ok(DataType::BigIntUnsigned),
                 "UNSIGNED" => Ok(DataType::BigInt),
                 "SIGNED" => Ok(DataType::BigInt),
                 "YEAR" => Ok(DataType::SmallInt),
@@ -9967,9 +9992,9 @@ fn validate_index_spec_with_binary_bounds(
                 {
                     // MySQL TIME, ENUM, and SET are fixed-size indexable types;
                     // they do not require a key prefix length (error 1170).
-                } else if let Some(&max_col_len) =
-                    bounded_binary.and_then(|m| m.get(&col_def.name.to_ascii_lowercase()))
-                {
+                } else if let Some(max_col_len) = col_def.type_meta.binary_len.or_else(|| {
+                    bounded_binary.and_then(|m| m.get(&col_def.name.to_ascii_lowercase()).copied())
+                }) {
                     if let Some(p) = part.prefix_len {
                         if p == 0 || p > max_col_len {
                             return Err(wrong_sub_key_error());
@@ -12750,7 +12775,7 @@ mod tests {
             convert_data_type(&SpDt::Float(ExactNumberInfo::None)).unwrap(),
             DataType::Float
         );
-        assert_eq!(convert_data_type(&SpDt::Real).unwrap(), DataType::Float);
+        assert_eq!(convert_data_type(&SpDt::Real).unwrap(), DataType::Double);
         assert_eq!(convert_data_type(&SpDt::Float4).unwrap(), DataType::Float);
         assert_eq!(convert_data_type(&SpDt::Float32).unwrap(), DataType::Float);
         assert_eq!(
@@ -12759,7 +12784,7 @@ mod tests {
         );
         assert_eq!(
             convert_data_type(&SpDt::RealUnsigned).unwrap(),
-            DataType::Float
+            DataType::Double
         );
 
         // Double

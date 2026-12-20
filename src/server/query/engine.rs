@@ -6995,8 +6995,24 @@ impl QueryEngine {
         }
 
         // Extract database name (strip quotes if present)
-        let db_name = sql_trimmed[4..]
-            .trim()
+        let raw_arg = sql_trimmed[4..].trim().trim_end_matches(';').trim();
+        let is_quoted = (raw_arg.starts_with('`') && raw_arg.ends_with('`'))
+            || (raw_arg.starts_with('\'') && raw_arg.ends_with('\''))
+            || (raw_arg.starts_with('"') && raw_arg.ends_with('"'));
+        if !is_quoted && raw_arg.contains(char::is_whitespace) {
+            return self
+                .send_error(
+                    codes::ER_SYNTAX_ERROR,
+                    states::SYNTAX_ERROR,
+                    &format!(
+                        "You have an error in your SQL syntax; check the manual that corresponds \
+                         to your MySQL server version for the right syntax to use near '{raw_arg}' at line 1"
+                    ),
+                )
+                .await
+                .map(|_| Some(()));
+        }
+        let db_name = raw_arg
             .trim_matches('`')
             .trim_matches('\'')
             .trim_matches('"')
@@ -7344,8 +7360,19 @@ impl QueryEngine {
                     .map(Some),
             };
         }
-        // SHOW DATABASES
+        // SHOW DATABASES [LIKE 'pattern']
         if sql_upper.starts_with("SHOW DATABASES") || sql_upper.starts_with("SHOW SCHEMAS") {
+            let prefix_len = if sql_upper.starts_with("SHOW DATABASES") {
+                "SHOW DATABASES".len()
+            } else {
+                "SHOW SCHEMAS".len()
+            };
+            let rest = sql_trimmed[prefix_len..]
+                .trim()
+                .trim_end_matches(';')
+                .trim();
+            let like_pattern: Option<String> = strip_prefix_ci_ws(rest, "LIKE")
+                .map(|p| p.trim().trim_matches('\'').trim_matches('"').to_string());
             let eff = self.session.effective_privileges(&self.acl_store).clone();
             let databases: Vec<String> = {
                 let catalog = self.catalog.read();
@@ -7362,9 +7389,17 @@ impl QueryEngine {
             let rows: Vec<Vec<String>> = databases
                 .into_iter()
                 .filter(|db| eff.can_see_all_databases() || eff.has_any_on_database(db))
+                .filter(|db| match &like_pattern {
+                    Some(pat) => admin_ddl::like_match_ci(pat, db),
+                    None => true,
+                })
                 .map(|db| vec![db])
                 .collect();
-            self.send_custom_result_set(&["Database"], &rows)
+            let col_header = match &like_pattern {
+                Some(pat) => format!("Database ({pat})"),
+                None => "Database".to_string(),
+            };
+            self.send_custom_result_set(&[col_header.as_str()], &rows)
                 .await
                 .map(Some)
         }

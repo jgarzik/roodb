@@ -3150,6 +3150,18 @@ impl RenameTable {
                     ));
                 }
 
+                let new_exists = working_tables.contains_key(new_name)
+                    || working_views.contains_key(new_name)
+                    || (!freed.contains(new_name)
+                        && (catalog.table_exists(new_name) || catalog.view_exists(new_name)));
+                if new_exists {
+                    return Err(ExecutorError::mysql(
+                        1050,
+                        "42S01",
+                        format!("Table '{}' already exists", new_name.table),
+                    ));
+                }
+
                 let old_exists = working_tables.contains_key(old_name)
                     || working_views.contains_key(old_name)
                     || (!freed.contains(old_name)
@@ -3159,18 +3171,6 @@ impl RenameTable {
                         1146,
                         "42S02",
                         format!("Table '{old_name}' doesn't exist"),
-                    ));
-                }
-
-                let new_exists = working_tables.contains_key(new_name)
-                    || working_views.contains_key(new_name)
-                    || (!freed.contains(new_name)
-                        && (catalog.table_exists(new_name) || catalog.view_exists(new_name)));
-                if new_exists {
-                    return Err(ExecutorError::mysql(
-                        1050,
-                        "42S01",
-                        format!("Table '{new_name}' already exists"),
                     ));
                 }
 
@@ -3477,6 +3477,14 @@ pub fn reconstruct_create_table(
         }
         if !col.nullable {
             col_str.push_str(" NOT NULL");
+        } else if col.data_type == crate::catalog::DataType::Timestamp
+            && matches!(
+                col.type_meta.temporal_kind,
+                crate::catalog::TemporalKind::Timestamp
+            )
+            && col.generated.is_none()
+        {
+            col_str.push_str(" NULL");
         }
         if let Some(ref default) = col.default {
             if col.default_is_expr {
@@ -4446,6 +4454,14 @@ impl CreateDatabase {
     async fn execute_one(&mut self) -> ExecutorResult<Option<Row>> {
         if self.done {
             return Ok(None);
+        }
+
+        if self.name.eq_ignore_ascii_case("mysql") {
+            return Err(ExecutorError::mysql(
+                3552,
+                "HY000",
+                "Access to system schema 'mysql' is rejected.",
+            ));
         }
 
         // Check if database already exists
