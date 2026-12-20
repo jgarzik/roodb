@@ -182,7 +182,9 @@ ALTER TABLE name operation [, operation ...]
 | `AUTO_INCREMENT [=] n` | Sets the next counter value to `max(n, max_existing + 1)` (persisted and replicated) |
 | `RENAME TO new_name` | Requires `ALTER` + `DROP` on the old table and `CREATE` + `INSERT` on the new table |
 | `ALGORITHM={DEFAULT \| INSTANT \| INPLACE \| COPY}`, `LOCK={DEFAULT \| NONE \| SHARED \| EXCLUSIVE}` | Validated (1845/1846 for incompatible combinations; `ALGORITHM=COPY` rebuilds the table under `LOCK=SHARED` by default) |
-| `DISABLE KEYS`, `ENABLE KEYS`, `FORCE`, `PACK_KEYS`, `ROW_FORMAT`, `STATS_PERSISTENT`, `STATS_AUTO_RECALC`, `STATS_SAMPLE_PAGES`, `DELAY_KEY_WRITE`, `CHECKSUM`, `COMPRESSION`, `KEY_BLOCK_SIZE`, `AVG_ROW_LENGTH`, `MAX_ROWS`, `MIN_ROWS`, `INSERT_METHOD`, `COMMENT`, `ORDER BY` | Accepted, no effect |
+| `COMMENT [=] '...'` | Persists the table comment (enforcing the 2048-character MySQL limit: error 1628 in strict mode, warning and truncation otherwise) |
+| `ORDER BY col [ASC \| DESC], ...` | Validates column names (1054) and physically reorders rows on keyless tables via full table rebuild |
+| `DISABLE KEYS`, `ENABLE KEYS`, `FORCE`, `PACK_KEYS`, `ROW_FORMAT`, `STATS_PERSISTENT`, `STATS_AUTO_RECALC`, `STATS_SAMPLE_PAGES`, `DELAY_KEY_WRITE`, `CHECKSUM`, `COMPRESSION`, `KEY_BLOCK_SIZE`, `AVG_ROW_LENGTH`, `MAX_ROWS`, `MIN_ROWS`, `INSERT_METHOD` | Accepted, no effect |
 
 Adding, dropping, moving and renaming columns change the table's definition
 and no stored row, whatever the table's size: each column has a number, and
@@ -564,7 +566,11 @@ the first row's value deterministically.
   and `GROUP BY` queries) works both at top level and inside stored routines,
   enforcing MySQL errors 1222 (column/target count mismatch), 1172 (>1 row),
   1327 (undeclared target), and warning 1329 / `NOT FOUND` on 0 rows without
-  modifying targets. `INTO OUTFILE` / `INTO DUMPFILE` are not supported.
+  modifying targets.
+- `SELECT ... INTO OUTFILE 'path' [CHARACTER SET cs] [{FIELDS | COLUMNS} ...] [LINES ...]`
+  exports query results, enforcing the `FILE` privilege, `--secure-file-priv`
+  (error 1290), and `O_EXCL` creation (error 1086 if the file exists).
+  `INTO DUMPFILE` is not supported.
 - Queries can use the primary key and any `VISIBLE` secondary index for
   point lookups, `IN` lists, ranges (`=`, `<=>`, `<`, `<=`, `>`, `>=`,
   `BETWEEN`), `LIKE 'prefix%'`, `IS NULL` / `IS NOT NULL`, covering
