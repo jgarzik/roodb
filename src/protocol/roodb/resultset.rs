@@ -333,6 +333,21 @@ pub fn encode_text_row_with_columns(row: &Row, columns: &[OutputColumn]) -> Vec<
     let mut buf = Vec::new();
     for (idx, datum) in row.iter().enumerate() {
         if let Some(col) = columns.get(idx) {
+            if col.type_meta.is_year {
+                match datum {
+                    Datum::Int(i) if *i >= 0 => {
+                        let s = format!("{:04}", i);
+                        buf.extend_from_slice(&encode_length_encoded_string(&s));
+                        continue;
+                    }
+                    Datum::UnsignedInt(u) => {
+                        let s = format!("{:04}", u);
+                        buf.extend_from_slice(&encode_length_encoded_string(&s));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             let formatted_float = match datum {
                 Datum::Float(f) => format_column_float(*f, col),
                 _ => None,

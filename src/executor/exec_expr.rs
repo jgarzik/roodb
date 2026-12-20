@@ -722,6 +722,14 @@ impl ExecExpr {
                 );
                 if is_cmp {
                     let is_float_col = |e: &ResolvedExpr| matches!(e, ResolvedExpr::Column(c) if c.data_type == DataType::Float);
+                    let is_time_col = |e: &ResolvedExpr| {
+                        matches!(
+                            e,
+                            ResolvedExpr::Column(c)
+                                if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                        )
+                    };
+                    let is_year_col = |e: &ResolvedExpr| matches!(e, ResolvedExpr::Column(c) if c.type_meta.is_year);
                     let is_const_literal = |e: &ResolvedExpr| {
                         matches!(
                             e,
@@ -732,20 +740,23 @@ impl ExecExpr {
                                 }
                         )
                     };
-                    if is_float_col(left) && is_const_literal(right) {
-                        r = ExecExpr::Function {
-                            name: "__FLOAT32_ROUND".to_string(),
-                            name_upper: "__FLOAT32_ROUND".to_string(),
-                            args: vec![r],
-                            collation,
-                        };
+                    let wrap_fn = |name: &str, arg: ExecExpr| ExecExpr::Function {
+                        name: name.to_string(),
+                        name_upper: name.to_string(),
+                        args: vec![arg],
+                        collation,
+                    };
+                    if is_time_col(left) || is_time_col(right) {
+                        l = wrap_fn("__TIME_TO_SORT_INT", l);
+                        r = wrap_fn("__TIME_TO_SORT_INT", r);
+                    } else if is_year_col(left) && !is_year_col(right) {
+                        r = wrap_fn("__YEAR_COERCE", r);
+                    } else if is_year_col(right) && !is_year_col(left) {
+                        l = wrap_fn("__YEAR_COERCE", l);
+                    } else if is_float_col(left) && is_const_literal(right) {
+                        r = wrap_fn("__FLOAT32_ROUND", r);
                     } else if is_float_col(right) && is_const_literal(left) {
-                        l = ExecExpr::Function {
-                            name: "__FLOAT32_ROUND".to_string(),
-                            name_upper: "__FLOAT32_ROUND".to_string(),
-                            args: vec![l],
-                            collation,
-                        };
+                        l = wrap_fn("__FLOAT32_ROUND", l);
                     }
                 }
                 if is_arith
@@ -766,6 +777,34 @@ impl ExecExpr {
                     r = ExecExpr::Function {
                         name: "__TEMPORAL_TO_NUM".to_string(),
                         name_upper: "__TEMPORAL_TO_NUM".to_string(),
+                        args: vec![r],
+                        collation,
+                    };
+                }
+                if is_arith
+                    && matches!(
+                        &**left,
+                        ResolvedExpr::Column(c)
+                            if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                    )
+                {
+                    l = ExecExpr::Function {
+                        name: "__TIME_TO_HHMMSS".to_string(),
+                        name_upper: "__TIME_TO_HHMMSS".to_string(),
+                        args: vec![l],
+                        collation,
+                    };
+                }
+                if is_arith
+                    && matches!(
+                        &**right,
+                        ResolvedExpr::Column(c)
+                            if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                    )
+                {
+                    r = ExecExpr::Function {
+                        name: "__TIME_TO_HHMMSS".to_string(),
+                        name_upper: "__TIME_TO_HHMMSS".to_string(),
                         args: vec![r],
                         collation,
                     };
@@ -810,10 +849,34 @@ impl ExecExpr {
                 )
                 .map(|a| a.collation)
                 .unwrap_or(conn_col);
+                let is_time_expr = matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                );
+                let is_year_expr =
+                    matches!(expr.as_ref(), ResolvedExpr::Column(c) if c.type_meta.is_year);
+                let wrap_fn = |name: &str, arg: ExecExpr| ExecExpr::Function {
+                    name: name.to_string(),
+                    name_upper: name.to_string(),
+                    args: vec![arg],
+                    collation,
+                };
+                let mut e_c = Self::compile_with_collation(expr, conn_col);
+                let mut lo_c = Self::compile_with_collation(low, conn_col);
+                let mut hi_c = Self::compile_with_collation(high, conn_col);
+                if is_time_expr {
+                    e_c = wrap_fn("__TIME_TO_SORT_INT", e_c);
+                    lo_c = wrap_fn("__TIME_TO_SORT_INT", lo_c);
+                    hi_c = wrap_fn("__TIME_TO_SORT_INT", hi_c);
+                } else if is_year_expr {
+                    lo_c = wrap_fn("__YEAR_COERCE", lo_c);
+                    hi_c = wrap_fn("__YEAR_COERCE", hi_c);
+                }
                 ExecExpr::Between {
-                    expr: Box::new(Self::compile_with_collation(expr, conn_col)),
-                    low: Box::new(Self::compile_with_collation(low, conn_col)),
-                    high: Box::new(Self::compile_with_collation(high, conn_col)),
+                    expr: Box::new(e_c),
+                    low: Box::new(lo_c),
+                    high: Box::new(hi_c),
                     negated: *negated,
                     collation,
                 }
@@ -834,6 +897,34 @@ impl ExecExpr {
                     .map(|a| a.collation)
                     .unwrap_or(conn_col);
                 let compiled_lhs = Box::new(Self::compile_with_collation(expr, conn_col));
+
+                // TIME columns normalize list members dynamically so
+                // `c1 IN ('000009', ...)` uses MySQL TIME comparison rules.
+                // (MySQL does NOT expand 2-digit years inside `YEAR IN (...)`.)
+                let lhs_is_time = matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                );
+                if lhs_is_time {
+                    let wrap_fn = |arg: ExecExpr| ExecExpr::Function {
+                        name: "__TIME_TO_SORT_INT".to_string(),
+                        name_upper: "__TIME_TO_SORT_INT".to_string(),
+                        args: vec![arg],
+                        collation,
+                    };
+                    let lhs_expr = Box::new(wrap_fn(*compiled_lhs));
+                    let compiled_items: Vec<ExecExpr> = list
+                        .iter()
+                        .map(|e| wrap_fn(Self::compile_with_collation(e, conn_col)))
+                        .collect();
+                    return ExecExpr::InDynamic {
+                        expr: lhs_expr,
+                        list: compiled_items,
+                        negated: *negated,
+                        collation,
+                    };
+                }
 
                 // JSON comparisons promote SQL scalars to JSON values via `Datum::sql_eq`;
                 // bypass `PreparedInSet`'s typed `CanonicalKey` fast path so `JSON IN (...)`
@@ -3455,7 +3546,21 @@ fn compile_plan_exprs(
         } => {
             compile_plan_exprs(input, conn_col, out, has_subqueries, has_param_in);
             for (expr, _) in order_by {
-                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+                if matches!(
+                    expr,
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                ) {
+                    let compiled = ExecExpr::Function {
+                        name: "__TIME_TO_SORT_INT".to_string(),
+                        name_upper: "__TIME_TO_SORT_INT".to_string(),
+                        args: vec![ExecExpr::compile_with_collation(expr, conn_col)],
+                        collation: conn_col,
+                    };
+                    out.push(Arc::new(compiled));
+                } else {
+                    push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+                }
             }
         }
         PhysicalPlan::Limit { input, .. }

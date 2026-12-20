@@ -2130,6 +2130,11 @@ impl PhysicalPlanner {
             for part in &pk_idx.parts {
                 let col_idx = table_def.get_column_index_by_id(part.column_id)?;
                 let col = &table_def.columns[col_idx];
+                if col.type_meta.text_kind == crate::catalog::TextKind::Time
+                    || col.type_meta.is_year
+                {
+                    return None;
+                }
                 parts.push(
                     KeyColumnSpec::plain(col_idx, col.data_type.clone())
                         .with_descending(part.descending)
@@ -2147,6 +2152,9 @@ impl PhysicalPlanner {
         for col_name in &pk_cols {
             let idx = table_def.get_column_index(col_name)?;
             let col = &table_def.columns[idx];
+            if col.type_meta.text_kind == crate::catalog::TextKind::Time || col.type_meta.is_year {
+                return None;
+            }
             parts.push(
                 KeyColumnSpec::plain(idx, col.data_type.clone())
                     .with_collation(col.effective_collation()),
@@ -2188,6 +2196,12 @@ impl PhysicalPlanner {
                     break;
                 };
                 let col = &table_def.columns[col_idx];
+                if col.type_meta.text_kind == crate::catalog::TextKind::Time
+                    || col.type_meta.is_year
+                {
+                    valid = false;
+                    break;
+                }
                 parts.push(
                     KeyColumnSpec::plain(col_idx, col.data_type.clone())
                         .with_nullable(col.nullable)

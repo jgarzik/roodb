@@ -221,6 +221,7 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
         if self.format == RowFormat::Binary
             || columns.iter().any(|c| {
                 c.type_meta.zerofill
+                    || c.type_meta.is_year
                     || c.type_meta.float_scale.is_some()
                     || matches!(c.data_type, crate::catalog::DataType::Float)
             })

@@ -3848,6 +3848,38 @@ pub(crate) fn eval_function_upper(
 
         "__ROODB_OMITTED_NOT_NULL" => Ok(Datum::Null),
 
+        "__TIME_TO_HHMMSS" => {
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let s = args[0].to_display_string();
+            match super::coerce::parse_mysql_time_micros(&s) {
+                Some(us) => {
+                    let neg = us < 0;
+                    let total_secs = us.unsigned_abs() / 1_000_000;
+                    let h = total_secs / 3600;
+                    let m = (total_secs % 3600) / 60;
+                    let sec = total_secs % 60;
+                    let hhmmss = (h * 10000 + m * 100 + sec) as i64;
+                    Ok(Datum::Int(if neg { -hhmmss } else { hhmmss }))
+                }
+                None => Ok(Datum::Int(0)),
+            }
+        }
+
+        "__TIME_TO_SORT_INT" => {
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let s = args[0].to_display_string();
+            match super::coerce::parse_mysql_time_micros(&s) {
+                Some(us) => Ok(Datum::Int(us)),
+                None => Ok(Datum::Null),
+            }
+        }
+
+        "__YEAR_COERCE" => Ok(super::coerce::coerce_year_cmp_datum(&args[0])),
+
         "__FLOAT32_ROUND" => {
             let f = match &args[0] {
                 Datum::Null => return Ok(Datum::Null),
