@@ -932,6 +932,43 @@ async fn test_load_data_default_secure_file_priv_null_and_local_refused() {
     }
 
     conn.query_drop("DROP TABLE ld_denied").await.unwrap();
+
+    // LOAD_FILE must NOT allow bypassing secure_file_priv=NULL via @__sys_secure_file_priv
+    conn.query_drop("SET @__sys_secure_file_priv = ''")
+        .await
+        .unwrap();
+    let spoofed: Option<Option<Vec<u8>>> = conn
+        .query_first("SELECT LOAD_FILE('/etc/hosts')")
+        .await
+        .unwrap();
+    assert_eq!(
+        spoofed,
+        Some(None),
+        "LOAD_FILE must ignore @__sys_secure_file_priv user variable"
+    );
+
+    // Unprivileged user without global FILE privilege must be refused on LOAD_FILE()
+    conn.query_drop("CREATE USER 'nofile'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    conn.query_drop("GRANT SELECT ON test.* TO 'nofile'@'%'")
+        .await
+        .unwrap();
+    let mut nofile_conn = server.connect_as("nofile", "pw").await.unwrap();
+    let err = nofile_conn
+        .query_drop("SELECT LOAD_FILE('/etc/hosts')")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(
+            se.code, 1227,
+            "expected 1227 (Access denied; need FILE privilege), got {se:?}"
+        ),
+        other => panic!("expected server error 1227, got {other:?}"),
+    }
+    drop(nofile_conn);
+    conn.query_drop("DROP USER 'nofile'@'%'").await.unwrap();
+
     drop(conn);
     server.shutdown().await;
 }

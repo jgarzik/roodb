@@ -53,6 +53,10 @@ pub struct Interrupt {
     /// expressions take user-level locks (`GET_LOCK`). Not kept alive
     /// from here: the session ends with its engine.
     user_locks: std::sync::OnceLock<std::sync::Weak<crate::txn::MdlSession>>,
+    /// Server-configured `--secure-file-priv` directory for `LOAD_FILE()`.
+    /// Stored on `Interrupt` (immutable `OnceLock`) rather than the mutable
+    /// session user-variable map so SQL `SET @...` / `:=` cannot override it.
+    secure_file_priv: std::sync::OnceLock<Option<String>>,
 }
 
 /// What a connection's work can be waiting for, as MySQL names it in
@@ -98,6 +102,12 @@ impl Interrupt {
     /// locks. Once: later calls change nothing.
     pub fn set_user_locks(&self, session: &Arc<crate::txn::MdlSession>) {
         let _ = self.user_locks.set(Arc::downgrade(session));
+    }
+
+    /// Record the server's immutable `--secure-file-priv` setting for this
+    /// connection (`LOAD_FILE()`). Once: later calls change nothing.
+    pub fn set_secure_file_priv(&self, dir: Option<String>) {
+        let _ = self.secure_file_priv.set(dir);
     }
 
     pub fn new() -> Arc<Self> {
@@ -210,6 +220,15 @@ pub fn user_locks() -> Option<Arc<crate::txn::MdlSession>> {
                 .get()
                 .and_then(std::sync::Weak::upgrade)
         })
+        .ok()
+        .flatten()
+}
+
+/// The server's `--secure-file-priv` directory for the running connection;
+/// `None` outside a [`scope`] or when `--secure-file-priv` is unset (disabled).
+pub fn secure_file_priv() -> Option<String> {
+    CURRENT
+        .try_with(|interrupt| interrupt.secure_file_priv.get().cloned().flatten())
         .ok()
         .flatten()
 }

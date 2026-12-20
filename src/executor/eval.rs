@@ -2610,10 +2610,28 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            let target_len = args
-                .get(1)
-                .and_then(|d| d.as_int())
-                .and_then(|n| usize::try_from(n).ok());
+            let target_len = if let Some(len_arg) = args.get(1) {
+                if len_arg.is_null() {
+                    return Ok(Datum::Null);
+                }
+                match parse_bounded_string_len(len_arg) {
+                    BoundedStringLen::Bounded(n) => Some(n),
+                    BoundedStringLen::Negative => return Ok(Datum::Null),
+                    BoundedStringLen::Overflow => {
+                        push_eval_warning(
+                            vars,
+                            1301,
+                            "HY000",
+                            &format!(
+                                "Result of weight_string() was larger than max_allowed_packet ({MAX_STRING_ALLOC_BYTES}) - truncated"
+                            ),
+                        );
+                        return Ok(Datum::Null);
+                    }
+                }
+            } else {
+                None
+            };
             match &args[0] {
                 Datum::Bytes(b) => {
                     let mut out = b.clone();
@@ -4167,10 +4185,7 @@ pub(crate) fn eval_function_upper(
                 return Ok(Datum::Null);
             }
             let path = args[0].to_display_string();
-            let priv_dir = vars.and_then(|v| match v.read().get("__sys_secure_file_priv") {
-                Some(Datum::String(s)) => Some(s.clone()),
-                _ => None,
-            });
+            let priv_dir = crate::executor::cancel::secure_file_priv();
             let resolved =
                 match crate::sql::load_data::resolve_secure_file_path(priv_dir.as_deref(), &path) {
                     Ok(p) => p,
@@ -11204,6 +11219,31 @@ mod tests {
         assert_eq!(find_subslice_bytes(b"hello", b"ll", usize::MAX), 0);
         assert_eq!(find_subslice_bytes(b"hello", b"", 5), 6);
         assert_eq!(find_subslice_bytes(b"hello", b"", 6), 0);
+    }
+
+    #[test]
+    fn test_weight_string_bounded_len_prevents_oom() {
+        let vars: crate::server::session::UserVariables = Default::default();
+        let huge = Datum::Int(99_999_999_999);
+        let res_str = eval_function(
+            "WEIGHT_STRING",
+            &[Datum::String("a".to_string()), huge.clone()],
+            Some(&vars),
+        )
+        .unwrap();
+        assert_eq!(res_str, Datum::Null);
+        let res_bin = eval_function(
+            "WEIGHT_STRING",
+            &[Datum::Bytes(b"a".to_vec()), huge],
+            Some(&vars),
+        )
+        .unwrap();
+        assert_eq!(res_bin, Datum::Null);
+        let warns = take_eval_warnings(&vars);
+        assert!(
+            warns.iter().any(|w| w.code == 1301),
+            "expected warning 1301, got {warns:?}"
+        );
     }
 
     #[test]

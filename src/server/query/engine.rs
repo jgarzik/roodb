@@ -540,8 +540,10 @@ impl QueryEngine {
             session.writes().clone(),
         );
         let mdl = ctx.txn_manager.metadata_locks().session(connection_id);
-        // GET_LOCK in this connection's expressions takes its locks here.
+        // GET_LOCK and LOAD_FILE in this connection's expressions read immutable
+        // connection-scoped state from `interrupt` (never mutable user variables).
         interrupt.set_user_locks(&mdl);
+        interrupt.set_secure_file_priv(ctx.secure_file_priv.clone());
         let engine = Self {
             interrupt,
             connections: ctx.connections.clone(),
@@ -580,19 +582,7 @@ impl QueryEngine {
             ddl_jobs: ctx.ddl_jobs.clone(),
             routine_locals: None,
         };
-        engine.sync_secure_file_priv_var();
         engine
-    }
-
-    fn sync_secure_file_priv_var(&self) {
-        let datum = match &self.secure_file_priv {
-            Some(dir) => Datum::String(dir.clone()),
-            None => Datum::Null,
-        };
-        self.session
-            .user_variables()
-            .write()
-            .insert("__sys_secure_file_priv".to_string(), datum);
     }
 
     /// This connection's interruption state: its protocol raises the
@@ -10477,7 +10467,6 @@ impl QueryEngine {
         self.release_table_locks();
         self.release_global_read_lock();
         self.session.reset();
-        self.sync_secure_file_priv_var();
         // Restore default login roles (never leak elevated SET ROLE state across pooled borrowers).
         if let Some(ref acct) = self.session.account.clone() {
             let snap = self.acl_store.snapshot();
@@ -11674,6 +11663,9 @@ fn expr_privileges(
             ..
         } => {
             let lower = name.to_ascii_lowercase();
+            if lower == "load_file" {
+                required.push(RequiredPrivilege::global(Privilege::File).into());
+            }
             let (fn_db, fn_name) = match lower.split_once('.') {
                 Some((d, n)) => (d, n),
                 None => (session_db, lower.as_str()),

@@ -1140,13 +1140,13 @@ fn sql_excerpt_at(sql: &str, line: usize, col: usize) -> &str {
     // whereas sqlparser consumes `SELECT` before failing on the following token.
     let prefix = line_slice[..byte_off].trim_end();
     let adjusted_off = if prefix.len() >= 6
-        && prefix[prefix.len() - 6..].eq_ignore_ascii_case("SELECT")
+        && prefix.as_bytes()[prefix.len() - 6..].eq_ignore_ascii_case(b"SELECT")
         && prefix[..prefix.len() - 6].trim_end().ends_with('(')
     {
         let before_sel = prefix[..prefix.len() - 6].trim_end();
         let before_paren = before_sel[..before_sel.len() - 1].trim_end();
         if before_paren.len() >= 2
-            && before_paren[before_paren.len() - 2..].eq_ignore_ascii_case("AS")
+            && before_paren.as_bytes()[before_paren.len() - 2..].eq_ignore_ascii_case(b"AS")
         {
             prefix.len() - 6
         } else {
@@ -1308,14 +1308,14 @@ fn rewrite_enum_set_double_quotes(sql: &str) -> Cow<'_, str> {
                     inner.push('\'');
                     while p < len {
                         if bytes[p] == b'\\' && p + 1 < len {
-                            let next = bytes[p + 1];
-                            if next == b'"' {
+                            let next_ch = sql[p + 1..].chars().next().unwrap();
+                            if next_ch == '"' {
                                 inner.push('"');
                             } else {
                                 inner.push('\\');
-                                inner.push(next as char);
+                                inner.push(next_ch);
                             }
-                            p += 2;
+                            p += 1 + next_ch.len_utf8();
                             continue;
                         }
                         if bytes[p] == b'"' {
@@ -1342,7 +1342,8 @@ fn rewrite_enum_set_double_quotes(sql: &str) -> Cow<'_, str> {
                     p += 1;
                     while p < len {
                         if bytes[p] == b'\\' && p + 1 < len {
-                            p += 2;
+                            let next_ch = sql[p + 1..].chars().next().unwrap();
+                            p += 1 + next_ch.len_utf8();
                             continue;
                         }
                         if bytes[p] == b'\'' {
@@ -4961,5 +4962,16 @@ mod tests {
             })
             .collect();
         assert_eq!(names, vec!["i`j", "i`j"]);
+    }
+
+    #[test]
+    fn sql_excerpt_after_non_ascii_does_not_panic() {
+        let err = Parser::parse_one("INSERT INTO t VALUES ('日本' 5)").unwrap_err();
+        assert!(err.to_string().contains("syntax"), "got: {err}");
+    }
+
+    #[test]
+    fn enum_double_quote_backslash_before_non_ascii_does_not_panic() {
+        assert!(Parser::parse_one(r#"CREATE TABLE t (a ENUM("\é"), b ENUM('\é'))"#).is_ok());
     }
 }
