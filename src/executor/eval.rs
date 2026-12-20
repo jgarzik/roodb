@@ -3899,6 +3899,25 @@ pub(crate) fn eval_function_upper(
 
         "__YEAR_COERCE" => Ok(super::coerce::coerce_year_cmp_datum(&args[0])),
 
+        "__ENUM_TO_INT" => {
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let val = args[0].to_display_string();
+            if val.is_empty() {
+                return Ok(Datum::Int(0));
+            }
+            let trimmed = val.trim_end_matches(' ');
+            for (idx, m) in args[1..].iter().enumerate() {
+                let ms = m.to_display_string();
+                if collation.cmp_str(trimmed, ms.trim_end_matches(' ')) == std::cmp::Ordering::Equal
+                {
+                    return Ok(Datum::Int((idx + 1) as i64));
+                }
+            }
+            Ok(Datum::Int(0))
+        }
+
         "__FLOAT32_ROUND" => {
             let f = match &args[0] {
                 Datum::Null => return Ok(Datum::Null),

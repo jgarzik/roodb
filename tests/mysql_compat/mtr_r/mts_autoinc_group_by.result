@@ -40,7 +40,7 @@ CREATE TABLE t_ai_tiny (id TINYINT PRIMARY KEY AUTO_INCREMENT);
 INSERT INTO t_ai_tiny VALUES (126);
 INSERT INTO t_ai_tiny VALUES (NULL);
 INSERT INTO t_ai_tiny VALUES (NULL);
-ERROR HY000: Failed to read auto-increment value from storage engine
+ERROR 23000: Duplicate entry '127' for key 't_ai_tiny.PRIMARY'
 SELECT * FROM t_ai_tiny ORDER BY id;
 id
 126

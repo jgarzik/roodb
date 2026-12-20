@@ -1,5 +1,9 @@
 DROP TABLE IF EXISTS t1;
+Warnings:
+Note	1051	Unknown table 'test.t1'
 DROP TABLE IF EXISTS t2;
+Warnings:
+Note	1051	Unknown table 'test.t2'
 CREATE TABLE t1 (
 id INT NOT NULL AUTO_INCREMENT PRIMARY KEY,
 name VARCHAR(50) DEFAULT 'unnamed',
@@ -86,9 +90,9 @@ DROP TABLE t1;
 CREATE TABLE t1 (a INT NOT NULL, b VARCHAR(10) NOT NULL);
 INSERT INTO t1 VALUES (1, 'ok');
 INSERT INTO t1 VALUES (NULL, 'bad');
-ERROR 23000: Invalid operation: Column 'a' cannot be NULL
+ERROR 23000: Column 'a' cannot be null
 INSERT INTO t1 VALUES (1, NULL);
-ERROR 23000: Invalid operation: Column 'b' cannot be NULL
+ERROR 23000: Column 'b' cannot be null
 SELECT * FROM t1;
 a	b
 1	ok

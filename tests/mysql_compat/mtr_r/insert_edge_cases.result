@@ -31,6 +31,8 @@ id	a	b	c
 3	NULL	hello	NULL
 # --- INSERT with DEFAULT values ---
 DROP TABLE IF EXISTS t4;
+Warnings:
+Note	1051	Unknown table 'test.t4'
 CREATE TABLE t4 (
 id INT NOT NULL PRIMARY KEY,
 status VARCHAR(20) NOT NULL DEFAULT 'active',

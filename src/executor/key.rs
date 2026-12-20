@@ -578,6 +578,33 @@ pub fn for_lookup(datum: Datum, column: &DataType, toward: Toward) -> Lookup {
             None => convert(datum, column),
         };
     }
+    if let DataType::Bit(width) = *column {
+        let max_val: u64 = if width >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << width) - 1
+        };
+        return match whole_number(&datum, toward) {
+            Some((whole, exact)) => {
+                if whole < 0 {
+                    Lookup::Beyond(Ordering::Less)
+                } else if whole > i128::from(max_val) {
+                    Lookup::Beyond(Ordering::Greater)
+                } else {
+                    let d = Datum::Bit {
+                        value: whole as u64,
+                        width,
+                    };
+                    if exact {
+                        Lookup::Exact(d)
+                    } else {
+                        Lookup::Nearest(d)
+                    }
+                }
+            }
+            None => convert(datum, column),
+        };
+    }
     if matches!(column, DataType::Decimal { .. }) {
         // A decimal key orders by value whatever its scale, so the value
         // is looked up as it is, never rounded to the column's scale: 2.5

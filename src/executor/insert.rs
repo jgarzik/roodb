@@ -504,6 +504,15 @@ impl Executor for Insert {
                         && datum.is_null()
                     {
                         if is_multi_row || self.ignore {
+                            self.diagnostics.push(crate::sql::DiagnosticCondition {
+                                level: crate::sql::DiagnosticLevel::Warning,
+                                code: 1048,
+                                sqlstate: "23000".to_string(),
+                                message: format!(
+                                    "Column '{}' cannot be null",
+                                    self.columns[col_idx].name
+                                ),
+                            });
                             *datum = if let Some(ref default_expr) =
                                 self.columns[col_idx].default_value
                             {
@@ -512,8 +521,8 @@ impl Executor for Insert {
                                     Some(&self.user_variables),
                                 )
                             } else {
-                                super::datum::Datum::default_for_type(
-                                    &self.columns[col_idx].data_type,
+                                super::coerce::implicit_default_for_resolved_column(
+                                    &self.columns[col_idx],
                                 )
                             };
                         } else {

@@ -32,10 +32,10 @@ Phone	10
 TV	600
 SELECT product, SUM(profit), AVG(profit) FROM t1 GROUP BY product;
 product	SUM(profit)	AVG(profit)
-Calculator	275	68.75
-Computer	6900	1380
-Phone	10	10
-TV	600	120
+Calculator	275	68.7500
+Computer	6900	1380.0000
+Phone	10	10.0000
+TV	600	120.0000
 SELECT product, country_id, year, SUM(profit) FROM t1
 GROUP BY product, country_id, year;
 product	country_id	year	SUM(profit)
@@ -170,10 +170,10 @@ SELECT CONCAT(':',product,':'), SUM(profit), AVG(profit) FROM t1
 GROUP BY product
 ORDER BY product;
 CONCAT(':',product,':')	SUM(profit)	AVG(profit)
-:Calculator:	275	68.75
-:Computer:	6900	1380
-:Phone:	10	10
-:TV:	600	120
+:Calculator:	275	68.7500
+:Computer:	6900	1380.0000
+:Phone:	10	10.0000
+:TV:	600	120.0000
 drop table t1,t2;
 CREATE TABLE t1 (i int);
 INSERT INTO t1 VALUES(100);

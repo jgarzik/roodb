@@ -2654,6 +2654,29 @@ impl QueryEngine {
                 for col in columns {
                     emit_for(&col.data_type, &col.type_meta);
                 }
+                drop(emit_for);
+                for col in columns {
+                    if let Some(crate::catalog::EnumSetDef::Set(members)) = &col.enum_set {
+                        let col_coll = col.effective_collation();
+                        let mut seen: Vec<&str> = Vec::new();
+                        for m in members {
+                            let trimmed = m.trim_end_matches(' ');
+                            if seen.iter().any(|prev| {
+                                col_coll.cmp_str(prev, trimmed) == std::cmp::Ordering::Equal
+                            }) {
+                                self.session.diagnostics.push_note(
+                                    1291,
+                                    format!(
+                                        "Column '{}' has duplicated value '{}' in SET",
+                                        col.name, m
+                                    ),
+                                );
+                            } else {
+                                seen.push(trimmed);
+                            }
+                        }
+                    }
+                }
             }
             PhysicalPlan::AlterTable { ops, .. } => {
                 for op in ops {
@@ -4319,7 +4342,13 @@ impl QueryEngine {
                 temporary,
             } => {
                 if temporary {
-                    if self.drop_own_temp_table(&name) || if_exists {
+                    if self.drop_own_temp_table(&name) {
+                        TempDrop::Done
+                    } else if if_exists {
+                        self.session.diagnostics.push_note(
+                            1051,
+                            format!("Unknown table '{}.{}'", name.database, name.table),
+                        );
                         TempDrop::Done
                     } else {
                         TempDrop::Error(crate::executor::ExecutorError::TableNotFound(
@@ -4329,6 +4358,12 @@ impl QueryEngine {
                 } else if self.drop_own_temp_table(&name) {
                     TempDrop::Done
                 } else {
+                    if if_exists && self.catalog.read().get_table(&name).is_none() {
+                        self.session.diagnostics.push_note(
+                            1051,
+                            format!("Unknown table '{}.{}'", name.database, name.table),
+                        );
+                    }
                     TempDrop::Plan(Box::new(PhysicalPlan::DropTable {
                         name,
                         if_exists,
@@ -4352,7 +4387,12 @@ impl QueryEngine {
                         }
                     }
                     for name in names {
-                        self.drop_own_temp_table(&name);
+                        if !self.drop_own_temp_table(&name) && if_exists {
+                            self.session.diagnostics.push_note(
+                                1051,
+                                format!("Unknown table '{}.{}'", name.database, name.table),
+                            );
+                        }
                     }
                     return TempDrop::Done;
                 }
@@ -4383,6 +4423,18 @@ impl QueryEngine {
                                 name.to_string(),
                             ));
                         }
+                    }
+                } else {
+                    let missing: Vec<String> = {
+                        let catalog = self.catalog.read();
+                        ordinary
+                            .iter()
+                            .filter(|name| catalog.get_table(name).is_none())
+                            .map(|name| format!("Unknown table '{}.{}'", name.database, name.table))
+                            .collect()
+                    };
+                    for msg in missing {
+                        self.session.diagnostics.push_note(1051, msg);
                     }
                 }
                 TempDrop::PlanWithDeferredTemps {

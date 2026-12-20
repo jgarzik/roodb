@@ -272,17 +272,19 @@ fn coerce_enum_set(
                 Datum::Bytes(b) => std::str::from_utf8(b).unwrap_or(""),
                 _ => return enum_set_truncated(ctx, String::new()),
             };
+            // MySQL strips trailing spaces from the whole SET string once, NOT
+            // from individual comma-separated members before a comma (so 'd,A ,b'
+            // rejects 'A ' with Warning 1265 and stores 'b,d').
+            let s = s.trim_end_matches(' ');
             if s.is_empty() {
                 return Ok(CoercionOutcome::clean(Datum::String(String::new())));
             }
             let mut bits: u64 = 0;
             let mut had_invalid = false;
             for part in s.split(',') {
-                if let Some((idx, _)) = members
-                    .iter()
-                    .enumerate()
-                    .find(|(_, m)| enum_set_member_eq(part, m, collation))
-                {
+                if let Some((idx, _)) = members.iter().enumerate().find(|(_, m)| {
+                    collation.cmp_str(part, m.trim_end_matches(' ')) == std::cmp::Ordering::Equal
+                }) {
                     if idx < 64 {
                         bits |= 1u64 << idx;
                     }

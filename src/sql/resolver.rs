@@ -1823,10 +1823,11 @@ impl<'a> Resolver<'a> {
                     && !nullable
                     && matches!(resolved_expr, ResolvedExpr::Literal(Literal::Null))
                 {
-                    return Err(SqlError::InvalidOperation(format!(
-                        "Column '{}' cannot be NULL",
-                        col_name
-                    )));
+                    return Err(SqlError::mysql(
+                        1048,
+                        "23000",
+                        format!("Column '{}' cannot be null", col_name),
+                    ));
                 }
 
                 full_row[*col_idx] = resolved_expr;
@@ -7358,7 +7359,7 @@ impl<'a> Resolver<'a> {
                         .get(local_idx)
                         .copied()
                         .unwrap_or_default(),
-                    enum_set: None,
+                    enum_set: table_info.col_enum_sets.get(local_idx).cloned().flatten(),
                 }));
             }
             if let Some(vexpr) = table_info.view_exprs.get(&name.to_lowercase()) {
@@ -7367,15 +7368,7 @@ impl<'a> Resolver<'a> {
             Err(SqlError::ColumnNotFound(name.to_string()))
         } else {
             let mut found_expr: Option<ResolvedExpr> = None;
-            let mut found: Option<(
-                String,
-                String,
-                usize,
-                DataType,
-                bool,
-                crate::collation::CollationId,
-                crate::catalog::ColumnTypeMeta,
-            )> = None;
+            let mut found: Option<ResolvedColumn> = None;
             let lower_name = name.to_lowercase();
             for (table_alias, table_info) in &scope.tables {
                 if let Some((local_idx, col_info)) = table_info
@@ -7400,19 +7393,22 @@ impl<'a> Resolver<'a> {
                     } else {
                         name.to_string()
                     };
-                    found = Some((
-                        table_alias.clone(),
-                        display_col_name,
-                        global_idx,
-                        col_info.1.clone(),
-                        col_info.2,
-                        col_info.3,
-                        table_info
+                    found = Some(ResolvedColumn {
+                        table: table_alias.clone(),
+                        name: display_col_name,
+                        index: global_idx,
+                        data_type: col_info.1.clone(),
+                        nullable: col_info.2,
+                        default_value: None,
+                        is_outer_ref: is_outer,
+                        collation: col_info.3,
+                        type_meta: table_info
                             .col_metas
                             .get(local_idx)
                             .copied()
                             .unwrap_or_default(),
-                    ));
+                        enum_set: table_info.col_enum_sets.get(local_idx).cloned().flatten(),
+                    });
                 } else if let Some(vexpr) = table_info.view_exprs.get(&lower_name) {
                     if found.is_some() || found_expr.is_some() {
                         return Err(SqlError::AmbiguousColumn(name.to_string()));
@@ -7428,18 +7424,21 @@ impl<'a> Resolver<'a> {
                         if found.is_some() || found_expr.is_some() {
                             return Err(SqlError::AmbiguousColumn(name.to_string()));
                         }
-                        found = Some((
-                            odku_new
+                        found = Some(ResolvedColumn {
+                            table: odku_new
                                 .row_alias
                                 .clone()
                                 .unwrap_or_else(|| display_name.clone()),
-                            display_name.clone(),
-                            odku_new.offset + *col_idx,
-                            data_type.clone(),
-                            *nullable,
-                            *collation,
-                            Default::default(),
-                        ));
+                            name: display_name.clone(),
+                            index: odku_new.offset + *col_idx,
+                            data_type: data_type.clone(),
+                            nullable: *nullable,
+                            default_value: None,
+                            is_outer_ref: is_outer,
+                            collation: *collation,
+                            type_meta: Default::default(),
+                            enum_set: None,
+                        });
                     }
                 }
             }
@@ -7447,20 +7446,7 @@ impl<'a> Resolver<'a> {
                 return Ok(vexpr);
             }
             match found {
-                Some((tbl, col_name, index, data_type, nullable, collation, type_meta)) => {
-                    Ok(ResolvedExpr::Column(ResolvedColumn {
-                        table: tbl,
-                        name: col_name,
-                        index,
-                        data_type,
-                        nullable,
-                        default_value: None,
-                        is_outer_ref: is_outer,
-                        collation,
-                        type_meta,
-                        enum_set: None,
-                    }))
-                }
+                Some(col) => Ok(ResolvedExpr::Column(col)),
                 None => Err(SqlError::ColumnNotFound(name.to_string())),
             }
         }
@@ -8515,6 +8501,7 @@ struct TableInfo {
     database: Option<String>,
     columns: Vec<(String, DataType, bool, crate::collation::CollationId)>,
     col_metas: Vec<crate::catalog::ColumnTypeMeta>,
+    col_enum_sets: Vec<Option<std::sync::Arc<crate::catalog::EnumSetDef>>>,
     column_offset: usize,
     /// Optional mapping from exposed column index (e.g. aliased/subset view
     /// projection) to the physical column index in the underlying base table.
@@ -8687,6 +8674,11 @@ impl Scope {
                     })
                     .collect(),
                 col_metas: table_def.columns.iter().map(|c| c.type_meta).collect(),
+                col_enum_sets: table_def
+                    .columns
+                    .iter()
+                    .map(|c| c.enum_set.clone().map(std::sync::Arc::new))
+                    .collect(),
                 column_offset,
                 col_indices: None,
                 view_exprs: HashMap::new(),
@@ -8716,6 +8708,7 @@ impl Scope {
 
         let mut columns = Vec::with_capacity(entries.len());
         let mut col_metas = Vec::with_capacity(entries.len());
+        let mut col_enum_sets = Vec::with_capacity(entries.len());
         let mut col_indices = Vec::with_capacity(entries.len());
         for (base_idx, view_col_name) in entries {
             if let Some(c) = base_def.columns.get(base_idx) {
@@ -8726,6 +8719,7 @@ impl Scope {
                     c.effective_collation(),
                 ));
                 col_metas.push(c.type_meta);
+                col_enum_sets.push(c.enum_set.clone().map(std::sync::Arc::new));
                 col_indices.push(base_idx);
             }
         }
@@ -8747,6 +8741,7 @@ impl Scope {
                 database: None,
                 columns,
                 col_metas,
+                col_enum_sets,
                 column_offset,
                 col_indices: Some(col_indices),
                 view_exprs,
@@ -8782,6 +8777,7 @@ impl Scope {
                 database: database.map(str::to_string),
                 columns: columns.to_vec(),
                 col_metas: vec![Default::default(); columns.len()],
+                col_enum_sets: vec![None; columns.len()],
                 column_offset,
                 col_indices: None,
                 view_exprs: HashMap::new(),
@@ -11279,9 +11275,25 @@ fn convert_value(val: &sp::Value) -> SqlResult<Literal> {
             Ok(Literal::Blob(bytes))
         }
         sp::Value::SingleQuotedByteStringLiteral(s) => {
-            // B'10101' — binary bit string literal, convert to integer
-            let val = u64::from_str_radix(s, 2).unwrap_or(0);
-            Ok(Literal::UnsignedInteger(val))
+            // B'10101' — binary bit string literal. Fits in u64 up to 64 bits;
+            // wider literals (e.g. 67-bit b'111...1') are preserved as big-endian
+            // bytes so BIT(N) coercion can detect overflow (Warning/Error 1264).
+            if let Ok(val) = u64::from_str_radix(s, 2) {
+                Ok(Literal::UnsignedInteger(val))
+            } else if !s.is_empty() && s.bytes().all(|b| b == b'0' || b == b'1') {
+                let nbytes = s.len().div_ceil(8);
+                let mut bytes = vec![0u8; nbytes];
+                let pad = nbytes * 8 - s.len();
+                for (i, b) in s.bytes().enumerate() {
+                    if b == b'1' {
+                        let bit_pos = pad + i;
+                        bytes[bit_pos / 8] |= 1u8 << (7 - (bit_pos % 8));
+                    }
+                }
+                Ok(Literal::Blob(bytes))
+            } else {
+                Ok(Literal::UnsignedInteger(0))
+            }
         }
         _ => Err(SqlError::Unsupported(format!("Value: {:?}", val))),
     }

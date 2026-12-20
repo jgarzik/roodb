@@ -751,9 +751,48 @@ impl ExecExpr {
                         args: vec![arg],
                         collation,
                     };
+                    fn enum_members(e: &ResolvedExpr) -> Option<(&[String], CollationId)> {
+                        match e {
+                            ResolvedExpr::Column(c) => match c.enum_set.as_deref() {
+                                Some(crate::catalog::EnumSetDef::Enum(m)) => {
+                                    Some((m.as_slice(), c.collation))
+                                }
+                                _ => None,
+                            },
+                            _ => None,
+                        }
+                    }
                     if is_time_col(left) || is_time_col(right) {
                         l = wrap_fn("__TIME_TO_SORT_INT", l);
                         r = wrap_fn("__TIME_TO_SORT_INT", r);
+                    } else if let (Some((members, ecol)), true) =
+                        (enum_members(left), right.data_type().is_numeric())
+                    {
+                        let mut args = Vec::with_capacity(members.len() + 1);
+                        args.push(l);
+                        for m in members {
+                            args.push(ExecExpr::Literal(Datum::String(m.clone())));
+                        }
+                        l = ExecExpr::Function {
+                            name: "__ENUM_TO_INT".to_string(),
+                            name_upper: "__ENUM_TO_INT".to_string(),
+                            args,
+                            collation: ecol,
+                        };
+                    } else if let (Some((members, ecol)), true) =
+                        (enum_members(right), left.data_type().is_numeric())
+                    {
+                        let mut args = Vec::with_capacity(members.len() + 1);
+                        args.push(r);
+                        for m in members {
+                            args.push(ExecExpr::Literal(Datum::String(m.clone())));
+                        }
+                        r = ExecExpr::Function {
+                            name: "__ENUM_TO_INT".to_string(),
+                            name_upper: "__ENUM_TO_INT".to_string(),
+                            args,
+                            collation: ecol,
+                        };
                     } else if is_year_col(left) && !is_year_col(right) {
                         r = wrap_fn("__YEAR_COERCE", r);
                     } else if is_year_col(right) && !is_year_col(left) {

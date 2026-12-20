@@ -133,7 +133,7 @@ impl TypeChecker {
         // Check filter is boolean
         if let Some(filter) = filter {
             Self::check_is_boolean(filter)?;
-            Self::check_expr_subqueries(filter, sql_mode)?;
+            Self::check_expr_subqueries_inner(filter, sql_mode, true)?;
         }
 
         Ok(())
@@ -143,34 +143,53 @@ impl TypeChecker {
     fn check_delete(filter: &Option<ResolvedExpr>, sql_mode: SqlMode) -> SqlResult<()> {
         if let Some(filter) = filter {
             Self::check_is_boolean(filter)?;
-            Self::check_expr_subqueries(filter, sql_mode)?;
+            Self::check_expr_subqueries_inner(filter, sql_mode, true)?;
         }
         Ok(())
     }
 
-    /// Enforce MySQL 8.0 error 1525 (`ER_WRONG_VALUE`) when comparing a
-    /// `DATE`/`DATETIME`/`TIMESTAMP` column against an invalid temporal string
-    /// literal (such as `'2005-12-01 24:00:00'` or `'2000-02-30'`).
+    /// Enforce MySQL 8.0 error 1525 (`ER_WRONG_VALUE`, or 1292
+    /// `ER_TRUNCATED_WRONG_VALUE` in DML `UPDATE`/`DELETE` predicates) when
+    /// comparing a `DATE`/`DATETIME`/`TIMESTAMP` column against an invalid
+    /// temporal string literal.
     fn check_temporal_literal_cmp(
         col_side: &ResolvedExpr,
         lit_side: &ResolvedExpr,
         sql_mode: SqlMode,
+        in_dml: bool,
     ) -> SqlResult<()> {
-        if !matches!(col_side, ResolvedExpr::Column(c) if c.data_type == DataType::Timestamp) {
+        let ResolvedExpr::Column(col) = col_side else {
+            return Ok(());
+        };
+        if col.data_type != DataType::Timestamp {
             return Ok(());
         }
         let ResolvedExpr::Literal(Literal::String(s)) = lit_side else {
             return Ok(());
         };
         let trimmed = s.trim();
-        // Zero dates (`0000-00-00`) are permitted in WHERE comparisons even under
-        // NO_ZERO_DATE; only structurally/calendrically impossible values fail with 1525.
-        let cmp_mode = sql_mode.without_zero_date_flags();
+        let cmp_mode = if sql_mode.is_strict()
+            && sql_mode.contains(SqlMode::NO_ZERO_DATE)
+            && !sql_mode.contains(SqlMode::ALLOW_INVALID_DATES)
+        {
+            sql_mode
+        } else {
+            sql_mode.without_zero_date_flags()
+        };
         if !crate::executor::coerce::is_plausible_temporal_string(trimmed, cmp_mode) {
+            let kind_name = match col.type_meta.temporal_kind {
+                crate::catalog::TemporalKind::Date => "DATE",
+                _ => "DATETIME",
+            };
+            let (code, state) = if in_dml {
+                (1292, "22007")
+            } else {
+                (1525, "HY000")
+            };
             return Err(SqlError::mysql(
-                1525,
-                "HY000",
-                format!("Incorrect DATETIME value: '{s}'"),
+                code,
+                state,
+                format!("Incorrect {kind_name} value: '{s}'"),
             ));
         }
         Ok(())
@@ -178,6 +197,14 @@ impl TypeChecker {
 
     /// Recursively check any subqueries nested inside an expression.
     fn check_expr_subqueries(expr: &ResolvedExpr, sql_mode: SqlMode) -> SqlResult<()> {
+        Self::check_expr_subqueries_inner(expr, sql_mode, false)
+    }
+
+    fn check_expr_subqueries_inner(
+        expr: &ResolvedExpr,
+        sql_mode: SqlMode,
+        in_dml: bool,
+    ) -> SqlResult<()> {
         match expr {
             ResolvedExpr::ScalarSubquery { query, .. }
             | ResolvedExpr::ExistsSubquery { query, .. } => Self::check_query(query, sql_mode),
@@ -202,18 +229,18 @@ impl TypeChecker {
                         | crate::planner::logical::BinaryOp::Gt
                         | crate::planner::logical::BinaryOp::GtEq
                 ) {
-                    Self::check_temporal_literal_cmp(left, right, sql_mode)?;
-                    Self::check_temporal_literal_cmp(right, left, sql_mode)?;
+                    Self::check_temporal_literal_cmp(left, right, sql_mode, in_dml)?;
+                    Self::check_temporal_literal_cmp(right, left, sql_mode, in_dml)?;
                 }
-                Self::check_expr_subqueries(left, sql_mode)?;
-                Self::check_expr_subqueries(right, sql_mode)
+                Self::check_expr_subqueries_inner(left, sql_mode, in_dml)?;
+                Self::check_expr_subqueries_inner(right, sql_mode, in_dml)
             }
             ResolvedExpr::UnaryOp { expr: inner, .. }
             | ResolvedExpr::Cast { expr: inner, .. }
             | ResolvedExpr::IsNull { expr: inner, .. }
             | ResolvedExpr::BooleanTest { expr: inner, .. }
             | ResolvedExpr::Collate { expr: inner, .. } => {
-                Self::check_expr_subqueries(inner, sql_mode)
+                Self::check_expr_subqueries_inner(inner, sql_mode, in_dml)
             }
             ResolvedExpr::Function { args, order_by, .. } => {
                 for a in args {

@@ -239,7 +239,15 @@ pub fn format_duplicate_key_datum(
             let nbytes = ((*width as usize).max(1)).div_ceil(8);
             let be = value.to_be_bytes();
             let slice = &be[8 - nbytes..];
-            String::from_utf8_lossy(slice).into_owned()
+            let mut out = String::with_capacity(slice.len() * 4);
+            for &b in slice {
+                if (0x20..=0x7E).contains(&b) {
+                    out.push(b as char);
+                } else {
+                    out.push_str(&format!("\\x{b:02X}"));
+                }
+            }
+            out
         }
         other => other.to_display_string(),
     }
@@ -905,7 +913,7 @@ mod tests {
                 &ColumnTypeMeta::default(),
                 None
             ),
-            "\x01"
+            "\\x01"
         );
     }
 }

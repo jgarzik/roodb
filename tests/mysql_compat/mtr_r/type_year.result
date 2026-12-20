@@ -181,8 +181,8 @@ INSERT INTO t1 VALUES (1,'zhangsan','class1','2014-01-14 15:32:17'),
 SELECT COUNT(DISTINCT name), AVG(YEAR(date1)) AS aa, class
 FROM t1 GROUP BY class ORDER BY aa;
 COUNT(DISTINCT name)	aa	class
-2	2002	class2
-2	2013.5	class1
+2	2002.0000	class2
+2	2013.5000	class1
 DROP TABLE t1;
 #
 # Bug#29668676 DATA TRUNCATION ERROR
