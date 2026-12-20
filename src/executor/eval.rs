@@ -2683,6 +2683,42 @@ pub(crate) fn eval_function_upper(
             }
         }
 
+        "__HEX_SINGLE_BYTE" => {
+            if args.len() != 1 {
+                return Err(ExecutorError::InvalidOperation(
+                    "HEX requires 1 argument".to_string(),
+                ));
+            }
+            match &args[0] {
+                Datum::Null => Ok(Datum::Null),
+                Datum::String(s) => {
+                    let mut hex = String::with_capacity(s.len() * 2);
+                    for ch in s.chars() {
+                        if (ch as u32) <= 0xFF {
+                            use std::fmt::Write as _;
+                            let _ = write!(hex, "{:02X}", ch as u8);
+                        } else {
+                            let mut buf = [0u8; 4];
+                            for b in ch.encode_utf8(&mut buf).as_bytes() {
+                                use std::fmt::Write as _;
+                                let _ = write!(hex, "{:02X}", b);
+                            }
+                        }
+                    }
+                    Ok(Datum::String(hex))
+                }
+                Datum::Bytes(b) => {
+                    let hex: String = b.iter().map(|byte| format!("{:02X}", byte)).collect();
+                    Ok(Datum::String(hex))
+                }
+                Datum::Int(i) => Ok(Datum::String(format!("{:X}", i))),
+                _ => Ok(Datum::String(format!(
+                    "{:X}",
+                    args[0].as_int().unwrap_or(0)
+                ))),
+            }
+        }
+
         "UNHEX" => {
             if args.len() != 1 {
                 return Err(ExecutorError::InvalidOperation(
@@ -6965,6 +7001,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "_ROODB_INSERT",
     "_ROODB_MOD",
     "__EXTRACT",
+    "__HEX_SINGLE_BYTE",
     "__INTERVAL",
 ];
 

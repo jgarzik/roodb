@@ -157,7 +157,13 @@ pub fn coerce_for_column_def(
     if let Some(enum_set) = col.coerce_enum_set() {
         return coerce_enum_set(datum, enum_set, col.coerce_collation(), ctx);
     }
-    coerce_for_column(datum, col.coerce_data_type(), col.coerce_type_meta(), ctx)
+    coerce_for_column_with_collation(
+        datum,
+        col.coerce_data_type(),
+        col.coerce_type_meta(),
+        col.coerce_collation(),
+        ctx,
+    )
 }
 
 fn enum_set_member_eq(candidate: &str, member: &str, collation: CollationId) -> bool {
@@ -312,6 +318,16 @@ pub fn coerce_for_column(
     meta: &ColumnTypeMeta,
     ctx: CoerceContext<'_>,
 ) -> ExecutorResult<CoercionOutcome> {
+    coerce_for_column_with_collation(datum, data_type, meta, CollationId::DEFAULT, ctx)
+}
+
+fn coerce_for_column_with_collation(
+    datum: Datum,
+    data_type: &DataType,
+    meta: &ColumnTypeMeta,
+    collation: CollationId,
+    ctx: CoerceContext<'_>,
+) -> ExecutorResult<CoercionOutcome> {
     if datum.is_null() {
         return Ok(CoercionOutcome::clean(Datum::Null));
     }
@@ -327,11 +343,13 @@ pub fn coerce_for_column(
             coerce_decimal(datum, *precision, *scale, meta, ctx)
         }
         DataType::Float | DataType::Double => coerce_float(datum, data_type, meta, ctx),
-        DataType::Varchar(max_chars) => coerce_string(datum, Some(*max_chars), ctx),
+        DataType::Varchar(max_chars) => {
+            coerce_string(datum, Some(*max_chars), meta, collation, ctx)
+        }
         DataType::Text if meta.text_kind == crate::catalog::TextKind::Time => {
             coerce_time(datum, meta, ctx)
         }
-        DataType::Text => coerce_string(datum, None, ctx),
+        DataType::Text => coerce_string(datum, None, meta, collation, ctx),
         DataType::Blob => coerce_blob(datum, meta, ctx),
         DataType::Bit(width) => coerce_bit(datum, *width, ctx),
         DataType::Boolean => coerce_boolean(datum, ctx),
@@ -1465,13 +1483,33 @@ fn parse_leading_f64(trimmed: &str) -> Option<(f64, bool)> {
     Some((val, has_trailing))
 }
 
+fn is_single_byte_charset(cs: crate::collation::CharsetId) -> bool {
+    use crate::collation::CharsetId;
+    matches!(
+        cs,
+        CharsetId::Latin1
+            | CharsetId::Latin2
+            | CharsetId::Latin5
+            | CharsetId::Ascii
+            | CharsetId::Koi8r
+            | CharsetId::Cp1250
+            | CharsetId::Cp1251
+            | CharsetId::Cp866
+    )
+}
+
 fn coerce_string(
     datum: Datum,
     max_chars: Option<u32>,
+    meta: &ColumnTypeMeta,
+    collation: CollationId,
     ctx: CoerceContext<'_>,
 ) -> ExecutorResult<CoercionOutcome> {
-    let s = match datum {
+    let mut s = match datum {
         Datum::String(s) => s,
+        Datum::Bytes(b) if is_single_byte_charset(collation.charset()) => {
+            b.into_iter().map(char::from).collect()
+        }
         Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
         Datum::Bool(b) => if b { "1" } else { "0" }.to_string(),
         other => other.to_display_string(),
@@ -1501,8 +1539,14 @@ fn coerce_string(
             } else {
                 DiagnosticLevel::Warning
             };
+            let final_val =
+                if meta.fixed_char && !ctx.sql_mode.contains(SqlMode::PAD_CHAR_TO_FULL_LENGTH) {
+                    truncated.trim_end_matches(' ').to_string()
+                } else {
+                    truncated
+                };
             return Ok(CoercionOutcome::with_diag(
-                Datum::String(truncated),
+                Datum::String(final_val),
                 level,
                 1265,
                 format!(
@@ -1511,6 +1555,11 @@ fn coerce_string(
                 ),
             ));
         }
+    }
+
+    if meta.fixed_char && !ctx.sql_mode.contains(SqlMode::PAD_CHAR_TO_FULL_LENGTH) {
+        let trimmed_len = s.trim_end_matches(' ').len();
+        s.truncate(trimmed_len);
     }
 
     Ok(CoercionOutcome::clean(Datum::String(s)))
@@ -3058,5 +3107,23 @@ mod tests {
             assert_eq!(inv.value, Datum::String("0000-00-00".into()));
             assert_eq!(inv.diagnostics[0].code, 1265, "for input {bad:?}");
         }
+    }
+
+    #[test]
+    fn char_trailing_spaces_trimmed_and_latin1_bytes_preserved() {
+        let char_col = ColumnDef::new("c1", DataType::Varchar(10))
+            .type_meta(ColumnTypeMeta {
+                fixed_char: true,
+                ..Default::default()
+            })
+            .collation(CollationId::Latin1SwedishCi);
+        let res =
+            coerce_for_column_def(Datum::String("a   ".into()), &char_col, strict_ctx()).unwrap();
+        assert_eq!(res.value, Datum::String("a".into()));
+
+        // Raw latin1 byte 0x80 survives without UTF-8 replacement character U+FFFD
+        let res_byte =
+            coerce_for_column_def(Datum::Bytes(vec![0x80]), &char_col, strict_ctx()).unwrap();
+        assert_eq!(res_byte.value, Datum::String("\u{0080}".into()));
     }
 }

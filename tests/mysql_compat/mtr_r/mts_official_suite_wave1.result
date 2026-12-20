@@ -24,9 +24,15 @@ SELECT 0b10101 + 0, 0b0 + 0, 0b11111111 + 0, '0b101';
 SELECT POSITION(BINARY 'll' IN 'hello'), POSITION('A' IN BINARY 'a');
 POSITION(BINARY 'll' IN 'hello')	POSITION('A' IN BINARY 'a')
 3	0
+Warnings:
+Warning	1287	'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+Warning	1287	'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
 SELECT BINARY 'a' = 'A', BINARY 'a' = 'a';
 BINARY 'a' = 'A'	BINARY 'a' = 'a'
 0	1
+Warnings:
+Warning	1287	'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
+Warning	1287	'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead
 CREATE TABLE w1_a (id INT PRIMARY KEY, name VARCHAR(20));
 CREATE TABLE w1_b (id INT PRIMARY KEY, score INT);
 INSERT INTO w1_a VALUES (1, 'Alpha'), (2, 'Beta');

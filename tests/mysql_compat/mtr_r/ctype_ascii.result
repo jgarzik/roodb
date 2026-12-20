@@ -20,7 +20,7 @@ count(*)
 91
 select t1a.a, t1b.a from t1 as t1a, t1 as t1b where t1a.a=t1b.a order by t1a.a, t1b.a;
 a	a
- 	 
+	
 _	_
 ,	,
 ;	;

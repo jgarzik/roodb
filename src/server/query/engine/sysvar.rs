@@ -911,6 +911,7 @@ impl QueryEngine {
                 Ok(())
             }
             SysVar::CollationConnection | SysVar::CollationServer | SysVar::CollationDatabase => {
+                let mut explicit_non_default = false;
                 let col = match rhs {
                     RhsValue::Default => {
                         if global {
@@ -927,11 +928,23 @@ impl QueryEngine {
                         }
                     }
                     other => {
+                        explicit_non_default = true;
                         let s = rhs_to_string(var.sql_name(), other)?;
                         CollationId::from_name(&s)
                             .ok_or_else(|| (1273, "HY000", format!("Unknown collation: '{s}'")))?
                     }
                 };
+                if explicit_non_default && col.charset() == crate::collation::CharsetId::Utf8mb3 {
+                    self.session.add_warning(
+                        "Warning",
+                        3778,
+                        format!(
+                            "'{}' is a collation of the deprecated character set UTF8MB3. \
+                             Please consider using UTF8MB4 with an appropriate collation instead.",
+                            col.sql_name()
+                        ),
+                    );
+                }
                 match var {
                     SysVar::CollationConnection => {
                         if global {

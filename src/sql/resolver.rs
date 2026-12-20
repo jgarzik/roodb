@@ -788,6 +788,7 @@ impl<'a> Resolver<'a> {
 
         let db_collation = self.catalog.database_collation(&name.database);
         let table_collation = extract_create_table_collation(&create.table_options, db_collation)?;
+        self.warn_create_table_options_charset(&create.table_options);
 
         let mut columns = Vec::new();
         let constraints = Vec::new();
@@ -805,6 +806,7 @@ impl<'a> Resolver<'a> {
 
         for col in &create.columns {
             let col_def = convert_column_def_with_default(col, table_collation)?;
+            self.warn_column_def_charset(col);
             let lower = col_def.name.to_ascii_lowercase();
             if !seen_cols.insert(lower.clone()) {
                 return Err(SqlError::mysql(
@@ -1011,6 +1013,7 @@ impl<'a> Resolver<'a> {
                 } => {
                     let mut col =
                         convert_column_def_with_default(column_def, effective_table_collation)?;
+                    self.warn_column_def_charset(column_def);
                     let inline_primary_key = column_def
                         .options
                         .iter()
@@ -1108,6 +1111,10 @@ impl<'a> Resolver<'a> {
                         opts.collation.as_deref(),
                         effective_table_collation,
                     )?;
+                    self.warn_deprecated_charset_collation(
+                        opts.charset.as_deref(),
+                        opts.collation.as_deref(),
+                    );
                     ops.push(AlterTableOp::ModifyColumn {
                         name: col_name.value.clone(),
                         data_type: new_type,
@@ -1152,6 +1159,10 @@ impl<'a> Resolver<'a> {
                         opts.collation.as_deref(),
                         effective_table_collation,
                     )?;
+                    self.warn_deprecated_charset_collation(
+                        opts.charset.as_deref(),
+                        opts.collation.as_deref(),
+                    );
                     ops.push(AlterTableOp::ChangeColumn {
                         old_name: old_name.value.clone(),
                         new_name: new_name.value.clone(),
@@ -6437,6 +6448,17 @@ impl<'a> Resolver<'a> {
                     sp::FunctionArguments::None => Vec::new(),
                     _ => return Err(SqlError::Unsupported("Function arguments".to_string())),
                 };
+                if name == "__BINARY_EXPR" && args.len() == 1 {
+                    self.push_warning(
+                        1287,
+                        "HY000",
+                        "'BINARY expr' is deprecated and will be removed in a future release. Please use CAST instead",
+                    );
+                    return Ok(ResolvedExpr::Cast {
+                        expr: Box::new(args.into_iter().next().expect("checked len == 1")),
+                        target_type: DataType::Blob,
+                    });
+                }
                 if !name.contains('.') {
                     check_native_arity(&name, raw_arg_count)?;
                 }
@@ -6610,6 +6632,33 @@ impl<'a> Resolver<'a> {
                         .collect();
                     crate::collation::derive_collation_many(&attrs, &name, for_cmp)?;
                 }
+
+                let name = if name == "HEX" && args.len() == 1 {
+                    let cs = args[0]
+                        .collation_attr(self.connection_collation)
+                        .collation
+                        .charset();
+                    let is_single_byte = matches!(
+                        cs,
+                        crate::collation::CharsetId::Latin1
+                            | crate::collation::CharsetId::Latin2
+                            | crate::collation::CharsetId::Latin5
+                            | crate::collation::CharsetId::Ascii
+                            | crate::collation::CharsetId::Koi8r
+                            | crate::collation::CharsetId::Cp1250
+                            | crate::collation::CharsetId::Cp1251
+                            | crate::collation::CharsetId::Cp866
+                    );
+                    if is_single_byte
+                        && matches!(args[0].data_type(), DataType::Varchar(_) | DataType::Text)
+                    {
+                        "__HEX_SINGLE_BYTE".to_string()
+                    } else {
+                        name
+                    }
+                } else {
+                    name
+                };
 
                 Ok(ResolvedExpr::Function {
                     name,
@@ -6912,6 +6961,7 @@ impl<'a> Resolver<'a> {
                             cs_name.to_string(),
                         ))
                     })?;
+                self.warn_deprecated_charset_collation(Some(cs_name), None);
                 let inner = self.resolve_expr(value, scope)?;
                 Ok(ResolvedExpr::Collate {
                     expr: Box::new(inner),
@@ -11324,6 +11374,103 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
 }
 
 impl<'a> Resolver<'a> {
+    fn warn_deprecated_charset_collation(
+        &self,
+        charset_name: Option<&str>,
+        collation_name: Option<&str>,
+    ) {
+        if charset_name.is_some_and(|c| c.eq_ignore_ascii_case("utf8")) {
+            self.push_warning(
+                3719,
+                "HY000",
+                "'utf8' is currently an alias for the character set UTF8MB3, but will be an alias \
+                 for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be \
+                 unambiguous.",
+            );
+        }
+        if let Some(col_name) = collation_name {
+            if col_name != crate::sql::parser::BINARY_COLLATE_SENTINEL {
+                if let Some(col) = crate::collation::CollationId::from_name(col_name) {
+                    if col.charset() == crate::collation::CharsetId::Utf8mb3 {
+                        self.push_warning(
+                            3778,
+                            "HY000",
+                            format!(
+                                "'{}' is a collation of the deprecated character set UTF8MB3. \
+                                 Please consider using UTF8MB4 with an appropriate collation instead.",
+                                col.sql_name()
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn warn_column_def_charset(&self, col: &sp::ColumnDef) {
+        let mut cs: Option<String> = None;
+        let mut coll: Option<String> = None;
+        for option in &col.options {
+            match &option.option {
+                sp::ColumnOption::CharacterSet(name) => {
+                    cs = Some(
+                        name.0
+                            .last()
+                            .map(|p| p.to_string().trim_matches('`').to_string())
+                            .unwrap_or_default(),
+                    );
+                }
+                sp::ColumnOption::Collation(name) => {
+                    coll = Some(
+                        name.0
+                            .last()
+                            .map(|p| p.to_string().trim_matches('`').to_string())
+                            .unwrap_or_default(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        self.warn_deprecated_charset_collation(cs.as_deref(), coll.as_deref());
+    }
+
+    fn warn_create_table_options_charset(&self, opts: &sp::CreateTableOptions) {
+        let list = match opts {
+            sp::CreateTableOptions::Plain(v)
+            | sp::CreateTableOptions::With(v)
+            | sp::CreateTableOptions::Options(v)
+            | sp::CreateTableOptions::TableProperties(v) => v.as_slice(),
+            sp::CreateTableOptions::None => return,
+        };
+        let mut cs: Option<String> = None;
+        let mut coll: Option<String> = None;
+        for opt in list {
+            if let sp::SqlOption::KeyValue { key, value } = opt {
+                let k = key.value.to_ascii_uppercase();
+                let val_str = match value {
+                    sp::Expr::Identifier(id) => id.value.clone(),
+                    sp::Expr::Value(v) => match &v.value {
+                        sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s) => {
+                            s.clone()
+                        }
+                        _ => value.to_string().trim_matches('\'').to_string(),
+                    },
+                    _ => value.to_string().trim_matches('`').to_string(),
+                };
+                if k == "CHARSET"
+                    || k == "DEFAULT CHARSET"
+                    || k == "CHARACTER SET"
+                    || k == "DEFAULT CHARACTER SET"
+                {
+                    cs = Some(val_str);
+                } else if k == "COLLATE" || k == "DEFAULT COLLATE" {
+                    coll = Some(val_str);
+                }
+            }
+        }
+        self.warn_deprecated_charset_collation(cs.as_deref(), coll.as_deref());
+    }
+
     /// Normalize a string or integer temporal literal compared against a `DATE`,
     /// `DATETIME`, or `TIMESTAMP` column so equality, range predicates, `BETWEEN`,
     /// `IN`, and index lookups match MySQL temporal semantics.

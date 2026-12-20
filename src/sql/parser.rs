@@ -1014,14 +1014,65 @@ pub const ALTER_TBL_NOOP_SENTINEL: &str = "__roodb_tbl_noop__";
 /// (e.g. `VARCHAR(10) BINARY`), resolved to the column charset's binary collation.
 pub const BINARY_COLLATE_SENTINEL: &str = "__roodb_binary__";
 
+/// Unescape a raw MySQL quoted string body (from `Tokenizer::with_unescape(false)`)
+/// using MySQL 8.0's exact escape table: only `\0`, `\'`, `\"`, `\b`, `\n`, `\r`,
+/// `\t`, `\Z`, `\\`, `\%`, `\_` are special; any other `\X` (such as `\a`, `\f`,
+/// `\v`) drops the backslash and yields `X`.
+fn mysql_unescape_string(raw: &str, quote: char) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == quote && chars.peek() == Some(&quote) {
+            chars.next();
+            out.push(quote);
+        } else if c == '\\' {
+            match chars.next() {
+                Some('0') => out.push('\0'),
+                Some('\'') => out.push('\''),
+                Some('"') => out.push('"'),
+                Some('b') => out.push('\x08'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('Z') => out.push('\x1a'),
+                Some('\\') => out.push('\\'),
+                Some('%') => {
+                    out.push('\\');
+                    out.push('%');
+                }
+                Some('_') => {
+                    out.push('\\');
+                    out.push('_');
+                }
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn mysql_unescape_string_tokens(tokens: &mut [TokenWithSpan]) {
+    for tok in tokens.iter_mut() {
+        match &mut tok.token {
+            Token::SingleQuotedString(s) => *s = mysql_unescape_string(s, '\''),
+            Token::DoubleQuotedString(s) => *s = mysql_unescape_string(s, '"'),
+            _ => {}
+        }
+    }
+}
+
 /// `sql`'s statements, read by sqlparser's MySQL dialect with a user
 /// variable named by a quoted name read as MySQL reads it (see
 /// [`join_quoted_user_variables`]).
 pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
     let dialect = MySqlDialect {};
     let mut tokens = Tokenizer::new(&dialect, sql)
-        .with_unescape(true)
+        .with_unescape(false)
         .tokenize_with_location()?;
+    mysql_unescape_string_tokens(&mut tokens);
     join_quoted_user_variables(&mut tokens);
     parenthesize_json_arrow_ops(&mut tokens);
     SqlParser::new(&dialect)
@@ -3629,7 +3680,7 @@ impl Parser {
             if let (Some(bin_start), Some(op_start), Some(op_end)) = (bin_start, op_start, op_end) {
                 if bin_start < op_start && op_start < op_end && op_end <= sql.len() {
                     let operand_sql = &sql[op_start..op_end];
-                    edits.push((bin_start, op_end, format!("CAST({operand_sql} AS BINARY)")));
+                    edits.push((bin_start, op_end, format!("__BINARY_EXPR({operand_sql})")));
                     i = end_idx + 1;
                     continue;
                 }
@@ -4515,6 +4566,34 @@ mod tests {
             err.to_string(),
             "You have an error in your SQL syntax; check the manual that corresponds to \
              your MySQL server version for the right syntax to use near ':11:11 WHERE c2=NULL' at line 1"
+        );
+    }
+
+    #[test]
+    fn mysql_string_backslash_escapes() {
+        let stmts =
+            parse_statements(r"SELECT '\a', '\f', '\v', '\n', '\t', '\%', '\_', '\\', ''''")
+                .unwrap();
+        let Statement::Query(q) = &stmts[0] else {
+            panic!("expected query");
+        };
+        let sp::SetExpr::Select(sel) = q.body.as_ref() else {
+            panic!("expected select");
+        };
+        let vals: Vec<String> = sel
+            .projection
+            .iter()
+            .map(|p| match p {
+                sp::SelectItem::UnnamedExpr(sp::Expr::Value(v)) => match &v.value {
+                    sp::Value::SingleQuotedString(s) => s.clone(),
+                    other => panic!("unexpected value: {other:?}"),
+                },
+                other => panic!("unexpected proj: {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            vals,
+            vec!["a", "f", "v", "\n", "\t", r"\%", r"\_", r"\", "'"]
         );
     }
 }
