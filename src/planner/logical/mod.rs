@@ -1268,6 +1268,8 @@ pub enum AlterTableOp {
     DefaultCollation(crate::collation::CollationId),
     /// `ALTER TABLE t CONVERT TO CHARACTER SET ... [COLLATE ...]` (re-collates all string columns).
     ConvertToCollation(crate::collation::CollationId),
+    /// `ALTER TABLE t ORDER BY col [ASC|DESC], ...` (physically reorders keyless tables).
+    OrderBy(Vec<(String, bool)>),
 }
 
 #[derive(Debug, Clone)]

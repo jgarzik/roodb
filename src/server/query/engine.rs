@@ -3469,6 +3469,7 @@ impl QueryEngine {
                 interrupt: Some(&self.interrupt),
                 foreign_key_checks: self.session.foreign_key_checks,
                 fks_to_validate,
+                order_by: outcome.order_by,
             })
             .await
             .map_err(ddl_job_to_proto)?;

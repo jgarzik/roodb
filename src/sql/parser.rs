@@ -1008,6 +1008,9 @@ pub const ALTER_DB_SENTINEL: &str = "__roodb_alter_db__";
 pub const ALTER_TBL_CHARSET_SENTINEL: &str = "__roodb_tbl_charset__";
 pub const ALTER_TBL_CONVERT_SENTINEL: &str = "__roodb_tbl_convert__";
 pub const ALTER_TBL_COMMENT_SENTINEL: &str = "__roodb_tbl_comment__";
+/// Sentinel column name used to carry `ALTER TABLE t ORDER BY c1 [ASC|DESC], ...`
+/// through `AlterColumn`.
+pub const ALTER_TBL_ORDER_BY_SENTINEL: &str = "__roodb_tbl_order_by__";
 /// Sentinel column name used to carry accepted no-op table options in `ALTER TABLE`
 /// (e.g. `ALTER TABLE t COMMENT 'text'`, `ALTER TABLE t ORDER BY a, b`).
 pub const ALTER_TBL_NOOP_SENTINEL: &str = "__roodb_tbl_noop__";
@@ -3320,14 +3323,22 @@ impl Parser {
                 {
                     let mut k = idx + 2;
                     let mut end_tok = None;
+                    let mut items: Vec<String> = Vec::new();
                     while k < toks.len() {
                         if is_ident_tok(k) {
+                            let col = unquote_ident(&toks[k]);
+                            let mut dir = "A";
                             end_tok = Some(k);
                             k += 1;
-                            if word_eq(k, "ASC") || word_eq(k, "DESC") {
+                            if word_eq(k, "ASC") {
+                                end_tok = Some(k);
+                                k += 1;
+                            } else if word_eq(k, "DESC") {
+                                dir = "D";
                                 end_tok = Some(k);
                                 k += 1;
                             }
+                            items.push(format!("{col}\x1e{dir}"));
                             if toks.get(k).is_some_and(|t| t.kind == TokKind::Comma)
                                 && is_ident_tok(k + 1)
                                 && !(word_eq(k + 1, "ADD")
@@ -3354,11 +3365,12 @@ impl Parser {
                         break;
                     }
                     if let Some(et) = end_tok {
-                        let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                        let sentinel = quote_backtick(ALTER_TBL_ORDER_BY_SENTINEL);
+                        let spec = items.join("\x1f").replace('\'', "''");
                         edits.push((
                             toks[idx].start,
                             toks[et].end,
-                            format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                            format!("ALTER COLUMN {sentinel} SET DEFAULT '{spec}'"),
                         ));
                         idx = k;
                         continue;

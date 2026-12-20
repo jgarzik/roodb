@@ -160,6 +160,9 @@ pub struct AlterOpsOutcome {
     /// Foreign keys newly added that must be verified against existing rows
     /// when `foreign_key_checks = 1`.
     pub fks_to_validate: Vec<crate::catalog::ForeignKeyDef>,
+    /// Physical row ordering requested by `ALTER TABLE ... ORDER BY ...`
+    /// as `(column_index, ascending, collation)`.
+    pub order_by: Vec<(usize, bool, crate::collation::CollationId)>,
 }
 
 /// Apply a sequence of resolved `ALTER TABLE` operations to a cloned `TableDef`.
@@ -958,6 +961,20 @@ pub fn apply_alter_table_ops(
                     }
                 }
             }
+
+            AlterTableOp::OrderBy(items) => {
+                for (col_name, _) in items {
+                    if def.get_column_ci(col_name).is_none() {
+                        return Err(ExecutorError::ColumnNotFound {
+                            table: def.name.table.clone(),
+                            column: col_name.clone(),
+                        });
+                    }
+                }
+                if def.primary_index().is_none() {
+                    return Err(needs_rebuild("ALTER TABLE ... ORDER BY"));
+                }
+            }
         }
     }
 
@@ -967,6 +984,7 @@ pub fn apply_alter_table_ops(
         requested_auto_inc,
         checks_to_validate,
         fks_to_validate,
+        order_by: Vec::new(),
     })
 }
 
@@ -1790,6 +1808,17 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     }
                 }
             }
+
+            AlterTableOp::OrderBy(items) => {
+                for (col_name, _) in items {
+                    if def.get_column_ci(col_name).is_none() {
+                        return Err(ExecutorError::ColumnNotFound {
+                            table: def.name.table.clone(),
+                            column: col_name.clone(),
+                        });
+                    }
+                }
+            }
         }
     }
 
@@ -1827,10 +1856,29 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
 
     super::constraints::validate_and_compile_generated_columns(def, catalog)?;
 
+    let mut order_by = Vec::new();
+    for op in ops {
+        if let AlterTableOp::OrderBy(items) = op {
+            order_by.clear();
+            for (col_name, asc) in items {
+                let idx = def
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                    .ok_or_else(|| ExecutorError::ColumnNotFound {
+                        table: def.name.table.clone(),
+                        column: col_name.clone(),
+                    })?;
+                order_by.push((idx, *asc, def.columns[idx].effective_collation()));
+            }
+        }
+    }
+
     Ok(AlterOpsOutcome {
         requested_auto_inc,
         checks_to_validate,
         fks_to_validate,
+        order_by,
     })
 }
 

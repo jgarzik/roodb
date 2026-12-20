@@ -1178,7 +1178,7 @@ impl<'a> Resolver<'a> {
         use crate::sql::parser::{
             ALTER_CHECK_ENF_PREFIX, ALTER_DROP_CHECK_PREFIX, ALTER_INDEX_VIS_PREFIX,
             ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL, ALTER_TBL_COMMENT_SENTINEL,
-            ALTER_TBL_CONVERT_SENTINEL, ALTER_TBL_NOOP_SENTINEL,
+            ALTER_TBL_CONVERT_SENTINEL, ALTER_TBL_NOOP_SENTINEL, ALTER_TBL_ORDER_BY_SENTINEL,
         };
 
         let table = self.canonical(&alter.name)?;
@@ -1436,6 +1436,30 @@ impl<'a> Resolver<'a> {
                 }
                 sp::AlterTableOperation::AlterColumn { column_name, op } => {
                     if column_name.value == ALTER_TBL_NOOP_SENTINEL {
+                        continue;
+                    }
+                    if column_name.value == ALTER_TBL_ORDER_BY_SENTINEL {
+                        let raw = match op {
+                            sp::AlterColumnOperation::SetDefault {
+                                value: sp::Expr::Value(v),
+                            } => match &v.value {
+                                sp::Value::SingleQuotedString(s)
+                                | sp::Value::DoubleQuotedString(s) => s.clone(),
+                                _ => String::new(),
+                            },
+                            _ => String::new(),
+                        };
+                        let items: Vec<(String, bool)> = raw
+                            .split('\x1f')
+                            .filter(|s| !s.is_empty())
+                            .map(|entry| match entry.rsplit_once('\x1e') {
+                                Some((col, dir)) => (col.to_string(), dir != "D"),
+                                None => (entry.to_string(), true),
+                            })
+                            .collect();
+                        if !items.is_empty() {
+                            ops.push(AlterTableOp::OrderBy(items));
+                        }
                         continue;
                     }
                     if column_name.value == ALTER_TBL_COMMENT_SENTINEL {

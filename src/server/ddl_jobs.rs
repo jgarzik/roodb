@@ -124,6 +124,7 @@ pub struct RebuildTableParams<'a> {
     pub interrupt: Option<&'a Interrupt>,
     pub foreign_key_checks: bool,
     pub fks_to_validate: Vec<crate::catalog::ForeignKeyDef>,
+    pub order_by: Vec<(usize, bool, crate::collation::CollationId)>,
 }
 
 /// Errors returned while running a schema-change job.
@@ -885,6 +886,7 @@ impl DdlJobRunner {
             interrupt,
             foreign_key_checks,
             fks_to_validate,
+            order_by,
         } = params;
         let old_def = &old_def;
         let old_name = &old_name;
@@ -985,6 +987,8 @@ impl DdlJobRunner {
             (checks, gen_cols)
         };
         let empty_user_vars = crate::server::session::UserVariables::default();
+        let sort_keyless = !order_by.is_empty() && pk_col_indices.is_empty();
+        let mut collected_rows: Vec<Row> = Vec::new();
 
         // Stream all live rows from `old_table_id` into `new_table_id` in chunks.
         loop {
@@ -1036,13 +1040,17 @@ impl DdlJobRunner {
                 break;
             }
 
-            let mut next_row_id = if pk_col_indices.is_empty() {
+            let mut next_row_id = if pk_col_indices.is_empty() && !sort_keyless {
                 allocate_row_id_batch(batch.len() as u64)
             } else {
                 0
             };
 
-            let mut changes = Vec::with_capacity(batch.len() * (1 + table_indexes.indexes.len()));
+            let mut changes = if sort_keyless {
+                Vec::new()
+            } else {
+                Vec::with_capacity(batch.len() * (1 + table_indexes.indexes.len()))
+            };
             let mut last_old_rk = Vec::new();
 
             for (old_rk, old_row) in batch {
@@ -1119,6 +1127,11 @@ impl DdlJobRunner {
                     )
                     .map_err(DdlJobError::Executor)?;
                 }
+                if sort_keyless {
+                    collected_rows.push(new_row);
+                    last_old_rk = old_rk;
+                    continue;
+                }
                 let new_rk = if !pk_col_indices.is_empty() {
                     let pk_values: Vec<Datum> = pk_col_indices
                         .iter()
@@ -1141,6 +1154,11 @@ impl DdlJobRunner {
                 last_old_rk = old_rk;
             }
 
+            if sort_keyless {
+                cursor = Some(last_old_rk);
+                continue;
+            }
+
             let cs = ChangeSet::new_with_changes(changes);
             match self.propose(cs).await {
                 Ok(()) => {
@@ -1154,6 +1172,52 @@ impl DdlJobRunner {
                     return Err(DdlJobError::DuplicateKey(msg));
                 }
                 Err(msg) => return Err(DdlJobError::Internal(msg)),
+            }
+        }
+
+        if sort_keyless && !collected_rows.is_empty() {
+            collected_rows.sort_by(|a, b| {
+                for &(col_idx, asc, col) in &order_by {
+                    let da = a.get(col_idx).unwrap_or(&Datum::Null);
+                    let db = b.get(col_idx).unwrap_or(&Datum::Null);
+                    let ord = da.cmp_collated(db, col);
+                    let ord = if asc { ord } else { ord.reverse() };
+                    if ord != std::cmp::Ordering::Equal {
+                        return ord;
+                    }
+                }
+                std::cmp::Ordering::Equal
+            });
+            let mut next_row_id = allocate_row_id_batch(collected_rows.len() as u64);
+            for chunk in collected_rows.chunks(self.batch_size) {
+                let mut changes =
+                    Vec::with_capacity(chunk.len() * (1 + table_indexes.indexes.len()));
+                for new_row in chunk {
+                    let rid = next_row_id;
+                    next_row_id += 1;
+                    let new_rk = encode_row_key(new_table_id, rid);
+                    let new_payload = new_layout
+                        .encode(new_row)
+                        .map_err(|e| DdlJobError::Internal(e.to_string()))?;
+                    changes.push(RowChange::insert(new_rk.clone(), new_payload));
+                    for idx in &table_indexes.indexes {
+                        let idx_key = encode_index_key(new_table_id, idx, new_row, &new_rk);
+                        changes.push(RowChange::insert(idx_key, Vec::new()));
+                    }
+                }
+                let cs = ChangeSet::new_with_changes(changes);
+                match self.propose(cs).await {
+                    Ok(()) => tokio::task::yield_now().await,
+                    Err(msg) if msg.contains("read-only") || msg.contains(NOT_PRIMARY) => {
+                        return Err(DdlJobError::NotPrimary);
+                    }
+                    Err(msg)
+                        if msg.contains("Duplicate entry") || msg.contains("Duplicate key") =>
+                    {
+                        return Err(DdlJobError::DuplicateKey(msg));
+                    }
+                    Err(msg) => return Err(DdlJobError::Internal(msg)),
+                }
             }
         }
 
