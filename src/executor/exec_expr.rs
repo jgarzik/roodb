@@ -55,6 +55,7 @@ pub struct EvalCtx<'a> {
     pub params: &'a [Datum],
     pub vars: &'a UserVariables,
     pub strict: StrictFlags,
+    pub in_check_constraint: bool,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -65,6 +66,7 @@ impl<'a> EvalCtx<'a> {
             params,
             vars,
             strict: StrictFlags::from_vars(vars),
+            in_check_constraint: false,
         }
     }
 
@@ -80,6 +82,22 @@ impl<'a> EvalCtx<'a> {
             params,
             vars,
             strict,
+            in_check_constraint: false,
+        }
+    }
+
+    #[inline]
+    pub fn for_check_constraint(
+        row: &'a Row,
+        params: &'a [Datum],
+        vars: &'a UserVariables,
+    ) -> Self {
+        Self {
+            row,
+            params,
+            vars,
+            strict: StrictFlags::from_vars(vars),
+            in_check_constraint: true,
         }
     }
 }
@@ -3018,7 +3036,14 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             for a in args {
                 arg_vals.push(evaluate(a, ctx)?);
             }
-            eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars), *collation)
+            eval_function_upper(
+                name,
+                name_upper,
+                &arg_vals,
+                Some(ctx.vars),
+                *collation,
+                ctx.in_check_constraint,
+            )
         }
 
         ExecExpr::Coalesce(args) => {
@@ -3212,7 +3237,14 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 if name_upper == "GET_LOCK" {
                     return super::user_lock::get_lock(&arg_vals).await;
                 }
-                eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars), *collation)
+                eval_function_upper(
+                    name,
+                    name_upper,
+                    &arg_vals,
+                    Some(ctx.vars),
+                    *collation,
+                    ctx.in_check_constraint,
+                )
             }
 
             ExecExpr::Assign { name, expr } => {

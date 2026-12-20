@@ -279,6 +279,146 @@ pub fn parse_show_diagnostics_limit(tail: &str) -> Result<(usize, Option<usize>)
     }
 }
 
+/// Condition number expression in `GET DIAGNOSTICS CONDITION <n>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticsCondNumber {
+    Literal(i64),
+    UserVar(String),
+}
+
+/// Target of a `GET [CURRENT | STACKED] DIAGNOSTICS` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetDiagnosticsKind {
+    /// Statement-level items (`NUMBER`, `ROW_COUNT`).
+    Statement(Vec<(String, String)>),
+    /// Condition-level items (`MYSQL_ERRNO`, `MESSAGE_TEXT`, `RETURNED_SQLSTATE`, ...).
+    Condition {
+        number: DiagnosticsCondNumber,
+        items: Vec<(String, String)>,
+    },
+}
+
+/// Parsed `GET [CURRENT | STACKED] DIAGNOSTICS ...` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetDiagnosticsStmt {
+    pub stacked: bool,
+    pub kind: GetDiagnosticsKind,
+}
+
+/// Strip a leading SQL keyword (case-insensitive, word-boundary terminated).
+fn strip_kw<'a>(text: &'a str, kw: &str) -> Option<&'a str> {
+    let head = text.get(..kw.len())?;
+    let after = &text[kw.len()..];
+    let boundary = !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    (head.eq_ignore_ascii_case(kw) && boundary).then(|| after.trim_start())
+}
+
+/// Parse a comma-separated list of `@var = ITEM_NAME` assignments.
+fn parse_diag_assignments(rest: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for raw_part in rest.split(',') {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return Err("You have an error in your SQL syntax near 'DIAGNOSTICS'".to_string());
+        }
+        let Some((lhs, rhs)) = part.split_once('=') else {
+            return Err(format!(
+                "You have an error in your SQL syntax near '{part}'"
+            ));
+        };
+        let target = lhs.trim();
+        let Some(var_raw) = target.strip_prefix('@') else {
+            return Err(format!(
+                "You have an error in your SQL syntax near '{target}'"
+            ));
+        };
+        let var_name = var_raw.trim().trim_matches('`').to_ascii_lowercase();
+        if var_name.is_empty() {
+            return Err(format!(
+                "You have an error in your SQL syntax near '{target}'"
+            ));
+        }
+        let item = rhs.trim().to_ascii_uppercase();
+        if item.is_empty() {
+            return Err(format!(
+                "You have an error in your SQL syntax near '{part}'"
+            ));
+        }
+        out.push((var_name, item));
+    }
+    if out.is_empty() {
+        return Err("You have an error in your SQL syntax near 'DIAGNOSTICS'".to_string());
+    }
+    Ok(out)
+}
+
+/// Parse a top-level `GET [CURRENT | STACKED] DIAGNOSTICS ...` statement.
+///
+/// Returns `None` if `sql` does not begin with `GET [CURRENT|STACKED] DIAGNOSTICS`.
+pub fn parse_get_diagnostics(sql: &str) -> Option<Result<GetDiagnosticsStmt, String>> {
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let rest = strip_kw(trimmed, "GET")?;
+    let (stacked, rest) = if let Some(after) = strip_kw(rest, "CURRENT") {
+        (false, after)
+    } else if let Some(after) = strip_kw(rest, "STACKED") {
+        (true, after)
+    } else {
+        (false, rest)
+    };
+    let rest = strip_kw(rest, "DIAGNOSTICS")?;
+    if let Some(after_cond) = strip_kw(rest, "CONDITION") {
+        let mut split_idx = 0usize;
+        for (i, ch) in after_cond.char_indices() {
+            if ch.is_whitespace() {
+                split_idx = i;
+                break;
+            }
+        }
+        if split_idx == 0 {
+            return Some(Err(
+                "You have an error in your SQL syntax near 'CONDITION'".to_string()
+            ));
+        }
+        let cond_tok = after_cond[..split_idx].trim();
+        let assign_str = after_cond[split_idx..].trim();
+        let number = if let Some(var) = cond_tok.strip_prefix('@') {
+            let name = var.trim_matches('`').to_ascii_lowercase();
+            if name.is_empty() {
+                return Some(Err(format!(
+                    "You have an error in your SQL syntax near '{cond_tok}'"
+                )));
+            }
+            DiagnosticsCondNumber::UserVar(name)
+        } else {
+            match cond_tok.parse::<i64>() {
+                Ok(n) => DiagnosticsCondNumber::Literal(n),
+                Err(_) => {
+                    return Some(Err(format!(
+                        "You have an error in your SQL syntax near '{cond_tok}'"
+                    )));
+                }
+            }
+        };
+        let items = match parse_diag_assignments(assign_str) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(GetDiagnosticsStmt {
+            stacked,
+            kind: GetDiagnosticsKind::Condition { number, items },
+        }))
+    } else {
+        let items = match parse_diag_assignments(rest) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(GetDiagnosticsStmt {
+            stacked,
+            kind: GetDiagnosticsKind::Statement(items),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +463,52 @@ mod tests {
         assert!(parse_show_diagnostics_limit("LIMIT").is_err());
         assert!(parse_show_diagnostics_limit("LIMIT -1").is_err());
         assert!(parse_show_diagnostics_limit("FOO 1").is_err());
+    }
+
+    #[test]
+    fn parse_get_diagnostics_variants() {
+        let stmt = parse_get_diagnostics(
+            "GET DIAGNOSTICS CONDITION 1 @p1 = MYSQL_ERRNO, @p2 = MESSAGE_TEXT;",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!stmt.stacked);
+        assert_eq!(
+            stmt.kind,
+            GetDiagnosticsKind::Condition {
+                number: DiagnosticsCondNumber::Literal(1),
+                items: vec![
+                    ("p1".to_string(), "MYSQL_ERRNO".to_string()),
+                    ("p2".to_string(), "MESSAGE_TEXT".to_string()),
+                ],
+            }
+        );
+
+        let stmt_cur = parse_get_diagnostics("GET CURRENT DIAGNOSTICS @n = NUMBER, @r = ROW_COUNT")
+            .unwrap()
+            .unwrap();
+        assert!(!stmt_cur.stacked);
+        assert_eq!(
+            stmt_cur.kind,
+            GetDiagnosticsKind::Statement(vec![
+                ("n".to_string(), "NUMBER".to_string()),
+                ("r".to_string(), "ROW_COUNT".to_string()),
+            ])
+        );
+
+        let stmt_var =
+            parse_get_diagnostics("GET STACKED DIAGNOSTICS CONDITION @idx @s = RETURNED_SQLSTATE")
+                .unwrap()
+                .unwrap();
+        assert!(stmt_var.stacked);
+        assert_eq!(
+            stmt_var.kind,
+            GetDiagnosticsKind::Condition {
+                number: DiagnosticsCondNumber::UserVar("idx".to_string()),
+                items: vec![("s".to_string(), "RETURNED_SQLSTATE".to_string())],
+            }
+        );
+
+        assert!(parse_get_diagnostics("SELECT 1").is_none());
     }
 }

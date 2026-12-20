@@ -2741,7 +2741,7 @@ pub fn eval_check_constraint(
     row: &Row,
     user_variables: &UserVariables,
 ) -> ExecutorResult<()> {
-    let ctx = EvalCtx::new(row, &[], user_variables);
+    let ctx = EvalCtx::for_check_constraint(row, &[], user_variables);
     let val = evaluate(&check.expr, &ctx)?;
     if matches!(val, Datum::Null) || val.as_bool().unwrap_or(true) {
         Ok(())

@@ -102,3 +102,31 @@ Other suites at baseline (`2bb35d4`):
   `JSON_SCHEMA_VALID` / `JSON_SCHEMA_VALIDATION_REPORT` + JSON error position
   and depth limit (3157) (`json_schema`, `json_schema_validation_report`) and
   `json_ddl_innodb` (`CHECKSUM TABLE`).
+
+## Experiment 3: `GET DIAGNOSTICS`, Draft-4 `JSON_SCHEMA_VALID*`, and SQL `EXECUTE` binding (`json`)
+
+- **Hypothesis:** Implementing top-level `GET [CURRENT | STACKED] DIAGNOSTICS`,
+  non-recursive JSON max depth `100` (error `3157`) and RapidJSON-compatible
+  parse error messages/positions, full Draft-4 `validate_json_schema_detailed`
+  with `WL#13195` `CHECK` constraint error `3934`/`1235` diagnostics, 255-byte
+  unnamed expression column header truncation, and real bound-parameter
+  execution for SQL `EXECUTE stmt USING @var` will pass both `json/json_schema`
+  and `json/json_schema_validation_report` (+2 -> 306/340).
+- **Changes:** Added `parse_get_diagnostics` in `src/sql/diagnostics.rs`,
+  marked `GET DIAGNOSTICS` as diagnostic in `src/server/query/prepared.rs`,
+  implemented `validate_json_text_and_depth` (`MAX_JSON_DEPTH = 100`) and
+  Draft-4 `validate_json_schema_detailed` in `src/executor/json.rs`, added
+  `EvalCtx::in_check_constraint` and `DiagnosticLevel`-aware eval diagnostics
+  drained on statement failure, truncated unnamed expression headers at 255
+  bytes in `src/sql/resolver.rs`, and executed preparable SQL `EXECUTE`
+  statements via `Resolver::new_with_placeholders` with `.with_raw_sql`.
+  Refreshed 4 curated MTR snapshots (`func_if`, `func_math`,
+  `mts_official_suite_wave5`, `mts_official_suite_wave6`) whose headers/offsets
+  now match official MySQL 8.0.46 verbatim.
+- **Result:** Confirmed. Both `json/json_schema` and
+  `json/json_schema_validation_report` pass 100% verbatim (`json`: 4/17
+  applicable, 23.5%; 4-suite total: **306/340, 90.0%**). Curated MTR passes
+  215/215 (100%).
+- **Next experiment:** Drive remaining core `json` tests (`json_ddl_innodb`,
+  `json_prep_stmts`, `json_no_table`, `json_value`, `json_insert_innodb`,
+  `json_gcol_innodb`, `json_functions_innodb`, `json_table`).

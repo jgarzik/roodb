@@ -699,10 +699,28 @@ pub fn json_to_datum(val: Value) -> super::datum::Datum {
 /// Maximum JSON object key length in MySQL 8.0 (64 KiB - 1).
 pub const MAX_JSON_KEY_LEN: usize = 65535;
 
-/// Verify that no object key anywhere in `val` exceeds [`MAX_JSON_KEY_LEN`] bytes.
+/// Maximum JSON container nesting depth in MySQL 8.0 (`JSON_DOCUMENT_MAX_DEPTH`).
+pub const MAX_JSON_DEPTH: usize = 100;
+
+/// Verify that no object key anywhere in `val` exceeds [`MAX_JSON_KEY_LEN`] bytes
+/// and that container nesting does not exceed [`MAX_JSON_DEPTH`].
 pub fn validate_json_key_lengths(val: &Value) -> crate::executor::error::ExecutorResult<()> {
+    validate_json_value_inner(val, 0)
+}
+
+fn validate_json_value_inner(
+    val: &Value,
+    depth: usize,
+) -> crate::executor::error::ExecutorResult<()> {
     match val {
         Value::Object(map) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(crate::executor::error::ExecutorError::mysql(
+                    3157,
+                    "22032",
+                    "The JSON document exceeds the maximum depth.",
+                ));
+            }
             for (k, v) in map {
                 if k.len() > MAX_JSON_KEY_LEN {
                     return Err(crate::executor::error::ExecutorError::mysql(
@@ -711,12 +729,19 @@ pub fn validate_json_key_lengths(val: &Value) -> crate::executor::error::Executo
                         "JSON document contains a key that is too long.",
                     ));
                 }
-                validate_json_key_lengths(v)?;
+                validate_json_value_inner(v, depth + 1)?;
             }
         }
         Value::Array(arr) => {
+            if depth >= MAX_JSON_DEPTH {
+                return Err(crate::executor::error::ExecutorError::mysql(
+                    3157,
+                    "22032",
+                    "The JSON document exceeds the maximum depth.",
+                ));
+            }
             for item in arr {
-                validate_json_key_lengths(item)?;
+                validate_json_value_inner(item, depth + 1)?;
             }
         }
         _ => {}
@@ -724,10 +749,298 @@ pub fn validate_json_key_lengths(val: &Value) -> crate::executor::error::Executo
     Ok(())
 }
 
+/// Non-recursive JSON text validator producing MySQL/RapidJSON-compatible error
+/// messages, 0-based byte offsets, and `ER_JSON_DOCUMENT_TOO_DEEP` (3157).
+fn validate_json_text_and_depth(
+    s: &str,
+    arg_idx: usize,
+    fn_name: &str,
+) -> crate::executor::error::ExecutorResult<()> {
+    use crate::executor::error::ExecutorError;
+
+    #[derive(Clone, Copy)]
+    enum Frame {
+        Obj,
+        Arr,
+    }
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Expect {
+        Value,
+        ObjKeyOrEnd,
+        ObjKey,
+        ObjColon,
+        ObjCommaOrEnd,
+        ArrValOrEnd,
+        ArrCommaOrEnd,
+        Done,
+    }
+
+    let parse_err = |msg: &str, pos: usize| -> ExecutorError {
+        ExecutorError::mysql(
+            3141,
+            "22032",
+            format!(
+                "Invalid JSON text in argument {arg_idx} to function {fn_name}: \"{msg}\" at position {pos}."
+            ),
+        )
+    };
+    let after_value = |stack: &[Frame]| -> Expect {
+        match stack.last() {
+            Some(Frame::Obj) => Expect::ObjCommaOrEnd,
+            Some(Frame::Arr) => Expect::ArrCommaOrEnd,
+            None => Expect::Done,
+        }
+    };
+    let scan_string = |bytes: &[u8], start: usize| -> Result<usize, ExecutorError> {
+        let mut p = start + 1;
+        while p < bytes.len() {
+            match bytes[p] {
+                b'"' => return Ok(p + 1),
+                b'\\' => {
+                    p += 1;
+                    if p >= bytes.len() {
+                        return Err(parse_err("Missing a closing quotation mark in string.", p));
+                    }
+                    match bytes[p] {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => p += 1,
+                        b'u' => {
+                            if p + 4 >= bytes.len()
+                                || !bytes[p + 1..=p + 4].iter().all(|b| b.is_ascii_hexdigit())
+                            {
+                                return Err(parse_err(
+                                    "Incorrect hex digit after \\u escape in string.",
+                                    p,
+                                ));
+                            }
+                            p += 5;
+                        }
+                        _ => {
+                            return Err(parse_err("Invalid escape character in string.", p));
+                        }
+                    }
+                }
+                b if b < 0x20 => {
+                    return Err(parse_err("Invalid encoding in string.", p));
+                }
+                _ => p += 1,
+            }
+        }
+        Err(parse_err("Missing a closing quotation mark in string.", p))
+    };
+    let scan_number = |bytes: &[u8], start: usize| -> Result<usize, ExecutorError> {
+        let mut p = start;
+        if bytes.get(p) == Some(&b'-') {
+            p += 1;
+        }
+        match bytes.get(p) {
+            Some(b'0') => p += 1,
+            Some(b'1'..=b'9') => {
+                p += 1;
+                while p < bytes.len() && bytes[p].is_ascii_digit() {
+                    p += 1;
+                }
+            }
+            _ => return Err(parse_err("Invalid value.", p)),
+        }
+        if bytes.get(p) == Some(&b'.') {
+            p += 1;
+            if !bytes.get(p).is_some_and(u8::is_ascii_digit) {
+                return Err(parse_err("Missing a fraction part in number.", p));
+            }
+            while p < bytes.len() && bytes[p].is_ascii_digit() {
+                p += 1;
+            }
+        }
+        if matches!(bytes.get(p), Some(b'e' | b'E')) {
+            p += 1;
+            if matches!(bytes.get(p), Some(b'+' | b'-')) {
+                p += 1;
+            }
+            if !bytes.get(p).is_some_and(u8::is_ascii_digit) {
+                return Err(parse_err("Missing an exponent in number.", p));
+            }
+            while p < bytes.len() && bytes[p].is_ascii_digit() {
+                p += 1;
+            }
+        }
+        Ok(p)
+    };
+
+    let bytes = s.as_bytes();
+    let mut pos = 0usize;
+    let mut stack: Vec<Frame> = Vec::new();
+    let mut expect = Expect::Value;
+
+    loop {
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t' | b'\n' | b'\r') {
+            pos += 1;
+        }
+        match expect {
+            Expect::Done => {
+                if pos < bytes.len() {
+                    return Err(parse_err(
+                        "The document root must not be followed by other values.",
+                        pos,
+                    ));
+                }
+                return Ok(());
+            }
+            Expect::ObjKeyOrEnd => {
+                if bytes.get(pos) == Some(&b'}') {
+                    stack.pop();
+                    pos += 1;
+                    expect = after_value(&stack);
+                } else if bytes.get(pos) == Some(&b'"') {
+                    pos = scan_string(bytes, pos)?;
+                    expect = Expect::ObjColon;
+                } else {
+                    return Err(parse_err("Missing a name for object member.", pos));
+                }
+            }
+            Expect::ObjKey => {
+                if bytes.get(pos) == Some(&b'"') {
+                    pos = scan_string(bytes, pos)?;
+                    expect = Expect::ObjColon;
+                } else {
+                    return Err(parse_err("Missing a name for object member.", pos));
+                }
+            }
+            Expect::ObjColon => {
+                if bytes.get(pos) == Some(&b':') {
+                    pos += 1;
+                    expect = Expect::Value;
+                } else {
+                    return Err(parse_err(
+                        "Missing a colon after a name of object member.",
+                        pos,
+                    ));
+                }
+            }
+            Expect::ObjCommaOrEnd => {
+                if bytes.get(pos) == Some(&b',') {
+                    pos += 1;
+                    expect = Expect::ObjKey;
+                } else if bytes.get(pos) == Some(&b'}') {
+                    stack.pop();
+                    pos += 1;
+                    expect = after_value(&stack);
+                } else {
+                    return Err(parse_err(
+                        "Missing a comma or '}' after an object member.",
+                        pos,
+                    ));
+                }
+            }
+            Expect::ArrCommaOrEnd => {
+                if bytes.get(pos) == Some(&b',') {
+                    pos += 1;
+                    expect = Expect::Value;
+                } else if bytes.get(pos) == Some(&b']') {
+                    stack.pop();
+                    pos += 1;
+                    expect = after_value(&stack);
+                } else {
+                    return Err(parse_err(
+                        "Missing a comma or ']' after an array element.",
+                        pos,
+                    ));
+                }
+            }
+            Expect::ArrValOrEnd | Expect::Value => {
+                if expect == Expect::ArrValOrEnd && bytes.get(pos) == Some(&b']') {
+                    stack.pop();
+                    pos += 1;
+                    expect = after_value(&stack);
+                    continue;
+                }
+                let Some(&b) = bytes.get(pos) else {
+                    if stack.is_empty() {
+                        return Err(parse_err("The document is empty.", pos));
+                    }
+                    return Err(parse_err("Invalid value.", pos));
+                };
+                match b {
+                    b'{' => {
+                        if stack.len() >= MAX_JSON_DEPTH {
+                            return Err(ExecutorError::mysql(
+                                3157,
+                                "22032",
+                                "The JSON document exceeds the maximum depth.",
+                            ));
+                        }
+                        stack.push(Frame::Obj);
+                        pos += 1;
+                        expect = Expect::ObjKeyOrEnd;
+                    }
+                    b'[' => {
+                        if stack.len() >= MAX_JSON_DEPTH {
+                            return Err(ExecutorError::mysql(
+                                3157,
+                                "22032",
+                                "The JSON document exceeds the maximum depth.",
+                            ));
+                        }
+                        stack.push(Frame::Arr);
+                        pos += 1;
+                        expect = Expect::ArrValOrEnd;
+                    }
+                    b'"' => {
+                        pos = scan_string(bytes, pos)?;
+                        expect = after_value(&stack);
+                    }
+                    b't' | b'f' | b'n' => {
+                        let lit: &[u8] = match b {
+                            b't' => b"true",
+                            b'f' => b"false",
+                            _ => b"null",
+                        };
+                        for (i, &want) in lit.iter().enumerate() {
+                            if bytes.get(pos + i) != Some(&want) {
+                                return Err(parse_err("Invalid value.", pos + i));
+                            }
+                        }
+                        pos += lit.len();
+                        expect = after_value(&stack);
+                    }
+                    b'-' | b'0'..=b'9' => {
+                        pos = scan_number(bytes, pos)?;
+                        expect = after_value(&stack);
+                    }
+                    _ => return Err(parse_err("Invalid value.", pos)),
+                }
+            }
+        }
+    }
+}
+
+/// Strictly parse a JSON text string with depth validation and RapidJSON-compatible
+/// parse error diagnostics.
+pub fn parse_json_str_strict(
+    s: &str,
+    arg_idx: usize,
+    fn_name: &str,
+) -> crate::executor::error::ExecutorResult<Value> {
+    use crate::executor::error::ExecutorError;
+    validate_json_text_and_depth(s, arg_idx, fn_name)?;
+    match serde_json::from_str::<Value>(s) {
+        Ok(v) => {
+            validate_json_key_lengths(&v)?;
+            Ok(v)
+        }
+        Err(_) => Err(ExecutorError::mysql(
+            3141,
+            "22032",
+            format!(
+                "Invalid JSON text in argument {arg_idx} to function {fn_name}: \"Invalid value.\" at position 0."
+            ),
+        )),
+    }
+}
+
 /// Strictly parse a JSON function argument per MySQL 8.0:
 /// - `Datum::Null` -> `Ok(None)`
-/// - `Datum::Json(v)` -> validates key lengths and returns `Ok(Some(v))`
-/// - `Datum::String(s)` -> parses JSON text (error `3141` on invalid syntax, `3155` on oversized key)
+/// - `Datum::Json(v)` -> validates depth & key lengths and returns `Ok(Some(v))`
+/// - `Datum::String(s)` -> parses JSON text (3157 on depth > 100, 3141 on invalid syntax, 3151 on oversized key)
 /// - `Datum::Bytes(_) | Datum::Geometry(_)` -> error `3144` (`ER_INVALID_JSON_CHARSET`)
 /// - Other SQL scalars -> error `3146` (`ER_INVALID_TYPE_FOR_JSON`)
 pub fn parse_json_arg_strict(
@@ -743,19 +1056,7 @@ pub fn parse_json_arg_strict(
             validate_json_key_lengths(v)?;
             Ok(Some(v.clone()))
         }
-        Datum::String(s) => match serde_json::from_str::<Value>(s) {
-            Ok(v) => {
-                validate_json_key_lengths(&v)?;
-                Ok(Some(v))
-            }
-            Err(_) => Err(ExecutorError::mysql(
-                3141,
-                "22032",
-                format!(
-                    "Invalid JSON text in argument {arg_idx} to function {fn_name}: \"Invalid value.\" at position 0."
-                ),
-            )),
-        },
+        Datum::String(s) => parse_json_str_strict(s, arg_idx, fn_name).map(Some),
         Datum::Bytes(_) | Datum::Geometry(_) => Err(ExecutorError::mysql(
             3144,
             "22032",
@@ -769,6 +1070,390 @@ pub fn parse_json_arg_strict(
             ),
         )),
     }
+}
+
+/// Detailed failure from Draft-4 JSON Schema validation, matching MySQL 8.0's
+/// `JSON_SCHEMA_VALIDATION_REPORT` and `ER_JSON_SCHEMA_VALIDATION_ERROR_WITH_DETAILED_REPORT` (3934).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct JsonSchemaFailure {
+    pub schema_location: String,
+    pub document_location: String,
+    pub failed_keyword: String,
+}
+
+impl JsonSchemaFailure {
+    /// Human-readable reason string without trailing period (used in report JSON).
+    pub fn reason(&self) -> String {
+        format!(
+            "The JSON document location '{}' failed requirement '{}' at JSON Schema location '{}'",
+            self.document_location, self.failed_keyword, self.schema_location
+        )
+    }
+
+    /// Format as MySQL 8.0 `JSON_SCHEMA_VALIDATION_REPORT` object.
+    pub fn to_report_json(&self) -> Value {
+        serde_json::json!({
+            "valid": false,
+            "reason": self.reason(),
+            "schema-location": self.schema_location,
+            "document-location": self.document_location,
+            "schema-failed-keyword": self.failed_keyword,
+        })
+    }
+}
+
+/// Return `true` if `val` contains any `"$ref"` object key (unsupported in MySQL 8.0).
+pub fn json_schema_contains_ref(val: &Value) -> bool {
+    match val {
+        Value::Object(map) => {
+            if map.contains_key("$ref") {
+                return true;
+            }
+            map.values().any(json_schema_contains_ref)
+        }
+        Value::Array(arr) => arr.iter().any(json_schema_contains_ref),
+        _ => false,
+    }
+}
+
+fn escape_json_pointer(token: &str) -> String {
+    if !token.contains('~') && !token.contains('/') {
+        return token.to_string();
+    }
+    token.replace('~', "~0").replace('/', "~1")
+}
+
+fn join_pointer(base: &str, seg: &str) -> String {
+    format!("{base}/{}", escape_json_pointer(seg))
+}
+
+fn matches_schema_type(type_str: &str, doc: &Value) -> bool {
+    match type_str {
+        "object" => doc.is_object(),
+        "array" => doc.is_array(),
+        "string" => doc.is_string(),
+        "number" => doc.is_number(),
+        "integer" => {
+            doc.is_i64()
+                || doc.is_u64()
+                || doc
+                    .as_f64()
+                    .is_some_and(|f| f.is_finite() && f.fract() == 0.0)
+        }
+        "boolean" => doc.is_boolean(),
+        "null" => doc.is_null(),
+        _ => false,
+    }
+}
+
+/// Validate `doc` against Draft-4 JSON Schema `schema`, returning detailed
+/// schema/document JSON pointer locations and the failed keyword on mismatch.
+pub fn validate_json_schema_detailed(schema: &Value, doc: &Value) -> Result<(), JsonSchemaFailure> {
+    validate_schema_at(schema, doc, "#", "#")
+}
+
+fn validate_schema_at(
+    schema: &Value,
+    doc: &Value,
+    schema_loc: &str,
+    doc_loc: &str,
+) -> Result<(), JsonSchemaFailure> {
+    let fail = |kw: &str| JsonSchemaFailure {
+        schema_location: schema_loc.to_string(),
+        document_location: doc_loc.to_string(),
+        failed_keyword: kw.to_string(),
+    };
+
+    let Some(s_obj) = schema.as_object() else {
+        return Ok(());
+    };
+
+    // type (string or array of strings; unknown type never matches)
+    if let Some(type_val) = s_obj.get("type") {
+        let matched = match type_val {
+            Value::String(ts) => matches_schema_type(ts, doc),
+            Value::Array(arr) => arr
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|ts| matches_schema_type(ts, doc)),
+            _ => true,
+        };
+        if !matched {
+            return Err(fail("type"));
+        }
+    }
+
+    // enum
+    if let Some(enum_vals) = s_obj.get("enum").and_then(Value::as_array) {
+        if !enum_vals.iter().any(|v| v == doc) {
+            return Err(fail("enum"));
+        }
+    }
+
+    // Numeric constraints
+    if let Some(n) = doc.as_f64() {
+        if let Some(mult) = s_obj.get("multipleOf").and_then(Value::as_f64) {
+            if mult > 0.0 {
+                let quotient = n / mult;
+                if (quotient - quotient.round()).abs() > 1e-9 {
+                    return Err(fail("multipleOf"));
+                }
+            }
+        }
+        if let Some(min) = s_obj.get("minimum").and_then(Value::as_f64) {
+            let exclusive = s_obj
+                .get("exclusiveMinimum")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if exclusive {
+                if n <= min {
+                    return Err(fail(if n == min {
+                        "exclusiveMinimum"
+                    } else {
+                        "minimum"
+                    }));
+                }
+            } else if n < min {
+                return Err(fail("minimum"));
+            }
+        }
+        if let Some(max) = s_obj.get("maximum").and_then(Value::as_f64) {
+            let exclusive = s_obj
+                .get("exclusiveMaximum")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            if exclusive {
+                if n >= max {
+                    return Err(fail(if n == max {
+                        "exclusiveMaximum"
+                    } else {
+                        "maximum"
+                    }));
+                }
+            } else if n > max {
+                return Err(fail("maximum"));
+            }
+        }
+    }
+
+    // String constraints
+    if let Some(s) = doc.as_str() {
+        let char_len = s.chars().count() as u64;
+        if let Some(min_len) = s_obj.get("minLength").and_then(Value::as_u64) {
+            if char_len < min_len {
+                return Err(fail("minLength"));
+            }
+        }
+        if let Some(max_len) = s_obj.get("maxLength").and_then(Value::as_u64) {
+            if char_len > max_len {
+                return Err(fail("maxLength"));
+            }
+        }
+        if let Some(pat) = s_obj.get("pattern").and_then(Value::as_str) {
+            // RapidJSON silently ignores invalid regex patterns.
+            if let Ok(re) = regex::Regex::new(pat) {
+                if !re.is_match(s) {
+                    return Err(fail("pattern"));
+                }
+            }
+        }
+    }
+
+    // Array constraints
+    if let Some(arr) = doc.as_array() {
+        if let Some(min_items) = s_obj.get("minItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) < min_items {
+                return Err(fail("minItems"));
+            }
+        }
+        if let Some(max_items) = s_obj.get("maxItems").and_then(Value::as_u64) {
+            if (arr.len() as u64) > max_items {
+                return Err(fail("maxItems"));
+            }
+        }
+        if s_obj
+            .get("uniqueItems")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+        {
+            for i in 0..arr.len() {
+                for j in (i + 1)..arr.len() {
+                    if arr[i] == arr[j] {
+                        return Err(fail("uniqueItems"));
+                    }
+                }
+            }
+        }
+        if let Some(items) = s_obj.get("items") {
+            let items_loc = join_pointer(schema_loc, "items");
+            match items {
+                Value::Object(_) => {
+                    for (i, elem) in arr.iter().enumerate() {
+                        let elem_doc_loc = join_pointer(doc_loc, &i.to_string());
+                        validate_schema_at(items, elem, &items_loc, &elem_doc_loc)?;
+                    }
+                }
+                Value::Array(tuple_schemas) => {
+                    for (i, elem) in arr.iter().enumerate() {
+                        let elem_doc_loc = join_pointer(doc_loc, &i.to_string());
+                        if let Some(sub) = tuple_schemas.get(i) {
+                            let sub_loc = join_pointer(&items_loc, &i.to_string());
+                            validate_schema_at(sub, elem, &sub_loc, &elem_doc_loc)?;
+                        } else if let Some(add) = s_obj.get("additionalItems") {
+                            match add {
+                                Value::Bool(false) => {
+                                    return Err(JsonSchemaFailure {
+                                        schema_location: schema_loc.to_string(),
+                                        document_location: elem_doc_loc,
+                                        failed_keyword: "additionalItems".to_string(),
+                                    });
+                                }
+                                Value::Object(_) => {
+                                    let add_loc = join_pointer(schema_loc, "additionalItems");
+                                    validate_schema_at(add, elem, &add_loc, &elem_doc_loc)?;
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Object constraints
+    if let Some(obj) = doc.as_object() {
+        if let Some(min_props) = s_obj.get("minProperties").and_then(Value::as_u64) {
+            if (obj.len() as u64) < min_props {
+                return Err(fail("minProperties"));
+            }
+        }
+        if let Some(max_props) = s_obj.get("maxProperties").and_then(Value::as_u64) {
+            if (obj.len() as u64) > max_props {
+                return Err(fail("maxProperties"));
+            }
+        }
+        if let Some(required) = s_obj.get("required").and_then(Value::as_array) {
+            for req in required {
+                if let Some(key) = req.as_str() {
+                    if !obj.contains_key(key) {
+                        return Err(fail("required"));
+                    }
+                }
+            }
+        }
+        let props = s_obj.get("properties").and_then(Value::as_object);
+        let pat_props = s_obj.get("patternProperties").and_then(Value::as_object);
+        let add_props = s_obj.get("additionalProperties");
+        let props_loc = join_pointer(schema_loc, "properties");
+        let pat_props_loc = join_pointer(schema_loc, "patternProperties");
+        let add_props_loc = join_pointer(schema_loc, "additionalProperties");
+
+        for (k, v) in obj {
+            let child_doc_loc = join_pointer(doc_loc, k);
+            let mut matched_prop = false;
+            if let Some(prop_schema) = props.and_then(|p| p.get(k)) {
+                matched_prop = true;
+                let sub_loc = join_pointer(&props_loc, k);
+                validate_schema_at(prop_schema, v, &sub_loc, &child_doc_loc)?;
+            }
+            if let Some(pp) = pat_props {
+                for (pat, pat_schema) in pp {
+                    if let Ok(re) = regex::Regex::new(pat) {
+                        if re.is_match(k) {
+                            matched_prop = true;
+                            let sub_loc = join_pointer(&pat_props_loc, pat);
+                            validate_schema_at(pat_schema, v, &sub_loc, &child_doc_loc)?;
+                        }
+                    }
+                }
+            }
+            if !matched_prop {
+                if let Some(add) = add_props {
+                    match add {
+                        Value::Bool(false) => {
+                            return Err(JsonSchemaFailure {
+                                schema_location: schema_loc.to_string(),
+                                document_location: child_doc_loc,
+                                failed_keyword: "additionalProperties".to_string(),
+                            });
+                        }
+                        Value::Object(_) => {
+                            validate_schema_at(add, v, &add_props_loc, &child_doc_loc)?;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        if let Some(deps) = s_obj.get("dependencies").and_then(Value::as_object) {
+            let deps_loc = join_pointer(schema_loc, "dependencies");
+            for (k, dep) in deps {
+                if !obj.contains_key(k) {
+                    continue;
+                }
+                match dep {
+                    Value::Array(req_keys) => {
+                        for rk in req_keys {
+                            if let Some(rk_str) = rk.as_str() {
+                                if !obj.contains_key(rk_str) {
+                                    return Err(fail("dependencies"));
+                                }
+                            }
+                        }
+                    }
+                    Value::Object(_) => {
+                        let sub_loc = join_pointer(&deps_loc, k);
+                        validate_schema_at(dep, doc, &sub_loc, doc_loc)?;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    // Logical combinators: allOf, anyOf, oneOf, not
+    if let Some(all_of) = s_obj.get("allOf").and_then(Value::as_array) {
+        let base = join_pointer(schema_loc, "allOf");
+        for (i, sub) in all_of.iter().enumerate() {
+            let sub_loc = join_pointer(&base, &i.to_string());
+            validate_schema_at(sub, doc, &sub_loc, doc_loc)?;
+        }
+    }
+    if let Some(any_of) = s_obj.get("anyOf").and_then(Value::as_array) {
+        let base = join_pointer(schema_loc, "anyOf");
+        let ok = any_of.iter().enumerate().any(|(i, sub)| {
+            let sub_loc = join_pointer(&base, &i.to_string());
+            validate_schema_at(sub, doc, &sub_loc, doc_loc).is_ok()
+        });
+        if !ok {
+            return Err(fail("anyOf"));
+        }
+    }
+    if let Some(one_of) = s_obj.get("oneOf").and_then(Value::as_array) {
+        let base = join_pointer(schema_loc, "oneOf");
+        let count = one_of
+            .iter()
+            .enumerate()
+            .filter(|(i, sub)| {
+                let sub_loc = join_pointer(&base, &i.to_string());
+                validate_schema_at(sub, doc, &sub_loc, doc_loc).is_ok()
+            })
+            .count();
+        if count != 1 {
+            return Err(fail("oneOf"));
+        }
+    }
+    if let Some(not_schema) = s_obj.get("not") {
+        let sub_loc = join_pointer(schema_loc, "not");
+        if validate_schema_at(not_schema, doc, &sub_loc, doc_loc).is_ok() {
+            return Err(fail("not"));
+        }
+    }
+
+    Ok(())
 }
 
 /// Strictly parse a JSON path argument per MySQL 8.0:
@@ -913,5 +1598,69 @@ mod tests {
         assert_eq!(json_depth(&serde_json::json!(1)), 1);
         assert_eq!(json_depth(&serde_json::json!([1, 2])), 2);
         assert_eq!(json_depth(&serde_json::json!({"a": [1, 2]})), 3);
+    }
+
+    #[test]
+    fn test_parse_json_depth_and_rapidjson_positions() {
+        let deep = "[".repeat(101);
+        let err = parse_json_str_strict(&deep, 1, "json_schema_valid").unwrap_err();
+        assert!(matches!(
+            err,
+            crate::executor::error::ExecutorError::Mysql { code: 3157, .. }
+        ));
+
+        let err = parse_json_str_strict("test", 1, "cast_as_json").unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("\"Invalid value.\" at position 1."));
+
+        let err = parse_json_str_strict("NULL", 1, "cast_as_json").unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("\"Invalid value.\" at position 0."));
+
+        let err = parse_json_str_strict("{ bar", 2, "json_schema_validation_report").unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("\"Missing a name for object member.\" at position 2."));
+
+        let err = parse_json_str_strict("{\"foo\": \"bar\"", 1, "json_schema_valid").unwrap_err();
+        assert!(err
+            .to_string()
+            .contains("\"Missing a comma or '}' after an object member.\" at position 13."));
+    }
+
+    #[test]
+    fn test_validate_json_schema_detailed() {
+        let schema = serde_json::json!({
+            "type": "object",
+            "properties": {
+                "geometry": {
+                    "type": "object",
+                    "properties": {
+                        "latitude": { "minimum": -90 }
+                    }
+                }
+            }
+        });
+        let doc = serde_json::json!({
+            "geometry": { "longitude": -90, "latitude": -180 }
+        });
+        let fail = validate_json_schema_detailed(&schema, &doc).unwrap_err();
+        assert_eq!(
+            fail.schema_location,
+            "#/properties/geometry/properties/latitude"
+        );
+        assert_eq!(fail.document_location, "#/geometry/latitude");
+        assert_eq!(fail.failed_keyword, "minimum");
+
+        // Unknown type must fail with keyword "type"
+        let bad_type = serde_json::json!({"type": "object-object"});
+        let fail = validate_json_schema_detailed(&bad_type, &serde_json::json!({})).unwrap_err();
+        assert_eq!(fail.failed_keyword, "type");
+
+        // Invalid regex pattern is silently ignored (RapidJSON behavior)
+        let bad_regex = serde_json::json!({"type": "string", "pattern": "("});
+        assert!(validate_json_schema_detailed(&bad_regex, &serde_json::json!("abc")).is_ok());
     }
 }

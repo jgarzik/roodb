@@ -220,7 +220,7 @@ JSON_SCHEMA_VALID('{"type": "object"}', '{"a": 1}')
 1
 # === 10. JSON_VALUE 3141/3143, scalar extraction, and RETURNING ===
 SELECT JSON_VALUE('not json', '$');
-ERROR 22032: Invalid JSON text in argument 1 to function json_value: "Invalid value." at position 0.
+ERROR 22032: Invalid JSON text in argument 1 to function json_value: "Invalid value." at position 1.
 SELECT JSON_VALUE('{"a": 1}', 'bad_path');
 ERROR 42000: Invalid JSON path expression. The error is around character position 1.
 SELECT JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.obj') AS obj_val,

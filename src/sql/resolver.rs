@@ -6097,7 +6097,19 @@ impl<'a> Resolver<'a> {
                     _ => {
                         if let Some(raw) = raw_text {
                             if !raw.is_empty() {
-                                Some(raw.to_string())
+                                // MySQL 8.0 truncates auto-generated unnamed expression
+                                // column headers at 255 bytes (`MAX_ALIAS_NAME - 1`).
+                                const MAX_UNNAMED_ALIAS_BYTES: usize = 255;
+                                let truncated = if raw.len() <= MAX_UNNAMED_ALIAS_BYTES {
+                                    raw.to_string()
+                                } else {
+                                    let mut end = MAX_UNNAMED_ALIAS_BYTES;
+                                    while end > 0 && !raw.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    raw[..end].to_string()
+                                };
+                                Some(truncated)
                             } else {
                                 None
                             }

@@ -974,6 +974,7 @@ impl QueryEngine {
             Err(e) if e.fails_statement_only() => {
                 debug!(error = %e, "Statement failed");
                 self.abandon_statement(start).await;
+                self.drain_eval_warnings();
                 self.send_error_from_protocol_error(&e).await
             }
             result => result,
@@ -1376,6 +1377,7 @@ impl QueryEngine {
             if matches!(e, crate::executor::ExecutorError::LockDeadlock) {
                 self.roll_back_open_transaction().await;
             }
+            self.drain_eval_warnings();
             let (code, state, msg) = executor_error_code_and_state(&e);
             self.emit_error(&QueryError::new(code, state, msg));
         } else {
@@ -1438,6 +1440,7 @@ impl QueryEngine {
             Err(e) if e.fails_statement_only() => {
                 debug!(error = %e, "Statement failed");
                 self.abandon_statement(start).await;
+                self.drain_eval_warnings();
                 self.send_error_from_protocol_error(&e).await
             }
             result => result,
@@ -1541,6 +1544,11 @@ impl QueryEngine {
         // Check for SHOW commands
         if let Some(()) = self.try_handle_show_command(sql).await? {
             return Ok(());
+        }
+
+        // Handle top-level `GET [CURRENT | STACKED] DIAGNOSTICS ...`
+        if let Some(parsed) = crate::sql::diagnostics::parse_get_diagnostics(sql) {
+            return self.handle_get_diagnostics(parsed).await;
         }
 
         // Check for system variable queries (@@variable)
@@ -2151,6 +2159,7 @@ impl QueryEngine {
                 ) {
                     self.roll_back_open_transaction().await;
                 }
+                self.drain_eval_warnings();
                 self.send_error_from_protocol_error(&e)
                     .await
                     .map(|()| Ran::Done)
@@ -7043,6 +7052,53 @@ impl QueryEngine {
                             .join(".");
                         format!("CALL {quoted_proc}({})", bound_args.join(", "))
                     } else {
+                        let params: Vec<Datum> = {
+                            let user_vars = self.session.user_variables();
+                            let user_vars = user_vars.read();
+                            vars.iter()
+                                .map(|var| user_vars.get(var).cloned().unwrap_or(Datum::Null))
+                                .collect()
+                        };
+                        // Execute preparable Query/DML statements with real bound
+                        // parameters (preserving `?` column headers and typed values)
+                        // in text protocol format.
+                        if let Ok(mut stmts) = crate::sql::parser::parse_statements(&sql_text) {
+                            if stmts.len() == 1
+                                && matches!(
+                                    stmts[0],
+                                    sqlparser::ast::Statement::Query(_)
+                                        | sqlparser::ast::Statement::Insert(_)
+                                        | sqlparser::ast::Statement::Update(_)
+                                        | sqlparser::ast::Statement::Delete(_)
+                                )
+                            {
+                                let stmt = stmts.remove(0);
+                                let expected =
+                                    usize::from(super::prepared::count_placeholders(&stmt));
+                                if expected != params.len() {
+                                    self.send_error(
+                                        1210,
+                                        states::GENERAL_ERROR,
+                                        "Incorrect arguments to EXECUTE",
+                                    )
+                                    .await?;
+                                    return Ok(Some(()));
+                                }
+                                if let Err(e) = self.check_locked_tables(&stmt) {
+                                    self.send_error(e.code, &e.sqlstate, &e.message).await?;
+                                    return Ok(Some(()));
+                                }
+                                let bound_params: Arc<[Datum]> = if params.is_empty() {
+                                    crate::executor::exec_expr::empty_params()
+                                } else {
+                                    Arc::from(params)
+                                };
+                                return self
+                                    .execute_sql_prepared_stmt(&sql_text, &stmt, bound_params)
+                                    .await
+                                    .map(|()| Some(()));
+                            }
+                        }
                         let values: Vec<_> = {
                             let user_vars = self.session.user_variables();
                             let user_vars = user_vars.read();
@@ -7072,6 +7128,186 @@ impl QueryEngine {
         }
 
         Ok(None)
+    }
+
+    /// Execute a SQL `PREPARE`/`EXECUTE` statement with real bound parameters
+    /// in text-protocol mode (preserving `?` column headers and typed values).
+    fn execute_sql_prepared_stmt<'a>(
+        &'a mut self,
+        sql_text: &'a str,
+        parsed_stmt: &'a sqlparser::ast::Statement,
+        bound_params: Arc<[Datum]>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ProtocolResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            type Planned = (
+                Arc<crate::executor::exec_expr::CompiledPlan>,
+                Arc<[crate::sql::PrivilegeRequirement]>,
+                PlanUse,
+            );
+            let plan_result: Result<Planned, PlanError> = (|| {
+                let temp_map = self.temp.table_defs_snapshot();
+                let catalog_guard = self.catalog.read();
+
+                let resolver = Resolver::new_with_placeholders(&catalog_guard)
+                    .for_session(temp_map.as_ref(), self.session.database.clone())
+                    .with_connection_collation(self.session.collation_connection)
+                    .with_raw_sql(sql_text);
+                let resolved = resolver
+                    .resolve(parsed_stmt.clone())
+                    .map_err(PlanError::Sql)?;
+                let plan_use = PlanUse::of(&resolver, &catalog_guard);
+
+                let required_privileges: Arc<[crate::sql::PrivilegeRequirement]> = self
+                    .extract_required_privileges(&resolved, &catalog_guard)
+                    .into();
+
+                TypeChecker::check_with_mode(&resolved, self.session.sql_mode())
+                    .map_err(PlanError::Sql)?;
+
+                let logical = LogicalPlanBuilder::build(resolved).map_err(PlanError::Planner)?;
+
+                let optimized =
+                    Optimizer::with_collation(self.session.collation_connection).optimize(logical);
+
+                let physical =
+                    PhysicalPlanner::plan_with_temp(optimized, &catalog_guard, temp_map.as_ref())
+                        .map_err(PlanError::Planner)?;
+                let compiled = Arc::new(
+                    crate::executor::exec_expr::CompiledPlan::compile_with_collation(
+                        physical,
+                        self.session.collation_connection,
+                    ),
+                );
+                Ok((compiled, required_privileges, plan_use))
+            })();
+
+            let (compiled, required_privileges, plan_use) = match plan_result {
+                Ok(p) => p,
+                Err(PlanError::Sql(e)) => return self.send_sql_error(&e).await,
+                Err(PlanError::Planner(e)) => return self.send_planner_error(&e).await,
+            };
+
+            let auth = match self.authorize_requirements(&required_privileges) {
+                Ok(a) => a,
+                Err(e) => return self.send_authz_error(&e).await,
+            };
+
+            match self
+                .run_compiled_plan(&auth, &compiled, Arc::clone(&bound_params), plan_use)
+                .await?
+            {
+                Ran::Done => Ok(()),
+                Ran::Stale => {
+                    self.execute_sql_prepared_stmt(sql_text, parsed_stmt, bound_params)
+                        .await
+                }
+            }
+        })
+    }
+
+    /// Execute `GET [CURRENT | STACKED] DIAGNOSTICS ...`.
+    async fn handle_get_diagnostics(
+        &mut self,
+        parsed: Result<crate::sql::diagnostics::GetDiagnosticsStmt, String>,
+    ) -> ProtocolResult<()> {
+        use crate::sql::diagnostics::{DiagnosticsCondNumber, GetDiagnosticsKind};
+        let stmt = match parsed {
+            Ok(s) => s,
+            Err(msg) => {
+                return self
+                    .send_error(codes::ER_PARSE_ERROR, states::SYNTAX_ERROR, &msg)
+                    .await;
+            }
+        };
+        if stmt.stacked {
+            return self
+                .send_error(
+                    1758,
+                    states::GENERAL_ERROR,
+                    "Diagnostics area is not stacked",
+                )
+                .await;
+        }
+        match stmt.kind {
+            GetDiagnosticsKind::Statement(items) => {
+                let number = self.session.diagnostics.conditions().len() as i64;
+                let row_count = self
+                    .session
+                    .user_variables()
+                    .read()
+                    .get("__sys_row_count")
+                    .cloned()
+                    .unwrap_or(Datum::Int(-1));
+                for (var_name, item) in items {
+                    let val = match item.as_str() {
+                        "NUMBER" => Datum::Int(number),
+                        "ROW_COUNT" => row_count.clone(),
+                        _ => {
+                            return self
+                                .send_error(
+                                    codes::ER_PARSE_ERROR,
+                                    states::SYNTAX_ERROR,
+                                    &format!("Unknown diagnostics item '{item}'"),
+                                )
+                                .await;
+                        }
+                    };
+                    self.session.set_user_variable(&var_name, val);
+                }
+            }
+            GetDiagnosticsKind::Condition { number, items } => {
+                let cond_num: i64 = match number {
+                    DiagnosticsCondNumber::Literal(n) => n,
+                    DiagnosticsCondNumber::UserVar(var_name) => {
+                        let d = self
+                            .session
+                            .user_variables()
+                            .read()
+                            .get(&var_name)
+                            .cloned()
+                            .unwrap_or(Datum::Null);
+                        d.as_int().unwrap_or(0)
+                    }
+                };
+                let cond = if cond_num >= 1 {
+                    self.session
+                        .diagnostics
+                        .conditions()
+                        .get((cond_num - 1) as usize)
+                        .cloned()
+                } else {
+                    None
+                };
+                let Some(c) = cond else {
+                    self.session
+                        .diagnostics
+                        .push_warning(1758, "Invalid condition number");
+                    return self.send_ok().await;
+                };
+                for (var_name, item) in items {
+                    let val = match item.as_str() {
+                        "MYSQL_ERRNO" => Datum::UnsignedInt(u64::from(c.code)),
+                        "MESSAGE_TEXT" => Datum::String(c.message.clone()),
+                        "RETURNED_SQLSTATE" => Datum::String(c.sqlstate.clone()),
+                        "CLASS_ORIGIN" | "SUBCLASS_ORIGIN" => Datum::String("ISO 9075".to_string()),
+                        "CONSTRAINT_CATALOG" | "CONSTRAINT_SCHEMA" | "CONSTRAINT_NAME"
+                        | "CATALOG_NAME" | "SCHEMA_NAME" | "TABLE_NAME" | "COLUMN_NAME"
+                        | "CURSOR_NAME" => Datum::String(String::new()),
+                        _ => {
+                            return self
+                                .send_error(
+                                    codes::ER_PARSE_ERROR,
+                                    states::SYNTAX_ERROR,
+                                    &format!("Unknown diagnostics condition item '{item}'"),
+                                )
+                                .await;
+                        }
+                    };
+                    self.session.set_user_variable(&var_name, val);
+                }
+            }
+        }
+        self.send_ok().await
     }
 
     /// Try to handle USE database command via SQL

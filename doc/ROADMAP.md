@@ -40,7 +40,7 @@ implementation effort.
   unsigned integer flag, binary `TIME` packet layout, microsecond precision,
   pre-1970 dates, `BLOB` binary preservation, `JSON`/`GEOMETRY` column type
   codes, and `SERVER_PS_OUT_PARAMS`.
-- [ ] SQL `EXECUTE stmt USING @var` real parameter binding (preserving `?`
+- [x] SQL `EXECUTE stmt USING @var` real parameter binding (preserving `?`
   column headers and typed values instead of text interpolation).
 - [ ] `TIMESTAMP` session `time_zone` UTC read/write conversion and IANA named
   time zones with DST transitions (`America/New_York`, etc.).
@@ -112,9 +112,10 @@ implementation effort.
   and `BIT` vs string comparison semantics.
 - [ ] Background Event Scheduler execution (`SET GLOBAL event_scheduler = ON`
   executing scheduled `CREATE EVENT` jobs).
-- [ ] `GET [CURRENT | STACKED] DIAGNOSTICS` (top-level and inside stored
-  routines) and full Draft-4 `JSON_SCHEMA_VALID` /
-  `JSON_SCHEMA_VALIDATION_REPORT` with `CHECK` constraint error `3934`.
+- [x] Top-level `GET [CURRENT | STACKED] DIAGNOSTICS` and full Draft-4
+  `JSON_SCHEMA_VALID` / `JSON_SCHEMA_VALIDATION_REPORT` with `CHECK` constraint
+  error `3934`.
+- [ ] `GET [CURRENT | STACKED] DIAGNOSTICS` inside stored routine bodies.
 - [ ] Production ACL, password policies, mTLS, and persisted config:
   `partial_revokes`, `mandatory_roles`, column-level privileges
   (`GRANT SELECT (col) ON t`), dual passwords (`RETAIN CURRENT PASSWORD` /

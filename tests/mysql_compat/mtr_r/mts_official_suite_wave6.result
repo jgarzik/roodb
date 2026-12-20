@@ -121,9 +121,9 @@ ok_65535
 1
 DROP TABLE w6_jval;
 SELECT JSON_EXTRACT('{ "a": tru }', '$');
-ERROR 22032: Invalid JSON text in argument 1 to function json_extract: "Invalid value." at position 0.
+ERROR 22032: Invalid JSON text in argument 1 to function json_extract: "Invalid value." at position 10.
 SELECT JSON_CONTAINS_PATH('{ "a": tru }', 'all', '$');
-ERROR 22032: Invalid JSON text in argument 1 to function json_contains_path: "Invalid value." at position 0.
+ERROR 22032: Invalid JSON text in argument 1 to function json_contains_path: "Invalid value." at position 10.
 SELECT JSON_CONTAINS_PATH('{"a": 1}', 'foo', '$.a');
 ERROR 42000: The oneOrAll argument to json_contains_path may take these values only: 'one' or 'all'.
 SELECT JSON_EXTRACT('{"a": 1}', 'bad_path');

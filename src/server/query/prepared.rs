@@ -114,7 +114,16 @@ pub(crate) fn is_diagnostic(sql: &str) -> bool {
         text.strip_prefix(mark).map(str::trim_start)
     }
 
-    let Some(rest) = keyword(sql.trim_start(), "SHOW") else {
+    let trimmed = sql.trim_start();
+    if let Some(rest) = keyword(trimmed, "GET") {
+        let rest = keyword(rest, "CURRENT")
+            .or_else(|| keyword(rest, "STACKED"))
+            .unwrap_or(rest);
+        if keyword(rest, "DIAGNOSTICS").is_some() {
+            return true;
+        }
+    }
+    let Some(rest) = keyword(trimmed, "SHOW") else {
         return false;
     };
     // `COUNT(*)`, spaced as the client likes.
