@@ -10995,4 +10995,16 @@ mod tests {
         assert_eq!(find_subslice_bytes(b"hello", b"", 5), 6);
         assert_eq!(find_subslice_bytes(b"hello", b"", 6), 0);
     }
+
+    #[test]
+    fn test_builtin_functions_strictly_sorted() {
+        for pair in BUILTIN_FUNCTIONS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "BUILTIN_FUNCTIONS out of order: {:?} >= {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
 }

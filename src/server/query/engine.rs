@@ -2640,7 +2640,7 @@ impl QueryEngine {
                         .to_string(),
                 );
             }
-            if meta.has_deprecated_float_decimal_unsigned(data_type) {
+            if !meta.zerofill && meta.has_deprecated_float_decimal_unsigned(data_type) {
                 self.session.add_warning(
                     "Warning",
                     1681,
@@ -8796,6 +8796,11 @@ impl QueryEngine {
         {
             return self.send_error(1422, "HY000", COMMIT_IN_TRIGGER).await;
         }
+        // Validate NEW/OLD row availability (MySQL 1363) and disallow
+        // `SET NEW.<col> = ...` in AFTER triggers (MySQL 1362).
+        if let Err((code, msg)) = validate_trigger_row_refs(&def) {
+            return self.send_error(code, "HY000", &msg).await;
+        }
         // The table as the catalog knows it: in the session's database
         // unless the statement names another.
         def.table_name = self.table_name(&def.table_name.table)?;
@@ -12187,4 +12192,103 @@ fn prepare_name(text: &str) -> Option<String> {
         Token::Word(w) if matches!(w.quote_style, None | Some('`')) => Some(w.value.to_lowercase()),
         _ => None,
     }
+}
+
+/// Validate MySQL trigger `NEW`/`OLD` row references at `CREATE TRIGGER` time.
+///
+/// Rejects `NEW.<col>` in `DELETE` triggers (1363), `OLD.<col>` in `INSERT`
+/// triggers (1363), `SET NEW.<col> = ...` in `AFTER` triggers (1362), and
+/// `SET OLD.<col> = ...` in any trigger (1362).
+fn validate_trigger_row_refs(def: &crate::catalog::TriggerDef) -> Result<(), (u16, String)> {
+    use crate::catalog::{TriggerEvent, TriggerTiming};
+    use sqlparser::tokenizer::{Token, Tokenizer};
+
+    let dialect = sqlparser::dialect::MySqlDialect {};
+    let Ok(raw_tokens) = Tokenizer::new(&dialect, &def.body_sql).tokenize() else {
+        return Ok(());
+    };
+    let sig: Vec<Token> = raw_tokens
+        .into_iter()
+        .filter(|t| !matches!(t, Token::Whitespace(_)))
+        .collect();
+
+    let is_unquoted_kw = |tok: &Token, kw: &str| -> bool {
+        matches!(tok, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case(kw))
+    };
+    let is_stmt_boundary = |tok: &Token| -> bool {
+        matches!(tok, Token::SemiColon)
+            || is_unquoted_kw(tok, "BEGIN")
+            || is_unquoted_kw(tok, "THEN")
+            || is_unquoted_kw(tok, "ELSE")
+            || is_unquoted_kw(tok, "DO")
+            || is_unquoted_kw(tok, "REPEAT")
+    };
+
+    let mut in_set_stmt = false;
+    let mut expect_assign_lhs = false;
+    let mut paren_depth: usize = 0;
+
+    for (i, tok) in sig.iter().enumerate() {
+        match tok {
+            Token::LParen => paren_depth += 1,
+            Token::RParen => paren_depth = paren_depth.saturating_sub(1),
+            Token::SemiColon => {
+                in_set_stmt = false;
+                expect_assign_lhs = false;
+            }
+            Token::Comma if in_set_stmt && paren_depth == 0 => {
+                expect_assign_lhs = true;
+            }
+            _ => {}
+        }
+
+        if paren_depth == 0 && is_unquoted_kw(tok, "SET") {
+            let at_stmt_start = i == 0 || is_stmt_boundary(&sig[i - 1]);
+            if at_stmt_start {
+                in_set_stmt = true;
+                expect_assign_lhs = true;
+                continue;
+            }
+        }
+
+        let preceded_by_dot = i > 0 && matches!(sig[i - 1], Token::Period);
+        let followed_by_dot_col = matches!(sig.get(i + 1), Some(Token::Period))
+            && matches!(sig.get(i + 2), Some(Token::Word(_)));
+
+        if !preceded_by_dot && followed_by_dot_col {
+            let is_new = is_unquoted_kw(tok, "NEW");
+            let is_old = is_unquoted_kw(tok, "OLD");
+            if is_new && def.event == TriggerEvent::Delete {
+                return Err((1363, "There is no NEW row in on DELETE trigger".to_string()));
+            }
+            if is_old && def.event == TriggerEvent::Insert {
+                return Err((1363, "There is no OLD row in on INSERT trigger".to_string()));
+            }
+            let is_assign = expect_assign_lhs
+                && matches!(sig.get(i + 3), Some(Token::Eq) | Some(Token::Assignment));
+            if is_assign {
+                if is_new && def.timing == TriggerTiming::After {
+                    return Err((
+                        1362,
+                        "Updating of NEW row is not allowed in after trigger".to_string(),
+                    ));
+                }
+                if is_old {
+                    return Err((
+                        1362,
+                        "Updating of OLD row is not allowed in trigger".to_string(),
+                    ));
+                }
+            }
+        }
+
+        if expect_assign_lhs
+            && !matches!(tok, Token::Comma | Token::Period)
+            && !is_unquoted_kw(tok, "NEW")
+            && !is_unquoted_kw(tok, "OLD")
+        {
+            expect_assign_lhs = false;
+        }
+    }
+    Ok(())
 }

@@ -400,14 +400,7 @@ impl MultiUpdate {
             }
         };
 
-        for (code, message) in outcome.warnings {
-            diagnostics.push(crate::sql::DiagnosticCondition {
-                level: crate::sql::DiagnosticLevel::Warning,
-                code,
-                sqlstate: "01000".to_string(),
-                message,
-            });
-        }
+        diagnostics.extend(outcome.warnings);
 
         if outcome.skipped {
             if staged.new_lock && !ctx.locks_gaps() {

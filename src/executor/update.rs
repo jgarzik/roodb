@@ -293,14 +293,7 @@ impl Update {
                 ctx,
             )
             .await?;
-        for (code, msg) in outcome.warnings {
-            self.diagnostics.push(crate::sql::DiagnosticCondition {
-                level: crate::sql::DiagnosticLevel::Warning,
-                code,
-                sqlstate: "01000".to_string(),
-                message: msg,
-            });
-        }
+        self.diagnostics.extend(outcome.warnings);
         if outcome.updated {
             self.rows_updated += 1;
         }

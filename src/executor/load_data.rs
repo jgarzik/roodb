@@ -432,7 +432,9 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
             let outcome = mutator
                 .insert_row(row, row_id, auto_next, &opts, ctx)
                 .await?;
-            report.warnings.extend(outcome.warnings);
+            report
+                .warnings
+                .extend(outcome.warnings.into_iter().map(|d| (d.code, d.message)));
             if outcome.skipped {
                 report.skipped += 1;
                 continue 'row_loop;

@@ -612,6 +612,12 @@ pub fn column_type_to_string(col: &ColumnDef) -> String {
             if let Some(w) = m.display_width {
                 if m.zerofill {
                     format!("tinyint({w}) unsigned zerofill")
+                } else if w == 1 {
+                    if m.unsigned {
+                        "tinyint(1) unsigned".to_string()
+                    } else {
+                        "tinyint(1)".to_string()
+                    }
                 } else if m.unsigned {
                     "tinyint unsigned".to_string()
                 } else {
@@ -658,18 +664,30 @@ pub fn column_type_to_string(col: &ColumnDef) -> String {
             }
         }
         DataType::Float => {
-            if m.unsigned {
-                "float unsigned".to_string()
-            } else {
-                "float".to_string()
+            let mut s = match (m.display_width, m.float_scale) {
+                (Some(w), Some(d)) => format!("float({w},{d})"),
+                _ => "float".to_string(),
+            };
+            if m.unsigned || m.zerofill {
+                s.push_str(" unsigned");
             }
+            if m.zerofill {
+                s.push_str(" zerofill");
+            }
+            s
         }
         DataType::Double => {
-            if m.unsigned {
-                "double unsigned".to_string()
-            } else {
-                "double".to_string()
+            let mut s = match (m.display_width, m.float_scale) {
+                (Some(w), Some(d)) => format!("double({w},{d})"),
+                _ => "double".to_string(),
+            };
+            if m.unsigned || m.zerofill {
+                s.push_str(" unsigned");
             }
+            if m.zerofill {
+                s.push_str(" zerofill");
+            }
+            s
         }
         DataType::Varchar(n) => {
             if m.fixed_char {
@@ -707,11 +725,14 @@ pub fn column_type_to_string(col: &ColumnDef) -> String {
             TemporalKind::Default | TemporalKind::Timestamp => "timestamp".to_string(),
         },
         DataType::Decimal { precision, scale } => {
-            if m.unsigned {
-                format!("decimal({precision},{scale}) unsigned")
-            } else {
-                format!("decimal({precision},{scale})")
+            let mut s = format!("decimal({precision},{scale})");
+            if m.unsigned || m.zerofill {
+                s.push_str(" unsigned");
             }
+            if m.zerofill {
+                s.push_str(" zerofill");
+            }
+            s
         }
         other => data_type_to_string(other),
     };

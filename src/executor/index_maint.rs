@@ -231,9 +231,32 @@ pub fn format_duplicate_key_datum(
         Datum::Float(f) if matches!(data_type, DataType::Float | DataType::Double) => {
             if let Some(d) = meta.float_scale {
                 format!("{f:.prec$}", prec = usize::from(d))
+            } else if *f == 0.0 {
+                "0".to_string()
             } else {
-                datum.to_display_string()
+                f.to_string()
             }
+        }
+        Datum::Bytes(b) => {
+            let trimmed = if meta.fixed_binary {
+                let end = b.iter().rposition(|&x| x != 0).map_or(0, |i| i + 1);
+                &b[..end]
+            } else {
+                b.as_slice()
+            };
+            let slice = match prefix_len {
+                Some(n) => &trimmed[..trimmed.len().min(n)],
+                None => trimmed,
+            };
+            let mut out = String::with_capacity(slice.len());
+            for &byte in slice {
+                if (0x20..=0x7E).contains(&byte) {
+                    out.push(byte as char);
+                } else {
+                    out.push_str(&format!("\\x{byte:02X}"));
+                }
+            }
+            out
         }
         Datum::Bit { value, width } => {
             let nbytes = ((*width as usize).max(1)).div_ceil(8);

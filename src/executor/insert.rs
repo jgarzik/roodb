@@ -560,14 +560,7 @@ impl Executor for Insert {
             let outcome = mutator
                 .insert_row(row, row_id, auto_next, &opts, ctx)
                 .await?;
-            for (code, msg) in outcome.warnings {
-                self.diagnostics.push(crate::sql::DiagnosticCondition {
-                    level: crate::sql::DiagnosticLevel::Warning,
-                    code,
-                    sqlstate: "01000".to_string(),
-                    message: msg,
-                });
-            }
+            self.diagnostics.extend(outcome.warnings);
             if let Some(explicit_id) = outcome.explicit_last_insert_id {
                 self.last_insert_id = explicit_id;
             } else if outcome.inserted {
