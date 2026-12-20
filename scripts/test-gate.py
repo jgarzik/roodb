@@ -20,7 +20,9 @@ concurrency, lightweight test-server footprints):
             subset, and parallel MySQL/MTR checks on target/release binaries.
 
   mtr-sweep Parallel sweep of official Ubuntu mysql-testsuite-8.0 suites
-            (--suite main, main,innodb, all) to track pass % toward 99%.
+            (--suite main, main,innodb, all) for diagnosis.
+
+  conformance  Require every applicable upstream case to pass in isolation.
 
 External SQL suites are registered in EXTERNAL_SUITES so future standard
 Ubuntu SQL test suites can plug directly into `heavy` / `--extra-suites`.
@@ -328,6 +330,7 @@ def build_light_stages(args) -> List[Stage]:
     libtest_args = ["--", f"--test-threads={rust_jobs}", "--quiet"]
 
     stages = [
+        Stage("test harness", [sys.executable, "-B", os.path.join(MYSQL_COMPAT_DIR, "test_conformance.py")]),
         Stage("cargo fmt", ["cargo", "fmt", "--check"]),
         Stage("cargo clippy", ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]),
     ]
@@ -414,6 +417,7 @@ def build_heavy_or_release_stages(args, profile: str) -> List[Stage]:
     include_ci = (profile == "release") or getattr(args, "include_ci", False)
 
     stages = [
+        Stage("test harness", [sys.executable, "-B", os.path.join(MYSQL_COMPAT_DIR, "test_conformance.py")]),
         Stage("cargo fmt", ["cargo", "fmt", "--check"]),
         Stage("cargo clippy", ["cargo", "clippy", "--all-targets", "--", "-D", "warnings"]),
     ]
@@ -607,6 +611,12 @@ def main() -> int:
     p_sweep.add_argument("--quiet", "-q", action="store_true", default=True, help="Only print failures/XPASS/summary")
     p_sweep.add_argument("--verbose", "-v", dest="quiet", action="store_false", help="Print every test outcome")
 
+    strict = sub.add_parser("conformance", help="Require 100% applicable MySQL tests")
+    add_common_flags(strict, default_fail_fast=True)
+    strict.add_argument("--profile", choices=["fast", "release"], default="fast")
+    strict.add_argument("--timeout", type=int, default=60)
+    strict.add_argument("--json-report", default=os.path.join(PROJECT_ROOT, "target/conformance.json"))
+
     args = parser.parse_args()
 
     try:
@@ -616,6 +626,17 @@ def main() -> int:
             stages = build_heavy_or_release_stages(args, "fast")
         elif args.command == "release":
             stages = build_heavy_or_release_stages(args, "release")
+        elif args.command == "conformance":
+            rust_jobs, workers = resolve_jobs(args.jobs)
+            stages = [
+                Stage("build", ["cargo", "build", "--bins", "--locked",
+                                *cargo_profile_args(args.profile), "-j", str(rust_jobs)]),
+                Stage("conformance", [
+                    sys.executable, os.path.join(MYSQL_COMPAT_DIR, "conformance.py"),
+                    "--profile", args.profile, "--jobs", str(workers),
+                    "--timeout", str(args.timeout), "--json-report", args.json_report,
+                ]),
+            ]
         elif args.command == "mtr-sweep":
             stages = build_mtr_sweep_stages(args)
         else:

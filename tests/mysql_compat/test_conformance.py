@@ -1,0 +1,85 @@
+"""Regression tests for the gate, independent of the installed MySQL package."""
+
+from hashlib import sha256
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+import conformance
+import harness
+import run_mtr_tests as mtr
+
+
+class GateTests(unittest.TestCase):
+    def setUp(self):
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.root = Path(work.name)
+        self.case = harness.TestCase("a", "a", str(self.root / "a.test"),
+                                     str(self.root / "a.result"))
+
+    def test_discovery(self):
+        root = self.root / "suite"
+        for path in ("engines/funcs/t/c.test", "flat/d.test", "x/include/e.test"):
+            file = root / path
+            file.parent.mkdir(parents=True)
+            file.touch()
+        with patch.multiple(mtr, MYSQL_TEST_T="", MYSQL_SUITES_DIR=str(root)):
+            cases = mtr.build_official_suite_cases(["all"], "", 30, 0)
+        self.assertEqual([c.test_id for c in cases], ["engines/funcs/c", "flat/d"])
+        self.assertEqual(cases[0].result_file, str(root / "engines/funcs/r/c.result"))
+        self.assertEqual(cases[1].result_file, str(root / "flat/d.result"))
+
+    def test_inventory_drift(self):
+        Path(self.case.test_file).touch()
+        policy = {"support": {}, "exclude": {},
+                  "test_paths_sha256": sha256(b"a.test").hexdigest()}
+        self.assertEqual(conformance.inventory(self.root, [self.case], policy), {})
+        for cases in ([], [self.case, self.case]):
+            with self.assertRaises(ValueError):
+                conformance.inventory(self.root, cases, policy)
+        (self.root / "new.test").touch()
+        with self.assertRaises(ValueError):
+            conformance.inventory(self.root, [self.case], policy)
+
+    def test_upstream_platform_rules(self):
+        rules = "main.a : reason\nx.b @windows : win\nx.c @!windows : other"
+        disabled = conformance.disabled_tests(rules, "linux")
+        self.assertEqual(set(disabled), {"a", "x/c"})
+
+    def test_missing_files(self):
+        for reason in ("missing_test", "missing_result"):
+            outcome = harness.run_test_on_worker(None, self.case)
+            self.assertEqual(outcome.reason, reason)
+            self.assertEqual(outcome.status, "error")
+            Path(self.case.test_file).touch()
+
+    def test_skip_regression(self):
+        outcome = harness.TestOutcome(self.case, "skip", "unsupported", 0)
+        diff = harness.evaluate_baseline([outcome], {"a": "pass"})
+        self.assertEqual(diff.regressions, [outcome])
+
+    def test_only_complete_pass_qualifies(self):
+        passed = harness.TestOutcome(self.case, "pass", "", 0)
+        self.assertTrue(conformance.qualify([self.case], [passed]))
+        self.assertFalse(conformance.qualify([], []))
+        self.assertFalse(conformance.qualify([self.case], []))
+        self.assertFalse(conformance.qualify([self.case], [passed, passed]))
+        for status in ("skip", "recorded", "mismatch", "error"):
+            outcome = harness.TestOutcome(self.case, status, "", 0)
+            self.assertFalse(conformance.qualify([self.case], [outcome]))
+
+    def test_cleanup_after_failure(self):
+        with patch.object(harness, "RooDbWorker") as worker:
+            slot = worker.return_value
+            slot.root_tmpdir = str(self.root)
+            with patch.object(harness, "run_test_on_worker", side_effect=RuntimeError):
+                with self.assertRaises(RuntimeError):
+                    harness.run_isolated(slot, self.case, None)
+            slot.stop.assert_called_once()
+        self.assertFalse(list(self.root.iterdir()))
+
+
+if __name__ == "__main__":
+    unittest.main()

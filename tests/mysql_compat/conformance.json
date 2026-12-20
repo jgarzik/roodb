@@ -1,0 +1,18 @@
+{
+  "mysqltest": "8.0.46",
+  "test_paths_sha256": "0820383d5178eb72ffb167bd41d024c1b36789c917d13551f27b828936937abc",
+  "exclude": {
+    "parts/special_tests/partition_windows": "Tests Windows drive letters and directory syntax on a Linux runner."
+  },
+  "support": {
+    "include/*.test": "Shared scripts included by individual cases.",
+    "extra/rpl_tests/*.test": "Shared replication scripts sourced by suite wrappers.",
+    "extra/binlog_tests/*.test": "Shared binary log scripts sourced by suite wrappers.",
+    "suite/*/include/*.test": "Shared suite includes.",
+    "suite/funcs_1/bitdata/bitdata_master.test": "Upstream placeholder with no assertions.",
+    "suite/funcs_1/cursors/cursors_master.test": "Upstream placeholder with no assertions.",
+    "suite/funcs_2/charset/charset_master.test": "Parameterized by the funcs_2 charset wrappers.",
+    "suite/test_service_sql_api/experimental/test_processlist_thd_vars.test": "Experimental mysqld plugin probe outside the test suite, without expected output.",
+    "r/server_offline_7.test": "Expected output under r, not a test script."
+  }
+}

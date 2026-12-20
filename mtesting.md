@@ -16,6 +16,31 @@ Key paths:
 - Official tests: `/usr/lib/mysql-test/t/*.test`
 - Our recorded results: `tests/mysql_compat/mtr_r/`
 
+## Conformance gate
+
+Run the full gate in a disposable Ubuntu 24.04 environment. Upstream scripts
+can execute shell commands. Use an unprivileged user, a clean environment
+and an isolated network with loopback. Keep the installed suite read-only.
+
+```bash
+nice python3 scripts/test-gate.py conformance --jobs 8
+```
+
+The gate inventories Linux MySQL 8.0.46, checks the sorted relative test
+paths against `tests/mysql_compat/conformance.json`, and starts each case
+with its own data directory and server. It reads upstream platform rules
+from `collections/disabled.def`. Review inventory changes and justify every
+additional exclusion in the manifest. An unsupported feature or a failing
+test does not qualify for exclusion.
+
+Inspect `target/conformance.json` for per-case results, exclusion reasons,
+support files and the percentage of applicable cases that pass. The gate
+fails on any missing expectation, self-skip, timeout, mismatch, server exit
+or harness error. The baseline manifests have no effect on this gate.
+Use `--json-report PATH` to keep separate reports. Reproduce failures with
+`run_mtr_tests.py --suite NAME --filter TEXT --jobs 1`. Suite names can
+include a slash, for example `engines/iuds`.
+
 ## Running Tests
 
 Both runners execute in parallel across a pool of lightweight RooDB workers
@@ -116,7 +141,12 @@ Curated runs check results against `tests/mysql_compat/mtr_baseline.json`:
 | 55 | mts_official_suite_wave6 | Official `mysql-testsuite-8.0` wave 6: `@@default_storage_engine` reflection (keeping `RooDB` default, reflecting `InnoDB` when set in `SHOW CREATE TABLE`/`I_S.TABLES`/`I_S.ENGINES`/`SHOW TABLE STATUS`/`SHOW ENGINES`), `SHOW CREATE TABLE` fidelity (`DEFAULT NULL` on nullable columns including `JSON`, compact key-part commas, canonical `GENERATED ALWAYS AS`), `CHARSET=binary` column promotion + unquoted charset-introducer headers + `ALTER TABLE` OK info, virtual `mysql.*` tables in `INFORMATION_SCHEMA.TABLES`/`COLUMNS`, `--sysdate-is-now` CLI flag & POSIX `--timezone` harness support, canonical MySQL 8.0 JSON formatting (`", "`/`": "` + `(len, bytes)` key order) & `->`/`->>` high-precedence binding & JSON-vs-SQL scalar comparison (`=` and `IN`) & strict JSON function validation (`3140`/`3141`/`3143`/`3144`/`3146`/`3151`/`3152`/`3154`/`3156`, `[0]` auto-wrap) & JSON wire metadata (`BINARY`/`NO_DEFAULT_VALUE` flags + `Table`/`Org_table`), generated-column `BEFORE` trigger lifecycle + FK checks (`3104`/`3733`) + `3106` STORED wording, `ALTER TABLE ADD/MODIFY COLUMN ... KEY`, `INSERT ... SELECT ... ON DUPLICATE KEY UPDATE`, and computed view columns in updatable-view `UPDATE`/`DELETE` |
 | 56 | mts_official_suite_wave7 | Official `mysql-testsuite-8.0` wave 7: multi-column `COUNT(DISTINCT e1, e2, ...)` tuple deduplication (per-arg collations + NULL-skipping), unknown function error `1305`, bare `ALTER TABLE tbl RENAME new_tbl`; live virtual `performance_schema.{global,session}_{variables,status}` tables + `Innodb_page_size`, `COUNT(@@GLOBAL.var)` / `@var` aggregate rewrite fix, canonical `1109`/`1054`/`1064`/`1621`/`1292`/`1708`/`1298`/`1231`/`1232` error fidelity, typed `SysVarKind::Enum` & `SessionReadOnly` & `sql_mode` numeric masks & `time_zone` canonicalization & honest SysVars (`bind_address`, `back_log`, `automatic_sp_privileges`, `external_user`, `proxy_user`, `updatable_views_with_limit`, nullable `ssl_crl`/`ssl_crlpath`); `LOCK TABLES WRITE` same-session MDL upgrade self-deadlock fix, FK violation `ON DELETE`/`ON UPDATE` clauses, `DROP TRIGGER` error `1360`, `CHAR`/`VARCHAR`/`TEXT` `ASCII`/`UNICODE` & `NUMERIC UNSIGNED` shorthands, `CONVERT(... USING utf8)` `Warning 3719`, 4 new `INFORMATION_SCHEMA` tables (`COLLATION_CHARACTER_SET_APPLICABILITY`, `SCHEMA_PRIVILEGES`, `TABLE_PRIVILEGES`, `COLUMN_PRIVILEGES`); `JSON_*` binary-charset path `3144` & `JSON_VALUE` non-literal path `1064`, and `CAST(... AS BINARY)` `DataType::Blob` + binary `LOCATE`/`POSITION`/`INSTR` |
 
-## Current Status
+## Regression baselines
+
+These figures describe the committed regression manifests. Their pass
+percentages omit skipped cases. The curated extracts cover portions of
+upstream files and additional RooDB scenarios. Only the conformance gate
+measures the full applicable inventory.
 
 **215 curated MySQL test extracts across 56 tiers: 215 match their
 recorded result (100.0%, 0 xfail)** (`run_mtr_tests.py` gates regressions
@@ -124,11 +154,11 @@ against `tests/mysql_compat/mtr_baseline.json`). **23/23 custom tests pass.**
 
 **Official Ubuntu `mysql-testsuite-8.0` regression-gated suites** (all gated in
 `scripts/test-gate.py heavy`):
-- `main` (1,444 tests): gated against `tests/mysql_compat/mtr_official_main_baseline.json` (**59/816 executed pass, 628 clean self-skips, 0 regressions**).
-- `gcol` (34 tests): gated against `tests/mysql_compat/mtr_official_gcol_baseline.json` (**5/28 executed pass, 6 clean self-skips, 0 regressions**).
+- `main` (1,444 tests): gated against `tests/mysql_compat/mtr_official_main_baseline.json` (**59/816 executed pass, 628 omitted cases, 0 regressions**).
+- `gcol` (34 tests): gated against `tests/mysql_compat/mtr_official_gcol_baseline.json` (**5/28 executed pass, 6 omitted cases, 0 regressions**).
 - `json` (19 tests): gated against `tests/mysql_compat/mtr_official_json_baseline.json` (**1/18 executed pass, 1 clean self-skip, 0 regressions**).
-- `sys_vars` (773 tests): gated against `tests/mysql_compat/mtr_official_sys_vars_baseline.json` (**102/656 executed pass, 117 clean self-skips, 0 regressions**).
-- `funcs_1` (121 tests): gated against `tests/mysql_compat/mtr_official_funcs_1_baseline.json` (**8/70 executed pass, 51 clean self-skips, 0 regressions**).
+- `sys_vars` (773 tests): gated against `tests/mysql_compat/mtr_official_sys_vars_baseline.json` (**102/656 executed pass, 117 omitted cases, 0 regressions**).
+- `funcs_1` (121 tests): gated against `tests/mysql_compat/mtr_official_funcs_1_baseline.json` (**8/70 executed pass, 51 omitted cases, 0 regressions**).
 
 Extracts from tier 44 on are checked against MySQL 8.0.46 itself: their
 recorded result is MySQL's output, line for line. Where an extract skips a
