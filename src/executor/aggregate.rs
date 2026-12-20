@@ -469,13 +469,28 @@ impl Accumulator {
                             for (i, &(asc, col)) in order_spec.iter().enumerate() {
                                 let va = ka.get(i).unwrap_or(&Datum::Null);
                                 let vb = kb.get(i).unwrap_or(&Datum::Null);
-                                let ord = va.cmp_collated(vb, col);
+                                // MySQL GROUP_CONCAT sorts JSON expressions by their formatted
+                                // string value under utf8mb4_0900_ai_ci.
+                                let ord = match (va, vb) {
+                                    (Datum::Json(_), Datum::Json(_)) => CollationId::DEFAULT
+                                        .cmp_str(&va.to_display_string(), &vb.to_display_string()),
+                                    _ => va.cmp_collated(vb, col),
+                                };
                                 let ord = if asc { ord } else { ord.reverse() };
                                 if ord != std::cmp::Ordering::Equal {
                                     return ord;
                                 }
                             }
                             std::cmp::Ordering::Equal
+                        });
+                    } else if *distinct
+                        && entries
+                            .iter()
+                            .all(|e| e.1.first().is_some_and(CanonicalKey::is_json))
+                    {
+                        indices.sort_by(|&a, &b| {
+                            CollationId::DEFAULT
+                                .cmp_str(entries[a].0.as_str(), entries[b].0.as_str())
                         });
                     }
                     let mut out_parts: Vec<&str> = Vec::with_capacity(indices.len());

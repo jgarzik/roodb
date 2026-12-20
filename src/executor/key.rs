@@ -871,6 +871,11 @@ enum CanonicalKeyRepr {
 }
 
 impl CanonicalKey {
+    /// True if this key wraps a JSON value.
+    pub fn is_json(&self) -> bool {
+        matches!(self.0, CanonicalKeyRepr::Json(_))
+    }
+
     /// Build a canonical key in the general domain using `collation` for strings.
     pub fn from_datum(datum: &Datum, collation: CollationId) -> Self {
         if let Some(num) = ExactNum::from_datum(datum) {

@@ -392,6 +392,97 @@ fn shoelace_area(points: &[(f64, f64)]) -> f64 {
     area / 2.0
 }
 
+/// Convert a MySQL SRID-prefixed WKB geometry into a GeoJSON `serde_json::Value`.
+pub fn wkb_to_geojson(wkb: &[u8]) -> Option<serde_json::Value> {
+    let data = skip_srid(wkb).ok()?;
+    let mut cur = Cursor::new(data);
+    read_wkb_geojson(&mut cur).ok()
+}
+
+fn read_point_coords_json(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String> {
+    let x = read_f64_le(cur)?;
+    let y = read_f64_le(cur)?;
+    Ok(serde_json::json!([x, y]))
+}
+
+fn read_linestring_coords_json(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String> {
+    let n = read_u32_le(cur)?;
+    let mut pts = Vec::with_capacity(n as usize);
+    for _ in 0..n {
+        pts.push(read_point_coords_json(cur)?);
+    }
+    Ok(serde_json::Value::Array(pts))
+}
+
+fn read_polygon_coords_json(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String> {
+    let rings = read_u32_le(cur)?;
+    let mut out = Vec::with_capacity(rings as usize);
+    for _ in 0..rings {
+        out.push(read_linestring_coords_json(cur)?);
+    }
+    Ok(serde_json::Value::Array(out))
+}
+
+fn read_wkb_geojson(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String> {
+    let _order = read_u8(cur)?;
+    let geom_type = read_u32_le(cur)?;
+    match geom_type {
+        WKB_POINT => {
+            let coords = read_point_coords_json(cur)?;
+            Ok(serde_json::json!({"type": "Point", "coordinates": coords}))
+        }
+        WKB_LINESTRING => {
+            let coords = read_linestring_coords_json(cur)?;
+            Ok(serde_json::json!({"type": "LineString", "coordinates": coords}))
+        }
+        WKB_POLYGON => {
+            let coords = read_polygon_coords_json(cur)?;
+            Ok(serde_json::json!({"type": "Polygon", "coordinates": coords}))
+        }
+        4 => {
+            // MultiPoint
+            let n = read_u32_le(cur)?;
+            let mut pts = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let _o = read_u8(cur)?;
+                let _t = read_u32_le(cur)?;
+                pts.push(read_point_coords_json(cur)?);
+            }
+            Ok(serde_json::json!({"type": "MultiPoint", "coordinates": pts}))
+        }
+        WKB_MULTILINESTRING => {
+            let n = read_u32_le(cur)?;
+            let mut lines = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let _o = read_u8(cur)?;
+                let _t = read_u32_le(cur)?;
+                lines.push(read_linestring_coords_json(cur)?);
+            }
+            Ok(serde_json::json!({"type": "MultiLineString", "coordinates": lines}))
+        }
+        WKB_MULTIPOLYGON => {
+            let n = read_u32_le(cur)?;
+            let mut polys = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                let _o = read_u8(cur)?;
+                let _t = read_u32_le(cur)?;
+                polys.push(read_polygon_coords_json(cur)?);
+            }
+            Ok(serde_json::json!({"type": "MultiPolygon", "coordinates": polys}))
+        }
+        7 => {
+            // GeometryCollection
+            let n = read_u32_le(cur)?;
+            let mut geoms = Vec::with_capacity(n as usize);
+            for _ in 0..n {
+                geoms.push(read_wkb_geojson(cur)?);
+            }
+            Ok(serde_json::json!({"type": "GeometryCollection", "geometries": geoms}))
+        }
+        other => Err(format!("Unsupported WKB geometry type {other}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

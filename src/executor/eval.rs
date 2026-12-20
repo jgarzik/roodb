@@ -6829,6 +6829,14 @@ pub(crate) fn eval_function_upper(
                     ),
                 ));
             }
+            if json_schema_contains_ref(&schema) {
+                return Err(ExecutorError::mysql(
+                    1235,
+                    "42000",
+                    "This version of MySQL doesn't yet support 'references in JSON Schema'"
+                        .to_string(),
+                ));
+            }
             let Some(doc) = crate::executor::json::parse_json_arg_strict(&args[1], 2, &fn_lower)?
             else {
                 return Ok(Datum::Null);
@@ -8886,6 +8894,19 @@ pub fn datum_to_literal(datum: &Datum) -> Literal {
         Datum::Bytes(b) => Literal::Blob(b.clone()),
         Datum::Decimal { value, scale } => Literal::Decimal(*value, *scale),
         _ => Literal::String(datum.to_display_string()),
+    }
+}
+
+fn json_schema_contains_ref(val: &serde_json::Value) -> bool {
+    match val {
+        serde_json::Value::Object(map) => {
+            if map.contains_key("$ref") {
+                return true;
+            }
+            map.values().any(json_schema_contains_ref)
+        }
+        serde_json::Value::Array(arr) => arr.iter().any(json_schema_contains_ref),
+        _ => false,
     }
 }
 

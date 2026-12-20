@@ -1723,9 +1723,20 @@ impl Parser {
             Regex::new(r"(?i)^(\s*(?:EXPLAIN|DESC|DESCRIBE)\s+)FORMAT\s*(?:=\s*|\s+)TRADITIONAL\b")
                 .unwrap()
         });
+        static RE_SELECT_BUFFER_RESULT: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"(?i)\b(SELECT\s+)SQL_BUFFER_RESULT\s+").unwrap());
 
         // Process conditional comments first, before any other normalization
         let mut cur = Self::normalize_conditional_comments(sql);
+
+        // Strip MySQL SELECT SQL_BUFFER_RESULT optimizer hint
+        if contains_ascii_ci(&cur, "SQL_BUFFER_RESULT") {
+            if let Cow::Owned(s) =
+                replace_regex_outside_quotes(&cur, &RE_SELECT_BUFFER_RESULT, "$1")
+            {
+                cur = Cow::Owned(s);
+            }
+        }
 
         // sqlparser 0.61 parses FORMAT=TREE / FORMAT=JSON but rejects FORMAT=TRADITIONAL.
         if contains_ascii_ci(&cur, "TRADITIONAL") {

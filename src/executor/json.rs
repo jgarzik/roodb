@@ -19,6 +19,8 @@ pub enum PathLeg {
     ArrayWildcard,
     /// Object wildcard: $.* (all keys)
     ObjectWildcard,
+    /// Recursive descent wildcard: $** (matches zero or more nested levels)
+    DoubleWildcard,
 }
 
 /// Parse a MySQL JSON path expression like '$.foo.bar[0]' into path legs.
@@ -62,7 +64,7 @@ pub fn parse_json_path(path: &str) -> Option<Vec<PathLeg>> {
                     // Unquoted key
                     let mut key = String::new();
                     while let Some(&c) = chars.peek() {
-                        if c == '.' || c == '[' {
+                        if c == '.' || c == '[' || c == '*' {
                             break;
                         }
                         key.push(c);
@@ -73,6 +75,17 @@ pub fn parse_json_path(path: &str) -> Option<Vec<PathLeg>> {
                     }
                     legs.push(PathLeg::Key(key));
                 }
+            }
+            '*' => {
+                chars.next(); // consume first '*'
+                if chars.next() != Some('*') {
+                    return None;
+                }
+                // MySQL 8.0: `**` must be followed by `.` or `[` (never trailing `$**`).
+                if !matches!(chars.peek(), Some('.') | Some('[')) {
+                    return None;
+                }
+                legs.push(PathLeg::DoubleWildcard);
             }
             '[' => {
                 chars.next(); // consume '['
@@ -124,7 +137,7 @@ pub fn json_extract<'a>(doc: &'a Value, path: &[PathLeg]) -> Option<&'a Value> {
                     return None;
                 }
             }
-            PathLeg::ObjectWildcard | PathLeg::ArrayWildcard => {
+            PathLeg::ObjectWildcard | PathLeg::ArrayWildcard | PathLeg::DoubleWildcard => {
                 // Wildcards return multiple values — for single extraction, return None
                 return None;
             }
@@ -181,6 +194,29 @@ pub fn json_extract_all<'a>(doc: &'a Value, path: &[PathLeg]) -> Vec<&'a Value> 
             }
             Vec::new()
         }
+        PathLeg::DoubleWildcard => {
+            let mut results = Vec::new();
+            collect_double_wildcard(doc, rest, &mut results);
+            results
+        }
+    }
+}
+
+fn collect_double_wildcard<'a>(doc: &'a Value, rest: &[PathLeg], results: &mut Vec<&'a Value>) {
+    // Match `rest` starting at the current node, then recursively at all descendants.
+    results.extend(json_extract_all(doc, rest));
+    match doc {
+        Value::Object(obj) => {
+            for val in obj.values() {
+                collect_double_wildcard(val, rest, results);
+            }
+        }
+        Value::Array(arr) => {
+            for val in arr {
+                collect_double_wildcard(val, rest, results);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -551,6 +587,8 @@ pub fn datum_to_json(datum: &super::datum::Datum) -> Value {
             serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone()))
         }
         Datum::Json(v) => v.clone(),
+        Datum::Geometry(wkb) => super::geometry::wkb_to_geojson(wkb)
+            .unwrap_or_else(|| Value::String(datum.to_display_string())),
         Datum::Decimal { value, scale } => {
             let s = super::datum::format_decimal(*value, *scale);
             serde_json::Number::from_f64(s.parse::<f64>().unwrap_or(0.0))

@@ -2326,7 +2326,8 @@ fn coerce_timestamp(
         }
         Datum::Int(n) => {
             let raw = n.to_string();
-            match parse_mysql_temporal_meta(&raw, ctx.sql_mode, meta.temporal_kind) {
+            let fsp = meta.fsp.unwrap_or(0).min(6);
+            match parse_mysql_temporal_meta_fsp(&raw, ctx.sql_mode, meta.temporal_kind, fsp) {
                 Ok(parsed) => {
                     let mut diags = Vec::new();
                     if matches!(meta.temporal_kind, TemporalKind::Date) && parsed.had_time {
@@ -2342,7 +2343,8 @@ fn coerce_timestamp(
         }
         Datum::UnsignedInt(n) => {
             let raw = n.to_string();
-            match parse_mysql_temporal_meta(&raw, ctx.sql_mode, meta.temporal_kind) {
+            let fsp = meta.fsp.unwrap_or(0).min(6);
+            match parse_mysql_temporal_meta_fsp(&raw, ctx.sql_mode, meta.temporal_kind, fsp) {
                 Ok(parsed) => {
                     let mut diags = Vec::new();
                     if matches!(meta.temporal_kind, TemporalKind::Date) && parsed.had_time {
@@ -2358,7 +2360,8 @@ fn coerce_timestamp(
         }
         Datum::String(ref s) => {
             let trimmed = s.trim();
-            match parse_mysql_temporal_meta(trimmed, ctx.sql_mode, meta.temporal_kind) {
+            let fsp = meta.fsp.unwrap_or(0).min(6);
+            match parse_mysql_temporal_meta_fsp(trimmed, ctx.sql_mode, meta.temporal_kind, fsp) {
                 Ok(parsed) => {
                     let mut diags = Vec::new();
                     if let Some((ch, pos)) = parsed.deprecated_delim {
@@ -2434,6 +2437,15 @@ pub(crate) fn parse_mysql_temporal_meta(
     s: &str,
     sql_mode: SqlMode,
     kind: crate::catalog::TemporalKind,
+) -> Result<ParsedTemporalMeta, TemporalParseError> {
+    parse_mysql_temporal_meta_fsp(s, sql_mode, kind, 0)
+}
+
+pub(crate) fn parse_mysql_temporal_meta_fsp(
+    s: &str,
+    sql_mode: SqlMode,
+    kind: crate::catalog::TemporalKind,
+    fsp: u8,
 ) -> Result<ParsedTemporalMeta, TemporalParseError> {
     use crate::catalog::TemporalKind;
     let trimmed = s.trim();
@@ -2662,15 +2674,35 @@ pub(crate) fn parse_mysql_temporal_meta(
         }
     }
 
-    // Round fractional seconds (.5..=.999999) up to the next second for
-    // DATETIME(0)/TIMESTAMP(0) storage, carrying across day/month/year.
-    if matches!(kind, TemporalKind::DateTime | TemporalKind::Timestamp)
-        && month > 0
-        && day > 0
-        && frac_digits
-            .and_then(|f| f.as_bytes().first().copied())
-            .is_some_and(|b| b >= b'5')
-    {
+    // Round fractional seconds to `fsp` decimal places for DATETIME(fsp)/TIMESTAMP(fsp)
+    // storage, carrying across second/minute/hour/day/month/year when rounding overflows.
+    let fsp = fsp.min(6) as usize;
+    let mut rounded_frac: u32 = 0;
+    let mut carry_sec = false;
+    if matches!(kind, TemporalKind::DateTime | TemporalKind::Timestamp) && month > 0 && day > 0 {
+        if let Some(f) = frac_digits {
+            if fsp == 0 {
+                carry_sec = f.as_bytes().first().copied().is_some_and(|b| b >= b'5');
+            } else {
+                let mut val: u32 = 0;
+                let fb = f.as_bytes();
+                for pos in 0..fsp {
+                    let d = fb.get(pos).copied().unwrap_or(b'0').saturating_sub(b'0') as u32;
+                    val = val * 10 + d;
+                }
+                if fb.get(fsp).copied().is_some_and(|b| b >= b'5') {
+                    val += 1;
+                    let limit = 10u32.pow(fsp as u32);
+                    if val >= limit {
+                        val = 0;
+                        carry_sec = true;
+                    }
+                }
+                rounded_frac = val;
+            }
+        }
+    }
+    if carry_sec {
         second += 1;
         if second >= 60 {
             second = 0;
@@ -2708,11 +2740,25 @@ pub(crate) fn parse_mysql_temporal_meta(
     let formatted = match kind {
         TemporalKind::Date => format!("{year:04}-{month:02}-{day:02}"),
         TemporalKind::DateTime | TemporalKind::Timestamp => {
-            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+            if fsp > 0 {
+                format!(
+                    "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{rounded_frac:0width$}",
+                    width = fsp
+                )
+            } else {
+                format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+            }
         }
         TemporalKind::Default => {
             if has_time {
-                format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+                if fsp > 0 {
+                    format!(
+                        "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{rounded_frac:0width$}",
+                        width = fsp
+                    )
+                } else {
+                    format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+                }
             } else {
                 format!("{year:04}-{month:02}-{day:02}")
             }

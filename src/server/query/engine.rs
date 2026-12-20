@@ -6822,10 +6822,24 @@ impl QueryEngine {
         let upper = trimmed.to_ascii_uppercase();
 
         if upper.starts_with("PREPARE ") {
-            // PREPARE stmt_name FROM 'sql_text'
+            // PREPARE stmt_name FROM 'sql_text' (FROM may be followed by space or newline)
             let rest = trimmed[8..].trim();
-            if let Some(from_pos) = rest.to_ascii_uppercase().find(" FROM ") {
-                let name_text = &rest[..from_pos];
+            let from_span = {
+                let bytes = rest.as_bytes();
+                let mut found = None;
+                for i in 1..bytes.len().saturating_sub(5) {
+                    if bytes[i - 1].is_ascii_whitespace()
+                        && bytes[i..i + 4].eq_ignore_ascii_case(b"FROM")
+                        && bytes[i + 4].is_ascii_whitespace()
+                    {
+                        found = Some((i - 1, i + 5));
+                        break;
+                    }
+                }
+                found
+            };
+            if let Some((from_start, from_end)) = from_span {
+                let name_text = &rest[..from_start];
                 let Some(stmt_name) = prepare_name(name_text) else {
                     self.send_error(
                         codes::ER_PARSE_ERROR,
@@ -6838,7 +6852,7 @@ impl QueryEngine {
                     .await?;
                     return Ok(Some(()));
                 };
-                let source = rest[from_pos + 6..].trim().trim_end_matches(';').trim();
+                let source = rest[from_end..].trim().trim_end_matches(';').trim();
                 // A string literal, read as MySQL reads it, or a user
                 // variable holding the text.
                 let sql_text = match prepare_source(source) {
@@ -6864,6 +6878,29 @@ impl QueryEngine {
                 if let Err(e) = self.check_prepare_read_only(sql_text) {
                     self.send_error(e.code, &e.sqlstate, &e.message).await?;
                     return Ok(Some(()));
+                }
+                // Validate resolve-time JSON schema argument type checks (MySQL Bug#30622327).
+                if sql_text.to_ascii_uppercase().contains("JSON_SCHEMA_VALID") {
+                    let resolve_err =
+                        crate::sql::Parser::parse_one(sql_text)
+                            .ok()
+                            .and_then(|stmt| {
+                                let temp_map = self.temp.table_defs_snapshot();
+                                let catalog_guard = self.catalog.read();
+                                let resolver = crate::sql::Resolver::new(&catalog_guard)
+                                    .for_session(temp_map.as_ref(), self.session.database.clone())
+                                    .with_connection_collation(self.session.collation_connection);
+                                match resolver.resolve(stmt) {
+                                    Err(e @ crate::sql::SqlError::Mysql { code: 3146, .. }) => {
+                                        Some(e)
+                                    }
+                                    _ => None,
+                                }
+                            });
+                    if let Some(e) = resolve_err {
+                        self.send_sql_error(&e).await?;
+                        return Ok(Some(()));
+                    }
                 }
                 self.session
                     .sql_prepared_stmts

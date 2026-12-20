@@ -7256,8 +7256,27 @@ impl<'a> Resolver<'a> {
                 expr, data_type, ..
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
+                match data_type {
+                    sp::DataType::Time(Some(p), _) if *p > 6 => {
+                        return Err(SqlError::mysql(
+                            1426,
+                            "42000",
+                            format!("Too-big precision {p} specified for 'CAST'. Maximum is 6."),
+                        ));
+                    }
+                    sp::DataType::Datetime(Some(p)) | sp::DataType::Timestamp(Some(p), _)
+                        if *p > 6 =>
+                    {
+                        return Err(SqlError::mysql(
+                            1426,
+                            "42000",
+                            format!("Too-big precision {p} specified for 'CAST'. Maximum is 6."),
+                        ));
+                    }
+                    _ => {}
+                }
                 if let sp::DataType::Time(fsp_opt, _) = data_type {
-                    let fsp = fsp_opt.unwrap_or(0).min(6) as i64;
+                    let fsp = fsp_opt.unwrap_or(0) as i64;
                     return Ok(ResolvedExpr::Function {
                         name: "__CAST_TIME".to_string(),
                         args: vec![resolved_expr, ResolvedExpr::Literal(Literal::Integer(fsp))],
@@ -7271,9 +7290,17 @@ impl<'a> Resolver<'a> {
                     sp::DataType::Char(None) | sp::DataType::Character(None) => DataType::Text,
                     _ => convert_data_type(data_type)?,
                 };
+                let quote_for_json = match &resolved_expr {
+                    ResolvedExpr::Column(c) => {
+                        c.enum_set.is_some()
+                            || c.type_meta.text_kind == crate::catalog::TextKind::Time
+                    }
+                    _ => false,
+                };
                 if target_type == DataType::Json
                     && (resolved_expr.data_type() == DataType::Timestamp
-                        || is_temporal_ast_expr(expr))
+                        || is_temporal_ast_expr(expr)
+                        || quote_for_json)
                 {
                     let quoted = ResolvedExpr::Function {
                         name: "JSON_QUOTE".to_string(),
@@ -12992,10 +13019,29 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         | "JSON_PRETTY" => Ok(DataType::Json),
         "JSON_QUOTE" | "JSON_UNQUOTE" | "JSON_TYPE" | "JSON_VALUE" => Ok(DataType::Text),
         "JSON_VALID" | "JSON_CONTAINS" | "JSON_CONTAINS_PATH" | "JSON_OVERLAPS" | "JSON_LENGTH"
-        | "JSON_DEPTH" | "JSON_STORAGE_SIZE" | "JSON_STORAGE_FREE" | "JSON_SCHEMA_VALID" => {
-            Ok(DataType::BigInt)
+        | "JSON_DEPTH" | "JSON_STORAGE_SIZE" | "JSON_STORAGE_FREE" => Ok(DataType::BigInt),
+        "JSON_SCHEMA_VALID" | "JSON_SCHEMA_VALIDATION_REPORT" => {
+            for (idx, arg) in args.iter().enumerate() {
+                if matches!(arg.data_type(), DataType::Geometry) {
+                    return Err(SqlError::mysql(
+                        3146,
+                        "22032",
+                        format!(
+                            "Invalid data type for JSON data in argument {} to function {}; \
+                             a JSON string or JSON type is required.",
+                            idx + 1,
+                            name.to_ascii_lowercase()
+                        ),
+                    ));
+                }
+            }
+            if name == "JSON_SCHEMA_VALID" {
+                Ok(DataType::BigInt)
+            } else {
+                Ok(DataType::Json)
+            }
         }
-        "JSON_SCHEMA_VALIDATION_REPORT" | "JSON_ARRAYAGG" | "JSON_OBJECTAGG" => Ok(DataType::Json),
+        "JSON_ARRAYAGG" | "JSON_OBJECTAGG" => Ok(DataType::Json),
         "HEX" | "UNHEX" => Ok(DataType::Text),
         "LPAD" | "RPAD" | "LEFT" | "RIGHT" | "REVERSE" | "REPEAT" | "SPACE" | "REPLACE"
         | "INSERT" | "_ROODB_INSERT" => Ok(DataType::Text),
