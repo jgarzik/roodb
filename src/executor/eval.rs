@@ -4234,47 +4234,97 @@ pub(crate) fn eval_function_upper(
             let s1 = args[0].to_display_string();
             let s2 = args[1].to_display_string();
             let is_datetime = s1.contains('-');
-            // Parse arg2 as a MySQL TIME value (accepts 'D HH:MM:SS' as well as 'HH:MM:SS')
-            let Some(time_secs) =
-                super::coerce::parse_mysql_time_micros(&s2).map(|us| us / 1_000_000)
-            else {
+            // Parse arg2 as a MySQL TIME value (accepts 'D HH:MM:SS[.ffffff]')
+            let Some(time_micros) = super::coerce::parse_mysql_time_micros(&s2) else {
                 return Ok(Datum::Null);
             };
+            let frac_precision = |s: &str| -> usize {
+                s.trim()
+                    .rsplit_once('.')
+                    .filter(|(_, f)| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+                    .map(|(_, f)| f.len().min(6))
+                    .unwrap_or(0)
+            };
+            let parse_frac_us = |s: &str| -> i64 {
+                s.trim()
+                    .rsplit_once('.')
+                    .filter(|(_, f)| !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|(_, f)| {
+                        let mut buf = String::with_capacity(6);
+                        for ch in f.chars().take(6) {
+                            buf.push(ch);
+                        }
+                        while buf.len() < 6 {
+                            buf.push('0');
+                        }
+                        buf.parse::<i64>().ok()
+                    })
+                    .unwrap_or(0)
+            };
+            let out_fsp = frac_precision(&s1).max(frac_precision(&s2));
             if is_datetime {
-                // For datetime: parse properly and adjust
                 match parse_to_parts(&s1) {
                     Some(p) => {
                         let total_secs = ymd_to_days_from_epoch(p.year, p.month, p.day) * 86400
                             + p.hour as i64 * 3600
                             + p.minute as i64 * 60
                             + p.second as i64;
-                        let result = if name_upper == "ADDTIME" {
-                            total_secs + time_secs
+                        let total_us = total_secs * 1_000_000 + parse_frac_us(&s1);
+                        let res_us = if name_upper == "ADDTIME" {
+                            total_us + time_micros
                         } else {
-                            total_secs - time_secs
+                            total_us - time_micros
                         };
-                        let rp = DateTimeParts::from_unix_seconds(result);
-                        Ok(Datum::String(rp.format_datetime()))
+                        let res_secs = res_us.div_euclid(1_000_000);
+                        let rem_us = res_us.rem_euclid(1_000_000);
+                        let rp = DateTimeParts::from_unix_seconds(res_secs);
+                        if out_fsp > 0 {
+                            let div = 10_i64.pow(6 - out_fsp as u32);
+                            Ok(Datum::String(format!(
+                                "{}.{:0width$}",
+                                rp.format_datetime(),
+                                rem_us / div,
+                                width = out_fsp
+                            )))
+                        } else {
+                            Ok(Datum::String(rp.format_datetime()))
+                        }
                     }
                     None => Ok(Datum::Null),
                 }
             } else {
                 // Time + time
-                let secs1 = parse_time_hms_to_secs(&s1);
-                let result = if name_upper == "ADDTIME" {
-                    secs1 + time_secs
+                let us1 = super::coerce::parse_mysql_time_micros(&s1)
+                    .unwrap_or_else(|| parse_time_hms_to_secs(&s1) * 1_000_000);
+                let res_us = if name_upper == "ADDTIME" {
+                    us1 + time_micros
                 } else {
-                    secs1 - time_secs
+                    us1 - time_micros
                 };
-                let sign = if result < 0 { "-" } else { "" };
-                let abs_r = result.unsigned_abs();
-                Ok(Datum::String(format!(
-                    "{}{:02}:{:02}:{:02}",
-                    sign,
-                    abs_r / 3600,
-                    (abs_r % 3600) / 60,
-                    abs_r % 60
-                )))
+                let sign = if res_us < 0 { "-" } else { "" };
+                let abs_us = res_us.unsigned_abs();
+                let abs_secs = abs_us / 1_000_000;
+                let rem_us = abs_us % 1_000_000;
+                if out_fsp > 0 {
+                    let div = 10_u64.pow(6 - out_fsp as u32);
+                    Ok(Datum::String(format!(
+                        "{}{:02}:{:02}:{:02}.{:0width$}",
+                        sign,
+                        abs_secs / 3600,
+                        (abs_secs % 3600) / 60,
+                        abs_secs % 60,
+                        rem_us / div,
+                        width = out_fsp
+                    )))
+                } else {
+                    Ok(Datum::String(format!(
+                        "{}{:02}:{:02}:{:02}",
+                        sign,
+                        abs_secs / 3600,
+                        (abs_secs % 3600) / 60,
+                        abs_secs % 60
+                    )))
+                }
             }
         }
 
@@ -4939,6 +4989,29 @@ pub(crate) fn eval_function_upper(
             let date_str = args[0].to_display_string();
             let interval_str = args[1].to_display_string();
             let is_sub = name_upper == "DATE_SUB" || name_upper == "SUBDATE";
+            // Warn with 1292 when 2-arg ADDDATE/SUBDATE receives a string day
+            // count with trailing non-integer text (e.g. '1 01:01:01').
+            let trimmed_iv = interval_str.trim();
+            let has_unit = trimmed_iv
+                .rsplit_once(' ')
+                .is_some_and(|(_, u)| u.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_'));
+            if !has_unit && matches!(args[1], Datum::String(_)) {
+                let lead_len = trimmed_iv
+                    .bytes()
+                    .enumerate()
+                    .take_while(|&(i, b)| {
+                        b.is_ascii_digit() || (i == 0 && matches!(b, b'+' | b'-'))
+                    })
+                    .count();
+                if lead_len > 0 && lead_len < trimmed_iv.len() {
+                    push_eval_warning(
+                        vars,
+                        1292,
+                        "22007",
+                        &format!("Truncated incorrect INTEGER value: '{interval_str}'"),
+                    );
+                }
+            }
             match eval_date_add_sub(&date_str, &interval_str, is_sub) {
                 Some(result) => Ok(Datum::String(result)),
                 None => Ok(Datum::Null),

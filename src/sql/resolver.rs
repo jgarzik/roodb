@@ -5939,7 +5939,7 @@ impl<'a> Resolver<'a> {
                         "Setting user variables within expressions is deprecated and will be removed in a future release. Consider alternatives: 'SET variable=expression, ...', or 'SELECT expression(s) INTO variables(s)'.",
                     );
                 }
-                let (l, r) = normalize_temporal_comparison_pair(binary_op, l, r);
+                let (l, r) = self.normalize_temporal_comparison_pair(binary_op, l, r);
                 let result_type = infer_binary_result_type(binary_op, &l, &r)?;
                 Ok(ResolvedExpr::BinaryOp {
                     left: Box::new(l),
@@ -6016,8 +6016,10 @@ impl<'a> Resolver<'a> {
                 high,
             } => {
                 let e = self.resolve_expr_with_aliases(expr, scope, select_columns)?;
-                let lo = self.resolve_expr_with_aliases(low, scope, select_columns)?;
-                let hi = self.resolve_expr_with_aliases(high, scope, select_columns)?;
+                let mut lo = self.resolve_expr_with_aliases(low, scope, select_columns)?;
+                let mut hi = self.resolve_expr_with_aliases(high, scope, select_columns)?;
+                self.normalize_temporal_literal_against(&e, &mut lo);
+                self.normalize_temporal_literal_against(&e, &mut hi);
                 Ok(ResolvedExpr::Between {
                     expr: Box::new(e),
                     low: Box::new(lo),
@@ -6031,13 +6033,16 @@ impl<'a> Resolver<'a> {
                 negated,
             } => {
                 let target = self.resolve_expr_with_aliases(expr, scope, select_columns)?;
-                let items: SqlResult<Vec<ResolvedExpr>> = list
+                let mut items: Vec<ResolvedExpr> = list
                     .iter()
                     .map(|item| self.resolve_expr_with_aliases(item, scope, select_columns))
-                    .collect();
+                    .collect::<SqlResult<Vec<_>>>()?;
+                for item in &mut items {
+                    self.normalize_temporal_literal_against(&target, item);
+                }
                 Ok(ResolvedExpr::InList {
                     expr: Box::new(target),
-                    list: items?,
+                    list: items,
                     negated: *negated,
                 })
             }
@@ -6241,8 +6246,11 @@ impl<'a> Resolver<'a> {
                     }
                 }
                 let binary_op = convert_binary_op(op)?;
-                let (resolved_left, resolved_right) =
-                    normalize_temporal_comparison_pair(binary_op, resolved_left, resolved_right);
+                let (resolved_left, resolved_right) = self.normalize_temporal_comparison_pair(
+                    binary_op,
+                    resolved_left,
+                    resolved_right,
+                );
                 if matches!(
                     binary_op,
                     BinaryOp::Eq
@@ -6695,7 +6703,8 @@ impl<'a> Resolver<'a> {
                 let mut resolved_list = Vec::new();
                 let mut attrs = vec![resolved_expr.collation_attr(self.connection_collation)];
                 for item in list {
-                    let r = self.resolve_expr(item, scope)?;
+                    let mut r = self.resolve_expr(item, scope)?;
+                    self.normalize_temporal_literal_against(&resolved_expr, &mut r);
                     attrs.push(r.collation_attr(self.connection_collation));
                     resolved_list.push(r);
                 }
@@ -6713,8 +6722,10 @@ impl<'a> Resolver<'a> {
                 high,
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
-                let resolved_low = self.resolve_expr(low, scope)?;
-                let resolved_high = self.resolve_expr(high, scope)?;
+                let mut resolved_low = self.resolve_expr(low, scope)?;
+                let mut resolved_high = self.resolve_expr(high, scope)?;
+                self.normalize_temporal_literal_against(&resolved_expr, &mut resolved_low);
+                self.normalize_temporal_literal_against(&resolved_expr, &mut resolved_high);
                 let attrs = [
                     resolved_expr.collation_attr(self.connection_collation),
                     resolved_low.collation_attr(self.connection_collation),
@@ -11312,58 +11323,136 @@ fn hex_decode(s: &str) -> Result<Vec<u8>, ()> {
         .collect()
 }
 
-/// When comparing a `DATETIME`/`TIMESTAMP` column against a date-only string literal
-/// (`"YYYY-MM-DD"`), normalize the literal to `"YYYY-MM-DD 00:00:00"` so equality,
-/// range predicates, and index lookups match MySQL temporal semantics.
-fn normalize_temporal_comparison_pair(
-    op: BinaryOp,
-    mut left: ResolvedExpr,
-    mut right: ResolvedExpr,
-) -> (ResolvedExpr, ResolvedExpr) {
-    use crate::catalog::TemporalKind;
-    if !matches!(
-        op,
-        BinaryOp::Eq
-            | BinaryOp::NotEq
-            | BinaryOp::Lt
-            | BinaryOp::LtEq
-            | BinaryOp::Gt
-            | BinaryOp::GtEq
-            | BinaryOp::Spaceship
+impl<'a> Resolver<'a> {
+    /// Normalize a string or integer temporal literal compared against a `DATE`,
+    /// `DATETIME`, or `TIMESTAMP` column so equality, range predicates, `BETWEEN`,
+    /// `IN`, and index lookups match MySQL temporal semantics.
+    fn normalize_temporal_literal_against(
+        &self,
+        col_side: &ResolvedExpr,
+        lit_side: &mut ResolvedExpr,
     ) {
-        return (left, right);
-    }
-    let is_datetime_col = |e: &ResolvedExpr| {
-        matches!(
-            e,
-            ResolvedExpr::Column(c)
-                if c.data_type == DataType::Timestamp
-                    && matches!(
-                        c.type_meta.temporal_kind,
-                        TemporalKind::DateTime | TemporalKind::Timestamp
-                    )
-        )
-    };
-    let normalize_date_lit = |e: &mut ResolvedExpr| {
-        if let ResolvedExpr::Literal(Literal::String(s)) = e {
-            let t = s.trim();
-            if t.len() == 10
-                && t.as_bytes()[4] == b'-'
-                && t.as_bytes()[7] == b'-'
-                && t[0..4].bytes().all(|b| b.is_ascii_digit())
-                && t[5..7].bytes().all(|b| b.is_ascii_digit())
-                && t[8..10].bytes().all(|b| b.is_ascii_digit())
-            {
-                *s = format!("{t} 00:00:00");
-            }
+        use crate::catalog::TemporalKind;
+        use crate::sql::SqlMode;
+        let ResolvedExpr::Column(c) = col_side else {
+            return;
+        };
+        if c.data_type != DataType::Timestamp {
+            return;
         }
-    };
-    if is_datetime_col(&left) {
-        normalize_date_lit(&mut right);
-    } else if is_datetime_col(&right) {
-        normalize_date_lit(&mut left);
+        let kind = c.type_meta.temporal_kind;
+        match lit_side {
+            ResolvedExpr::Literal(Literal::String(s)) => {
+                let trimmed = s.trim();
+                if let Ok(parsed) = crate::executor::coerce::parse_mysql_temporal_meta(
+                    trimmed,
+                    SqlMode::EMPTY,
+                    TemporalKind::DateTime,
+                ) {
+                    if let Some((ch, pos)) = parsed.deprecated_delim {
+                        self.push_warning(
+                            4095,
+                            "HY000",
+                            format!(
+                                "Delimiter '{ch}' in position {pos} in datetime value \
+                                 '{trimmed}' at row 1 is deprecated. Prefer the standard '-'."
+                            ),
+                        );
+                    }
+                    let normalized = if matches!(kind, TemporalKind::Date) {
+                        if let Some(date_only) = parsed.formatted.strip_suffix(" 00:00:00") {
+                            date_only.to_string()
+                        } else {
+                            parsed.formatted
+                        }
+                    } else {
+                        parsed.formatted
+                    };
+                    *s = normalized;
+                }
+            }
+            ResolvedExpr::Literal(Literal::Integer(n)) if *n >= 0 => {
+                if *n == 0 {
+                    let zero = if matches!(kind, TemporalKind::Date) {
+                        "0000-00-00"
+                    } else {
+                        "0000-00-00 00:00:00"
+                    };
+                    *lit_side = ResolvedExpr::Literal(Literal::String(zero.to_string()));
+                } else {
+                    let raw = n.to_string();
+                    if let Ok(parsed) = crate::executor::coerce::parse_mysql_temporal_meta(
+                        &raw,
+                        SqlMode::EMPTY,
+                        TemporalKind::DateTime,
+                    ) {
+                        let normalized = if matches!(kind, TemporalKind::Date) {
+                            if let Some(date_only) = parsed.formatted.strip_suffix(" 00:00:00") {
+                                date_only.to_string()
+                            } else {
+                                parsed.formatted
+                            }
+                        } else {
+                            parsed.formatted
+                        };
+                        *lit_side = ResolvedExpr::Literal(Literal::String(normalized));
+                    }
+                }
+            }
+            ResolvedExpr::Literal(Literal::UnsignedInteger(n)) => {
+                if *n == 0 {
+                    let zero = if matches!(kind, TemporalKind::Date) {
+                        "0000-00-00"
+                    } else {
+                        "0000-00-00 00:00:00"
+                    };
+                    *lit_side = ResolvedExpr::Literal(Literal::String(zero.to_string()));
+                } else {
+                    let raw = n.to_string();
+                    if let Ok(parsed) = crate::executor::coerce::parse_mysql_temporal_meta(
+                        &raw,
+                        SqlMode::EMPTY,
+                        TemporalKind::DateTime,
+                    ) {
+                        let normalized = if matches!(kind, TemporalKind::Date) {
+                            if let Some(date_only) = parsed.formatted.strip_suffix(" 00:00:00") {
+                                date_only.to_string()
+                            } else {
+                                parsed.formatted
+                            }
+                        } else {
+                            parsed.formatted
+                        };
+                        *lit_side = ResolvedExpr::Literal(Literal::String(normalized));
+                    }
+                }
+            }
+            _ => {}
+        }
     }
-    (left, right)
+
+    fn normalize_temporal_comparison_pair(
+        &self,
+        op: BinaryOp,
+        mut left: ResolvedExpr,
+        mut right: ResolvedExpr,
+    ) -> (ResolvedExpr, ResolvedExpr) {
+        if !matches!(
+            op,
+            BinaryOp::Eq
+                | BinaryOp::NotEq
+                | BinaryOp::Lt
+                | BinaryOp::LtEq
+                | BinaryOp::Gt
+                | BinaryOp::GtEq
+                | BinaryOp::Spaceship
+        ) {
+            return (left, right);
+        }
+        self.normalize_temporal_literal_against(&left, &mut right);
+        self.normalize_temporal_literal_against(&right, &mut left);
+        (left, right)
+    }
 }
 
 /// Enforce MySQL's 64-character identifier limit (error 1059).

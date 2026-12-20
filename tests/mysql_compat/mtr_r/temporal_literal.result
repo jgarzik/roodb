@@ -14,6 +14,8 @@ DATE '2010-01-01'
 EXPLAIN SELECT DATE'2010-01-01';
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select '2010-01-01' AS `'2010-01-01'`
 #
 # Testing TIME literals
 #
@@ -32,6 +34,8 @@ TIME '10:11:12'
 EXPLAIN SELECT TIME'10:11:12';
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select '10:11:12' AS `'10:11:12'`
 #
 # Testing TIMESTAMP literals
 #
@@ -47,6 +51,8 @@ TIMESTAMP '2010-01-01 10:20:30'
 EXPLAIN SELECT TIMESTAMP'2010-01-01 10:10:10';
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select '2010-01-01 10:10:10' AS `'2010-01-01 10:10:10'`
 #
 # Testing Item_date_literal::eq
 #

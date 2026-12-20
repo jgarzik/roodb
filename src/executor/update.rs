@@ -393,7 +393,7 @@ impl Update {
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let mut new_value = eval!(expr, &eval_ctx)?;
+                let new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable && !defer_not_null {
                     if sql_mode.is_strict() && !self.ignore {
                         return Err(super::error::ExecutorError::NullValue(format!(
@@ -407,7 +407,11 @@ impl Update {
                         sqlstate: "23000".to_string(),
                         message: format!("Column '{}' cannot be null", col.name),
                     });
-                    new_value = super::coerce::implicit_default_for_resolved_column(col);
+                    row.set(
+                        col.index,
+                        super::coerce::implicit_default_for_resolved_column(col),
+                    )?;
+                    continue;
                 }
                 let coerced = super::coerce::coerce_for_column_def(
                     new_value,
@@ -493,7 +497,7 @@ impl Update {
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let mut new_value = eval!(expr, &eval_ctx)?;
+                let new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable && !defer_not_null {
                     if sql_mode.is_strict() && !self.ignore {
                         return Err(super::error::ExecutorError::NullValue(format!(
@@ -507,7 +511,11 @@ impl Update {
                         sqlstate: "23000".to_string(),
                         message: format!("Column '{}' cannot be null", col.name),
                     });
-                    new_value = super::coerce::implicit_default_for_resolved_column(col);
+                    row.set(
+                        col.index,
+                        super::coerce::implicit_default_for_resolved_column(col),
+                    )?;
+                    continue;
                 }
                 let coerced = super::coerce::coerce_for_column_def(
                     new_value,
@@ -916,7 +924,7 @@ impl Update {
             for (col, expr) in &self.assignments {
                 let eval_ctx =
                     EvalCtx::with_strict(&row, &self.params, &self.user_variables, strict);
-                let mut new_value = eval!(expr, &eval_ctx)?;
+                let new_value = eval!(expr, &eval_ctx)?;
                 if new_value.is_null() && !col.nullable && !defer_not_null {
                     if sql_mode.is_strict() && !self.ignore {
                         return Err(super::error::ExecutorError::NullValue(format!(
@@ -930,7 +938,11 @@ impl Update {
                         sqlstate: "23000".to_string(),
                         message: format!("Column '{}' cannot be null", col.name),
                     });
-                    new_value = super::coerce::implicit_default_for_resolved_column(col);
+                    row.set(
+                        col.index,
+                        super::coerce::implicit_default_for_resolved_column(col),
+                    )?;
+                    continue;
                 }
                 let coerced = super::coerce::coerce_for_column_def(
                     new_value,

@@ -5,6 +5,8 @@ NULL	1	1	1	1	TRUE	TRUE	1	1
 explain select null,isnull(null),isnull(1/0),isnull(1/0 = null),ifnull(null,1),ifnull(null,"TRUE"),ifnull("TRUE","ERROR"),1/0 is null,1 is not null;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select NULL AS `NULL`,isnull(NULL) AS `ISNULL(NULL)`,isnull((1 / 0)) AS `ISNULL(1 / 0)`,isnull(((1 / 0) = NULL)) AS `ISNULL(1 / 0 = NULL)`,ifnull(NULL,1) AS `IFNULL(NULL,1)`,ifnull(NULL,'TRUE') AS `IFNULL(NULL,'TRUE')`,ifnull('TRUE','ERROR') AS `IFNULL('TRUE','ERROR')`,((1 / 0) is null) AS `1 / 0 IS NULL`,(1 is not null) AS `1 IS NOT NULL`
 select 1 | NULL,1 & NULL,1+NULL,1-NULL;
 1 | NULL	1 & NULL	1+NULL	1-NULL
 NULL	NULL	NULL	NULL
@@ -26,6 +28,8 @@ NULL	NULL	NULL	NULL	NULL
 explain select 2 between null and 1,2 between 3 AND NULL,NULL between 1 and 2,2 between NULL and 3, 2 between 1 AND null;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select (2 between NULL and 1) AS `2 BETWEEN NULL AND 1`,(2 between 3 and NULL) AS `2 BETWEEN 3 AND NULL`,(NULL between 1 and 2) AS `NULL BETWEEN 1 AND 2`,(2 between NULL and 3) AS `2 BETWEEN NULL AND 3`,(2 between 1 and NULL) AS `2 BETWEEN 1 AND NULL`
 SELECT NULL AND NULL, 1 AND NULL, NULL AND 1, NULL OR NULL, 0 OR NULL, NULL OR 0;
 NULL AND NULL	1 AND NULL	NULL AND 1	NULL OR NULL	0 OR NULL	NULL OR 0
 NULL	NULL	NULL	NULL	NULL	NULL
@@ -139,9 +143,13 @@ insert into t1 values
 explain select * from t1 where a between 2 and 3;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	range	idx	idx	4	NULL	3	100.00	Using index condition
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a`,`test`.`t1`.`b` AS `b` from `test`.`t1`
 explain select * from t1 where a between 2 and 3 or b is null;
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	12	10.00	Using where
+Warnings:
+Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a`,`test`.`t1`.`b` AS `b` from `test`.`t1` where ((`test`.`t1`.`a` between 2 and 3) or (`test`.`t1`.`b` is null))
 drop table t1;
 select cast(NULL as signed);
 cast(NULL as signed)

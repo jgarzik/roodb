@@ -866,10 +866,52 @@ impl ExecExpr {
                 expr: Box::new(Self::compile_with_collation(expr, conn_col)),
             },
 
-            ResolvedExpr::IsNull { expr, negated } => ExecExpr::IsNull {
-                expr: Box::new(Self::compile_with_collation(expr, conn_col)),
-                negated: *negated,
-            },
+            ResolvedExpr::IsNull { expr, negated } => {
+                // MySQL ODBC quirk: `DATE NOT NULL` / `DATETIME NOT NULL`
+                // columns match `'0000-00-00'` / `'0000-00-00 00:00:00'` on
+                // `IS NULL` (but `IS NOT NULL` still returns them too).
+                if !*negated {
+                    if let ResolvedExpr::Column(c) = expr.as_ref() {
+                        if !c.nullable
+                            && c.data_type == DataType::Timestamp
+                            && matches!(
+                                c.type_meta.temporal_kind,
+                                crate::catalog::TemporalKind::Date
+                                    | crate::catalog::TemporalKind::DateTime
+                            )
+                        {
+                            let zero = if c.type_meta.temporal_kind
+                                == crate::catalog::TemporalKind::Date
+                            {
+                                "0000-00-00"
+                            } else {
+                                "0000-00-00 00:00:00"
+                            };
+                            let compiled = Self::compile_with_collation(expr, conn_col);
+                            return ExecExpr::BinaryOp {
+                                left: Box::new(ExecExpr::IsNull {
+                                    expr: Box::new(compiled.clone()),
+                                    negated: false,
+                                }),
+                                op: BinaryOp::Or,
+                                right: Box::new(ExecExpr::BinaryOp {
+                                    left: Box::new(compiled),
+                                    op: BinaryOp::Eq,
+                                    right: Box::new(ExecExpr::Literal(Datum::String(
+                                        zero.to_string(),
+                                    ))),
+                                    collation: conn_col,
+                                }),
+                                collation: conn_col,
+                            };
+                        }
+                    }
+                }
+                ExecExpr::IsNull {
+                    expr: Box::new(Self::compile_with_collation(expr, conn_col)),
+                    negated: *negated,
+                }
+            }
 
             ResolvedExpr::BooleanTest { expr, test } => ExecExpr::BooleanTest {
                 expr: Box::new(Self::compile_with_collation(expr, conn_col)),

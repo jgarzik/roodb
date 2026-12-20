@@ -5,24 +5,32 @@ floor(5.5)	floor(-5.5)
 explain select floor(5.5),floor(-5.5);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select floor(5.5) AS `FLOOR(5.5)`,floor((-5.5)) AS `FLOOR(-5.5)`
 select ceiling(5.5),ceiling(-5.5);
 ceiling(5.5)	ceiling(-5.5)
 6	-5
 explain select ceiling(5.5),ceiling(-5.5);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select ceiling(5.5) AS `CEILING(5.5)`,ceiling((-5.5)) AS `CEILING(-5.5)`
 select truncate(52.64,1),truncate(52.64,2),truncate(52.64,-1),truncate(52.64,-2), truncate(-52.64,1),truncate(-52.64,-1);
 truncate(52.64,1)	truncate(52.64,2)	truncate(52.64,-1)	truncate(52.64,-2)	truncate(-52.64,1)	truncate(-52.64,-1)
 52.6	52.64	50	0	-52.6	-50
 explain select truncate(52.64,1),truncate(52.64,2),truncate(52.64,-1),truncate(52.64,-2), truncate(-52.64,1),truncate(-52.64,-1);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select truncate(52.64,1) AS `TRUNCATE(52.64,1)`,truncate(52.64,2) AS `TRUNCATE(52.64,2)`,truncate(52.64,(-1)) AS `TRUNCATE(52.64,-1)`,truncate(52.64,(-2)) AS `TRUNCATE(52.64,-2)`,truncate((-52.64),1) AS `TRUNCATE(-52.64,1)`,truncate((-52.64),(-1)) AS `TRUNCATE(-52.64,-1)`
 select round(5.5),round(-5.5);
 round(5.5)	round(-5.5)
 6	-6
 explain select round(5.5),round(-5.5);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select round(5.5) AS `ROUND(5.5)`,round((-5.5)) AS `ROUND(-5.5)`
 select round(5.64,1),round(5.64,2),round(5.64,-1),round(5.64,-2);
 round(5.64,1)	round(5.64,2)	round(5.64,-1)	round(5.64,-2)
 5.6	5.64	10	0
@@ -32,36 +40,48 @@ abs(-10)	sign(-5)	sign(5)	sign(0)
 explain select abs(-10), sign(-5), sign(5), sign(0);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select abs((-10)) AS `ABS(-10)`,sign((-5)) AS `SIGN(-5)`,sign(5) AS `SIGN(5)`,sign(0) AS `SIGN(0)`
 select log(exp(10)),exp(log(sqrt(10))*2),log(-1),log(NULL),log(1,1),log(3,9),log(-1,2),log(NULL,2);
 log(exp(10))	exp(log(sqrt(10))*2)	log(-1)	log(NULL)	log(1,1)	log(3,9)	log(-1,2)	log(NULL,2)
 10	10.000000000000002	NULL	NULL	NULL	2	NULL	NULL
 explain select log(exp(10)),exp(log(sqrt(10))*2),log(-1),log(NULL),log(1,1),log(3,9),log(-1,2),log(NULL,2);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select log(exp(10)) AS `LOG(EXP(10))`,exp((log(sqrt(10)) * 2)) AS `EXP(LOG(SQRT(10)) * 2)`,log((-1)) AS `LOG(-1)`,log(NULL) AS `LOG(NULL)`,log(1,1) AS `LOG(1,1)`,log(3,9) AS `LOG(3,9)`,log((-1),2) AS `LOG(-1,2)`,log(NULL,2) AS `LOG(NULL,2)`
 select ln(exp(10)),exp(ln(sqrt(10))*2),ln(-1),ln(0),ln(NULL);
 ln(exp(10))	exp(ln(sqrt(10))*2)	ln(-1)	ln(0)	ln(NULL)
 10	10.000000000000002	NULL	NULL	NULL
 explain select ln(exp(10)),exp(ln(sqrt(10))*2),ln(-1),ln(0),ln(NULL);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select ln(exp(10)) AS `LN(EXP(10))`,exp((ln(sqrt(10)) * 2)) AS `EXP(LN(SQRT(10)) * 2)`,ln((-1)) AS `LN(-1)`,ln(0) AS `LN(0)`,ln(NULL) AS `LN(NULL)`
 select log2(8),log2(15),log2(-2),log2(0),log2(NULL);
 log2(8)	log2(15)	log2(-2)	log2(0)	log2(NULL)
 3	3.9068905956085187	NULL	NULL	NULL
 explain select log2(8),log2(15),log2(-2),log2(0),log2(NULL);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select log2(8) AS `LOG2(8)`,log2(15) AS `LOG2(15)`,log2((-2)) AS `LOG2(-2)`,log2(0) AS `LOG2(0)`,log2(NULL) AS `LOG2(NULL)`
 select log10(100),log10(18),log10(-4),log10(0),log10(NULL);
 log10(100)	log10(18)	log10(-4)	log10(0)	log10(NULL)
 2	1.255272505103306	NULL	NULL	NULL
 explain select log10(100),log10(18),log10(-4),log10(0),log10(NULL);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select log10(100) AS `LOG10(100)`,log10(18) AS `LOG10(18)`,log10((-4)) AS `LOG10(-4)`,log10(0) AS `LOG10(0)`,log10(NULL) AS `LOG10(NULL)`
 select pow(10,log10(10)),power(2,4);
 pow(10,log10(10))	power(2,4)
 10	16
 explain select pow(10,log10(10)),power(2,4);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select pow(10,log10(10)) AS `POW(10,LOG10(10))`,power(2,4) AS `POWER(2,4)`
 set @@rand_seed1=10000000,@@rand_seed2=1000000;
 select rand(999999),rand();
 rand(999999)	rand()
@@ -69,12 +89,16 @@ rand(999999)	rand()
 explain select rand(999999),rand();
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select rand(999999) AS `RAND(999999)`,rand() AS `RAND()`
 select pi(),format(sin(pi()/2),6),format(cos(pi()/2),6),format(abs(tan(pi())),6),format(cot(1),6),format(asin(1),6),format(acos(0),6),format(atan(1),6);
 pi()	format(sin(pi()/2),6)	format(cos(pi()/2),6)	format(abs(tan(pi())),6)	format(cot(1),6)	format(asin(1),6)	format(acos(0),6)	format(atan(1),6)
 3.141592653589793	1.000000	0.000000	0.000000	0.642093	1.570796	1.570796	0.785398
 explain select pi(),format(sin(pi()/2),6),format(cos(pi()/2),6),format(abs(tan(pi())),6),format(cot(1),6),format(asin(1),6),format(acos(0),6),format(atan(1),6);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select pi() AS `PI()`,format(sin((pi() / 2)),6) AS `FORMAT(SIN(PI() / 2),6)`,format(cos((pi() / 2)),6) AS `FORMAT(COS(PI() / 2),6)`,format(abs(tan(pi())),6) AS `FORMAT(ABS(TAN(PI())),6)`,format(cot(1),6) AS `FORMAT(COT(1),6)`,format(asin(1),6) AS `FORMAT(ASIN(1),6)`,format(acos(0),6) AS `FORMAT(ACOS(0),6)`,format(atan(1),6) AS `FORMAT(ATAN(1),6)`
 select degrees(pi()),radians(360);
 degrees(pi())	radians(360)
 180	6.283185307179586
@@ -114,6 +138,8 @@ format(4.55, 1)	format(4.551, 1)
 explain select degrees(pi()),radians(360);
 id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
 1	SIMPLE	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	NULL	No tables used
+Warnings:
+Note	1003	/* select#1 */ select degrees(pi()) AS `DEGREES(PI())`,radians(360) AS `RADIANS(360)`
 select rand(rand);
 ERROR 42S22: Unknown column 'rand' in 'field list'
 create table t1 (col1 int, col2 decimal(60,30));

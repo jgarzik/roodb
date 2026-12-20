@@ -1172,25 +1172,18 @@ pub fn is_safe_constant_bound(expr: &ResolvedExpr) -> bool {
 }
 
 fn is_volatile_function(name: &str) -> bool {
+    // Statement-constant clock functions (`NOW`, `CURDATE`, `CURTIME`,
+    // `CURRENT_TIMESTAMP`, `CURRENT_DATE`, `CURRENT_TIME`, `UTC_*`,
+    // `LOCALTIME`, `LOCALTIMESTAMP`, `UNIX_TIMESTAMP`) are evaluated once per
+    // statement in `Executor::open()` (never folded at plan-cache time), so
+    // they are safe for `RangeSource::Dynamic` index lookups just like in MySQL.
     matches!(
         name.to_ascii_uppercase().as_str(),
         "RAND"
             | "UUID"
             | "UUID_SHORT"
             | "RANDOM_BYTES"
-            | "NOW"
-            | "CURRENT_TIMESTAMP"
             | "SYSDATE"
-            | "LOCALTIME"
-            | "LOCALTIMESTAMP"
-            | "CURDATE"
-            | "CURRENT_DATE"
-            | "CURTIME"
-            | "CURRENT_TIME"
-            | "UTC_DATE"
-            | "UTC_TIME"
-            | "UTC_TIMESTAMP"
-            | "UNIX_TIMESTAMP"
             | "CONNECTION_ID"
             | "LAST_INSERT_ID"
             | "FOUND_ROWS"
@@ -2088,6 +2081,19 @@ fn extract_atomic_part_constraint(
                 return None;
             };
             if c.is_outer_ref {
+                return None;
+            }
+            // MySQL ODBC quirk: `date_not_null_col IS NULL` matches `'0000-00-00'`
+            // (and `datetime_not_null_col IS NULL` matches `'0000-00-00 00:00:00'`).
+            // Do not prune the index range to empty for these columns.
+            if !*negated
+                && !c.nullable
+                && c.data_type == DataType::Timestamp
+                && matches!(
+                    c.type_meta.temporal_kind,
+                    crate::catalog::TemporalKind::Date | crate::catalog::TemporalKind::DateTime
+                )
+            {
                 return None;
             }
             let part_idx = schema.part_position(c.index)?;

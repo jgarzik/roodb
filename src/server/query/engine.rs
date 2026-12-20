@@ -1389,6 +1389,10 @@ impl QueryEngine {
             let (code, state, msg) = executor_error_code_and_state(&e);
             self.emit_error(&QueryError::new(code, state, msg));
         } else {
+            for diag in executor.take_diagnostics() {
+                self.session
+                    .push_diagnostic(diag.level, diag.code, diag.sqlstate, diag.message);
+            }
             self.drain_eval_warnings();
             let status = self.status();
             self.end_rows(status);
