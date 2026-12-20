@@ -1506,6 +1506,7 @@ mod tests {
             .await
             .unwrap();
         log.close().await;
+        drop(log);
 
         // Run real production 1 -> 2 migration.
         let outcome = migrate_data_dir(&io, dir.path(), MigrationPolicy::Auto)
