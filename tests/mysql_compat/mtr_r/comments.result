@@ -27,9 +27,9 @@ select 1 # The rest of the row will be ignored
 1
 /* line with only comment */;
 select 1/*!2*/;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: 2 at Line: 1, Column: 10
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '2 ' at line 1
 select 1/*!000002*/;
-ERROR 42000: Parse error: sql parser error: Expected: end of statement, found: 2 at Line: 1, Column: 10
+ERROR 42000: You have an error in your SQL syntax; check the manual that corresponds to your MySQL server version for the right syntax to use near '2 ' at line 1
 select 1/*!999992*/;
 1
 1

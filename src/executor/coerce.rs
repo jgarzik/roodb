@@ -1074,7 +1074,7 @@ fn coerce_decimal(
                     return Err(ExecutorError::mysql(1366, "HY000", msg));
                 }
                 diags.push(DiagnosticCondition {
-                    level: DiagnosticLevel::Warning,
+                    level: DiagnosticLevel::Note,
                     code: 1265,
                     sqlstate: "01000".to_string(),
                     message: format!(
@@ -1096,7 +1096,7 @@ fn coerce_decimal(
                             return Err(ExecutorError::mysql(1366, "HY000", msg));
                         }
                         diags.push(DiagnosticCondition {
-                            level: DiagnosticLevel::Warning,
+                            level: DiagnosticLevel::Note,
                             code: 1265,
                             sqlstate: "01000".to_string(),
                             message: format!(
@@ -1304,18 +1304,24 @@ fn coerce_float(
                 }
                 f
             } else {
-                let msg = format!(
-                    "Incorrect double value: '{}' for column '{}' at row {}",
-                    s, ctx.col_name, ctx.row_num
-                );
                 if ctx.is_strict() {
-                    return Err(ExecutorError::mysql(1366, "HY000", msg));
+                    return Err(ExecutorError::mysql(
+                        1366,
+                        "HY000",
+                        format!(
+                            "Incorrect double value: '{}' for column '{}' at row {}",
+                            s, ctx.col_name, ctx.row_num
+                        ),
+                    ));
                 }
                 diags.push(DiagnosticCondition {
                     level: DiagnosticLevel::Warning,
-                    code: 1366,
+                    code: 1265,
                     sqlstate: "01000".to_string(),
-                    message: msg,
+                    message: format!(
+                        "Data truncated for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
                 });
                 0.0
             }
@@ -1336,10 +1342,17 @@ fn coerce_float(
         }
         _ => (None, type_max),
     };
+    let effective_val = if let Some(d) = meta.float_scale {
+        let scale = 10f64.powi(i32::from(d));
+        (val * scale).round() / scale
+    } else {
+        val
+    };
     let out_of_range = !val.is_finite()
+        || !effective_val.is_finite()
         || (meta.unsigned && val < 0.0)
         || match limit {
-            Some(lim) => val.abs() >= lim,
+            Some(lim) => val.abs() >= lim || effective_val.abs() >= lim,
             None => val.abs() > max_abs,
         };
     if out_of_range {
@@ -1712,9 +1725,13 @@ enum ParsedTime {
         frac_us: u32,
         truncated: bool,
     },
-    OutOfRange {
+    /// Exceeded `±838:59:59` magnitude — MySQL emits Warning 1264 and clamps.
+    OutOfRangeClamp {
         neg: bool,
     },
+    /// Syntactically a time/HHMMSS value with `minutes >= 60` or `seconds >= 60`
+    /// — MySQL emits Warning 1264 and stores `00:00:00`.
+    OutOfRangeZero,
     Invalid,
 }
 
@@ -1731,11 +1748,45 @@ pub(crate) fn parse_mysql_time_micros(raw: &str) -> Option<i64> {
             let mag = total_secs.saturating_mul(1_000_000) + i64::from(frac_us);
             Some(if neg { -mag } else { mag })
         }
-        ParsedTime::OutOfRange { neg } => {
+        ParsedTime::OutOfRangeClamp { neg } => {
             let mag = MAX_TIME_SECS * 1_000_000;
             Some(if neg { -mag } else { mag })
         }
-        ParsedTime::Invalid => None,
+        ParsedTime::OutOfRangeZero | ParsedTime::Invalid => None,
+    }
+}
+
+/// Format a datum for `CAST(expr AS TIME[(fsp)])`. Returns `Ok(formatted)` on
+/// valid TIME values or `Err(display_str)` when the value is invalid or out of
+/// range (caller emits Warning 1292 and returns `NULL`).
+pub(crate) fn cast_datum_to_time(datum: &Datum, fsp: u8) -> Result<String, String> {
+    let raw_str = match datum {
+        Datum::String(s) => s.clone(),
+        Datum::Int(n) => n.to_string(),
+        Datum::UnsignedInt(u) => u.to_string(),
+        Datum::Decimal { value, scale } => crate::executor::datum::format_decimal(*value, *scale),
+        Datum::Float(f) if f.is_finite() => {
+            if f.abs() >= 1e15 || (*f != 0.0 && f.abs() < 1e-4) {
+                format!("{f:e}")
+            } else {
+                format!("{f}")
+            }
+        }
+        Datum::Timestamp(ms) => {
+            let secs = ms.div_euclid(1000);
+            let tod = secs.rem_euclid(86400);
+            format!("{:02}:{:02}:{:02}", tod / 3600, (tod % 3600) / 60, tod % 60)
+        }
+        other => other.to_display_string(),
+    };
+    match parse_mysql_time_str(&raw_str) {
+        ParsedTime::Ok {
+            neg,
+            total_secs,
+            frac_us,
+            truncated: false,
+        } => Ok(format_mysql_time(neg, total_secs, frac_us, fsp.min(6))),
+        _ => Err(raw_str),
     }
 }
 
@@ -1884,7 +1935,7 @@ fn parse_mysql_time_str(raw: &str) -> ParsedTime {
             return ParsedTime::Invalid;
         }
         let Ok(d) = d_str.parse::<i64>() else {
-            return ParsedTime::OutOfRange { neg };
+            return ParsedTime::OutOfRangeClamp { neg };
         };
         (Some(d), after_sp)
     } else {
@@ -1903,14 +1954,14 @@ fn parse_mysql_time_str(raw: &str) -> ParsedTime {
             return ParsedTime::Invalid;
         }
         let Ok(h) = parts[0].parse::<i64>() else {
-            return ParsedTime::OutOfRange { neg };
+            return ParsedTime::OutOfRangeClamp { neg };
         };
         let Ok(m) = parts[1].parse::<i64>() else {
-            return ParsedTime::Invalid;
+            return ParsedTime::OutOfRangeZero;
         };
         let s = if parts.len() == 3 {
             let Ok(sv) = parts[2].parse::<i64>() else {
-                return ParsedTime::Invalid;
+                return ParsedTime::OutOfRangeZero;
             };
             sv
         } else {
@@ -1922,15 +1973,16 @@ fn parse_mysql_time_str(raw: &str) -> ParsedTime {
             return ParsedTime::Invalid;
         }
         let Ok(h) = hms_part.parse::<i64>() else {
-            return ParsedTime::OutOfRange { neg };
+            return ParsedTime::OutOfRangeClamp { neg };
         };
         (h, 0, 0)
     } else {
         if !hms_part.bytes().all(|b| b.is_ascii_digit()) {
-            // Check for leading numeric prefix followed by non-TIME trailing characters
-            // (e.g. '10.22.22', '12.45a') -> MySQL parses leading time with Warning 1265.
+            // Check for leading numeric prefix followed by '.' separator and
+            // trailing characters (e.g. '10.22.22', '12.45a') -> MySQL parses
+            // the leading time with Warning 1265, whereas '12colon34' is invalid.
             let prefix_len = hms_part.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if prefix_len > 0 {
+            if prefix_len > 0 && hms_part.as_bytes().get(prefix_len) == Some(&b'.') {
                 let prefix = &hms_part[..prefix_len];
                 if let Ok(num) = prefix.parse::<i64>() {
                     let s = num % 100;
@@ -1946,38 +1998,35 @@ fn parse_mysql_time_str(raw: &str) -> ParsedTime {
                                 truncated: true,
                             };
                         }
-                        return ParsedTime::OutOfRange { neg };
+                        return ParsedTime::OutOfRangeClamp { neg };
                     }
+                    return ParsedTime::OutOfRangeZero;
                 }
             }
             return ParsedTime::Invalid;
         }
         let Ok(num) = hms_part.parse::<i64>() else {
-            return ParsedTime::OutOfRange { neg };
+            return ParsedTime::OutOfRangeClamp { neg };
         };
         if num > 838_5959 {
-            return ParsedTime::OutOfRange { neg };
+            return ParsedTime::OutOfRangeClamp { neg };
         }
         let s = num % 100;
         let m = (num / 100) % 100;
         let h = num / 10000;
         if m >= 60 || s >= 60 {
-            // Numeric TIME >= 7 digits (e.g. 1234567) triggers 1264 out of range in MySQL.
-            if hms_part.len() >= 7 {
-                return ParsedTime::OutOfRange { neg };
-            }
-            return ParsedTime::Invalid;
+            return ParsedTime::OutOfRangeZero;
         }
         (h, m, s)
     };
 
     if minutes >= 60 || seconds >= 60 {
-        return ParsedTime::Invalid;
+        return ParsedTime::OutOfRangeZero;
     }
     let total_hours = match days {
         Some(d) => match d.checked_mul(24).and_then(|dh| dh.checked_add(hours)) {
             Some(v) => v,
-            None => return ParsedTime::OutOfRange { neg },
+            None => return ParsedTime::OutOfRangeClamp { neg },
         },
         None => hours,
     };
@@ -1985,10 +2034,10 @@ fn parse_mysql_time_str(raw: &str) -> ParsedTime {
         .checked_mul(3600)
         .and_then(|v| v.checked_add(minutes * 60 + seconds))
     else {
-        return ParsedTime::OutOfRange { neg };
+        return ParsedTime::OutOfRangeClamp { neg };
     };
     if total_secs > MAX_TIME_SECS {
-        return ParsedTime::OutOfRange { neg };
+        return ParsedTime::OutOfRangeClamp { neg };
     }
     ParsedTime::Ok {
         neg,
@@ -2044,7 +2093,7 @@ fn coerce_time(
                 Ok(CoercionOutcome::clean(val))
             }
         }
-        ParsedTime::OutOfRange { neg } => {
+        ParsedTime::OutOfRangeClamp { neg } => {
             let msg = format!(
                 "Out of range value for column '{}' at row {}",
                 ctx.col_name, ctx.row_num
@@ -2061,19 +2110,41 @@ fn coerce_time(
                 ))
             }
         }
-        ParsedTime::Invalid => {
+        ParsedTime::OutOfRangeZero => {
             let msg = format!(
-                "Incorrect time value: '{}' for column '{}' at row {}",
-                raw_str, ctx.col_name, ctx.row_num
+                "Out of range value for column '{}' at row {}",
+                ctx.col_name, ctx.row_num
             );
             if ctx.is_strict() {
-                Err(ExecutorError::mysql(1292, "22007", msg))
+                Err(ExecutorError::mysql(1264, "22003", msg))
             } else {
                 Ok(CoercionOutcome::with_diag(
                     Datum::String(format_mysql_time(false, 0, 0, fsp)),
                     DiagnosticLevel::Warning,
-                    1292,
+                    1264,
                     msg,
+                ))
+            }
+        }
+        ParsedTime::Invalid => {
+            if ctx.is_strict() {
+                Err(ExecutorError::mysql(
+                    1292,
+                    "22007",
+                    format!(
+                        "Incorrect time value: '{}' for column '{}' at row {}",
+                        raw_str, ctx.col_name, ctx.row_num
+                    ),
+                ))
+            } else {
+                Ok(CoercionOutcome::with_diag(
+                    Datum::String(format_mysql_time(false, 0, 0, fsp)),
+                    DiagnosticLevel::Warning,
+                    1265,
+                    format!(
+                        "Data truncated for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    ),
                 ))
             }
         }

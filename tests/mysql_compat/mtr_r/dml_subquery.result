@@ -128,6 +128,8 @@ SELECT d.name, sub.avg_sal
 FROM departments d
 JOIN (SELECT dept_id, AVG(salary) AS avg_sal FROM employees WHERE active = 1 GROUP BY dept_id) sub
 ON d.id = sub.dept_id;
+Warnings:
+Note	1265	Data truncated for column 'avg_salary' at row 3
 SELECT * FROM audit_log ORDER BY dept_name;
 dept_name	avg_salary
 Engineering	90000.00

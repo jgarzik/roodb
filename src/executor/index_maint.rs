@@ -8,7 +8,7 @@
 //! row transition (`INSERT`, `INSERT ... SELECT`, `CTAS`, `UPDATE`, `ODKU`,
 //! `DELETE`, multi-table DML, triggers). Unchanged index keys emit nothing.
 
-use crate::catalog::{IndexDef, IndexState, TableDef};
+use crate::catalog::{ColumnTypeMeta, DataType, IndexDef, IndexState, TableDef};
 use crate::raft::RowChange;
 use crate::txn::{LockMode, MvccStorage};
 
@@ -30,6 +30,8 @@ pub const INDEX_KEY_PREFIX_LEN: usize = 13;
 pub struct MaintainedPart {
     pub col_idx: usize,
     pub col_name: String,
+    pub data_type: DataType,
+    pub type_meta: ColumnTypeMeta,
     pub descending: bool,
     pub prefix_len: Option<usize>,
     pub collation: CollationId,
@@ -95,10 +97,12 @@ impl TableIndexes {
         let mut parts = Vec::with_capacity(idx.parts.len());
         for part in &idx.parts {
             let col_idx = def.get_column_index_by_id(part.column_id)?;
-            let col_name = def.columns[col_idx].name.clone();
+            let col = &def.columns[col_idx];
             parts.push(MaintainedPart {
                 col_idx,
-                col_name,
+                col_name: col.name.clone(),
+                data_type: col.data_type.clone(),
+                type_meta: col.type_meta,
                 descending: part.descending,
                 prefix_len: part.prefix_len.map(|n| n as usize),
                 collation: def.index_part_collation(part),
@@ -200,6 +204,47 @@ pub fn prefix_end(prefix: &[u8]) -> Vec<u8> {
     vec![]
 }
 
+/// Format a single datum for MySQL 1062 `Duplicate entry '...'` messages,
+/// respecting column type metadata (`YEAR` 4-digit padding, `FLOAT`/`DOUBLE(M,D)`
+/// fixed scale, `BIT` big-endian byte representation, and string prefix length).
+pub fn format_duplicate_key_datum(
+    datum: &Datum,
+    data_type: &DataType,
+    meta: &ColumnTypeMeta,
+    prefix_len: Option<usize>,
+) -> String {
+    if meta.is_year {
+        match datum {
+            Datum::Int(y) => return format!("{y:04}"),
+            Datum::UnsignedInt(y) => return format!("{y:04}"),
+            _ => {}
+        }
+    }
+    match datum {
+        Datum::String(s) => match prefix_len {
+            Some(chars) => match s.char_indices().nth(chars) {
+                Some((end, _)) => s[..end].to_string(),
+                None => s.clone(),
+            },
+            None => s.clone(),
+        },
+        Datum::Float(f) if matches!(data_type, DataType::Float | DataType::Double) => {
+            if let Some(d) = meta.float_scale {
+                format!("{f:.prec$}", prec = usize::from(d))
+            } else {
+                datum.to_display_string()
+            }
+        }
+        Datum::Bit { value, width } => {
+            let nbytes = ((*width as usize).max(1)).div_ceil(8);
+            let be = value.to_be_bytes();
+            let slice = &be[8 - nbytes..];
+            String::from_utf8_lossy(slice).into_owned()
+        }
+        other => other.to_display_string(),
+    }
+}
+
 /// Format the index key values of `row` for MySQL duplicate-entry messages
 /// (`'v1-v2-... '` for composite keys, `'v1'` for single-column keys).
 pub fn format_duplicate_values(index: &MaintainedIndex, row: &Row) -> String {
@@ -209,33 +254,39 @@ pub fn format_duplicate_values(index: &MaintainedIndex, row: &Row) -> String {
             out.push('-');
         }
         let datum = row.get(part.col_idx).unwrap_or(&Datum::Null);
-        match datum {
-            Datum::String(s) => {
-                let s = match part.prefix_len {
-                    Some(chars) => match s.char_indices().nth(chars) {
-                        Some((end, _)) => &s[..end],
-                        None => s.as_str(),
-                    },
-                    None => s.as_str(),
-                };
-                out.push_str(s);
-            }
-            other => out.push_str(&other.to_display_string()),
-        }
+        out.push_str(&format_duplicate_key_datum(
+            datum,
+            &part.data_type,
+            &part.type_meta,
+            part.prefix_len,
+        ));
     }
     out
 }
 
 /// Format primary key values of `row` for MySQL duplicate-entry messages
 /// (`'v1-v2-...'` for composite keys, `'v1'` for single-column keys).
-pub fn format_pk_duplicate_values(pk_column_indices: &[usize], row: &Row) -> String {
+pub fn format_pk_duplicate_values(
+    pk_column_indices: &[usize],
+    columns: &[crate::planner::logical::ResolvedColumn],
+    row: &Row,
+) -> String {
     let mut out = String::new();
     for (i, &col_idx) in pk_column_indices.iter().enumerate() {
         if i > 0 {
             out.push('-');
         }
         let datum = row.get(col_idx).unwrap_or(&Datum::Null);
-        out.push_str(&datum.to_display_string());
+        if let Some(col) = columns.get(col_idx) {
+            out.push_str(&format_duplicate_key_datum(
+                datum,
+                &col.data_type,
+                &col.type_meta,
+                None,
+            ));
+        } else {
+            out.push_str(&datum.to_display_string());
+        }
     }
     out
 }
@@ -822,5 +873,39 @@ mod tests {
         let full = encode_index_key(def.id, idx, &row, &rk);
         let end = prefix_end(&prefix);
         assert!(full >= prefix && full < end);
+    }
+
+    #[test]
+    fn format_duplicate_key_datum_handles_year_float_scale_and_bit() {
+        let year_meta = ColumnTypeMeta {
+            is_year: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            format_duplicate_key_datum(&Datum::Int(0), &DataType::SmallInt, &year_meta, None),
+            "0000"
+        );
+        let float_meta = ColumnTypeMeta {
+            float_scale: Some(5),
+            ..Default::default()
+        };
+        assert_eq!(
+            format_duplicate_key_datum(
+                &Datum::Float(100000.0),
+                &DataType::Float,
+                &float_meta,
+                None
+            ),
+            "100000.00000"
+        );
+        assert_eq!(
+            format_duplicate_key_datum(
+                &Datum::Bit { value: 1, width: 1 },
+                &DataType::Bit(1),
+                &ColumnTypeMeta::default(),
+                None
+            ),
+            "\x01"
+        );
     }
 }

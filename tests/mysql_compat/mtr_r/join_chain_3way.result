@@ -182,11 +182,11 @@ JOIN hotels h ON b.hotel_id = h.id
 GROUP BY g.name
 ORDER BY total_spend DESC;
 guest	total_spend
-Alice	2940
-Bob	2900
-Yuki	1475
-Diane	720
-Carlos	700
+Alice	2940.00
+Bob	2900.00
+Yuki	1475.00
+Diane	720.00
+Carlos	700.00
 # --- Derived table join: top city by booking count ---
 SELECT ci.name AS city, sub.booking_count
 FROM (

@@ -131,8 +131,8 @@ SELECT 'inventory' AS source, SUM(i.stock * p.price) AS value FROM
 inventory i
 JOIN products p ON i.product_id = p.id;
 source	value
-orders	675
-inventory	8000
+orders	675.00
+inventory	8000.00
 # --- UNION with GROUP BY in each branch ---
 SELECT category, SUM(price) AS total_price
 FROM products
@@ -145,9 +145,9 @@ WHERE id NOT IN (SELECT product_id FROM orders)
 GROUP BY category
 ORDER BY category, total_price;
 category	total_price
-hardware	85
-service	100
-service	200
+hardware	85.00
+service	100.00
+service	200.000000
 # --- UNION with different WHERE subquery patterns ---
 SELECT id, name, price FROM products
 WHERE price > (SELECT AVG(price) FROM products)
@@ -181,9 +181,9 @@ GROUP BY category
 HAVING COUNT(*) >= 1
 ORDER BY category;
 category	cnt	total
-hardware	3	85
-service	1	100
-service	1	200
+hardware	3	85.00
+service	1	100.00
+service	1	200.00
 # --- UNION of derived table aggregates ---
 SELECT sub1.category, sub1.order_cnt
 FROM (

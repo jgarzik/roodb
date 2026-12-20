@@ -104,9 +104,9 @@ GROUP BY r.name
 ORDER BY r.name;
 region	total_qty	total_discount_given	gross_revenue	net_revenue
 East	40	10	2778.75	2698.75
-North	83	3.5	3275	3175
-South	57	10.5	1810	1705
-West	45	0	1050	1050
+North	83	3.5	3275.00	3175.00
+South	57	10.50	1810.00	1705.00
+West	45	0	1050.00	1050.00
 # --- Aggregate with IF-like CASE and NULL ---
 SELECT
 COUNT(*) AS total_rows,
@@ -129,7 +129,7 @@ JOIN sales s ON p.id = s.product_id
 GROUP BY p.category
 ) sub;
 highest_dept_revenue	lowest_dept_revenue	avg_dept_revenue
-4250	1568.75	2971.25
+4250.00	1568.75	2971.25
 # --- HAVING with complex aggregate expressions ---
 SELECT p.category,
 COUNT(*) AS num_sales,

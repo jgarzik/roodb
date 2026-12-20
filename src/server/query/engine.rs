@@ -6280,11 +6280,7 @@ impl QueryEngine {
         let stmt = match crate::sql::Parser::parse_one(&rewritten) {
             Ok(s) => s,
             Err(e) => {
-                return Ok(Some(Err(QueryError::new(
-                    1064,
-                    "42000",
-                    format!("Parse error: {}", e),
-                ))));
+                return Ok(Some(Err(QueryError::new(1064, "42000", e.to_string()))));
             }
         };
 

@@ -765,6 +765,23 @@ impl QueryEngine {
                 } else {
                     self.session.set_sql_mode_flags(new_mode);
                 }
+                let strict = new_mode.is_strict();
+                let all_three = new_mode.contains(SqlMode::NO_ZERO_DATE)
+                    && new_mode.contains(SqlMode::NO_ZERO_IN_DATE)
+                    && new_mode.contains(SqlMode::ERROR_FOR_DIVISION_BY_ZERO);
+                let any_three = new_mode.intersects(
+                    SqlMode::NO_ZERO_DATE
+                        | SqlMode::NO_ZERO_IN_DATE
+                        | SqlMode::ERROR_FOR_DIVISION_BY_ZERO,
+                );
+                if (strict && !all_three) || (!strict && any_three) {
+                    self.session.diagnostics.push_warning(
+                        3135,
+                        "'NO_ZERO_DATE', 'NO_ZERO_IN_DATE' and 'ERROR_FOR_DIVISION_BY_ZERO' \
+                         sql modes should be used with strict mode. They will be merged with \
+                         strict mode in a future release.",
+                    );
+                }
                 Ok(())
             }
             SysVar::ActivateAllRolesOnLogin => {

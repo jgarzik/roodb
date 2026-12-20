@@ -6802,6 +6802,17 @@ impl<'a> Resolver<'a> {
                 expr, data_type, ..
             } => {
                 let resolved_expr = self.resolve_expr(expr, scope)?;
+                if let sp::DataType::Time(fsp_opt, _) = data_type {
+                    let fsp = fsp_opt.unwrap_or(0).min(6) as i64;
+                    return Ok(ResolvedExpr::Function {
+                        name: "__CAST_TIME".to_string(),
+                        args: vec![resolved_expr, ResolvedExpr::Literal(Literal::Integer(fsp))],
+                        distinct: false,
+                        result_type: DataType::Varchar(20),
+                        separator: None,
+                        order_by: Vec::new(),
+                    });
+                }
                 let target_type = match data_type {
                     sp::DataType::Char(None) | sp::DataType::Character(None) => DataType::Text,
                     _ => convert_data_type(data_type)?,

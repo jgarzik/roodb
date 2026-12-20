@@ -57,16 +57,16 @@ e.salary - (SELECT AVG(salary) FROM employees) AS diff_from_avg
 FROM employees e
 ORDER BY e.id;
 name	salary	company_avg	diff_from_avg
-Alice	130000.00	87000	43000
-Bob	95000.00	87000	8000
-Charlie	110000.00	87000	23000
-Diana	85000.00	87000	-2000
-Eve	72000.00	87000	-15000
-Frank	90000.00	87000	3000
-Grace	88000.00	87000	1000
-Henry	75000.00	87000	-12000
-Irene	65000.00	87000	-22000
-Jack	60000.00	87000	-27000
+Alice	130000.00	87000.000000	43000.000000
+Bob	95000.00	87000.000000	8000.000000
+Charlie	110000.00	87000.000000	23000.000000
+Diana	85000.00	87000.000000	-2000.000000
+Eve	72000.00	87000.000000	-15000.000000
+Frank	90000.00	87000.000000	3000.000000
+Grace	88000.00	87000.000000	1000.000000
+Henry	75000.00	87000.000000	-12000.000000
+Irene	65000.00	87000.000000	-22000.000000
+Jack	60000.00	87000.000000	-27000.000000
 # --- Employees above company-wide average, by department ---
 SELECT e.name, e.salary, e.dept_id
 FROM employees e
@@ -86,7 +86,7 @@ FROM employees
 GROUP BY dept_id
 ) sub;
 company_avg_of_dept_avgs
-84250
+84250.0000000000
 # --- COUNT with IN subquery ---
 SELECT COUNT(*) AS engineers_on_active_projects
 FROM employees
@@ -107,10 +107,10 @@ JOIN employees e ON e.dept_id = d.id
 GROUP BY d.name
 ORDER BY d.name;
 name	total_salary	senior_count	junior_count
-Engineering	335000	2	1
-Marketing	157000	1	1
-Sales	253000	1	2
-Support	125000	0	2
+Engineering	335000.00	2	1
+Marketing	157000.00	1	1
+Sales	253000.00	1	2
+Support	125000.00	0	2
 # --- GROUP BY with scalar subquery in HAVING ---
 SELECT d.name, COUNT(*) AS emp_count, SUM(e.salary) AS total_salary
 FROM departments d
@@ -119,7 +119,7 @@ GROUP BY d.name
 HAVING SUM(e.salary) > (SELECT AVG(budget) FROM departments)
 ORDER BY d.name;
 name	emp_count	total_salary
-Engineering	3	335000
+Engineering	3	335000.00
 # --- Aggregate over JOIN with subquery filter ---
 SELECT d.name,
 SUM(a.hours) AS total_hours,

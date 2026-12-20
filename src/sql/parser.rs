@@ -1029,6 +1029,67 @@ pub fn parse_statements(sql: &str) -> Result<Vec<Statement>, ParserError> {
         .parse_statements()
 }
 
+/// Format a `sqlparser` error in MySQL 8.0's standard 1064 syntax-error shape:
+/// `You have an error in your SQL syntax; check the manual that corresponds to
+/// your MySQL server version for the right syntax to use near '<excerpt>' at line <N>`.
+pub(crate) fn format_mysql_syntax_error(sql: &str, err: &ParserError) -> String {
+    let msg = err.to_string();
+    if let Some(loc) = msg.rsplit_once(" at Line: ") {
+        let rest = loc.1;
+        if let Some((line_s, col_s)) = rest.split_once(", Column: ") {
+            if let (Ok(line), Ok(col)) = (
+                line_s.trim().parse::<usize>(),
+                col_s.trim().parse::<usize>(),
+            ) {
+                let near = sql_excerpt_at(sql, line, col);
+                return format!(
+                    "You have an error in your SQL syntax; check the manual that corresponds to \
+                     your MySQL server version for the right syntax to use near '{near}' at line {line}"
+                );
+            }
+        }
+    }
+    let line = sql.lines().count().max(1);
+    format!(
+        "You have an error in your SQL syntax; check the manual that corresponds to \
+         your MySQL server version for the right syntax to use near '' at line {line}"
+    )
+}
+
+fn sql_excerpt_at(sql: &str, line: usize, col: usize) -> &str {
+    let target_line = line.max(1);
+    let mut cur_line = 1usize;
+    let mut line_start = 0usize;
+    for (idx, b) in sql.bytes().enumerate() {
+        if cur_line == target_line {
+            break;
+        }
+        if b == b'\n' {
+            cur_line += 1;
+            line_start = idx + 1;
+        }
+    }
+    if cur_line != target_line {
+        return "";
+    }
+    let line_slice = &sql[line_start..];
+    let byte_off = line_slice
+        .char_indices()
+        .nth(col.saturating_sub(1))
+        .map(|(i, _)| i)
+        .unwrap_or(line_slice.len());
+    let rest = &line_slice[byte_off..];
+    if rest.len() <= 80 {
+        rest
+    } else {
+        let mut end = 80;
+        while end > 0 && !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        &rest[..end]
+    }
+}
+
 /// Wrap MySQL JSON path shorthand `col -> 'path'` and `col ->> 'path'` in
 /// parentheses at the token level. In `sqlparser` 0.61's default precedence
 /// table, `Token::Arrow` and `Token::LongArrow` have `PgOther` precedence
@@ -1208,7 +1269,8 @@ impl Parser {
                 ));
             }
         }
-        let mut ast = parse_statements(&normalized)?;
+        let mut ast = parse_statements(&normalized)
+            .map_err(|e| SqlError::Parse(format_mysql_syntax_error(&normalized, &e)))?;
 
         // Fix DIV associativity: sqlparser's MySQL dialect makes DIV right-associative
         // (parses `A DIV B / C` as `A DIV (B / C)` instead of `(A DIV B) / C`).
@@ -4444,5 +4506,15 @@ mod tests {
             "CREATE TABLE tb3 (f119 CHAR BINARY NOT NULL DEFAULT b'101', f120 CHAR ASCII NOT NULL DEFAULT b'101', f121 VARCHAR(10) UNICODE BINARY, f171 NUMERIC UNSIGNED, f172 NUMERIC(10, 2) UNSIGNED)"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn mysql_syntax_error_matches_standard_near_line_format() {
+        let err = Parser::parse_one("UPDATE t4 SET c1=11:11:11 WHERE c2=NULL").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "You have an error in your SQL syntax; check the manual that corresponds to \
+             your MySQL server version for the right syntax to use near ':11:11 WHERE c2=NULL' at line 1"
+        );
     }
 }

@@ -781,7 +781,7 @@ impl Executor for MultiUpdate {
                             {
                                 super::eval::eval_default_datum(d, Some(&self.user_variables))
                             } else {
-                                Datum::default_for_type(&col.data_type)
+                                super::coerce::implicit_default_for_resolved_column(col)
                             };
                         } else {
                             if let Some(ref ctx) = self.txn_context {

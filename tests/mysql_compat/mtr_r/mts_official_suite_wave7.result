@@ -224,4 +224,4 @@ ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary
 SELECT JSON_EXTRACT('{"a": 1}', CAST('$.a' AS BINARY));
 ERROR 22032: Cannot create a JSON value from a string with CHARACTER SET 'binary'.
 SELECT JSON_VALUE('{}', NULL);
-ERROR 42000: Parse error: You have an error in your SQL syntax; JSON_VALUE path must be a string literal
+ERROR 42000: You have an error in your SQL syntax; JSON_VALUE path must be a string literal

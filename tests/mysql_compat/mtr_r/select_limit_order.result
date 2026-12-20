@@ -121,10 +121,10 @@ WHERE score IS NOT NULL
 GROUP BY grade
 ORDER BY avg_score DESC;
 grade	cnt	avg_score
-A	2	94.125
-B	2	87.25
-C	2	72
-D	1	68.5
+A	2	94.125000
+B	2	87.250000
+C	2	72.000000
+D	1	68.500000
 SELECT grade, MIN(score), MAX(score)
 FROM t1
 WHERE score IS NOT NULL

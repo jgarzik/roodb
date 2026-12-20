@@ -122,9 +122,9 @@ FROM employees
 GROUP BY dept
 ORDER BY cnt DESC, dept;
 dept	cnt	avg_sal
-eng	3	103333.33333333333
-hr	3	68333.33333333333
-sales	3	81666.66666666667
+eng	3	103333.333333
+hr	3	68333.333333
+sales	3	81666.666667
 # --- ORDER BY after GROUP BY with ties ---
 SELECT dept, MAX(salary) AS max_sal, MIN(salary) AS min_sal
 FROM employees

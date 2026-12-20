@@ -727,18 +727,23 @@ impl ExecExpr {
                             e,
                             ResolvedExpr::Column(c)
                                 if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                        ) || matches!(
+                            e,
+                            ResolvedExpr::Function { name, .. } if name == "__CAST_TIME"
                         )
                     };
                     let is_year_col = |e: &ResolvedExpr| matches!(e, ResolvedExpr::Column(c) if c.type_meta.is_year);
-                    let is_const_literal = |e: &ResolvedExpr| {
-                        matches!(
-                            e,
-                            ResolvedExpr::Literal(_)
-                                | ResolvedExpr::UnaryOp {
-                                    op: UnaryOp::Neg,
-                                    ..
-                                }
-                        )
+                    let is_float_approx_literal = |e: &ResolvedExpr| match e {
+                        ResolvedExpr::Literal(Literal::Float(_) | Literal::String(_)) => true,
+                        ResolvedExpr::UnaryOp {
+                            op: UnaryOp::Neg,
+                            expr,
+                            ..
+                        } => matches!(
+                            expr.as_ref(),
+                            ResolvedExpr::Literal(Literal::Float(_) | Literal::String(_))
+                        ),
+                        _ => false,
                     };
                     let wrap_fn = |name: &str, arg: ExecExpr| ExecExpr::Function {
                         name: name.to_string(),
@@ -753,9 +758,9 @@ impl ExecExpr {
                         r = wrap_fn("__YEAR_COERCE", r);
                     } else if is_year_col(right) && !is_year_col(left) {
                         l = wrap_fn("__YEAR_COERCE", l);
-                    } else if is_float_col(left) && is_const_literal(right) {
+                    } else if is_float_col(left) && is_float_approx_literal(right) {
                         r = wrap_fn("__FLOAT32_ROUND", r);
-                    } else if is_float_col(right) && is_const_literal(left) {
+                    } else if is_float_col(right) && is_float_approx_literal(left) {
                         l = wrap_fn("__FLOAT32_ROUND", l);
                     }
                 }
@@ -3651,7 +3656,21 @@ fn compile_plan_exprs(
                 });
             }
             for (o, _) in order_by {
-                push_compiled(o, conn_col, out, has_subqueries, has_param_in);
+                if matches!(
+                    o,
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                ) {
+                    let compiled = ExecExpr::Function {
+                        name: "__TIME_TO_SORT_INT".to_string(),
+                        name_upper: "__TIME_TO_SORT_INT".to_string(),
+                        args: vec![ExecExpr::compile_with_collation(o, conn_col)],
+                        collation: conn_col,
+                    };
+                    out.push(Arc::new(compiled));
+                } else {
+                    push_compiled(o, conn_col, out, has_subqueries, has_param_in);
+                }
             }
         }
         PhysicalPlan::Delete {
@@ -3679,7 +3698,21 @@ fn compile_plan_exprs(
                 });
             }
             for (o, _) in order_by {
-                push_compiled(o, conn_col, out, has_subqueries, has_param_in);
+                if matches!(
+                    o,
+                    ResolvedExpr::Column(c)
+                        if c.type_meta.text_kind == crate::catalog::TextKind::Time
+                ) {
+                    let compiled = ExecExpr::Function {
+                        name: "__TIME_TO_SORT_INT".to_string(),
+                        name_upper: "__TIME_TO_SORT_INT".to_string(),
+                        args: vec![ExecExpr::compile_with_collation(o, conn_col)],
+                        collation: conn_col,
+                    };
+                    out.push(Arc::new(compiled));
+                } else {
+                    push_compiled(o, conn_col, out, has_subqueries, has_param_in);
+                }
             }
         }
         PhysicalPlan::MultiDelete { source, .. } => {

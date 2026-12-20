@@ -65,12 +65,12 @@ GROUP BY dept_id
 WHERE e.salary > d.avg_sal
 ORDER BY e.id;
 name	dept_name	avg_sal
-Alice	Alice	108333.33333333333
-Charlie	Alice	108333.33333333333
-Diana	Diana	77500
-Frank	Frank	81666.66666666667
-Grace	Frank	81666.66666666667
-Jack	Irene	66500
+Alice	Alice	108333.333333
+Charlie	Alice	108333.333333
+Diana	Diana	77500.000000
+Frank	Frank	81666.666667
+Grace	Frank	81666.666667
+Jack	Irene	66500.000000
 # --- Multiple derived tables in JOIN ---
 SELECT ds.dept_name, ds.emp_count, dp.proj_count
 FROM (
@@ -213,12 +213,12 @@ GROUP BY dept_id
 WHERE e.salary > ds.dept_avg
 ORDER BY e.id;
 name	salary	diff_from_avg	dept_avg
-Alice	120000.00	34200	108333.33
-Charlie	110000.00	24200	108333.33
-Diana	80000.00	-5800	77500
-Frank	85000.00	-800	81666.67
-Grace	90000.00	4200	81666.67
-Jack	68000.00	-17800	66500
+Alice	120000.00	34200.000000	108333.33
+Charlie	110000.00	24200.000000	108333.33
+Diana	80000.00	-5800.000000	77500
+Frank	85000.00	-800.000000	81666.67
+Grace	90000.00	4200.000000	81666.67
+Jack	68000.00	-17800.000000	66500
 # --- Derived table with DISTINCT ---
 SELECT DISTINCT sub.dept_id, sub.project_name
 FROM (

@@ -3878,6 +3878,25 @@ pub(crate) fn eval_function_upper(
             }
         }
 
+        "__CAST_TIME" => {
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let fsp = args.get(1).and_then(Datum::as_int).unwrap_or(0).clamp(0, 6) as u8;
+            match super::coerce::cast_datum_to_time(&args[0], fsp) {
+                Ok(formatted) => Ok(Datum::String(formatted)),
+                Err(raw) => {
+                    push_eval_warning(
+                        vars,
+                        1292,
+                        "22007",
+                        &format!("Truncated incorrect time value: '{raw}'"),
+                    );
+                    Ok(Datum::Null)
+                }
+            }
+        }
+
         "__YEAR_COERCE" => Ok(super::coerce::coerce_year_cmp_datum(&args[0])),
 
         "__FLOAT32_ROUND" => {
