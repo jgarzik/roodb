@@ -139,6 +139,82 @@ impl<'a> Resolver<'a> {
             });
     }
 
+    fn push_note(&self, code: u16, sqlstate: &str, message: impl Into<String>) {
+        self.warnings
+            .borrow_mut()
+            .push(crate::sql::DiagnosticCondition {
+                level: crate::sql::DiagnosticLevel::Note,
+                code,
+                sqlstate: sqlstate.to_string(),
+                message: message.into(),
+            });
+    }
+
+    fn note_hash_index_if_needed(&self, saw_hash: bool) {
+        if saw_hash {
+            self.push_note(
+                3502,
+                "HY000",
+                "This storage engine does not support the HASH index algorithm, storage engine default was used instead.",
+            );
+        }
+    }
+
+    fn enforce_comment_len(
+        &self,
+        code: u16,
+        kind: &str,
+        obj_name: &str,
+        max_len: usize,
+        comment: &mut String,
+    ) -> SqlResult<()> {
+        if comment.chars().count() > max_len {
+            let msg = format!("Comment for {kind} '{obj_name}' is too long (max = {max_len})");
+            if self.sql_mode.is_strict() {
+                return Err(SqlError::mysql(code, "HY000", msg));
+            }
+            self.push_warning(code, "HY000", msg);
+            *comment = comment.chars().take(max_len).collect();
+        }
+        Ok(())
+    }
+
+    fn enforce_opt_comment_len(
+        &self,
+        code: u16,
+        kind: &str,
+        obj_name: &str,
+        max_len: usize,
+        comment: &mut Option<String>,
+    ) -> SqlResult<()> {
+        if let Some(ref mut c) = comment {
+            self.enforce_comment_len(code, kind, obj_name, max_len, c)?;
+        }
+        Ok(())
+    }
+
+    fn enforce_index_spec_comment(&self, spec: &mut crate::catalog::IndexSpec) -> SqlResult<()> {
+        if !spec.comment.is_empty() {
+            let err_name = if spec.is_primary {
+                "PRIMARY"
+            } else {
+                spec.name
+                    .as_deref()
+                    .or_else(|| spec.parts.first().map(|p| p.column.as_str()))
+                    .unwrap_or("")
+            }
+            .to_string();
+            self.enforce_comment_len(
+                1688,
+                "index",
+                &err_name,
+                MAX_INDEX_COMMENT_LEN,
+                &mut spec.comment,
+            )?;
+        }
+        Ok(())
+    }
+
     /// Set the session SQL mode used during resolution (e.g. `PIPES_AS_CONCAT`).
     pub fn with_sql_mode(mut self, sql_mode: crate::sql::SqlMode) -> Self {
         self.sql_mode = sql_mode;
@@ -760,6 +836,7 @@ impl<'a> Resolver<'a> {
                         unique: idx.unique,
                         visible: idx.visible,
                         comment: idx.comment.clone(),
+                        explicit_using_btree: idx.explicit_using_btree,
                     });
                 }
             }
@@ -783,6 +860,7 @@ impl<'a> Resolver<'a> {
                 auto_increment: None,
                 if_not_exists,
                 default_collation: src_def.default_collation,
+                comment: src_def.comment.clone(),
             });
         }
 
@@ -805,7 +883,14 @@ impl<'a> Resolver<'a> {
             std::collections::HashMap::new();
 
         for col in &create.columns {
-            let col_def = convert_column_def_with_default(col, table_collation)?;
+            let mut col_def = convert_column_def_with_default(col, table_collation)?;
+            self.enforce_opt_comment_len(
+                1629,
+                "field",
+                &col_def.name,
+                MAX_COLUMN_COMMENT_LEN,
+                &mut col_def.comment,
+            )?;
             self.warn_column_def_charset(col);
             let lower = col_def.name.to_ascii_lowercase();
             if !seen_cols.insert(lower.clone()) {
@@ -891,6 +976,7 @@ impl<'a> Resolver<'a> {
                         name: None,
                         columns: pk.columns.clone(),
                         unique: true,
+                        index_type: pk.index_type.clone(),
                         options: pk.index_options.clone(),
                     });
                 }
@@ -905,6 +991,7 @@ impl<'a> Resolver<'a> {
                         name: idx_name,
                         columns: uc.columns.clone(),
                         unique: true,
+                        index_type: uc.index_type.clone(),
                         options: uc.index_options.clone(),
                     });
                 }
@@ -914,6 +1001,7 @@ impl<'a> Resolver<'a> {
                         name: ic.name.as_ref().map(|id| id.value.clone()),
                         columns: ic.columns.clone(),
                         unique: false,
+                        index_type: ic.index_type.clone(),
                         options: ic.index_options.clone(),
                     });
                 }
@@ -941,6 +1029,15 @@ impl<'a> Resolver<'a> {
         }
 
         let auto_increment = extract_create_table_auto_increment(&create.table_options)?;
+        let mut table_comment =
+            extract_create_table_comment(create.comment.as_ref(), &create.table_options);
+        self.enforce_opt_comment_len(
+            1628,
+            "table",
+            &name.table,
+            MAX_TABLE_COMMENT_LEN,
+            &mut table_comment,
+        )?;
 
         // Handle CREATE TABLE ... SELECT (CTAS)
         if let Some(ref query) = create.query {
@@ -968,7 +1065,14 @@ impl<'a> Resolver<'a> {
                 }
             }
 
-            let indexes = resolve_create_table_indexes(&mut merged, raw_indexes, &bounded_binary)?;
+            let (mut indexes, hash_count) =
+                resolve_create_table_indexes(&mut merged, raw_indexes, &bounded_binary)?;
+            for idx in &mut indexes {
+                self.enforce_index_spec_comment(idx)?;
+            }
+            for _ in 0..hash_count {
+                self.note_hash_index_if_needed(true);
+            }
 
             return Ok(ResolvedStatement::CreateTableAs {
                 name,
@@ -980,11 +1084,19 @@ impl<'a> Resolver<'a> {
                 auto_increment,
                 if_not_exists,
                 default_collation: table_collation,
+                comment: table_comment,
                 source: Box::new(resolved),
             });
         }
 
-        let indexes = resolve_create_table_indexes(&mut columns, raw_indexes, &bounded_binary)?;
+        let (mut indexes, hash_count) =
+            resolve_create_table_indexes(&mut columns, raw_indexes, &bounded_binary)?;
+        for idx in &mut indexes {
+            self.enforce_index_spec_comment(idx)?;
+        }
+        for _ in 0..hash_count {
+            self.note_hash_index_if_needed(true);
+        }
 
         Ok(ResolvedStatement::CreateTable {
             name,
@@ -996,6 +1108,7 @@ impl<'a> Resolver<'a> {
             auto_increment,
             if_not_exists,
             default_collation: table_collation,
+            comment: table_comment,
         })
     }
 
@@ -1004,8 +1117,8 @@ impl<'a> Resolver<'a> {
         use crate::planner::logical::{AlterAlgorithm, AlterLock, AlterTableOp};
         use crate::sql::parser::{
             ALTER_CHECK_ENF_PREFIX, ALTER_DROP_CHECK_PREFIX, ALTER_INDEX_VIS_PREFIX,
-            ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL, ALTER_TBL_CONVERT_SENTINEL,
-            ALTER_TBL_NOOP_SENTINEL,
+            ALTER_RENAME_INDEX_PREFIX, ALTER_TBL_CHARSET_SENTINEL, ALTER_TBL_COMMENT_SENTINEL,
+            ALTER_TBL_CONVERT_SENTINEL, ALTER_TBL_NOOP_SENTINEL,
         };
 
         let table = self.canonical(&alter.name)?;
@@ -1027,6 +1140,13 @@ impl<'a> Resolver<'a> {
                 } => {
                     let mut col =
                         convert_column_def_with_default(column_def, effective_table_collation)?;
+                    self.enforce_opt_comment_len(
+                        1629,
+                        "field",
+                        &col.name,
+                        MAX_COLUMN_COMMENT_LEN,
+                        &mut col.comment,
+                    )?;
                     self.warn_column_def_charset(column_def);
                     let inline_primary_key = column_def
                         .options
@@ -1064,8 +1184,16 @@ impl<'a> Resolver<'a> {
                 }
                 sp::AlterTableOperation::AddConstraint { constraint, .. } => match constraint {
                     sp::TableConstraint::PrimaryKey(pk) => {
-                        let spec =
-                            parse_raw_index_spec(&pk.columns, true, None, true, &pk.index_options)?;
+                        let (mut spec, saw_hash) = parse_raw_index_spec(
+                            &pk.columns,
+                            true,
+                            None,
+                            true,
+                            pk.index_type.as_ref(),
+                            &pk.index_options,
+                        )?;
+                        self.enforce_index_spec_comment(&mut spec)?;
+                        self.note_hash_index_if_needed(saw_hash);
                         ops.push(AlterTableOp::AddIndex(spec));
                     }
                     sp::TableConstraint::Unique(uc) => {
@@ -1074,23 +1202,29 @@ impl<'a> Resolver<'a> {
                             .as_ref()
                             .or(uc.name.as_ref())
                             .map(|id| id.value.clone());
-                        let spec = parse_raw_index_spec(
+                        let (mut spec, saw_hash) = parse_raw_index_spec(
                             &uc.columns,
                             false,
                             idx_name,
                             true,
+                            uc.index_type.as_ref(),
                             &uc.index_options,
                         )?;
+                        self.enforce_index_spec_comment(&mut spec)?;
+                        self.note_hash_index_if_needed(saw_hash);
                         ops.push(AlterTableOp::AddIndex(spec));
                     }
                     sp::TableConstraint::Index(ic) => {
-                        let spec = parse_raw_index_spec(
+                        let (mut spec, saw_hash) = parse_raw_index_spec(
                             &ic.columns,
                             false,
                             ic.name.as_ref().map(|id| id.value.clone()),
                             false,
+                            ic.index_type.as_ref(),
                             &ic.index_options,
                         )?;
+                        self.enforce_index_spec_comment(&mut spec)?;
+                        self.note_hash_index_if_needed(saw_hash);
                         ops.push(AlterTableOp::AddIndex(spec));
                     }
                     sp::TableConstraint::FulltextOrSpatial(_) => {
@@ -1115,7 +1249,14 @@ impl<'a> Resolver<'a> {
                     options,
                     column_position,
                 } => {
-                    let opts = extract_alter_column_options(options, &col_name.value)?;
+                    let mut opts = extract_alter_column_options(options, &col_name.value)?;
+                    self.enforce_opt_comment_len(
+                        1629,
+                        "field",
+                        &col_name.value,
+                        MAX_COLUMN_COMMENT_LEN,
+                        &mut opts.comment,
+                    )?;
                     let (new_type, type_meta) =
                         convert_data_type_with_meta(data_type, opts.zerofill, &col_name.value)?;
                     let enum_set = extract_enum_set_def(data_type, &col_name.value)?;
@@ -1146,6 +1287,7 @@ impl<'a> Resolver<'a> {
                         default_is_expr: opts.default_is_expr,
                         on_update_current_timestamp: opts.on_update_current_timestamp,
                         generated: opts.generated,
+                        comment: opts.comment,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -1163,7 +1305,14 @@ impl<'a> Resolver<'a> {
                     options,
                     column_position,
                 } => {
-                    let opts = extract_alter_column_options(options, &new_name.value)?;
+                    let mut opts = extract_alter_column_options(options, &new_name.value)?;
+                    self.enforce_opt_comment_len(
+                        1629,
+                        "field",
+                        &new_name.value,
+                        MAX_COLUMN_COMMENT_LEN,
+                        &mut opts.comment,
+                    )?;
                     let (new_type, type_meta) =
                         convert_data_type_with_meta(data_type, opts.zerofill, &new_name.value)?;
                     let enum_set = extract_enum_set_def(data_type, &new_name.value)?;
@@ -1195,6 +1344,7 @@ impl<'a> Resolver<'a> {
                         default_is_expr: opts.default_is_expr,
                         on_update_current_timestamp: opts.on_update_current_timestamp,
                         generated: opts.generated,
+                        comment: opts.comment,
                     });
                     for opt in options {
                         if let sp::ColumnOption::Check(chk) = opt {
@@ -1226,6 +1376,28 @@ impl<'a> Resolver<'a> {
                 }
                 sp::AlterTableOperation::AlterColumn { column_name, op } => {
                     if column_name.value == ALTER_TBL_NOOP_SENTINEL {
+                        continue;
+                    }
+                    if column_name.value == ALTER_TBL_COMMENT_SENTINEL {
+                        let mut raw = match op {
+                            sp::AlterColumnOperation::SetDefault { value } => match value {
+                                sp::Expr::Value(v) => match &v.value {
+                                    sp::Value::SingleQuotedString(s)
+                                    | sp::Value::DoubleQuotedString(s) => s.clone(),
+                                    _ => value.to_string(),
+                                },
+                                _ => value.to_string(),
+                            },
+                            _ => String::new(),
+                        };
+                        self.enforce_comment_len(
+                            1628,
+                            "table",
+                            &table.table,
+                            MAX_TABLE_COMMENT_LEN,
+                            &mut raw,
+                        )?;
+                        ops.push(AlterTableOp::TableComment((!raw.is_empty()).then_some(raw)));
                         continue;
                     }
                     if column_name.value == ALTER_TBL_CHARSET_SENTINEL
@@ -1493,14 +1665,20 @@ impl<'a> Resolver<'a> {
             .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
         self.record_temp_open(&table, &table.table)?;
 
-        let spec = resolve_index_spec(
+        let (mut spec, saw_hash) = resolve_index_spec_with_bounds(
             &table_def.columns,
-            &create.columns,
-            false,
-            Some(name),
-            create.unique,
-            &create.index_options,
+            IndexSpecInput {
+                index_cols: &create.columns,
+                is_primary: false,
+                name: Some(name),
+                unique: create.unique,
+                index_type: create.using.as_ref(),
+                index_options: &create.index_options,
+            },
+            None,
         )?;
+        self.enforce_index_spec_comment(&mut spec)?;
+        self.note_hash_index_if_needed(saw_hash);
 
         let mut algorithm = AlterAlgorithm::Default;
         let mut lock = AlterLock::Default;
@@ -5482,7 +5660,15 @@ impl<'a> Resolver<'a> {
                             .columns()
                             .into_iter()
                             .map(|(n, dt, nul)| {
-                                (n, dt, nul, crate::collation::CollationId::Utf8mb3GeneralCi)
+                                let coll = if matches!(
+                                    n.as_str(),
+                                    "COLUMN_COMMENT" | "TABLE_COMMENT" | "INDEX_COMMENT"
+                                ) {
+                                    crate::collation::CollationId::Utf8mb3Bin
+                                } else {
+                                    crate::collation::CollationId::Utf8mb3GeneralCi
+                                };
+                                (n, dt, nul, coll)
                             })
                             .collect(),
                         inner_query: None,
@@ -9095,6 +9281,9 @@ fn convert_column_def_with_default(
                         .unwrap_or_default(),
                 );
             }
+            sp::ColumnOption::Comment(c) if c != crate::sql::parser::ZEROFILL_SENTINEL => {
+                col_def.comment = (!c.is_empty()).then(|| c.clone());
+            }
             sp::ColumnOption::Unique(_) => {
                 // Unique constraint on column — no special handling needed
             }
@@ -9171,6 +9360,7 @@ pub fn convert_data_type_with_meta(
 ) -> SqlResult<(DataType, crate::catalog::ColumnTypeMeta)> {
     let mut data_type = resolve_data_type(dt, column)?;
     let mut meta = extract_type_meta(dt);
+    meta.explicit_unsigned = meta.unsigned;
     if zerofill {
         meta.zerofill = true;
         meta.unsigned = true;
@@ -9763,6 +9953,13 @@ pub const MAX_KEY_PARTS: usize = 16;
 /// Maximum estimated index key length in bytes (MySQL InnoDB utf8mb4 limit).
 pub const MAX_KEY_LENGTH_BYTES: u32 = 3072;
 
+/// Maximum character length of a table comment (MySQL `TABLE_COMMENT_MAXLEN`).
+const MAX_TABLE_COMMENT_LEN: usize = 2048;
+/// Maximum character length of a column comment (MySQL `COLUMN_COMMENT_MAXLEN`).
+const MAX_COLUMN_COMMENT_LEN: usize = 1024;
+/// Maximum character length of an index comment (MySQL `INDEX_COMMENT_MAXLEN`).
+const MAX_INDEX_COMMENT_LEN: usize = 1024;
+
 enum RawIndexSpec {
     Inline {
         is_primary: bool,
@@ -9774,6 +9971,7 @@ enum RawIndexSpec {
         name: Option<String>,
         columns: Vec<sp::IndexColumn>,
         unique: bool,
+        index_type: Option<sp::IndexType>,
         options: Vec<sp::IndexOption>,
     },
 }
@@ -9810,8 +10008,9 @@ fn parse_raw_index_spec(
     is_primary: bool,
     name: Option<String>,
     unique: bool,
+    index_type: Option<&sp::IndexType>,
     index_options: &[sp::IndexOption],
-) -> SqlResult<crate::catalog::IndexSpec> {
+) -> SqlResult<(crate::catalog::IndexSpec, bool)> {
     use crate::catalog::{IndexPartSpec, IndexSpec};
     use crate::sql::parser::{INDEX_INVISIBLE_SENTINEL, INDEX_VISIBLE_SENTINEL};
 
@@ -9841,6 +10040,22 @@ fn parse_raw_index_spec(
 
     let mut visible = true;
     let mut comment = String::new();
+    let mut explicit_using_btree = false;
+    let mut saw_hash = false;
+    let mut apply_using = |it: &sp::IndexType| match it {
+        sp::IndexType::BTree => {
+            explicit_using_btree = true;
+            saw_hash = false;
+        }
+        sp::IndexType::Hash => {
+            explicit_using_btree = false;
+            saw_hash = true;
+        }
+        _ => {}
+    };
+    if let Some(it) = index_type {
+        apply_using(it);
+    }
     for opt in index_options {
         match opt {
             sp::IndexOption::Comment(s) => {
@@ -9852,7 +10067,7 @@ fn parse_raw_index_spec(
                     comment = s.clone();
                 }
             }
-            sp::IndexOption::Using(_) => {}
+            sp::IndexOption::Using(it) => apply_using(it),
         }
     }
     if is_primary && !visible {
@@ -9874,18 +10089,22 @@ fn parse_raw_index_spec(
         });
     }
 
-    Ok(IndexSpec {
-        is_primary,
-        name: if is_primary {
-            Some("PRIMARY".to_string())
-        } else {
-            name
+    Ok((
+        IndexSpec {
+            is_primary,
+            name: if is_primary {
+                Some("PRIMARY".to_string())
+            } else {
+                name
+            },
+            parts,
+            unique: is_primary || unique,
+            visible,
+            comment,
+            explicit_using_btree,
         },
-        parts,
-        unique: is_primary || unique,
-        visible,
-        comment,
-    })
+        saw_hash,
+    ))
 }
 
 /// Validate an [`IndexSpec`] against a table's current `columns`, enforcing
@@ -10078,6 +10297,7 @@ struct AlterColOptions {
     charset: Option<String>,
     collation: Option<String>,
     zerofill: bool,
+    comment: Option<String>,
 }
 
 fn is_on_update_current_timestamp(expr: &sp::Expr) -> bool {
@@ -10201,11 +10421,15 @@ fn extract_alter_column_options(
         charset: None,
         collation: None,
         zerofill: false,
+        comment: None,
     };
     for option in options {
         match option {
             sp::ColumnOption::Comment(c) if c == crate::sql::parser::ZEROFILL_SENTINEL => {
                 out.zerofill = true;
+            }
+            sp::ColumnOption::Comment(c) => {
+                out.comment = (!c.is_empty()).then(|| c.clone());
             }
             sp::ColumnOption::Null => out.nullable = true,
             sp::ColumnOption::NotNull => out.nullable = false,
@@ -10425,6 +10649,54 @@ fn extract_create_table_auto_increment(opts: &sp::CreateTableOptions) -> SqlResu
     Ok(found)
 }
 
+fn extract_create_table_comment(
+    direct: Option<&sp::CommentDef>,
+    opts: &sp::CreateTableOptions,
+) -> Option<String> {
+    let mut found: Option<String> = direct.map(|c| match c {
+        sp::CommentDef::WithEq(s) | sp::CommentDef::WithoutEq(s) => s.clone(),
+    });
+    let list = match opts {
+        sp::CreateTableOptions::Plain(v)
+        | sp::CreateTableOptions::With(v)
+        | sp::CreateTableOptions::Options(v)
+        | sp::CreateTableOptions::TableProperties(v) => v.as_slice(),
+        sp::CreateTableOptions::None => &[],
+    };
+    for opt in list {
+        match opt {
+            sp::SqlOption::Comment(c) => {
+                found = Some(match c {
+                    sp::CommentDef::WithEq(s) | sp::CommentDef::WithoutEq(s) => s.clone(),
+                });
+            }
+            sp::SqlOption::KeyValue { key, value } if key.value.eq_ignore_ascii_case("COMMENT") => {
+                let s = match value {
+                    sp::Expr::Value(v) => match &v.value {
+                        sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s) => {
+                            s.clone()
+                        }
+                        _ => value.to_string(),
+                    },
+                    _ => value.to_string(),
+                };
+                found = Some(s);
+            }
+            _ => {}
+        }
+    }
+    found.filter(|c| !c.is_empty())
+}
+
+struct IndexSpecInput<'a> {
+    index_cols: &'a [sp::IndexColumn],
+    is_primary: bool,
+    name: Option<String>,
+    unique: bool,
+    index_type: Option<&'a sp::IndexType>,
+    index_options: &'a [sp::IndexOption],
+}
+
 /// Resolve and validate a single index definition against `columns`, enforcing
 /// MySQL limits and error codes (1060, 1070, 1071, 1072, 1089, 1170, 1280, 3522, 1235).
 pub fn resolve_index_spec(
@@ -10435,27 +10707,34 @@ pub fn resolve_index_spec(
     unique: bool,
     index_options: &[sp::IndexOption],
 ) -> SqlResult<crate::catalog::IndexSpec> {
-    resolve_index_spec_with_bounds(
+    let (spec, _) = resolve_index_spec_with_bounds(
         columns,
-        index_cols,
-        is_primary,
-        name,
-        unique,
-        index_options,
+        IndexSpecInput {
+            index_cols,
+            is_primary,
+            name,
+            unique,
+            index_type: None,
+            index_options,
+        },
         None,
-    )
+    )?;
+    Ok(spec)
 }
 
 fn resolve_index_spec_with_bounds(
     columns: &[ColumnDef],
-    index_cols: &[sp::IndexColumn],
-    is_primary: bool,
-    name: Option<String>,
-    unique: bool,
-    index_options: &[sp::IndexOption],
+    input: IndexSpecInput<'_>,
     bounded_binary: Option<&std::collections::HashMap<String, u32>>,
-) -> SqlResult<crate::catalog::IndexSpec> {
-    let mut spec = parse_raw_index_spec(index_cols, is_primary, name, unique, index_options)?;
+) -> SqlResult<(crate::catalog::IndexSpec, bool)> {
+    let (mut spec, saw_hash) = parse_raw_index_spec(
+        input.index_cols,
+        input.is_primary,
+        input.name,
+        input.unique,
+        input.index_type,
+        input.index_options,
+    )?;
     validate_index_spec_with_binary_bounds(columns, &spec, bounded_binary)?;
     // Canonicalize part column names to match the column's declared casing.
     for part in &mut spec.parts {
@@ -10466,7 +10745,7 @@ fn resolve_index_spec_with_bounds(
             part.column = col_def.name.clone();
         }
     }
-    Ok(spec)
+    Ok((spec, saw_hash))
 }
 
 /// Extract `(column_name, optional_prefix_len)` from an index key-part expression.
@@ -10524,7 +10803,7 @@ fn resolve_create_table_indexes(
     columns: &mut [ColumnDef],
     raw_indexes: Vec<RawIndexSpec>,
     bounded_binary: &std::collections::HashMap<String, u32>,
-) -> SqlResult<Vec<crate::catalog::IndexSpec>> {
+) -> SqlResult<(Vec<crate::catalog::IndexSpec>, usize)> {
     if raw_indexes.len() > MAX_INDEXES_PER_TABLE {
         return Err(SqlError::mysql(
             1069,
@@ -10535,9 +10814,10 @@ fn resolve_create_table_indexes(
 
     let mut resolved = Vec::with_capacity(raw_indexes.len());
     let mut used_names: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut hash_count = 0usize;
 
     for raw in raw_indexes {
-        let mut spec = match raw {
+        let (mut spec, saw_hash) = match raw {
             RawIndexSpec::Inline {
                 is_primary,
                 column,
@@ -10549,11 +10829,14 @@ fn resolve_create_table_indexes(
                 };
                 resolve_index_spec_with_bounds(
                     columns,
-                    &[idx_col],
-                    is_primary,
-                    None,
-                    unique,
-                    &[],
+                    IndexSpecInput {
+                        index_cols: &[idx_col],
+                        is_primary,
+                        name: None,
+                        unique,
+                        index_type: None,
+                        index_options: &[],
+                    },
                     Some(bounded_binary),
                 )?
             }
@@ -10562,17 +10845,24 @@ fn resolve_create_table_indexes(
                 name,
                 columns: idx_cols,
                 unique,
+                index_type,
                 options,
             } => resolve_index_spec_with_bounds(
                 columns,
-                &idx_cols,
-                is_primary,
-                name,
-                unique,
-                &options,
+                IndexSpecInput {
+                    index_cols: &idx_cols,
+                    is_primary,
+                    name,
+                    unique,
+                    index_type: index_type.as_ref(),
+                    index_options: &options,
+                },
                 Some(bounded_binary),
             )?,
         };
+        if saw_hash {
+            hash_count += 1;
+        }
 
         if spec.is_primary {
             for part in &spec.parts {
@@ -10622,7 +10912,7 @@ fn resolve_create_table_indexes(
         resolved.push(spec);
     }
 
-    Ok(resolved)
+    Ok((resolved, hash_count))
 }
 
 /// Convert table constraint (`PRIMARY KEY`, `UNIQUE`).

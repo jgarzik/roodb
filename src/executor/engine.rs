@@ -2062,6 +2062,7 @@ impl ExecutorEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
             } => {
                 if let Some(ref raft_node) = self.raft_node {
                     Ok(Box::new(
@@ -2078,7 +2079,8 @@ impl ExecutorEngine {
                         .with_check_constraints(check_constraints.clone())
                         .with_foreign_key_checks(self.foreign_key_checks)
                         .with_auto_increment(*auto_increment)
-                        .with_default_collation(*default_collation),
+                        .with_default_collation(*default_collation)
+                        .with_comment(comment.clone()),
                     ))
                 } else {
                     Ok(Box::new(
@@ -2094,7 +2096,8 @@ impl ExecutorEngine {
                         .with_check_constraints(check_constraints.clone())
                         .with_foreign_key_checks(self.foreign_key_checks)
                         .with_auto_increment(*auto_increment)
-                        .with_default_collation(*default_collation),
+                        .with_default_collation(*default_collation)
+                        .with_comment(comment.clone()),
                     ))
                 }
             }
@@ -2132,6 +2135,7 @@ impl ExecutorEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source,
             } => {
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
@@ -2145,6 +2149,7 @@ impl ExecutorEngine {
                     foreign_key_checks: self.foreign_key_checks,
                     auto_increment: *auto_increment,
                     default_collation: *default_collation,
+                    comment: comment.clone(),
                     if_not_exists: *if_not_exists,
                     catalog: self.catalog.clone(),
                     mvcc: Some(self.mvcc.clone()),

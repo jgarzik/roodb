@@ -505,7 +505,14 @@ impl InfoSchemaTable {
             self.sql_name(),
         ));
         for (name, data_type, nullable) in self.columns() {
-            td = td.column(crate::catalog::ColumnDef::new(name, data_type).nullable(nullable));
+            let mut col = crate::catalog::ColumnDef::new(name, data_type).nullable(nullable);
+            if matches!(
+                col.name.as_str(),
+                "COLUMN_COMMENT" | "TABLE_COMMENT" | "INDEX_COMMENT"
+            ) {
+                col = col.collation(crate::collation::CollationId::Utf8mb3Bin);
+            }
+            td = td.column(col);
         }
         td
     }
@@ -865,7 +872,14 @@ impl VirtualMysqlTable {
             self.sql_name(),
         ));
         for (name, data_type, nullable) in self.columns() {
-            td = td.column(crate::catalog::ColumnDef::new(name, data_type).nullable(nullable));
+            let mut col = crate::catalog::ColumnDef::new(name, data_type).nullable(nullable);
+            if matches!(
+                col.name.as_str(),
+                "COLUMN_COMMENT" | "TABLE_COMMENT" | "INDEX_COMMENT"
+            ) {
+                col = col.collation(crate::collation::CollationId::Utf8mb3Bin);
+            }
+            td = td.column(col);
         }
         td
     }
@@ -1754,7 +1768,7 @@ fn materialize_tables(catalog: &Catalog, storage_engine: &str) -> Vec<Row> {
             s(def.default_collation.sql_name()),
             Datum::Null,
             s(""),
-            s(""),
+            s(def.comment.as_deref().unwrap_or("")),
         ]));
     }
 
@@ -2279,7 +2293,7 @@ fn materialize_columns(catalog: &Catalog) -> Vec<Row> {
                 s(key_flag),
                 s(&extra),
                 s("select,insert,update,references"),
-                s(""),
+                s(col.comment.as_deref().unwrap_or("")),
                 s(gen_expr),
                 Datum::Null,
             ]));

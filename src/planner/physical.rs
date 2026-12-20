@@ -417,6 +417,7 @@ pub enum PhysicalPlan {
         auto_increment: Option<u64>,
         if_not_exists: bool,
         default_collation: crate::collation::CollationId,
+        comment: Option<String>,
     },
 
     /// CREATE TABLE ... SELECT
@@ -430,6 +431,7 @@ pub enum PhysicalPlan {
         auto_increment: Option<u64>,
         if_not_exists: bool,
         default_collation: crate::collation::CollationId,
+        comment: Option<String>,
         source: Box<PhysicalPlan>,
     },
 
@@ -4043,6 +4045,7 @@ impl PhysicalPlanner {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
             } => Ok(PhysicalPlan::CreateTable {
                 name,
                 columns,
@@ -4053,6 +4056,7 @@ impl PhysicalPlanner {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
             }),
 
             LogicalPlan::CreateTableAs {
@@ -4065,6 +4069,7 @@ impl PhysicalPlanner {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source,
             } => {
                 let source_plan = Self::plan_node(*source, catalog, None, None)?;
@@ -4078,6 +4083,7 @@ impl PhysicalPlanner {
                     auto_increment,
                     if_not_exists,
                     default_collation,
+                    comment,
                     source: Box::new(source_plan),
                 })
             }

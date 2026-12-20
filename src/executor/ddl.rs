@@ -297,6 +297,7 @@ pub fn apply_alter_table_ops(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -345,6 +346,7 @@ pub fn apply_alter_table_ops(
                 default_is_expr,
                 on_update_current_timestamp,
                 generated,
+                comment,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -400,6 +402,7 @@ pub fn apply_alter_table_ops(
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
                     col.enum_set = enum_set.clone();
+                    col.comment = comment.clone();
                     (col.id, col.name.clone(), old_c)
                 };
                 if let Some(new_collation) = collation {
@@ -443,6 +446,7 @@ pub fn apply_alter_table_ops(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -481,6 +485,7 @@ pub fn apply_alter_table_ops(
                 default_is_expr,
                 on_update_current_timestamp,
                 generated,
+                comment,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -540,6 +545,7 @@ pub fn apply_alter_table_ops(
                     col.auto_increment = *auto_increment;
                     col.type_meta = *type_meta;
                     col.enum_set = enum_set.clone();
+                    col.comment = comment.clone();
                     (col.id, old_c)
                 };
                 if let Some(new_collation) = collation {
@@ -585,6 +591,7 @@ pub fn apply_alter_table_ops(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -919,6 +926,10 @@ pub fn apply_alter_table_ops(
                 requested_auto_inc = Some(*n);
             }
 
+            AlterTableOp::TableComment(comment) => {
+                def.comment = comment.clone();
+            }
+
             AlterTableOp::DefaultCollation(collation) => {
                 def.default_collation = *collation;
             }
@@ -1113,6 +1124,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: true,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     add_pk_spec(def, &spec)?;
                 }
@@ -1128,6 +1140,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -1176,6 +1189,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 default_is_expr,
                 on_update_current_timestamp,
                 generated,
+                comment,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -1224,6 +1238,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
                 col.enum_set = enum_set.clone();
+                col.comment = comment.clone();
                 if let Some(new_col) = collation {
                     col.collation = *new_col;
                 }
@@ -1243,6 +1258,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                             is_primary: true,
                             visible: true,
                             comment: String::new(),
+                            explicit_using_btree: false,
                         };
                         add_pk_spec(def, &spec)?;
                     }
@@ -1263,6 +1279,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -1301,6 +1318,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 default_is_expr,
                 on_update_current_timestamp,
                 generated,
+                comment,
             } => {
                 let table_name = def.name.clone();
                 if let Some(existing) = def
@@ -1352,6 +1370,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 col.auto_increment = *auto_increment;
                 col.type_meta = *type_meta;
                 col.enum_set = enum_set.clone();
+                col.comment = comment.clone();
                 if let Some(new_col) = collation {
                     col.collation = *new_col;
                 }
@@ -1373,6 +1392,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                             is_primary: true,
                             visible: true,
                             comment: String::new(),
+                            explicit_using_btree: false,
                         };
                         add_pk_spec(def, &spec)?;
                     }
@@ -1393,6 +1413,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: false,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     if def.indexes.len() >= MAX_INDEXES_PER_TABLE {
                         return Err(ExecutorError::mysql(
@@ -1605,6 +1626,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                         is_primary: true,
                         visible: true,
                         comment: String::new(),
+                        explicit_using_btree: false,
                     };
                     add_pk_spec(def, &spec)?;
                 }
@@ -1744,6 +1766,10 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 requested_auto_inc = Some(*n);
             }
 
+            AlterTableOp::TableComment(comment) => {
+                def.comment = comment.clone();
+            }
+
             AlterTableOp::DefaultCollation(collation) => {
                 def.default_collation = *collation;
             }
@@ -1785,6 +1811,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
             is_primary: idx.is_primary(),
             visible: idx.visible,
             comment: idx.comment.clone(),
+            explicit_using_btree: idx.explicit_using_btree,
         };
         crate::sql::resolver::validate_index_spec_against_columns(&def.columns, &spec)
             .map_err(sql_to_exec_error)?;
@@ -2101,6 +2128,8 @@ pub struct CreateTable {
     auto_increment: Option<u64>,
     /// Default table collation
     default_collation: crate::collation::CollationId,
+    /// Optional table comment
+    comment: Option<String>,
     /// IF NOT EXISTS flag
     if_not_exists: bool,
     /// Catalog reference
@@ -2132,6 +2161,7 @@ impl CreateTable {
             foreign_key_checks: true,
             auto_increment: None,
             default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
+            comment: None,
             if_not_exists,
             catalog,
             raft_node: None,
@@ -2159,6 +2189,7 @@ impl CreateTable {
             foreign_key_checks: true,
             auto_increment: None,
             default_collation: crate::catalog::DEFAULT_SCHEMA_COLLATION,
+            comment: None,
             if_not_exists,
             catalog,
             raft_node: Some(raft_node),
@@ -2171,6 +2202,13 @@ impl CreateTable {
     #[must_use]
     pub fn with_default_collation(mut self, collation: crate::collation::CollationId) -> Self {
         self.default_collation = collation;
+        self
+    }
+
+    /// Set the optional table comment.
+    #[must_use]
+    pub fn with_comment(mut self, comment: Option<String>) -> Self {
+        self.comment = comment;
         self
     }
 
@@ -2271,6 +2309,7 @@ impl CreateTable {
 
         // Build table definition
         let mut table_def = TableDef::new(&self.name).default_collation(self.default_collation);
+        table_def.comment = self.comment.clone();
         for col in &self.columns {
             table_def = table_def.column(col.clone());
         }
@@ -3505,6 +3544,12 @@ pub fn reconstruct_create_table(
         if col.auto_increment {
             col_str.push_str(" AUTO_INCREMENT");
         }
+        if let Some(ref comment) = col.comment {
+            if !comment.is_empty() {
+                let escaped = comment.replace('\'', "''");
+                col_str.push_str(&format!(" COMMENT '{escaped}'"));
+            }
+        }
         parts.push(col_str);
     }
 
@@ -3541,6 +3586,9 @@ pub fn reconstruct_create_table(
         } else {
             format!("KEY `{}` ({})", index.name, col_list.join(","))
         };
+        if index.explicit_using_btree {
+            line.push_str(" USING BTREE");
+        }
         if !index.comment.is_empty() {
             let escaped = index.comment.replace('\'', "''");
             line.push_str(&format!(" COMMENT '{escaped}'"));
@@ -3669,8 +3717,12 @@ pub fn reconstruct_create_table(
     } else {
         format!(" DEFAULT CHARSET={}", tbl_cs.sql_name())
     };
+    let comment_opt = match td.comment.as_deref() {
+        Some(c) if !c.is_empty() => format!(" COMMENT='{}'", c.replace('\'', "''")),
+        _ => String::new(),
+    };
     format!(
-        "{create_kw} `{}` (\n  {}\n) ENGINE={storage_engine}{auto_inc_opt}{charset_opt}",
+        "{create_kw} `{}` (\n  {}\n) ENGINE={storage_engine}{auto_inc_opt}{charset_opt}{comment_opt}",
         td.name.table,
         parts.join(",\n  ")
     )
@@ -4831,6 +4883,7 @@ pub struct CreateTableAs {
     foreign_key_checks: bool,
     auto_increment: Option<u64>,
     default_collation: crate::collation::CollationId,
+    comment: Option<String>,
     if_not_exists: bool,
     catalog: Arc<RwLock<Catalog>>,
     mvcc: Option<Arc<crate::txn::MvccStorage>>,
@@ -4854,6 +4907,7 @@ pub struct CreateTableAsParams {
     pub foreign_key_checks: bool,
     pub auto_increment: Option<u64>,
     pub default_collation: crate::collation::CollationId,
+    pub comment: Option<String>,
     pub if_not_exists: bool,
     pub catalog: Arc<RwLock<Catalog>>,
     pub mvcc: Option<Arc<crate::txn::MvccStorage>>,
@@ -4875,6 +4929,7 @@ impl CreateTableAs {
             foreign_key_checks: params.foreign_key_checks,
             auto_increment: params.auto_increment,
             default_collation: params.default_collation,
+            comment: params.comment,
             if_not_exists: params.if_not_exists,
             catalog: params.catalog,
             mvcc: params.mvcc,
@@ -4923,6 +4978,7 @@ impl CreateTableAs {
 
         // Build table definition
         let mut table_def = TableDef::new(&self.name).default_collation(self.default_collation);
+        table_def.comment = self.comment.clone();
         for col in &self.columns {
             table_def = table_def.column(col.clone());
         }
@@ -5364,6 +5420,7 @@ mod tests {
             is_primary: true,
             visible: true,
             comment: String::new(),
+            explicit_using_btree: false,
         })
         .unwrap();
         td.apply_index_spec(&IndexSpec {
@@ -5377,6 +5434,7 @@ mod tests {
             is_primary: false,
             visible: true,
             comment: String::new(),
+            explicit_using_btree: false,
         })
         .unwrap();
         let layout = TableLayout::new(td.id, td.row_shape().unwrap());

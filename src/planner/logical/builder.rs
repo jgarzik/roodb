@@ -144,6 +144,7 @@ impl LogicalPlanBuilder {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
             } => Ok(LogicalPlan::CreateTable {
                 name,
                 columns,
@@ -154,6 +155,7 @@ impl LogicalPlanBuilder {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
             }),
             ResolvedStatement::CreateTableAs {
                 name,
@@ -165,6 +167,7 @@ impl LogicalPlanBuilder {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source,
             } => {
                 let source_plan = Self::build(*source)?;
@@ -178,6 +181,7 @@ impl LogicalPlanBuilder {
                     auto_increment,
                     if_not_exists,
                     default_collation,
+                    comment,
                     source: Box::new(source_plan),
                 })
             }

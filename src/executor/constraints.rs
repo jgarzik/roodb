@@ -2841,6 +2841,7 @@ pub fn validate_and_bind_fk(
             unique: false,
             visible: true,
             comment: String::new(),
+            explicit_using_btree: false,
         };
         let idx_id = child
             .apply_index_spec(&idx_spec)

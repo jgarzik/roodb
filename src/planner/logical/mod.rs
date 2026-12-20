@@ -1187,6 +1187,7 @@ pub enum AlterTableOp {
         default_is_expr: bool,
         on_update_current_timestamp: bool,
         generated: Option<crate::catalog::GeneratedColumnDef>,
+        comment: Option<String>,
     },
     ChangeColumn {
         old_name: String,
@@ -1204,6 +1205,7 @@ pub enum AlterTableOp {
         default_is_expr: bool,
         on_update_current_timestamp: bool,
         generated: Option<crate::catalog::GeneratedColumnDef>,
+        comment: Option<String>,
     },
     RenameColumn {
         old_name: String,
@@ -1260,6 +1262,8 @@ pub enum AlterTableOp {
         new_name: TableName,
     },
     AutoIncrement(u64),
+    /// `ALTER TABLE t COMMENT [=] '...'` (metadata-only).
+    TableComment(Option<String>),
     /// `ALTER TABLE t [DEFAULT] CHARACTER SET ... [COLLATE ...]` (metadata-only).
     DefaultCollation(crate::collation::CollationId),
     /// `ALTER TABLE t CONVERT TO CHARACTER SET ... [COLLATE ...]` (re-collates all string columns).
@@ -1279,6 +1283,7 @@ pub enum ResolvedStatement {
         auto_increment: Option<u64>,
         if_not_exists: bool,
         default_collation: crate::collation::CollationId,
+        comment: Option<String>,
     },
     /// ALTER TABLE
     AlterTable {
@@ -1422,6 +1427,7 @@ pub enum ResolvedStatement {
         auto_increment: Option<u64>,
         if_not_exists: bool,
         default_collation: crate::collation::CollationId,
+        comment: Option<String>,
         source: Box<ResolvedStatement>,
     },
 
@@ -1674,6 +1680,7 @@ pub enum LogicalPlan {
         auto_increment: Option<u64>,
         if_not_exists: bool,
         default_collation: crate::collation::CollationId,
+        comment: Option<String>,
     },
 
     /// CREATE TABLE ... SELECT
@@ -1687,6 +1694,7 @@ pub enum LogicalPlan {
         auto_increment: Option<u64>,
         if_not_exists: bool,
         default_collation: crate::collation::CollationId,
+        comment: Option<String>,
         source: Box<LogicalPlan>,
     },
 

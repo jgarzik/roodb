@@ -1007,6 +1007,7 @@ pub const ALTER_DB_SENTINEL: &str = "__roodb_alter_db__";
 /// and `ALTER TABLE ... CONVERT TO CHARACTER SET` through `AlterColumn`.
 pub const ALTER_TBL_CHARSET_SENTINEL: &str = "__roodb_tbl_charset__";
 pub const ALTER_TBL_CONVERT_SENTINEL: &str = "__roodb_tbl_convert__";
+pub const ALTER_TBL_COMMENT_SENTINEL: &str = "__roodb_tbl_comment__";
 /// Sentinel column name used to carry accepted no-op table options in `ALTER TABLE`
 /// (e.g. `ALTER TABLE t COMMENT 'text'`, `ALTER TABLE t ORDER BY a, b`).
 pub const ALTER_TBL_NOOP_SENTINEL: &str = "__roodb_tbl_noop__";
@@ -3037,11 +3038,12 @@ impl Parser {
                             || (t.kind == TokKind::Other
                                 && sql.as_bytes().get(t.start) == Some(&b'"'))
                     }) {
-                        let sentinel = quote_backtick(ALTER_TBL_NOOP_SENTINEL);
+                        let sentinel = quote_backtick(ALTER_TBL_COMMENT_SENTINEL);
+                        let raw_lit = &sql[toks[k].start..toks[k].end];
                         edits.push((
                             toks[idx].start,
                             toks[k].end,
-                            format!("ALTER COLUMN {sentinel} SET DEFAULT ''"),
+                            format!("ALTER COLUMN {sentinel} SET DEFAULT {raw_lit}"),
                         ));
                         idx = k + 1;
                         continue;

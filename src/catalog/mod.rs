@@ -257,6 +257,10 @@ pub struct ColumnTypeMeta {
     /// Column is declared `UNSIGNED` (or `ZEROFILL`, which implies `UNSIGNED`).
     #[serde(default)]
     pub unsigned: bool,
+    /// True when `UNSIGNED` was explicitly specified in DDL (as opposed to being
+    /// implied solely by `ZEROFILL`), used for MySQL 8.0 deprecation warning 1681.
+    #[serde(default)]
+    pub explicit_unsigned: bool,
     /// Column is `MEDIUMINT` (24-bit integer: `-8388608..=8388607` signed, `0..=16777215` unsigned).
     #[serde(default)]
     pub medium_int: bool,
@@ -426,6 +430,7 @@ impl ColumnTypeMeta {
     /// (MySQL 8.0 warning 1681).
     pub const fn has_deprecated_float_decimal_unsigned(&self, data_type: &DataType) -> bool {
         self.unsigned
+            && (!self.zerofill || self.explicit_unsigned)
             && matches!(
                 data_type,
                 DataType::Decimal { .. } | DataType::Float | DataType::Double
@@ -869,6 +874,7 @@ pub struct IndexSpec {
     pub unique: bool,
     pub visible: bool,
     pub comment: String,
+    pub explicit_using_btree: bool,
 }
 
 /// Lifecycle state of an index within its table.
@@ -898,6 +904,9 @@ pub struct IndexDef {
     pub visible: bool,
     /// Optional index comment.
     pub comment: String,
+    /// Whether `USING BTREE` was explicitly specified in DDL (shown in `SHOW CREATE TABLE`).
+    #[serde(default)]
+    pub explicit_using_btree: bool,
     /// Online DDL lifecycle state.
     pub state: IndexState,
 }
@@ -1326,6 +1335,7 @@ impl TableDef {
                                 unique: true,
                                 visible: true,
                                 comment: String::new(),
+                                explicit_using_btree: false,
                                 state: IndexState::Public,
                             },
                         );
@@ -1354,6 +1364,7 @@ impl TableDef {
                             unique: true,
                             visible: true,
                             comment: String::new(),
+                            explicit_using_btree: false,
                             state: IndexState::Public,
                         });
                         return;
@@ -1639,6 +1650,7 @@ impl TableDef {
             unique,
             visible,
             comment,
+            explicit_using_btree: false,
             state,
         });
         Ok(id)
@@ -1696,19 +1708,26 @@ impl TableDef {
                     unique: true,
                     visible: true,
                     comment: spec.comment.clone(),
+                    explicit_using_btree: spec.explicit_using_btree,
                     state: IndexState::Public,
                 },
             );
             Ok(crate::executor::encoding::ROWS)
         } else {
-            self.add_index_def(
+            let id = self.add_index_def(
                 spec.name.clone(),
                 parts,
                 spec.unique,
                 spec.visible,
                 spec.comment.clone(),
                 IndexState::Public,
-            )
+            )?;
+            if spec.explicit_using_btree {
+                if let Some(idx) = self.indexes.last_mut() {
+                    idx.explicit_using_btree = true;
+                }
+            }
+            Ok(id)
         }
     }
 

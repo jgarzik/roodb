@@ -2307,6 +2307,7 @@ mod tests {
             unique: true,
             visible: true,
             comment: String::new(),
+            explicit_using_btree: false,
             state: IndexState::Public,
         });
 

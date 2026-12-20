@@ -774,6 +774,7 @@ mod tests {
             is_primary: true,
             visible: true,
             comment: String::new(),
+            explicit_using_btree: false,
         })
         .unwrap();
         def.apply_index_spec(&IndexSpec {
@@ -794,6 +795,7 @@ mod tests {
             is_primary: false,
             visible: true,
             comment: String::new(),
+            explicit_using_btree: false,
         })
         .unwrap();
         def

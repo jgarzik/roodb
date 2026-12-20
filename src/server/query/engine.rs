@@ -2640,14 +2640,6 @@ impl QueryEngine {
                         .to_string(),
                 );
             }
-            if !meta.zerofill && meta.has_deprecated_float_decimal_unsigned(data_type) {
-                self.session.add_warning(
-                    "Warning",
-                    1681,
-                    "UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release."
-                        .to_string(),
-                );
-            }
             if meta.zerofill {
                 self.session.add_warning(
                     "Warning",
@@ -2655,6 +2647,14 @@ impl QueryEngine {
                     "The ZEROFILL attribute is deprecated and will be removed in a future release. \
                      Use the LPAD function to zero-pad numbers, or store the formatted numbers in \
                      a CHAR column."
+                        .to_string(),
+                );
+            }
+            if meta.has_deprecated_float_decimal_unsigned(data_type) {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release."
                         .to_string(),
                 );
             }
@@ -3102,6 +3102,7 @@ impl QueryEngine {
                             unique: existing.unique,
                             visible: existing.visible,
                             comment: existing.comment,
+                            explicit_using_btree: existing.explicit_using_btree,
                             state: IndexState::WriteOnly { job_id },
                         });
                     }
@@ -3600,7 +3601,7 @@ impl QueryEngine {
                 Datum::String(def.default_collation.sql_name().to_string()),
                 Datum::Null,
                 Datum::String(String::new()),
-                Datum::String(String::new()),
+                Datum::String(def.comment.clone().unwrap_or_default()),
             ]));
         }
         for vname in views_snapshot {
@@ -6421,6 +6422,7 @@ impl QueryEngine {
             auto_increment,
             if_not_exists,
             default_collation,
+            table_comment,
             source_opt,
         ) = match resolved {
             crate::planner::logical::ResolvedStatement::CreateTable {
@@ -6433,6 +6435,7 @@ impl QueryEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
             } => (
                 name,
                 columns,
@@ -6443,6 +6446,7 @@ impl QueryEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 None,
             ),
             crate::planner::logical::ResolvedStatement::CreateTableAs {
@@ -6455,6 +6459,7 @@ impl QueryEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 source,
             } => (
                 name,
@@ -6466,6 +6471,7 @@ impl QueryEngine {
                 auto_increment,
                 if_not_exists,
                 default_collation,
+                comment,
                 Some(*source),
             ),
             _ => {
@@ -6529,6 +6535,7 @@ impl QueryEngine {
             .default_collation(default_collation)
             .with_id(table_id);
         table_def.is_temporary = true;
+        table_def.comment = table_comment;
         for col in &columns {
             table_def = table_def.column(col.clone());
         }
@@ -6743,6 +6750,16 @@ impl QueryEngine {
                         .to_string(),
                 );
             }
+            if col.type_meta.zerofill {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "The ZEROFILL attribute is deprecated and will be removed in a future release. \
+                     Use the LPAD function to zero-pad numbers, or store the formatted numbers in \
+                     a CHAR column."
+                        .to_string(),
+                );
+            }
             if col
                 .type_meta
                 .has_deprecated_float_decimal_unsigned(&col.data_type)
@@ -6751,16 +6768,6 @@ impl QueryEngine {
                     "Warning",
                     1681,
                     "UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release."
-                        .to_string(),
-                );
-            }
-            if col.type_meta.zerofill {
-                self.session.add_warning(
-                    "Warning",
-                    1681,
-                    "The ZEROFILL attribute is deprecated and will be removed in a future release. \
-                     Use the LPAD function to zero-pad numbers, or store the formatted numbers in \
-                     a CHAR column."
                         .to_string(),
                 );
             }
@@ -10633,7 +10640,7 @@ fn describe_table_full(td: &crate::catalog::TableDef) -> Vec<crate::executor::ro
                 default,
                 Datum::String(extra),
                 Datum::String("select,insert,update,references".to_string()),
-                Datum::String(String::new()),
+                Datum::String(col.comment.clone().unwrap_or_default()),
             ])
         })
         .collect()
