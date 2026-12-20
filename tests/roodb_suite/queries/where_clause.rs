@@ -674,6 +674,29 @@ async fn test_review_wave2_query_temporal_numeric_semantics() {
         .unwrap();
     assert_eq!(yr_vals, vec![(1,), (2,)]);
 
+    // Fresh-eyes check: DATE PRIMARY KEY point & prepared lookup must match DATE keys without appending 00:00:00.
+    conn.query_drop("CREATE TABLE d_pk (d DATE PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO d_pk VALUES ('2020-01-01', 10), ('2020-01-02', 20)")
+        .await
+        .unwrap();
+    let d_lit: Vec<(i32,)> = conn
+        .query("SELECT v FROM d_pk WHERE d = '2020-01-01'")
+        .await
+        .unwrap();
+    assert_eq!(d_lit, vec![(10,)]);
+    let d_param: Vec<(i32,)> = conn
+        .exec("SELECT v FROM d_pk WHERE d = ?", ("2020-01-01",))
+        .await
+        .unwrap();
+    assert_eq!(d_param, vec![(10,)]);
+    let d_dt_param: Vec<(i32,)> = conn
+        .exec("SELECT v FROM d_pk WHERE d = ?", ("2020-01-01 00:00:00",))
+        .await
+        .unwrap();
+    assert_eq!(d_dt_param, vec![(10,)]);
+
     drop(conn);
     server.shutdown().await;
 }

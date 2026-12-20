@@ -3100,11 +3100,9 @@ impl PhysicalPlanner {
         let remaining_filter = Self::combine_and(ext.residual);
         let index = schema.index_id;
         let index_name = schema.index_name.clone();
-        let plain_parts = schema
-            .parts
-            .iter()
-            .all(|p| !p.descending && !p.is_prefix_truncated() && p.temporal_fsp == 0)
-            && (!schema.is_primary() || schema.unique);
+        let plain_parts = schema.parts.iter().all(|p| {
+            !p.descending && !p.is_prefix_truncated() && !matches!(p.data_type, DataType::Timestamp)
+        }) && (!schema.is_primary() || schema.unique);
 
         match ext.source {
             RangeSource::Static(range_set) => {

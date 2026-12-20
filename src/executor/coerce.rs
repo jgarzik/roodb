@@ -2770,7 +2770,9 @@ fn parse_mysql_temporal_meta_inner(
         let trimmed_frac = frac_digits.unwrap_or("").trim_end_matches('0');
         let out_len = trimmed_frac.len().max(fsp);
         let has_nonzero_time = hour != 0 || minute != 0 || second != 0 || out_len > 0;
-        if matches!(kind, TemporalKind::Date) && !has_nonzero_time {
+        if (matches!(kind, TemporalKind::Date) && !has_nonzero_time)
+            || (matches!(kind, TemporalKind::Default) && !has_time && out_len == 0)
+        {
             format!("{year:04}-{month:02}-{day:02}")
         } else if out_len == 0 {
             format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")

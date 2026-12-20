@@ -616,7 +616,7 @@ pub fn for_lookup(datum: Datum, column: &DataType, toward: Toward) -> Lookup {
         };
     }
     if matches!(column, DataType::Timestamp) {
-        return for_lookup_temporal(datum, crate::catalog::TemporalKind::DateTime, 0);
+        return for_lookup_temporal(datum, crate::catalog::TemporalKind::Default, 0);
     }
     convert(datum, column)
 }

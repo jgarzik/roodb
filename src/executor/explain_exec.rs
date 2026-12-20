@@ -1835,6 +1835,31 @@ fn collect_note_parts<'a>(
     }
 }
 
+fn find_col_table(plan: &PhysicalPlan, col_idx: usize) -> Option<&TableName> {
+    match plan {
+        PhysicalPlan::TableScan { table, .. }
+        | PhysicalPlan::PointGet { table, .. }
+        | PhysicalPlan::MultiGet { table, .. }
+        | PhysicalPlan::RangeScan { table, .. }
+        | PhysicalPlan::MultiRange { table, .. } => Some(table),
+        PhysicalPlan::HashJoin { left, right, .. }
+        | PhysicalPlan::NestedLoopJoin { left, right, .. } => {
+            let lw = left.output_columns().len();
+            if col_idx < lw {
+                find_col_table(left, col_idx)
+            } else {
+                find_col_table(right, col_idx - lw)
+            }
+        }
+        PhysicalPlan::Filter { input, .. }
+        | PhysicalPlan::Sort { input, .. }
+        | PhysicalPlan::Limit { input, .. }
+        | PhysicalPlan::HashDistinct { input } => find_col_table(input, col_idx),
+        PhysicalPlan::Explain { inner, .. } => find_col_table(inner, col_idx),
+        _ => None,
+    }
+}
+
 fn render_note_from(plan: &PhysicalPlan, default_db: &str, tables: &[TableName]) -> Option<String> {
     use crate::planner::logical::JoinType;
     match plan {
@@ -1864,26 +1889,17 @@ fn render_note_from(plan: &PhysicalPlan, default_db: &str, tables: &[TableName])
             };
             let l_cols = left.output_columns();
             let r_cols = right.output_columns();
-            let l_tbls = left.output_table_names();
-            let r_tbls = right.output_table_names();
             let mut on_parts = Vec::new();
-            let qual = |tbl_opt: Option<&String>, col_name: &str| -> String {
-                match tbl_opt {
-                    Some(t) => {
-                        let db = tables
-                            .iter()
-                            .find(|tn| tn.table.eq_ignore_ascii_case(t))
-                            .map(|tn| tn.database.as_str())
-                            .unwrap_or(default_db);
-                        format!("`{db}`.`{t}`.`{col_name}`")
-                    }
+            let qual = |side: &PhysicalPlan, idx: usize, col_name: &str| -> String {
+                match find_col_table(side, idx) {
+                    Some(tn) => format!("`{}`.`{}`.`{col_name}`", tn.database, tn.table),
                     None => format!("`{col_name}`"),
                 }
             };
             for (&lk, &rk) in left_keys.iter().zip(right_keys.iter()) {
                 if let (Some(lc), Some(rc)) = (l_cols.get(lk), r_cols.get(rk)) {
-                    let l_qual = qual(l_tbls.first(), &lc.name);
-                    let r_qual = qual(r_tbls.first(), &rc.name);
+                    let l_qual = qual(left, lk, &lc.name);
+                    let r_qual = qual(right, rk, &rc.name);
                     on_parts.push(format!("({l_qual} = {r_qual})"));
                 }
             }

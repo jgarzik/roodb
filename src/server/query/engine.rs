@@ -2510,26 +2510,13 @@ impl QueryEngine {
 
             // Always clear `SET insert_id = n` when an INSERT / INSERT ... SELECT
             // finishes, whether it succeeds or fails with an error.
-            struct ResetInsertIdGuard {
-                vars: crate::server::session::UserVariables,
-                active: bool,
-            }
-            impl Drop for ResetInsertIdGuard {
-                fn drop(&mut self) {
-                    if self.active {
-                        self.vars
-                            .write()
-                            .insert("__sys_insert_id".to_string(), Datum::UnsignedInt(0));
-                    }
-                }
-            }
-            let _reset_insert_id = ResetInsertIdGuard {
-                vars: self.session.user_variables(),
-                active: matches!(
+            let _reset_insert_id = ResetInsertIdGuard::new(
+                self.session.user_variables(),
+                matches!(
                     plan,
                     PhysicalPlan::Insert { .. } | PhysicalPlan::InsertSelect { .. }
                 ),
-            };
+            );
 
             // DML/DDL - execute and count affected rows
             let engine = ExecutorEngine::with_raft(
@@ -9268,15 +9255,7 @@ impl QueryEngine {
         }
         self.check_locked_write(&table)?;
         // Always clear `SET insert_id = n` at the end of LOAD DATA regardless of success/failure.
-        struct ResetLoadInsertId(crate::server::session::UserVariables);
-        impl Drop for ResetLoadInsertId {
-            fn drop(&mut self) {
-                self.0
-                    .write()
-                    .insert("__sys_insert_id".to_string(), Datum::UnsignedInt(0));
-            }
-        }
-        let _reset_insert_id = ResetLoadInsertId(self.session.user_variables());
+        let _reset_insert_id = ResetInsertIdGuard::new(self.session.user_variables(), true);
 
         if !is_temp && self.statement_read_only() {
             return Err(read_only_transaction_error());
@@ -9571,15 +9550,7 @@ impl QueryEngine {
         };
 
         // Always clear `SET insert_id = n` at the end of LOAD DATA regardless of success/failure.
-        struct ResetLoadInsertId(crate::server::session::UserVariables);
-        impl Drop for ResetLoadInsertId {
-            fn drop(&mut self) {
-                self.0
-                    .write()
-                    .insert("__sys_insert_id".to_string(), Datum::UnsignedInt(0));
-            }
-        }
-        let _reset_insert_id = ResetLoadInsertId(self.session.user_variables());
+        let _reset_insert_id = ResetInsertIdGuard::new(self.session.user_variables(), true);
 
         if !is_temp && self.statement_read_only() {
             let e = read_only_transaction_error();
@@ -11013,6 +10984,30 @@ fn ddl_job_to_proto(e: crate::server::ddl_jobs::DdlJobError) -> ProtocolError {
         DdlJobError::Executor(err) => err,
         DdlJobError::Internal(msg) => ExecutorError::Internal(msg),
     })
+}
+
+/// Drop guard that unconditionally resets `SET insert_id = n` (`__sys_insert_id`)
+/// when an `INSERT`, `INSERT ... SELECT`, or `LOAD DATA` finishes (whether it
+/// succeeds or returns an error).
+struct ResetInsertIdGuard {
+    vars: crate::server::session::UserVariables,
+    active: bool,
+}
+
+impl ResetInsertIdGuard {
+    fn new(vars: crate::server::session::UserVariables, active: bool) -> Self {
+        Self { vars, active }
+    }
+}
+
+impl Drop for ResetInsertIdGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.vars
+                .write()
+                .insert("__sys_insert_id".to_string(), Datum::UnsignedInt(0));
+        }
+    }
 }
 
 /// Extract all privileges required to execute `stmt` (shared between
