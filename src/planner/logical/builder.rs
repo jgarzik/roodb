@@ -1783,8 +1783,6 @@ impl LogicalPlanBuilder {
                 let upper = name.to_uppercase();
                 match upper.as_str() {
                     "COUNT" => DataType::BigInt,
-                    "SUM" => DataType::Double,
-                    "AVG" => DataType::Double,
                     "STDDEV" | "STD" | "STDDEV_POP" | "STDDEV_SAMP" | "VARIANCE" | "VAR_POP"
                     | "VAR_SAMP" => DataType::Double,
                     _ => result_type.clone(),

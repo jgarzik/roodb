@@ -392,11 +392,14 @@ fn shoelace_area(points: &[(f64, f64)]) -> f64 {
     area / 2.0
 }
 
+const MAX_WKB_PREALLOC: u32 = 4096;
+const MAX_WKB_DEPTH: usize = 64;
+
 /// Convert a MySQL SRID-prefixed WKB geometry into a GeoJSON `serde_json::Value`.
 pub fn wkb_to_geojson(wkb: &[u8]) -> Option<serde_json::Value> {
     let data = skip_srid(wkb).ok()?;
     let mut cur = Cursor::new(data);
-    read_wkb_geojson(&mut cur).ok()
+    read_wkb_geojson(&mut cur, 0).ok()
 }
 
 fn read_point_coords_json(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String> {
@@ -407,7 +410,7 @@ fn read_point_coords_json(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, 
 
 fn read_linestring_coords_json(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String> {
     let n = read_u32_le(cur)?;
-    let mut pts = Vec::with_capacity(n as usize);
+    let mut pts = Vec::with_capacity(n.min(MAX_WKB_PREALLOC) as usize);
     for _ in 0..n {
         pts.push(read_point_coords_json(cur)?);
     }
@@ -416,14 +419,17 @@ fn read_linestring_coords_json(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Va
 
 fn read_polygon_coords_json(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String> {
     let rings = read_u32_le(cur)?;
-    let mut out = Vec::with_capacity(rings as usize);
+    let mut out = Vec::with_capacity(rings.min(MAX_WKB_PREALLOC) as usize);
     for _ in 0..rings {
         out.push(read_linestring_coords_json(cur)?);
     }
     Ok(serde_json::Value::Array(out))
 }
 
-fn read_wkb_geojson(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String> {
+fn read_wkb_geojson(cur: &mut Cursor<&[u8]>, depth: usize) -> Result<serde_json::Value, String> {
+    if depth >= MAX_WKB_DEPTH {
+        return Err("WKB geometry nesting exceeds maximum depth".to_string());
+    }
     let _order = read_u8(cur)?;
     let geom_type = read_u32_le(cur)?;
     match geom_type {
@@ -442,7 +448,7 @@ fn read_wkb_geojson(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String
         4 => {
             // MultiPoint
             let n = read_u32_le(cur)?;
-            let mut pts = Vec::with_capacity(n as usize);
+            let mut pts = Vec::with_capacity(n.min(MAX_WKB_PREALLOC) as usize);
             for _ in 0..n {
                 let _o = read_u8(cur)?;
                 let _t = read_u32_le(cur)?;
@@ -452,7 +458,7 @@ fn read_wkb_geojson(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String
         }
         WKB_MULTILINESTRING => {
             let n = read_u32_le(cur)?;
-            let mut lines = Vec::with_capacity(n as usize);
+            let mut lines = Vec::with_capacity(n.min(MAX_WKB_PREALLOC) as usize);
             for _ in 0..n {
                 let _o = read_u8(cur)?;
                 let _t = read_u32_le(cur)?;
@@ -462,7 +468,7 @@ fn read_wkb_geojson(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String
         }
         WKB_MULTIPOLYGON => {
             let n = read_u32_le(cur)?;
-            let mut polys = Vec::with_capacity(n as usize);
+            let mut polys = Vec::with_capacity(n.min(MAX_WKB_PREALLOC) as usize);
             for _ in 0..n {
                 let _o = read_u8(cur)?;
                 let _t = read_u32_le(cur)?;
@@ -473,9 +479,9 @@ fn read_wkb_geojson(cur: &mut Cursor<&[u8]>) -> Result<serde_json::Value, String
         7 => {
             // GeometryCollection
             let n = read_u32_le(cur)?;
-            let mut geoms = Vec::with_capacity(n as usize);
+            let mut geoms = Vec::with_capacity(n.min(MAX_WKB_PREALLOC) as usize);
             for _ in 0..n {
-                geoms.push(read_wkb_geojson(cur)?);
+                geoms.push(read_wkb_geojson(cur, depth + 1)?);
             }
             Ok(serde_json::json!({"type": "GeometryCollection", "geometries": geoms}))
         }
@@ -522,5 +528,34 @@ mod tests {
         // First polygon: 5x5 = 25
         // Second polygon: triangle with vertices (2,2),(4,5),(6,2) area = 6
         assert!((area - 31.0).abs() < 1e-10);
+    }
+
+    #[test]
+    fn test_wkb_to_geojson_valid_and_malformed() {
+        let pt = wkt_to_wkb("POINT(1 2)").unwrap();
+        assert_eq!(
+            wkb_to_geojson(&pt).unwrap(),
+            serde_json::json!({"type": "Point", "coordinates": [1.0, 2.0]})
+        );
+        let ls = wkt_to_wkb("LINESTRING(0 0,3 4)").unwrap();
+        assert_eq!(
+            wkb_to_geojson(&ls).unwrap(),
+            serde_json::json!({"type": "LineString", "coordinates": [[0.0, 0.0], [3.0, 4.0]]})
+        );
+        let poly = wkt_to_wkb("POLYGON((0 0,1 0,1 1,0 1,0 0))").unwrap();
+        assert_eq!(
+            wkb_to_geojson(&poly).unwrap(),
+            serde_json::json!({
+                "type": "Polygon",
+                "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [0.0, 0.0]]]
+            })
+        );
+        // Truncated LineString claiming u32::MAX points must return None without OOM.
+        let mut huge_count = Vec::new();
+        huge_count.extend_from_slice(&0u32.to_le_bytes()); // SRID
+        huge_count.push(1u8); // little-endian
+        huge_count.extend_from_slice(&WKB_LINESTRING.to_le_bytes());
+        huge_count.extend_from_slice(&u32::MAX.to_le_bytes());
+        assert!(wkb_to_geojson(&huge_count).is_none());
     }
 }

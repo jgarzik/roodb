@@ -72,6 +72,13 @@ fn datum_to_binary(datum: &Datum, data_type: &DataType) -> Vec<u8> {
 
         Datum::Float(f) => match data_type {
             DataType::Float => (*f as f32).to_le_bytes().to_vec(),
+            DataType::Decimal { .. } | DataType::Varchar(_) | DataType::Text => {
+                let s = f.to_string();
+                let bytes = s.as_bytes();
+                let mut out = encode_length_encoded_int(bytes.len() as u64);
+                out.extend_from_slice(bytes);
+                out
+            }
             _ => f.to_le_bytes().to_vec(),
         },
 
@@ -102,14 +109,20 @@ fn datum_to_binary(datum: &Datum, data_type: &DataType) -> Vec<u8> {
             encode_binary_timestamp(*ts)
         }
 
-        Datum::Decimal { value, scale } => {
-            // Encode as length-encoded string (MySQL sends DECIMAL as string in binary protocol)
-            let s = crate::executor::datum::format_decimal(*value, *scale);
-            let bytes = s.as_bytes();
-            let mut out = encode_length_encoded_int(bytes.len() as u64);
-            out.extend_from_slice(bytes);
-            out
-        }
+        Datum::Decimal { value, scale } => match data_type {
+            DataType::Double => datum.as_float().unwrap_or(0.0).to_le_bytes().to_vec(),
+            DataType::Float => (datum.as_float().unwrap_or(0.0) as f32)
+                .to_le_bytes()
+                .to_vec(),
+            _ => {
+                // Encode as length-encoded string (MySQL sends DECIMAL as string in binary protocol)
+                let s = crate::executor::datum::format_decimal(*value, *scale);
+                let bytes = s.as_bytes();
+                let mut out = encode_length_encoded_int(bytes.len() as u64);
+                out.extend_from_slice(bytes);
+                out
+            }
+        },
 
         Datum::Json(v) => {
             let s = crate::executor::json::format_mysql_json(v);
@@ -229,5 +242,37 @@ mod tests {
     fn test_binary_timestamp_zero() {
         let encoded = encode_binary_timestamp(0);
         assert_eq!(encoded, vec![0]); // zero-length
+    }
+
+    #[test]
+    fn test_binary_row_decimal_matches_declared_wire_type() {
+        let row = Row::new(vec![Datum::Decimal {
+            value: 300,
+            scale: 0,
+        }]);
+        let dec_cols = vec![OutputColumn {
+            id: 0,
+            name: "s".to_string(),
+            data_type: DataType::Decimal {
+                precision: 32,
+                scale: 0,
+            },
+            nullable: true,
+            collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
+        }];
+        let enc_dec = encode_binary_row(&row, &dec_cols);
+        assert_eq!(&enc_dec[2..], b"\x03300");
+
+        let dbl_cols = vec![OutputColumn {
+            id: 0,
+            name: "s".to_string(),
+            data_type: DataType::Double,
+            nullable: true,
+            collation: crate::collation::CollationId::DEFAULT,
+            type_meta: Default::default(),
+        }];
+        let enc_dbl = encode_binary_row(&row, &dbl_cols);
+        assert_eq!(&enc_dbl[2..], &300.0_f64.to_le_bytes());
     }
 }

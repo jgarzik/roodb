@@ -1063,6 +1063,9 @@ fn mysql_unescape_string_tokens(tokens: &mut [TokenWithSpan]) {
         match &mut tok.token {
             Token::SingleQuotedString(s) => *s = mysql_unescape_string(s, '\''),
             Token::DoubleQuotedString(s) => *s = mysql_unescape_string(s, '"'),
+            Token::Word(w) if w.quote_style == Some('`') && w.value.contains("``") => {
+                w.value = w.value.replace("``", "`");
+            }
             _ => {}
         }
     }
@@ -4936,5 +4939,27 @@ mod tests {
             vals,
             vec!["a", "f", "v", "\n", "\t", r"\%", r"\_", r"\", "'"]
         );
+    }
+
+    #[test]
+    fn mysql_backtick_escaped_user_variable() {
+        let stmts = parse_statements("SELECT @`i``j`, @\"i`j\"").unwrap();
+        let Statement::Query(q) = &stmts[0] else {
+            panic!("expected query");
+        };
+        let sp::SetExpr::Select(sel) = q.body.as_ref() else {
+            panic!("expected select");
+        };
+        let names: Vec<String> = sel
+            .projection
+            .iter()
+            .map(|p| match p {
+                sp::SelectItem::UnnamedExpr(sp::Expr::Identifier(id)) => {
+                    user_variable_key(id.value.strip_prefix('@').unwrap())
+                }
+                other => panic!("unexpected proj: {other:?}"),
+            })
+            .collect();
+        assert_eq!(names, vec!["i`j", "i`j"]);
     }
 }

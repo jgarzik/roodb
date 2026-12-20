@@ -13003,26 +13003,45 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
     match name.to_uppercase().as_str() {
         "COUNT" => Ok(DataType::BigInt),
         "SUM" => {
-            // A sum outgrows its argument's type: integers widen to 64
-            // bits and decimals to full precision.
+            // Match MySQL 8.0 and executor/aggregate.rs: exact integer/decimal
+            // inputs return DECIMAL; approximate/string inputs return DOUBLE.
             Ok(match args.first().map(|a| a.data_type()) {
-                None
-                | Some(
+                Some(
                     DataType::Boolean
                     | DataType::TinyInt
                     | DataType::SmallInt
                     | DataType::Int
                     | DataType::BigInt
-                    | DataType::Bit(_),
-                ) => DataType::BigInt,
+                    | DataType::BigIntUnsigned,
+                ) => DataType::Decimal {
+                    precision: 32,
+                    scale: 0,
+                },
                 Some(DataType::Decimal { scale, .. }) => DataType::Decimal {
                     precision: 38,
                     scale,
                 },
-                Some(other) => other,
+                _ => DataType::Double,
             })
         }
-        "AVG" => Ok(DataType::Double),
+        "AVG" => Ok(match args.first().map(|a| a.data_type()) {
+            Some(
+                DataType::Boolean
+                | DataType::TinyInt
+                | DataType::SmallInt
+                | DataType::Int
+                | DataType::BigInt
+                | DataType::BigIntUnsigned,
+            ) => DataType::Decimal {
+                precision: 14,
+                scale: 4,
+            },
+            Some(DataType::Decimal { scale, .. }) => DataType::Decimal {
+                precision: 38,
+                scale: scale.saturating_add(4).min(30),
+            },
+            _ => DataType::Double,
+        }),
         "MIN" | "MAX" => {
             if args.is_empty() {
                 Ok(DataType::Int)

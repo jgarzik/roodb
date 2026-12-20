@@ -1190,6 +1190,12 @@ impl DdlJobRunner {
             });
             let mut next_row_id = allocate_row_id_batch(collected_rows.len() as u64);
             for chunk in collected_rows.chunks(self.batch_size) {
+                if interrupt.is_some_and(Interrupt::is_raised) {
+                    return Err(DdlJobError::Interrupted);
+                }
+                if !self.raft_node.is_leader().await {
+                    return Err(DdlJobError::NotPrimary);
+                }
                 let mut changes =
                     Vec::with_capacity(chunk.len() * (1 + table_indexes.indexes.len()));
                 for new_row in chunk {

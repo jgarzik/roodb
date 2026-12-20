@@ -497,15 +497,16 @@ async fn test_row_mutator_triggers_all_events_errors_and_atomicity() {
         1442
     );
 
-    // 7. Error 1362: SET OLD.col or SET NEW.col in AFTER trigger
+    // 7. Error 1362: SET OLD.col or SET NEW.col in AFTER trigger (rejected at CREATE TRIGGER time)
     c.query_drop("CREATE TABLE trg_bad (id INT PRIMARY KEY)")
         .await
         .unwrap();
-    c.query_drop("CREATE TRIGGER trg_bad_au AFTER INSERT ON trg_bad FOR EACH ROW SET NEW.id = 2")
-        .await
-        .unwrap();
     assert_eq!(
-        err_code(&mut c, "INSERT INTO trg_bad VALUES (1)").await,
+        err_code(
+            &mut c,
+            "CREATE TRIGGER trg_bad_au AFTER INSERT ON trg_bad FOR EACH ROW SET NEW.id = 2"
+        )
+        .await,
         1362
     );
 
