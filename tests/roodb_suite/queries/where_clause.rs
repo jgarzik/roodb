@@ -1088,3 +1088,108 @@ async fn test_review2_commit4_outfile_implicit_defaults_multi_update() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_view_with_check_option_insert_update_and_cascaded() {
+    let server = TestServer::start("view_check_option").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE vco_t (a INT, b INT GENERATED ALWAYS AS (-a) VIRTUAL, \
+         c INT GENERATED ALWAYS AS (-a) STORED)",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "CREATE VIEW vco_v AS SELECT * FROM vco_t WHERE b > -2 AND c > -2 WITH CHECK OPTION",
+    )
+    .await
+    .unwrap();
+
+    // Valid insert succeeds.
+    conn.query_drop("INSERT INTO vco_v (a) VALUES (1)")
+        .await
+        .unwrap();
+
+    // Violating CHECK OPTION fails with MySQL error 1369.
+    let err = conn
+        .query_drop("INSERT INTO vco_v (a) VALUES (3)")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1369, "expected 1369, got {se:?}"),
+        other => panic!("expected server error 1369, got {other:?}"),
+    }
+
+    // NULL predicate result also fails CHECK OPTION (unlike table CHECK).
+    let err_null = conn
+        .query_drop("INSERT INTO vco_v (a) VALUES (NULL)")
+        .await
+        .unwrap_err();
+    match err_null {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1369, "expected 1369, got {se:?}"),
+        other => panic!("expected server error 1369, got {other:?}"),
+    }
+
+    // INSERT IGNORE converts 1369 into a warning and skips violating rows.
+    conn.query_drop("INSERT IGNORE INTO vco_v (a) VALUES (2), (3), (0)")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, i32, i32)> = conn
+        .query("SELECT a, b, c FROM vco_t ORDER BY a")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(0, 0, 0), (1, -1, -1)]);
+
+    // UPDATE violating CHECK OPTION fails with 1369.
+    let upd_err = conn
+        .query_drop("UPDATE vco_v SET a = 5 WHERE a = 1")
+        .await
+        .unwrap_err();
+    match upd_err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1369, "expected 1369, got {se:?}"),
+        other => panic!("expected server error 1369, got {other:?}"),
+    }
+
+    // INFORMATION_SCHEMA.VIEWS & SHOW CREATE VIEW report CASCADED.
+    let co: String = conn
+        .query_first("SELECT CHECK_OPTION FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_NAME = 'vco_v'")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(co, "CASCADED");
+
+    // Nested LOCAL vs CASCADED check options.
+    conn.query_drop("CREATE TABLE vco_base (x INT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE VIEW vco_inner AS SELECT x FROM vco_base WHERE x > 0")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE VIEW vco_local AS SELECT x FROM vco_inner WHERE x < 10 WITH LOCAL CHECK OPTION",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "CREATE VIEW vco_cascaded AS SELECT x FROM vco_inner WHERE x < 10 WITH CASCADED CHECK OPTION",
+    )
+    .await
+    .unwrap();
+    // LOCAL allows x = -5 (passes outer x < 10; inner has no CHECK OPTION).
+    conn.query_drop("INSERT INTO vco_local VALUES (-5)")
+        .await
+        .unwrap();
+    // CASCADED rejects x = -5 (checks inner x > 0 too).
+    let casc_err = conn
+        .query_drop("INSERT INTO vco_cascaded VALUES (-5)")
+        .await
+        .unwrap_err();
+    match casc_err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1369, "expected 1369, got {se:?}"),
+        other => panic!("expected server error 1369, got {other:?}"),
+    }
+
+    drop(conn);
+    server.shutdown().await;
+}

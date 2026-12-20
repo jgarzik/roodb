@@ -34,6 +34,7 @@ impl LogicalPlanBuilder {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
                 ..
             } => Ok(LogicalPlan::Insert {
                 table,
@@ -42,6 +43,7 @@ impl LogicalPlanBuilder {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             }),
             ResolvedStatement::InsertSelect {
                 table,
@@ -51,6 +53,7 @@ impl LogicalPlanBuilder {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
                 ..
             } => {
                 let source_plan = Self::build(*source)?;
@@ -62,6 +65,7 @@ impl LogicalPlanBuilder {
                     ignore,
                     replace,
                     on_duplicate,
+                    view_checks,
                 })
             }
             ResolvedStatement::Update {
@@ -72,6 +76,7 @@ impl LogicalPlanBuilder {
                 limit,
                 index_hints,
                 ignore,
+                view_checks,
                 ..
             } => {
                 let assigns = assignments
@@ -86,6 +91,7 @@ impl LogicalPlanBuilder {
                     limit,
                     index_hints,
                     ignore,
+                    view_checks,
                 })
             }
             ResolvedStatement::Delete {

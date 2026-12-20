@@ -466,6 +466,7 @@ async fn test_insert() {
         ignore: false,
         replace: false,
         on_duplicate: vec![],
+        view_checks: vec![],
     };
 
     let mut exec = engine.build(plan).unwrap();

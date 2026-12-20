@@ -1348,6 +1348,8 @@ pub enum ResolvedStatement {
         on_duplicate: Vec<(usize, ResolvedExpr)>,
         /// Optional view security boundary when inserting through a simple single-table view.
         view_security: Option<ViewSecurity>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
     /// INSERT (or REPLACE) ... SELECT with resolved source query
     InsertSelect {
@@ -1363,6 +1365,8 @@ pub enum ResolvedStatement {
         on_duplicate: Vec<(usize, ResolvedExpr)>,
         /// Optional view security boundary when inserting through a simple single-table view.
         view_security: Option<ViewSecurity>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
     /// UPDATE with resolved assignments
     Update {
@@ -1376,6 +1380,8 @@ pub enum ResolvedStatement {
         ignore: bool,
         /// Optional view security boundary when updating through a simple single-table view.
         view_security: Option<ViewSecurity>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
     /// DELETE with resolved filter
     Delete {
@@ -1616,6 +1622,7 @@ pub enum LogicalPlan {
         ignore: bool,
         replace: bool,
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// INSERT (or REPLACE) ... SELECT — insert rows from a source query
@@ -1629,6 +1636,7 @@ pub enum LogicalPlan {
         ignore: bool,
         replace: bool,
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// UPDATE rows in a table
@@ -1641,6 +1649,7 @@ pub enum LogicalPlan {
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
         ignore: bool,
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// DELETE rows from a table

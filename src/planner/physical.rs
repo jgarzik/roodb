@@ -324,6 +324,8 @@ pub enum PhysicalPlan {
         replace: bool,
         /// ON DUPLICATE KEY UPDATE: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// INSERT (or REPLACE) ... SELECT — insert rows from a source query
@@ -344,6 +346,8 @@ pub enum PhysicalPlan {
         replace: bool,
         /// ON DUPLICATE KEY UPDATE: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// UPDATE rows in a table
@@ -367,6 +371,8 @@ pub enum PhysicalPlan {
         /// Primary key column indices (positions in the full table row)
         pk_column_indices: Vec<usize>,
         ignore: bool,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// DELETE rows from a table
@@ -3900,6 +3906,7 @@ impl PhysicalPlanner {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => {
                 let (auto_increment_indices, pk_column_indices) =
                     Self::lookup_insert_metadata(&table, &columns, catalog);
@@ -3912,6 +3919,7 @@ impl PhysicalPlanner {
                     ignore,
                     replace,
                     on_duplicate,
+                    view_checks,
                 })
             }
 
@@ -3923,6 +3931,7 @@ impl PhysicalPlanner {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => {
                 let source_plan = Self::plan_node(*source, catalog, None, None)?;
                 let (auto_increment_indices, pk_column_indices) =
@@ -3937,6 +3946,7 @@ impl PhysicalPlanner {
                     ignore,
                     replace,
                     on_duplicate,
+                    view_checks,
                 })
             }
 
@@ -3948,6 +3958,7 @@ impl PhysicalPlanner {
                 limit,
                 index_hints,
                 ignore,
+                view_checks,
             } => {
                 let access = Self::extract_dml_access(
                     &table,
@@ -3993,6 +4004,7 @@ impl PhysicalPlanner {
                     limit,
                     pk_column_indices,
                     ignore,
+                    view_checks,
                 })
             }
 

@@ -739,11 +739,9 @@ impl QueryEngine {
                 "Expected query after AS in ALTER VIEW",
             ));
         }
-        let query_sql = sql[toks[pos].1..]
-            .trim()
-            .trim_end_matches(';')
-            .trim()
-            .to_string();
+        let raw_query_sql = sql[toks[pos].1..].trim().trim_end_matches(';').trim();
+        let (check_option, query_sql) =
+            crate::sql::acl_stmt::extract_view_check_option(raw_query_sql);
         // Validate the new view query parses cleanly
         let view_stmt =
             crate::sql::Parser::parse_one(&query_sql).map_err(|e| super::sql_query_error(&e))?;
@@ -834,6 +832,7 @@ impl QueryEngine {
             columns,
             definer,
             sql_security: opt_security.unwrap_or(prev.sql_security),
+            check_option,
         };
         let change = crate::catalog::store::put_row(SYSTEM_VIEWS, &view_def_to_row(&new_def));
         self.raft_node

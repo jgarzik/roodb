@@ -1836,6 +1836,7 @@ impl ExecutorEngine {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => {
                 let mut compiled_values = Vec::with_capacity(values.len());
                 for row in values {
@@ -1848,6 +1849,10 @@ impl ExecutorEngine {
                 let mut compiled_on_dup = Vec::with_capacity(on_duplicate.len());
                 for (col_idx, _) in on_duplicate {
                     compiled_on_dup.push((*col_idx, Self::take_expr(exprs, cursor)));
+                }
+                let mut compiled_view_checks = Vec::with_capacity(view_checks.len());
+                for (vname, _) in view_checks {
+                    compiled_view_checks.push((vname.clone(), Self::take_expr(exprs, cursor)));
                 }
                 Ok(Box::new(
                     Insert::from_compiled(
@@ -1867,7 +1872,10 @@ impl ExecutorEngine {
                     .with_replace(*replace)
                     .with_indexes(self.table_indexes(table)?)
                     .with_trigger_host(self.trigger_host.clone())
-                    .with_constraints(self.table_constraints(table)?),
+                    .with_constraints(
+                        self.table_constraints(table)?
+                            .with_view_check_options(compiled_view_checks),
+                    ),
                 ))
             }
 
@@ -1881,11 +1889,16 @@ impl ExecutorEngine {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => {
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
                 let mut compiled_on_dup = Vec::with_capacity(on_duplicate.len());
                 for (col_idx, _) in on_duplicate {
                     compiled_on_dup.push((*col_idx, Self::take_expr(exprs, cursor)));
+                }
+                let mut compiled_view_checks = Vec::with_capacity(view_checks.len());
+                for (vname, _) in view_checks {
+                    compiled_view_checks.push((vname.clone(), Self::take_expr(exprs, cursor)));
                 }
                 Ok(Box::new(
                     InsertSelect::new(
@@ -1908,7 +1921,10 @@ impl ExecutorEngine {
                     )
                     .with_indexes(self.table_indexes(table)?)
                     .with_trigger_host(self.trigger_host.clone())
-                    .with_constraints(self.table_constraints(table)?),
+                    .with_constraints(
+                        self.table_constraints(table)?
+                            .with_view_check_options(compiled_view_checks),
+                    ),
                 ))
             }
 
@@ -1925,6 +1941,7 @@ impl ExecutorEngine {
                 limit,
                 pk_column_indices,
                 ignore,
+                view_checks,
             } => {
                 let mut compiled_assigns = Vec::with_capacity(assignments.len());
                 for (col, _) in assignments {
@@ -1958,6 +1975,10 @@ impl ExecutorEngine {
                         o.expr_collation(self.connection_collation),
                     ));
                 }
+                let mut compiled_view_checks = Vec::with_capacity(view_checks.len());
+                for (vname, _) in view_checks {
+                    compiled_view_checks.push((vname.clone(), Self::take_expr(exprs, cursor)));
+                }
                 Ok(Box::new(
                     Update::from_compiled(CompiledUpdateParams {
                         layout: self.table_layout(table)?,
@@ -1981,7 +2002,10 @@ impl ExecutorEngine {
                     .with_columns(self.table_resolved_columns(table)?)
                     .with_ignore(*ignore)
                     .with_trigger_host(self.trigger_host.clone())
-                    .with_constraints(self.table_constraints(table)?),
+                    .with_constraints(
+                        self.table_constraints(table)?
+                            .with_view_check_options(compiled_view_checks),
+                    ),
                 ))
             }
 

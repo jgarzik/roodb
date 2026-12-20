@@ -1809,8 +1809,15 @@ impl<'a> Resolver<'a> {
         };
         reject_info_schema_write(&raw_table)?;
 
-        let (table, table_def, view_security, _view_filter, view_col_map, view_col_order) =
-            self.resolve_updatable_target_ordered(&raw_table, "INSERT")?;
+        let (
+            table,
+            table_def,
+            view_security,
+            _view_filter,
+            view_col_map,
+            view_col_order,
+            view_checks,
+        ) = self.resolve_updatable_target_ordered(&raw_table, "INSERT")?;
         reject_info_schema_write(&table)?;
         self.record_temp_open(&table, &table.table)?;
 
@@ -1869,6 +1876,7 @@ impl<'a> Resolver<'a> {
                 table_def,
                 view_security,
                 view_col_map.as_ref(),
+                view_checks,
             );
         }
 
@@ -1979,6 +1987,7 @@ impl<'a> Resolver<'a> {
                     replace: insert.replace_into,
                     on_duplicate,
                     view_security,
+                    view_checks,
                 });
             }
             None => return Err(SqlError::Unsupported("INSERT without VALUES".to_string())),
@@ -2191,6 +2200,7 @@ impl<'a> Resolver<'a> {
             replace: insert.replace_into,
             on_duplicate,
             view_security,
+            view_checks,
         })
     }
 
@@ -2365,6 +2375,7 @@ impl<'a> Resolver<'a> {
 
     /// Resolve INSERT/REPLACE ... SET syntax (MySQL-specific)
     /// Converts SET a=1, b=2 to equivalent VALUES form
+    #[allow(clippy::too_many_arguments)]
     fn resolve_insert_set(
         &self,
         insert: &sp::Insert,
@@ -2373,6 +2384,7 @@ impl<'a> Resolver<'a> {
         table_def: &crate::catalog::TableDef,
         view_security: Option<crate::planner::logical::ViewSecurity>,
         view_col_map: Option<&HashMap<String, ViewColTarget>>,
+        view_checks: Vec<(String, ResolvedExpr)>,
     ) -> SqlResult<ResolvedStatement> {
         let mut scope = Scope::new();
         if let Some(map) = view_col_map {
@@ -2514,6 +2526,7 @@ impl<'a> Resolver<'a> {
             replace: insert.replace_into,
             on_duplicate,
             view_security,
+            view_checks,
         })
     }
 
@@ -2583,7 +2596,7 @@ impl<'a> Resolver<'a> {
         Option<ResolvedExpr>,
         Option<HashMap<String, ViewColTarget>>,
     )> {
-        let (base, def, sec, filter, map, _order) =
+        let (base, def, sec, filter, map, _order, _checks) =
             self.resolve_updatable_target_ordered(target_name, verb)?;
         Ok((base, def, sec, filter, map))
     }
@@ -2600,9 +2613,10 @@ impl<'a> Resolver<'a> {
         Option<ResolvedExpr>,
         Option<HashMap<String, ViewColTarget>>,
         Option<Vec<(String, ViewColTarget)>>,
+        Vec<(String, ResolvedExpr)>,
     )> {
         if let Some(def) = self.table(target_name) {
-            return Ok((target_name.clone(), def, None, None, None, None));
+            return Ok((target_name.clone(), def, None, None, None, None, Vec::new()));
         }
 
         if let Some(view_def) = self.catalog.get_view(target_name) {
@@ -2689,8 +2703,15 @@ impl<'a> Resolver<'a> {
                 warnings: RefCell::new(Vec::new()),
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
-            let (base_name, base_def, _inner_sec, inner_filter, inner_map, inner_order) =
-                view_resolver.resolve_updatable_target_ordered(&canonical_inner, verb)?;
+            let (
+                base_name,
+                base_def,
+                _inner_sec,
+                inner_filter,
+                inner_map,
+                inner_order,
+                mut view_checks,
+            ) = view_resolver.resolve_updatable_target_ordered(&canonical_inner, verb)?;
             for u in view_resolver.used.borrow().iter() {
                 self.used.borrow_mut().push(u.clone());
             }
@@ -2779,7 +2800,7 @@ impl<'a> Resolver<'a> {
                 .as_ref()
                 .map(|e| view_resolver.resolve_expr(e, &scope))
                 .transpose()?;
-            let combined_filter = match (inner_filter, this_filter) {
+            let combined_filter = match (inner_filter.clone(), this_filter.clone()) {
                 (Some(a), Some(b)) => Some(ResolvedExpr::BinaryOp {
                     op: BinaryOp::And,
                     left: Box::new(a),
@@ -2790,6 +2811,21 @@ impl<'a> Resolver<'a> {
                 (None, None) => None,
             };
 
+            let qualified_view = format!("{}.{}", view_def.name.database, view_def.name.table);
+            match view_def.check_option {
+                crate::catalog::ViewCheckOption::None => {}
+                crate::catalog::ViewCheckOption::Local => {
+                    if let Some(f) = this_filter {
+                        view_checks.push((qualified_view, f));
+                    }
+                }
+                crate::catalog::ViewCheckOption::Cascaded => {
+                    if let Some(f) = combined_filter.clone() {
+                        view_checks.push((qualified_view, f));
+                    }
+                }
+            }
+
             return Ok((
                 base_name,
                 base_def,
@@ -2797,6 +2833,7 @@ impl<'a> Resolver<'a> {
                 combined_filter,
                 Some(col_map),
                 Some(col_order),
+                view_checks,
             ));
         }
 
@@ -2850,8 +2887,15 @@ impl<'a> Resolver<'a> {
         };
         reject_info_schema_write(&raw_table_name)?;
 
-        let (table_name, table_def, view_security, view_filter, view_col_map) =
-            self.resolve_updatable_target(&raw_table_name, "UPDATE")?;
+        let (
+            table_name,
+            table_def,
+            view_security,
+            view_filter,
+            view_col_map,
+            _view_order,
+            view_checks,
+        ) = self.resolve_updatable_target_ordered(&raw_table_name, "UPDATE")?;
         let update_display = target_alias.as_deref().unwrap_or(&table_name.table);
         self.record_temp_open(&table_name, update_display)?;
         reject_info_schema_write(&table_name)?;
@@ -3011,6 +3055,7 @@ impl<'a> Resolver<'a> {
             index_hints: resolved_hints,
             ignore,
             view_security,
+            view_checks,
         })
     }
 

@@ -74,3 +74,31 @@ Other suites at baseline (`2bb35d4`):
   character counts once inbound CP932 decoded cleanly.
 - **Next experiment:** Investigate `engines/funcs/db_alter_*` (3 tests) and
   CTAS type preservation (`MEDIUMINT`/`CHAR(n)`).
+
+## Experiment 2: `CREATE/ALTER VIEW ... WITH [CASCADED|LOCAL] CHECK OPTION` (`gcol`)
+
+- **Hypothesis:** Supporting `WITH [CASCADED|LOCAL] CHECK OPTION` in `CREATE VIEW`
+  and `ALTER VIEW`, persisting it in `system.views`, and enforcing MySQL error
+  1369 (warning + skip under `IGNORE`) on `INSERT`, `INSERT ... SELECT`, and
+  `UPDATE` after generated-column evaluation will clear the line-212 syntax
+  failure in `gcol/gcol_view_innodb` and let the entire test execute cleanly.
+- **Changes:** Added `ViewCheckOption` (`None`, `Local`, `Cascaded`) to
+  `ViewDef`, `system.views`, `INFORMATION_SCHEMA.VIEWS`, and `SHOW CREATE VIEW`.
+  Extracted trailing `WITH [CASCADED|LOCAL] CHECK OPTION` in
+  `acl_stmt::extract_view_check_option`, propagated `view_checks` through
+  `Resolver -> LogicalPlan -> PhysicalPlan -> TableConstraints`, and enforced
+  error/warning 1369 inside `RowMutator::check_write_constraints`.
+- **Result:** Confirmed. `gcol/gcol_view_innodb` now runs to completion (0 SQL
+  errors) with every `WITH CHECK OPTION` `INSERT`, error 1369, and
+  `INSERT IGNORE` assertion matching MySQL 8.0 verbatim. Remaining diffs in
+  `gcol_view_innodb` are `EXPLAIN` plan-shape formatting (`ALGORITHM=TEMPTABLE`
+  and `Note 1003` view-merge rewriting).
+- **Surprise / note on `engines/funcs/db_alter_*`:** All 3 remaining
+  `db_alter_*` tests assert exact full-catalog rows from `SHOW CHARACTER SET`
+  (41 charsets) and `SHOW COLLATION` (286 collations). Reporting unimplemented
+  charsets/collations would be dishonest, so those 3 remain open until real
+  implementations exist.
+- **Next experiment:** Drive the `json` suite — start with
+  `JSON_SCHEMA_VALID` / `JSON_SCHEMA_VALIDATION_REPORT` + JSON error position
+  and depth limit (3157) (`json_schema`, `json_schema_validation_report`) and
+  `json_ddl_innodb` (`CHECKSUM TABLE`).

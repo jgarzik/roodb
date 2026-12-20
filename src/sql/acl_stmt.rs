@@ -1208,6 +1208,94 @@ fn parse_show_privileges(cur: &mut Cursor<'_>) -> Result<AclStatement, String> {
     Ok(AclStatement::ShowPrivileges)
 }
 
+/// Extract optional trailing `WITH [CASCADED | LOCAL] CHECK OPTION` clause from
+/// a `CREATE VIEW` or `ALTER VIEW` statement, returning `(check_option, stripped_sql)`.
+///
+/// Only strips when the clause appears at the end of the statement outside
+/// quotes and comments.
+pub fn extract_view_check_option(sql: &str) -> (crate::catalog::ViewCheckOption, String) {
+    use crate::catalog::ViewCheckOption;
+    let trimmed = sql.trim_end().trim_end_matches(';').trim_end();
+    // Quick bailout when "OPTION" is not at the end.
+    if trimmed.len() < 12 || !trimmed[trimmed.len() - 6..].eq_ignore_ascii_case("OPTION") {
+        return (ViewCheckOption::None, sql.to_string());
+    }
+    // Tokenize trailing words outside quotes by scanning forward from start so
+    // quoted strings / comments are respected.
+    let bytes = trimmed.as_bytes();
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_comment_at(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && q != b'`' {
+                        i += 2;
+                    } else if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                words.push((start, i));
+            }
+            _ => i += 1,
+        }
+    }
+    let n = words.len();
+    if n < 3 {
+        return (ViewCheckOption::None, sql.to_string());
+    }
+    let w = |idx: usize| &trimmed[words[idx].0..words[idx].1];
+    if words[n - 1].1 != trimmed.len()
+        || !w(n - 1).eq_ignore_ascii_case("OPTION")
+        || !w(n - 2).eq_ignore_ascii_case("CHECK")
+    {
+        return (ViewCheckOption::None, sql.to_string());
+    }
+    if w(n - 3).eq_ignore_ascii_case("WITH") {
+        let cut = words[n - 3].0;
+        return (
+            ViewCheckOption::Cascaded,
+            trimmed[..cut].trim_end().to_string(),
+        );
+    }
+    if n >= 4 && w(n - 4).eq_ignore_ascii_case("WITH") {
+        if w(n - 3).eq_ignore_ascii_case("CASCADED") {
+            let cut = words[n - 4].0;
+            return (
+                ViewCheckOption::Cascaded,
+                trimmed[..cut].trim_end().to_string(),
+            );
+        }
+        if w(n - 3).eq_ignore_ascii_case("LOCAL") {
+            let cut = words[n - 4].0;
+            return (
+                ViewCheckOption::Local,
+                trimmed[..cut].trim_end().to_string(),
+            );
+        }
+    }
+    (ViewCheckOption::None, sql.to_string())
+}
+
 /// Extract optional `DEFINER = <account | CURRENT_USER>` and
 /// `SQL SECURITY {DEFINER | INVOKER}` clauses from a `CREATE VIEW` /
 /// `CREATE PROCEDURE` / `CREATE FUNCTION` / `CREATE TRIGGER` header string,

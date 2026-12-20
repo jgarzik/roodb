@@ -292,6 +292,21 @@ impl<'a> RowMutator<'a> {
         for chk in &self.constraints.checks {
             eval_check_constraint(chk, new_row, &self.constraints.user_variables)?;
         }
+        for (view_name, expr) in &self.constraints.view_check_options {
+            let eval_ctx = crate::executor::exec_expr::EvalCtx::new(
+                new_row,
+                &[],
+                &self.constraints.user_variables,
+            );
+            let val = crate::executor::exec_expr::evaluate(expr, &eval_ctx)?;
+            if !val.as_bool().unwrap_or(false) {
+                return Err(ExecutorError::mysql(
+                    1369,
+                    "HY000",
+                    format!("CHECK OPTION failed '{view_name}'"),
+                ));
+            }
+        }
         if self.constraints.has_child_fks {
             if let Some(ref host) = self.constraints.fk_host {
                 host.check_child_fks(self.table, old_row, new_row, prefetched, ctx)
@@ -547,7 +562,7 @@ impl<'a> RowMutator<'a> {
             }
             if opts.ignore {
                 if let ExecutorError::Mysql {
-                    code: code @ (3819 | 1452),
+                    code: code @ (3819 | 1452 | 1369),
                     message,
                     ..
                 } = e
@@ -1031,7 +1046,7 @@ impl<'a> RowMutator<'a> {
                 }
                 if ignore {
                     if let ExecutorError::Mysql {
-                        code: code @ (3819 | 1452),
+                        code: code @ (3819 | 1452 | 1369),
                         message,
                         ..
                     } = e
@@ -1152,7 +1167,7 @@ impl<'a> RowMutator<'a> {
             {
                 if ignore {
                     if let ExecutorError::Mysql {
-                        code: code @ (3819 | 1452),
+                        code: code @ (3819 | 1452 | 1369),
                         message,
                         ..
                     } = e

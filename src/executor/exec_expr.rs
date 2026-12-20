@@ -3829,6 +3829,7 @@ fn compile_plan_exprs(
         PhysicalPlan::Insert {
             values,
             on_duplicate,
+            view_checks,
             ..
         } => {
             for row in values {
@@ -3839,14 +3840,21 @@ fn compile_plan_exprs(
             for (_, expr) in on_duplicate {
                 push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
+            for (_, expr) in view_checks {
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+            }
         }
         PhysicalPlan::InsertSelect {
             source,
             on_duplicate,
+            view_checks,
             ..
         } => {
             compile_plan_exprs(source, conn_col, out, has_subqueries, has_param_in);
             for (_, expr) in on_duplicate {
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+            }
+            for (_, expr) in view_checks {
                 push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
         }
@@ -3860,6 +3868,7 @@ fn compile_plan_exprs(
             multi_keys,
             index_scan,
             order_by,
+            view_checks,
             ..
         } => {
             for (_, expr) in assignments {
@@ -3897,6 +3906,9 @@ fn compile_plan_exprs(
                 } else {
                     push_compiled(o, conn_col, out, has_subqueries, has_param_in);
                 }
+            }
+            for (_, expr) in view_checks {
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::Delete {

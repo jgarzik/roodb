@@ -3344,6 +3344,7 @@ impl RenameTable {
                     columns: def.columns.clone(),
                     definer: def.definer.clone(),
                     sql_security: def.sql_security,
+                    check_option: def.check_option,
                 };
                 view_drops.push(orig_view);
                 view_creates.push(def);
@@ -4115,14 +4116,20 @@ impl ShowCreateTable {
                 let cols: Vec<String> = vd.columns.iter().map(|c| format!("`{c}`")).collect();
                 format!(" ({})", cols.join(", "))
             };
+            let check_clause = match vd.check_option {
+                crate::catalog::ViewCheckOption::None => "",
+                crate::catalog::ViewCheckOption::Local => " WITH LOCAL CHECK OPTION",
+                crate::catalog::ViewCheckOption::Cascaded => " WITH CASCADED CHECK OPTION",
+            };
             let ddl = format!(
-                "CREATE ALGORITHM=UNDEFINED DEFINER=`{}`@`{}` SQL SECURITY {} VIEW `{}`{} AS {}",
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`{}`@`{}` SQL SECURITY {} VIEW `{}`{} AS {}{}",
                 vd.definer.user,
                 vd.definer.host,
                 vd.sql_security.as_str(),
                 vd.name.table,
                 col_clause,
-                vd.query_sql
+                vd.query_sql,
+                check_clause,
             );
             Row::new(vec![
                 Datum::String(vd.name.table),

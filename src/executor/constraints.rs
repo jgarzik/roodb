@@ -1246,6 +1246,9 @@ pub struct TableConstraints {
     /// Compiled generated columns (`GENERATED ALWAYS AS (...) [VIRTUAL | STORED]`),
     /// evaluated in column order after `BEFORE` triggers and before `CHECK`/indexes.
     pub generated_cols: Vec<CompiledGeneratedCol>,
+    /// Compiled `WITH [CASCADED|LOCAL] CHECK OPTION` predicates for DML through
+    /// updatable views: `(qualified_view_name, compiled_predicate)`.
+    pub view_check_options: Vec<(String, Arc<ExecExpr>)>,
 }
 
 /// A compiled generated column evaluator ready for per-row execution inside
@@ -1272,7 +1275,19 @@ impl TableConstraints {
             cascade_depth: 0,
             on_update_ts_cols: Vec::new(),
             generated_cols: Vec::new(),
+            view_check_options: Vec::new(),
         }
+    }
+
+    /// Attach compiled view `WITH CHECK OPTION` predicates for DML targeting an
+    /// updatable view.
+    #[must_use]
+    pub fn with_view_check_options(
+        mut self,
+        view_check_options: Vec<(String, Arc<ExecExpr>)>,
+    ) -> Self {
+        self.view_check_options = view_check_options;
+        self
     }
 
     /// Build compiled `CHECK` and `FOREIGN KEY` enforcement state for `table_def`.
@@ -1310,6 +1325,7 @@ impl TableConstraints {
             cascade_depth,
             on_update_ts_cols,
             generated_cols,
+            view_check_options: Vec::new(),
         })
     }
 

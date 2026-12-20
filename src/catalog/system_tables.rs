@@ -260,6 +260,7 @@ pub fn views_table_def() -> TableDef {
         .column(ColumnDef::new("definer_host", DataType::Varchar(255)).nullable(false))
         .column(ColumnDef::new("sql_security", DataType::Varchar(16)).nullable(false))
         .column(ColumnDef::new("columns", DataType::Text).nullable(true))
+        .column(ColumnDef::new("check_option", DataType::Varchar(16)).nullable(true))
         .constraint(Constraint::PrimaryKey(vec![
             "database_name".to_string(),
             "view_name".to_string(),
@@ -793,6 +794,10 @@ pub fn view_def_to_row(def: &ViewDef) -> Row {
     } else {
         Datum::String(serde_json::to_string(&def.columns).unwrap_or_default())
     };
+    let check_opt_datum = match def.check_option {
+        crate::catalog::ViewCheckOption::None => Datum::Null,
+        other => Datum::String(other.as_str().to_string()),
+    };
     Row::new(vec![
         Datum::String(def.name.database.clone()),
         Datum::String(def.name.table.clone()),
@@ -801,6 +806,7 @@ pub fn view_def_to_row(def: &ViewDef) -> Row {
         Datum::String(def.definer.host.clone()),
         Datum::String(def.sql_security.as_str().to_string()),
         cols_datum,
+        check_opt_datum,
     ])
 }
 
@@ -826,12 +832,17 @@ pub fn row_to_view_def(row: &Row) -> Option<ViewDef> {
         }
         _ => Vec::new(),
     };
+    let check_option = match vals.get(7) {
+        Some(Datum::String(s)) => crate::catalog::ViewCheckOption::parse_str(s).unwrap_or_default(),
+        _ => crate::catalog::ViewCheckOption::None,
+    };
     Some(ViewDef {
         name: TableName::new(database.clone(), view.clone()),
         query_sql: query_sql.clone(),
         columns,
         definer,
         sql_security,
+        check_option,
     })
 }
 

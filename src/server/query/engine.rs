@@ -1850,8 +1850,20 @@ impl QueryEngine {
                 .await;
         }
 
-        // Parse (use DEFINER/SQL SECURITY stripped form for CREATE VIEW/PROCEDURE)
-        let parse_input = if extracted_definer.is_some() || extracted_security.is_some() {
+        // Extract optional trailing `WITH [CASCADED|LOCAL] CHECK OPTION` for CREATE VIEW
+        let (extracted_check_option, cleaned_view_sql) = if starts_with_ci("CREATE ") {
+            let (co, stripped) = crate::sql::acl_stmt::extract_view_check_option(effective_trimmed);
+            if co != crate::catalog::ViewCheckOption::None {
+                (co, Some(stripped))
+            } else {
+                (co, None)
+            }
+        } else {
+            (crate::catalog::ViewCheckOption::None, None)
+        };
+        let parse_input = if let Some(ref s) = cleaned_view_sql {
+            s.as_str()
+        } else if extracted_definer.is_some() || extracted_security.is_some() {
             effective_trimmed
         } else {
             sql
@@ -1963,6 +1975,7 @@ impl QueryEngine {
                         or_replace,
                         extracted_definer,
                         extracted_security,
+                        extracted_check_option,
                     )
                     .await;
             }
@@ -8492,6 +8505,7 @@ impl QueryEngine {
     /// Handle CREATE VIEW with Raft persistence.
     /// Checks privileges BEFORE taking any metadata lock, validates the view
     /// query, then persists to `mysql.views` via Raft.
+    #[allow(clippy::too_many_arguments)]
     async fn handle_create_view_raft(
         &mut self,
         view_name: &str,
@@ -8500,6 +8514,7 @@ impl QueryEngine {
         or_replace: bool,
         opt_definer: Option<crate::sql::acl_stmt::AccountRef>,
         opt_security: Option<crate::sql::SqlSecurity>,
+        check_option: crate::catalog::ViewCheckOption,
     ) -> ProtocolResult<()> {
         use crate::catalog::system_tables::{view_def_to_row, SYSTEM_VIEWS};
         use crate::catalog::ViewDef;
@@ -8711,6 +8726,7 @@ impl QueryEngine {
             columns,
             definer,
             sql_security,
+            check_option,
         };
 
         // The view's row, under its name.
