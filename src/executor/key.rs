@@ -615,7 +615,60 @@ pub fn for_lookup(datum: Datum, column: &DataType, toward: Toward) -> Lookup {
             None => convert(datum, column),
         };
     }
+    if matches!(column, DataType::Timestamp) {
+        return for_lookup_temporal(datum, crate::catalog::TemporalKind::DateTime, 0);
+    }
     convert(datum, column)
+}
+
+/// Normalize a lookup/bound value for a `DATE`/`DATETIME(fsp)`/`TIMESTAMP(fsp)`
+/// key column without rounding away fractional seconds.
+pub fn for_lookup_temporal(datum: Datum, kind: crate::catalog::TemporalKind, fsp: u8) -> Lookup {
+    let raw = match &datum {
+        Datum::String(s) => s.clone(),
+        Datum::Timestamp(_) => datum.to_display_string(),
+        Datum::Int(0) | Datum::UnsignedInt(0) => {
+            let zero = if matches!(kind, crate::catalog::TemporalKind::Date) {
+                "0000-00-00".to_string()
+            } else if fsp > 0 {
+                format!("0000-00-00 00:00:00.{}", "0".repeat(fsp.min(6) as usize))
+            } else {
+                "0000-00-00 00:00:00".to_string()
+            };
+            return Lookup::Exact(Datum::String(zero));
+        }
+        _ => datum.to_display_string(),
+    };
+    match super::coerce::normalize_temporal_for_compare(&raw, kind, fsp) {
+        Ok(parsed) => Lookup::Exact(Datum::String(parsed.formatted)),
+        Err(_) => Lookup::Exact(datum),
+    }
+}
+
+/// Like [`for_bound`], but preserves fractional seconds and pads to the
+/// temporal column's `(kind, fsp)` precision.
+pub fn for_bound_temporal(
+    value: Datum,
+    inclusive: bool,
+    kind: crate::catalog::TemporalKind,
+    fsp: u8,
+    lower: bool,
+) -> Bound {
+    if value.is_null() {
+        return Bound::Nothing;
+    }
+    let _ = lower;
+    match for_lookup_temporal(value, kind, fsp) {
+        Lookup::Exact(v) => Bound::At {
+            value: v,
+            inclusive,
+        },
+        Lookup::Nearest(v) => Bound::At {
+            value: v,
+            inclusive: true,
+        },
+        Lookup::Beyond(_) => Bound::Nothing,
+    }
 }
 
 /// A number as a decimal of exactly its value. `Err` says on which side

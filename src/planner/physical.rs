@@ -2049,6 +2049,52 @@ fn extract_equi_keys(
     (equi_keys, remaining)
 }
 
+/// Return whether two columns compare identically under `CanonicalKey` hashing
+/// as under MySQL's `=` operator. Cross-type comparisons (such as `VARCHAR = INT`,
+/// `ENUM = INT`, `DATETIME(0) = DATETIME(6)`, or `TIME = VARCHAR`) require `=`'s
+/// coercion semantics and must stay in the residual join condition rather than
+/// becoming hash-join equi-keys.
+fn equi_key_types_compatible(
+    lc: &crate::planner::logical::ResolvedColumn,
+    rc: &crate::planner::logical::ResolvedColumn,
+) -> bool {
+    if lc.type_meta.is_year != rc.type_meta.is_year {
+        return false;
+    }
+    let l_time = lc.type_meta.text_kind == crate::catalog::TextKind::Time;
+    let r_time = rc.type_meta.text_kind == crate::catalog::TextKind::Time;
+    if l_time || r_time {
+        return l_time && r_time && lc.type_meta.fsp == rc.type_meta.fsp;
+    }
+    let is_num = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::Boolean
+                | DataType::TinyInt
+                | DataType::SmallInt
+                | DataType::Int
+                | DataType::BigInt
+                | DataType::BigIntUnsigned
+                | DataType::Float
+                | DataType::Double
+                | DataType::Decimal { .. }
+        )
+    };
+    let is_str = |dt: &DataType| matches!(dt, DataType::Varchar(_) | DataType::Text);
+    match (&lc.data_type, &rc.data_type) {
+        (a, b) if is_num(a) && is_num(b) => true,
+        (a, b) if is_str(a) && is_str(b) => true,
+        (DataType::Blob, DataType::Blob) => true,
+        (DataType::Bit(_), DataType::Bit(_)) => true,
+        (DataType::Json, DataType::Json) => true,
+        (DataType::Timestamp, DataType::Timestamp) => {
+            lc.type_meta.temporal_kind == rc.type_meta.temporal_kind
+                && lc.type_meta.fsp == rc.type_meta.fsp
+        }
+        _ => false,
+    }
+}
+
 /// Recursively collect equi-join key pairs from AND-connected conditions.
 fn collect_equi_keys(
     expr: &ResolvedExpr,
@@ -2076,19 +2122,21 @@ fn collect_equi_keys(
             if let (ResolvedExpr::Column(lc), ResolvedExpr::Column(rc)) =
                 (left.unwrap_collate(), right.unwrap_collate())
             {
-                if let Ok(cmp_col) = ResolvedExpr::comparison_collation(
-                    left,
-                    right,
-                    "=",
-                    crate::collation::CollationId::DEFAULT,
-                ) {
-                    if lc.index < left_width && rc.index >= left_width {
-                        equi_keys.push((lc.index, rc.index - left_width, cmp_col));
-                        return;
-                    }
-                    if rc.index < left_width && lc.index >= left_width {
-                        equi_keys.push((rc.index, lc.index - left_width, cmp_col));
-                        return;
+                if equi_key_types_compatible(lc, rc) {
+                    if let Ok(cmp_col) = ResolvedExpr::comparison_collation(
+                        left,
+                        right,
+                        "=",
+                        crate::collation::CollationId::DEFAULT,
+                    ) {
+                        if lc.index < left_width && rc.index >= left_width {
+                            equi_keys.push((lc.index, rc.index - left_width, cmp_col));
+                            return;
+                        }
+                        if rc.index < left_width && lc.index >= left_width {
+                            equi_keys.push((rc.index, lc.index - left_width, cmp_col));
+                            return;
+                        }
                     }
                 }
             }
@@ -2163,40 +2211,52 @@ impl PhysicalPlanner {
                 return None;
             }
             let mut parts = Vec::with_capacity(pk_idx.parts.len());
+            let mut truncated = false;
             for part in &pk_idx.parts {
                 let col_idx = table_def.get_column_index_by_id(part.column_id)?;
                 let col = &table_def.columns[col_idx];
                 if col.type_meta.text_kind == crate::catalog::TextKind::Time
                     || col.type_meta.is_year
                 {
-                    return None;
+                    truncated = true;
+                    break;
                 }
                 parts.push(
                     KeyColumnSpec::plain(col_idx, col.data_type.clone())
                         .with_descending(part.descending)
                         .with_prefix(part.prefix_len.map(|n| n as usize))
-                        .with_collation(table_def.index_part_collation(part)),
+                        .with_collation(table_def.index_part_collation(part))
+                        .with_temporal(col.type_meta.temporal_kind, col.type_meta.fsp.unwrap_or(0)),
                 );
             }
-            return Some(KeySchema::new(parts, true));
+            if parts.is_empty() {
+                return None;
+            }
+            return Some(KeySchema::new(parts, !truncated));
         }
         let pk_cols = table_def.primary_key()?;
         if pk_cols.is_empty() {
             return None;
         }
         let mut parts = Vec::with_capacity(pk_cols.len());
+        let mut truncated = false;
         for col_name in &pk_cols {
             let idx = table_def.get_column_index(col_name)?;
             let col = &table_def.columns[idx];
             if col.type_meta.text_kind == crate::catalog::TextKind::Time || col.type_meta.is_year {
-                return None;
+                truncated = true;
+                break;
             }
             parts.push(
                 KeyColumnSpec::plain(idx, col.data_type.clone())
-                    .with_collation(col.effective_collation()),
+                    .with_collation(col.effective_collation())
+                    .with_temporal(col.type_meta.temporal_kind, col.type_meta.fsp.unwrap_or(0)),
             );
         }
-        Some(KeySchema::new(parts, true))
+        if parts.is_empty() {
+            return None;
+        }
+        Some(KeySchema::new(parts, !truncated))
     }
 
     fn combine_and(parts: Vec<ResolvedExpr>) -> Option<ResolvedExpr> {
@@ -2226,6 +2286,7 @@ impl PhysicalPlanner {
             }
             let mut parts = Vec::with_capacity(idx.parts.len());
             let mut valid = true;
+            let mut truncated = false;
             for part in &idx.parts {
                 let Some(col_idx) = table_def.get_column_index_by_id(part.column_id) else {
                     valid = false;
@@ -2235,7 +2296,7 @@ impl PhysicalPlanner {
                 if col.type_meta.text_kind == crate::catalog::TextKind::Time
                     || col.type_meta.is_year
                 {
-                    valid = false;
+                    truncated = true;
                     break;
                 }
                 parts.push(
@@ -2243,7 +2304,8 @@ impl PhysicalPlanner {
                         .with_nullable(col.nullable)
                         .with_descending(part.descending)
                         .with_prefix(part.prefix_len.map(|n| n as usize))
-                        .with_collation(table_def.index_part_collation(part)),
+                        .with_collation(table_def.index_part_collation(part))
+                        .with_temporal(col.type_meta.temporal_kind, col.type_meta.fsp.unwrap_or(0)),
                 );
             }
             if valid && !parts.is_empty() {
@@ -2251,7 +2313,7 @@ impl PhysicalPlanner {
                     idx.id,
                     idx.name.clone(),
                     parts,
-                    idx.unique,
+                    idx.unique && !truncated,
                 ));
             }
         }
@@ -3041,7 +3103,8 @@ impl PhysicalPlanner {
         let plain_parts = schema
             .parts
             .iter()
-            .all(|p| !p.descending && !p.is_prefix_truncated());
+            .all(|p| !p.descending && !p.is_prefix_truncated() && p.temporal_fsp == 0)
+            && (!schema.is_primary() || schema.unique);
 
         match ext.source {
             RangeSource::Static(range_set) => {

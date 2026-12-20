@@ -2447,6 +2447,29 @@ pub(crate) fn parse_mysql_temporal_meta_fsp(
     kind: crate::catalog::TemporalKind,
     fsp: u8,
 ) -> Result<ParsedTemporalMeta, TemporalParseError> {
+    parse_mysql_temporal_meta_inner(s, sql_mode, kind, fsp, true)
+}
+
+/// Normalize a MySQL date/datetime/timestamp literal for comparison against a
+/// column with precision `col_fsp` without rounding away fractional digits that
+/// exceed `col_fsp`: trailing zeros beyond `col_fsp` are trimmed, shorter
+/// fractions are zero-padded to `col_fsp`, and extra non-zero digits are kept
+/// verbatim so ASCII comparison preserves exact temporal order.
+pub(crate) fn normalize_temporal_for_compare(
+    s: &str,
+    kind: crate::catalog::TemporalKind,
+    col_fsp: u8,
+) -> Result<ParsedTemporalMeta, TemporalParseError> {
+    parse_mysql_temporal_meta_inner(s, SqlMode::EMPTY, kind, col_fsp, false)
+}
+
+fn parse_mysql_temporal_meta_inner(
+    s: &str,
+    sql_mode: SqlMode,
+    kind: crate::catalog::TemporalKind,
+    fsp: u8,
+    round_frac: bool,
+) -> Result<ParsedTemporalMeta, TemporalParseError> {
     use crate::catalog::TemporalKind;
     let trimmed = s.trim();
     if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_digit() {
@@ -2676,10 +2699,16 @@ pub(crate) fn parse_mysql_temporal_meta_fsp(
 
     // Round fractional seconds to `fsp` decimal places for DATETIME(fsp)/TIMESTAMP(fsp)
     // storage, carrying across second/minute/hour/day/month/year when rounding overflows.
+    // For comparisons (`round_frac == false`), preserve extra non-zero fractional digits
+    // verbatim while padding shorter fractions to `fsp`.
     let fsp = fsp.min(6) as usize;
     let mut rounded_frac: u32 = 0;
     let mut carry_sec = false;
-    if matches!(kind, TemporalKind::DateTime | TemporalKind::Timestamp) && month > 0 && day > 0 {
+    if round_frac
+        && matches!(kind, TemporalKind::DateTime | TemporalKind::Timestamp)
+        && month > 0
+        && day > 0
+    {
         if let Some(f) = frac_digits {
             if fsp == 0 {
                 carry_sec = f.as_bytes().first().copied().is_some_and(|b| b >= b'5');
@@ -2737,20 +2766,25 @@ pub(crate) fn parse_mysql_temporal_meta_fsp(
         }
     }
 
-    let formatted = match kind {
-        TemporalKind::Date => format!("{year:04}-{month:02}-{day:02}"),
-        TemporalKind::DateTime | TemporalKind::Timestamp => {
-            if fsp > 0 {
-                format!(
-                    "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{rounded_frac:0width$}",
-                    width = fsp
-                )
-            } else {
-                format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
-            }
+    let formatted = if !round_frac {
+        let trimmed_frac = frac_digits.unwrap_or("").trim_end_matches('0');
+        let out_len = trimmed_frac.len().max(fsp);
+        let has_nonzero_time = hour != 0 || minute != 0 || second != 0 || out_len > 0;
+        if matches!(kind, TemporalKind::Date) && !has_nonzero_time {
+            format!("{year:04}-{month:02}-{day:02}")
+        } else if out_len == 0 {
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+        } else {
+            let pad = out_len - trimmed_frac.len();
+            format!(
+                "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{trimmed_frac}{}",
+                "0".repeat(pad)
+            )
         }
-        TemporalKind::Default => {
-            if has_time {
+    } else {
+        match kind {
+            TemporalKind::Date => format!("{year:04}-{month:02}-{day:02}"),
+            TemporalKind::DateTime | TemporalKind::Timestamp => {
                 if fsp > 0 {
                     format!(
                         "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{rounded_frac:0width$}",
@@ -2759,8 +2793,20 @@ pub(crate) fn parse_mysql_temporal_meta_fsp(
                 } else {
                     format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
                 }
-            } else {
-                format!("{year:04}-{month:02}-{day:02}")
+            }
+            TemporalKind::Default => {
+                if has_time {
+                    if fsp > 0 {
+                        format!(
+                            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}.{rounded_frac:0width$}",
+                            width = fsp
+                        )
+                    } else {
+                        format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+                    }
+                } else {
+                    format!("{year:04}-{month:02}-{day:02}")
+                }
             }
         }
     };

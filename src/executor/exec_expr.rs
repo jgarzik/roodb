@@ -630,6 +630,15 @@ pub enum SubqueryTest {
         negated: bool,
         collation: CollationId,
     },
+    /// Whether the row-value constructor `exprs` satisfies
+    /// `exprs <op> (SELECT ...)` (or `(SELECT ...) <op> exprs` when
+    /// `subquery_on_left` is `true`).
+    RowCmp {
+        exprs: Vec<ExecExpr>,
+        op: BinaryOp,
+        subquery_on_left: bool,
+        collation: CollationId,
+    },
     /// Whether `expr <op> ANY|ALL (values)` holds.
     Quantified {
         expr: Box<ExecExpr>,
@@ -1431,9 +1440,11 @@ impl ExecExpr {
                     SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                         expr.contains_stored_function(is_stored_fn)
                     }
-                    SubqueryTest::TupleIn { exprs, .. } => exprs
-                        .iter()
-                        .any(|e| e.contains_stored_function(is_stored_fn)),
+                    SubqueryTest::TupleIn { exprs, .. } | SubqueryTest::RowCmp { exprs, .. } => {
+                        exprs
+                            .iter()
+                            .any(|e| e.contains_stored_function(is_stored_fn))
+                    }
                     SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
                 };
                 in_expr || resolved_query_has_stored_function(query, is_stored_fn)
@@ -1686,7 +1697,9 @@ impl ExecExpr {
                 SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                     expr.contains_param_in()
                 }
-                SubqueryTest::TupleIn { exprs, .. } => exprs.iter().any(Self::contains_param_in),
+                SubqueryTest::TupleIn { exprs, .. } | SubqueryTest::RowCmp { exprs, .. } => {
+                    exprs.iter().any(Self::contains_param_in)
+                }
                 SubqueryTest::Scalar | SubqueryTest::Exists { .. } => false,
             },
             ExecExpr::Awaits(expr) => expr.contains_param_in(),
@@ -1763,7 +1776,7 @@ impl ExecExpr {
                     SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                         expr.collect_columns(out);
                     }
-                    SubqueryTest::TupleIn { exprs, .. } => {
+                    SubqueryTest::TupleIn { exprs, .. } | SubqueryTest::RowCmp { exprs, .. } => {
                         for e in exprs {
                             e.collect_columns(out);
                         }
@@ -1875,7 +1888,7 @@ impl ExecExpr {
                     SubqueryTest::In { expr, .. } | SubqueryTest::Quantified { expr, .. } => {
                         expr.collect_sysvars(out);
                     }
-                    SubqueryTest::TupleIn { exprs, .. } => {
+                    SubqueryTest::TupleIn { exprs, .. } | SubqueryTest::RowCmp { exprs, .. } => {
                         for e in exprs {
                             e.collect_sysvars(out);
                         }
@@ -2173,6 +2186,20 @@ impl ExecExpr {
                             .map(|e| e.bind_param_in_ctx(ctx))
                             .collect::<ExecutorResult<Vec<_>>>()?,
                         negated: *negated,
+                        collation: *collation,
+                    },
+                    SubqueryTest::RowCmp {
+                        exprs,
+                        op,
+                        subquery_on_left,
+                        collation,
+                    } => SubqueryTest::RowCmp {
+                        exprs: exprs
+                            .iter()
+                            .map(|e| e.bind_param_in_ctx(ctx))
+                            .collect::<ExecutorResult<Vec<_>>>()?,
+                        op: *op,
+                        subquery_on_left: *subquery_on_left,
                         collation: *collation,
                     },
                     other => other.clone(),
@@ -3039,6 +3066,42 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                     }
                     let rows = env.tuple_rows(query, ctx.row).await?;
                     Ok(eval_tuple_in_rows(&lhs, &rows, *negated, *collation))
+                }
+                SubqueryTest::RowCmp {
+                    exprs,
+                    op,
+                    subquery_on_left,
+                    collation,
+                } => {
+                    let mut tuple_vals = Vec::with_capacity(exprs.len());
+                    for e in exprs {
+                        tuple_vals.push(eval_part(e, ctx).await?);
+                    }
+                    let rows = env.tuple_rows(query, ctx.row).await?;
+                    if rows.len() > 1 {
+                        return Err(ExecutorError::mysql(
+                            1242,
+                            "21000",
+                            "Subquery returns more than 1 row",
+                        ));
+                    }
+                    let sub_vals: Vec<Datum> = if let Some(row) = rows.into_iter().next() {
+                        row
+                    } else {
+                        vec![Datum::Null; tuple_vals.len()]
+                    };
+                    let (lhs, rhs) = if *subquery_on_left {
+                        (&sub_vals, &tuple_vals)
+                    } else {
+                        (&tuple_vals, &sub_vals)
+                    };
+                    let l_exprs: Vec<ExecExpr> =
+                        lhs.iter().cloned().map(ExecExpr::Literal).collect();
+                    let r_exprs: Vec<ExecExpr> =
+                        rhs.iter().cloned().map(ExecExpr::Literal).collect();
+                    let cmp_expr =
+                        super::engine::lower_exec_tuple_cmp(&l_exprs, *op, &r_exprs, *collation);
+                    evaluate(&cmp_expr, ctx)
                 }
                 SubqueryTest::In {
                     expr,

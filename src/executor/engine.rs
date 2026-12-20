@@ -632,6 +632,18 @@ impl ExecutorEngine {
                             for a in args {
                                 mat_args.push(Self::materialize_exec_expr_box(a, env).await?);
                             }
+                            if query_has_outer_refs(query) {
+                                return Ok(ExecExpr::Correlated {
+                                    test: SubqueryTest::RowCmp {
+                                        exprs: mat_args,
+                                        op: *op,
+                                        subquery_on_left: false,
+                                        collation: *collation,
+                                    },
+                                    query: query.clone(),
+                                    env: Arc::clone(env),
+                                });
+                            }
                             let rows = env
                                 .engine
                                 .execute_tuple_in_subquery(query, &env.params)
@@ -662,6 +674,18 @@ impl ExecutorEngine {
                             let mut mat_args = Vec::with_capacity(args.len());
                             for a in args {
                                 mat_args.push(Self::materialize_exec_expr_box(a, env).await?);
+                            }
+                            if query_has_outer_refs(query) {
+                                return Ok(ExecExpr::Correlated {
+                                    test: SubqueryTest::RowCmp {
+                                        exprs: mat_args,
+                                        op: *op,
+                                        subquery_on_left: true,
+                                        collation: *collation,
+                                    },
+                                    query: query.clone(),
+                                    env: Arc::clone(env),
+                                });
                             }
                             let rows = env
                                 .engine
@@ -2642,7 +2666,7 @@ impl ExecutorEngine {
 
 /// Lower a row-value constructor comparison `(l0, l1, ...) <op> (r0, r1, ...)`
 /// into compiled `ExecExpr` terms (matching MySQL 3-valued tuple comparison).
-fn lower_exec_tuple_cmp(
+pub(crate) fn lower_exec_tuple_cmp(
     lvals: &[ExecExpr],
     op: crate::planner::logical::BinaryOp,
     rvals: &[ExecExpr],

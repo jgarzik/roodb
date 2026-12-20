@@ -3360,13 +3360,23 @@ pub(crate) fn eval_function_upper(
                 let s = i64::from(scale);
                 let d = decimals.clamp(-30, 30);
                 let shift = s - d;
-                let rounded_at_d = if shift <= 0 {
-                    let mul = 10_i128.checked_pow((-shift) as u32);
-                    match mul.and_then(|m| value.checked_mul(m)) {
-                        Some(v) => v,
-                        None => value,
+                if shift <= 0 {
+                    if !preserve_dec_scale || d == s {
+                        return Ok(Datum::Decimal { value, scale });
                     }
-                } else if shift >= 39 {
+                    let extra = (d - s) as u32;
+                    if let Some(scaled) = 10_i128
+                        .checked_pow(extra)
+                        .and_then(|m| value.checked_mul(m))
+                    {
+                        return Ok(Datum::Decimal {
+                            value: scaled,
+                            scale: d as u8,
+                        });
+                    }
+                    return Ok(Datum::Decimal { value, scale });
+                }
+                let rounded_at_d = if shift >= 39 {
                     0
                 } else {
                     let div = 10_i128.pow(shift as u32);
@@ -3490,12 +3500,23 @@ pub(crate) fn eval_function_upper(
                 let s = i64::from(scale);
                 let d = decimals.clamp(-30, 30);
                 let shift = s - d;
-                let trunc_at_d = if shift <= 0 {
-                    10_i128
-                        .checked_pow((-shift) as u32)
+                if shift <= 0 {
+                    if !preserve_dec_scale || d == s {
+                        return Ok(Datum::Decimal { value, scale });
+                    }
+                    let extra = (d - s) as u32;
+                    if let Some(scaled) = 10_i128
+                        .checked_pow(extra)
                         .and_then(|m| value.checked_mul(m))
-                        .unwrap_or(value)
-                } else if shift >= 39 {
+                    {
+                        return Ok(Datum::Decimal {
+                            value: scaled,
+                            scale: d as u8,
+                        });
+                    }
+                    return Ok(Datum::Decimal { value, scale });
+                }
+                let trunc_at_d = if shift >= 39 {
                     0
                 } else {
                     value / 10_i128.pow(shift as u32)
@@ -4134,6 +4155,31 @@ pub(crate) fn eval_function_upper(
                         1292,
                         "22007",
                         &format!("Truncated incorrect time value: '{raw}'"),
+                    );
+                    Ok(Datum::Null)
+                }
+            }
+        }
+
+        "__CAST_DATETIME" => {
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let fsp = args.get(1).and_then(Datum::as_int).unwrap_or(0).clamp(0, 6) as u8;
+            let raw = args[0].to_display_string();
+            match super::coerce::parse_mysql_temporal_meta_fsp(
+                &raw,
+                crate::sql::SqlMode::EMPTY,
+                crate::catalog::TemporalKind::DateTime,
+                fsp,
+            ) {
+                Ok(parsed) => Ok(Datum::String(parsed.formatted)),
+                Err(_) => {
+                    push_eval_warning(
+                        vars,
+                        1292,
+                        "22007",
+                        &format!("Incorrect datetime value: '{raw}'"),
                     );
                     Ok(Datum::Null)
                 }

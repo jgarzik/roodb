@@ -504,3 +504,176 @@ async fn test_where_string_comparison() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_review_wave2_query_temporal_numeric_semantics() {
+    let server = TestServer::start("review_wave2").await;
+    let mut conn = server.connect().await;
+
+    // Finding #3: Comma join comparing VARCHAR = INT must still coerce and match.
+    conn.query_drop("CREATE TABLE cj_a (code VARCHAR(10))")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE cj_b (id INT)").await.unwrap();
+    conn.query_drop("INSERT INTO cj_a VALUES ('5'), ('9')")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO cj_b VALUES (5), (7)")
+        .await
+        .unwrap();
+    let rows: Vec<(String, i32)> = conn
+        .query("SELECT cj_a.code, cj_b.id FROM cj_a, cj_b WHERE cj_a.code = cj_b.id")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![("5".to_string(), 5)]);
+
+    // Finding #4: Correlated row-value comparison against a subquery.
+    conn.query_drop("CREATE TABLE rc_t1 (id INT, a INT, b INT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE rc_t2 (id INT, c INT, d INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO rc_t1 VALUES (1, 10, 20), (2, 30, 40), (3, 50, 60)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO rc_t2 VALUES (1, 10, 20), (2, 30, 99), (3, 50, 60)")
+        .await
+        .unwrap();
+    let rows: Vec<(i32,)> = conn
+        .query(
+            "SELECT id FROM rc_t1 \
+             WHERE (rc_t1.a, rc_t1.b) = (SELECT c, d FROM rc_t2 WHERE rc_t2.id = rc_t1.id) \
+             ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(1,), (3,)]);
+    let rows_rev: Vec<(i32,)> = conn
+        .query(
+            "SELECT id FROM rc_t1 \
+             WHERE (SELECT c, d FROM rc_t2 WHERE rc_t2.id = rc_t1.id) = (rc_t1.a, rc_t1.b) \
+             ORDER BY id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(rows_rev, vec![(1,), (3,)]);
+
+    // Findings #6 & #7: DATETIME(6) comparisons with literals, prepared params, and NOW(6) on indexed column.
+    conn.query_drop("CREATE TABLE dt6_t (id INT PRIMARY KEY, ts DATETIME(6), KEY k_ts (ts))")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO dt6_t VALUES \
+         (1, '2020-01-01 12:34:56.789123'), \
+         (2, '2020-01-01 12:00:00.000000')",
+    )
+    .await
+    .unwrap();
+    let r1: Vec<(i32,)> = conn
+        .query("SELECT id FROM dt6_t WHERE ts = '2020-01-01 12:34:56.789123'")
+        .await
+        .unwrap();
+    assert_eq!(r1, vec![(1,)]);
+    let r2: Vec<(i32,)> = conn
+        .query("SELECT id FROM dt6_t WHERE ts = '2020-01-01 12:00:00'")
+        .await
+        .unwrap();
+    assert_eq!(r2, vec![(2,)]);
+    let r3: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM dt6_t WHERE ts = ?",
+            ("2020-01-01 12:34:56.789123",),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r3, vec![(1,)]);
+    let r4: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM dt6_t WHERE ts = ?",
+            ("2020-01-01 12:00:00",),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r4, vec![(2,)]);
+    // Insert a row at NOW(6) - 0.1s (still in the current/recent second) and query <= NOW(6).
+    conn.query_drop("INSERT INTO dt6_t VALUES (3, NOW(6))")
+        .await
+        .unwrap();
+    let r5: Vec<(i32,)> = conn
+        .query("SELECT id FROM dt6_t WHERE ts <= NOW(6) ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(r5, vec![(1,), (2,), (3,)]);
+
+    // Finding #8: TIME column filters with fractional literals must not round the literal.
+    conn.query_drop("CREATE TABLE tm_t (id INT, t TIME)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO tm_t VALUES (1, '10:00:00'), (2, '10:00:01')")
+        .await
+        .unwrap();
+    let lt_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tm_t WHERE t < '10:00:00.4'")
+        .await
+        .unwrap();
+    assert_eq!(lt_rows, vec![(1,)]);
+    let le_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tm_t WHERE t <= '10:00:00.5'")
+        .await
+        .unwrap();
+    assert_eq!(le_rows, vec![(1,)]);
+    let eq_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM tm_t WHERE t = '10:00:00.5'")
+        .await
+        .unwrap();
+    assert!(eq_rows.is_empty());
+
+    // Finding #9: ROUND() and TRUNCATE() on DECIMAL with huge requested decimals must not return 0.
+    let (rnd, trn): (String, String) = conn
+        .query_first(
+            "SELECT CAST(ROUND(1234567890.12, 30) AS CHAR), \
+             CAST(TRUNCATE(1234567890.12, 30) AS CHAR)",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rnd, "1234567890.12");
+    assert_eq!(trn, "1234567890.12");
+
+    // Finding #11: CAST(... AS DATETIME(6)) must preserve fractional seconds.
+    let dt_cast: String = conn
+        .query_first("SELECT CAST('2020-01-01 12:00:00.123456' AS DATETIME(6))")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(dt_cast, "2020-01-01 12:00:00.123456");
+
+    // Finding #12: Composite PK (customer_id, yr YEAR) must still use PK prefix for customer_id = 42.
+    conn.query_drop(
+        "CREATE TABLE yr_pk (customer_id INT, yr YEAR, v INT, PRIMARY KEY (customer_id, yr))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO yr_pk VALUES (42, 2024, 1), (42, 2025, 2), (99, 2024, 3)")
+        .await
+        .unwrap();
+    let explain_rows: Vec<mysql_async::Row> = conn
+        .query("EXPLAIN SELECT v FROM yr_pk WHERE customer_id = 42")
+        .await
+        .unwrap();
+    let key_used: Option<String> = explain_rows[0].get("key").flatten();
+    assert_eq!(
+        key_used.as_deref(),
+        Some("PRIMARY"),
+        "expected PRIMARY index prefix to be used for customer_id = 42"
+    );
+    let yr_vals: Vec<(i32,)> = conn
+        .query("SELECT v FROM yr_pk WHERE customer_id = 42 ORDER BY yr")
+        .await
+        .unwrap();
+    assert_eq!(yr_vals, vec![(1,), (2,)]);
+
+    drop(conn);
+    server.shutdown().await;
+}

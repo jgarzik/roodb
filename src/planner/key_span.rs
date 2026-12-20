@@ -53,6 +53,10 @@ pub struct KeyColumnSpec {
     pub prefix: Option<usize>,
     /// Collation used to encode string sort keys.
     pub collation: CollationId,
+    /// Temporal subtype (`Date`, `DateTime`, `Timestamp`) for `DataType::Timestamp` keys.
+    pub temporal_kind: crate::catalog::TemporalKind,
+    /// Fractional seconds precision (`0..=6`) for `DATETIME(n)` / `TIMESTAMP(n)` keys.
+    pub temporal_fsp: u8,
 }
 
 impl std::fmt::Debug for KeyColumnSpec {
@@ -78,7 +82,16 @@ impl KeyColumnSpec {
             descending: false,
             prefix: None,
             collation: CollationId::Binary,
+            temporal_kind: crate::catalog::TemporalKind::Default,
+            temporal_fsp: 0,
         }
+    }
+
+    #[must_use]
+    pub fn with_temporal(mut self, kind: crate::catalog::TemporalKind, fsp: u8) -> Self {
+        self.temporal_kind = kind;
+        self.temporal_fsp = fsp.min(6);
+        self
     }
 
     #[must_use]
@@ -322,7 +335,17 @@ impl PartInterval {
         // '99999.99999' up to 100000.0) cannot prove inequality exactness from
         // the index bound alone.
         let exact = !spec.is_prefix_truncated() && !matches!(spec.data_type, DataType::Float);
-        let bound = for_bound(datum, inclusive, Some(&spec.data_type), lower);
+        let bound = if matches!(spec.data_type, DataType::Timestamp) {
+            crate::executor::key::for_bound_temporal(
+                datum,
+                inclusive,
+                spec.temporal_kind,
+                spec.temporal_fsp,
+                lower,
+            )
+        } else {
+            for_bound(datum, inclusive, Some(&spec.data_type), lower)
+        };
         match bound {
             Bound::Nothing => (None, true),
             Bound::Open => {
@@ -361,7 +384,12 @@ impl PartInterval {
         if datum.is_null() {
             return (None, true);
         }
-        match for_lookup(datum, &spec.data_type, Toward::Above) {
+        let lookup = if matches!(spec.data_type, DataType::Timestamp) {
+            crate::executor::key::for_lookup_temporal(datum, spec.temporal_kind, spec.temporal_fsp)
+        } else {
+            for_lookup(datum, &spec.data_type, Toward::Above)
+        };
+        match lookup {
             Lookup::Exact(v) => (Some(Self::point(v)), !spec.is_prefix_truncated()),
             Lookup::Nearest(_) | Lookup::Beyond(_) => (None, true),
         }
@@ -3076,22 +3104,8 @@ mod tests {
         // Composite key (a INT DESC, name VARCHAR(64) PREFIX 4)
         let schema = KeySchema::new(
             vec![
-                KeyColumnSpec {
-                    col_index: 0,
-                    data_type: DataType::Int,
-                    nullable: false,
-                    descending: true,
-                    prefix: None,
-                    collation: CollationId::Binary,
-                },
-                KeyColumnSpec {
-                    col_index: 1,
-                    data_type: DataType::Varchar(64),
-                    nullable: false,
-                    descending: false,
-                    prefix: Some(4),
-                    collation: CollationId::Binary,
-                },
+                KeyColumnSpec::plain(0, DataType::Int).with_descending(true),
+                KeyColumnSpec::plain(1, DataType::Varchar(64)).with_prefix(Some(4)),
             ],
             false,
         );

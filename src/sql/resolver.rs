@@ -7345,6 +7345,19 @@ impl<'a> Resolver<'a> {
                         order_by: Vec::new(),
                     });
                 }
+                if let sp::DataType::Datetime(fsp_opt) | sp::DataType::Timestamp(fsp_opt, _) =
+                    data_type
+                {
+                    let fsp = fsp_opt.unwrap_or(0) as i64;
+                    return Ok(ResolvedExpr::Function {
+                        name: "__CAST_DATETIME".to_string(),
+                        args: vec![resolved_expr, ResolvedExpr::Literal(Literal::Integer(fsp))],
+                        distinct: false,
+                        result_type: DataType::Timestamp,
+                        separator: None,
+                        order_by: Vec::new(),
+                    });
+                }
                 let target_type = match data_type {
                     sp::DataType::Char(None) | sp::DataType::Character(None) => DataType::Text,
                     _ => convert_data_type(data_type)?,
@@ -12293,16 +12306,17 @@ impl<'a> Resolver<'a> {
         lit_side: &mut ResolvedExpr,
     ) {
         use crate::catalog::TemporalKind;
-        use crate::sql::SqlMode;
         let ResolvedExpr::Column(c) = col_side else {
             return;
         };
         if c.data_type == DataType::Text && c.type_meta.text_kind == crate::catalog::TextKind::Time
         {
             if let ResolvedExpr::Literal(Literal::String(s)) = lit_side {
-                let fsp = c.type_meta.fsp.unwrap_or(0).min(6);
+                // Parse comparison literals at microsecond precision (fsp = 6)
+                // without rounding to the column's fsp; both sides are compared
+                // as microseconds by __TIME_TO_SORT_INT.
                 let d = crate::executor::datum::Datum::String(s.clone());
-                if let Ok(formatted) = crate::executor::coerce::cast_datum_to_time(&d, fsp) {
+                if let Ok(formatted) = crate::executor::coerce::cast_datum_to_time(&d, 6) {
                     *s = formatted;
                 } else if crate::executor::coerce::parse_mysql_time_micros(s).is_none() {
                     self.push_warning(
@@ -12321,14 +12335,22 @@ impl<'a> Resolver<'a> {
             return;
         }
         let kind = c.type_meta.temporal_kind;
+        let col_fsp = c.type_meta.fsp.unwrap_or(0).min(6);
+        let zero_str = || {
+            if matches!(kind, TemporalKind::Date) {
+                "0000-00-00".to_string()
+            } else if col_fsp > 0 {
+                format!("0000-00-00 00:00:00.{}", "0".repeat(col_fsp as usize))
+            } else {
+                "0000-00-00 00:00:00".to_string()
+            }
+        };
         match lit_side {
             ResolvedExpr::Literal(Literal::String(s)) => {
                 let trimmed = s.trim();
-                if let Ok(parsed) = crate::executor::coerce::parse_mysql_temporal_meta(
-                    trimmed,
-                    SqlMode::EMPTY,
-                    TemporalKind::DateTime,
-                ) {
+                if let Ok(parsed) =
+                    crate::executor::coerce::normalize_temporal_for_compare(trimmed, kind, col_fsp)
+                {
                     if let Some((ch, pos)) = parsed.deprecated_delim {
                         self.push_warning(
                             4095,
@@ -12339,71 +12361,30 @@ impl<'a> Resolver<'a> {
                             ),
                         );
                     }
-                    let normalized = if matches!(kind, TemporalKind::Date) {
-                        if let Some(date_only) = parsed.formatted.strip_suffix(" 00:00:00") {
-                            date_only.to_string()
-                        } else {
-                            parsed.formatted
-                        }
-                    } else {
-                        parsed.formatted
-                    };
-                    *s = normalized;
+                    *s = parsed.formatted;
                 }
             }
             ResolvedExpr::Literal(Literal::Integer(n)) if *n >= 0 => {
                 if *n == 0 {
-                    let zero = if matches!(kind, TemporalKind::Date) {
-                        "0000-00-00"
-                    } else {
-                        "0000-00-00 00:00:00"
-                    };
-                    *lit_side = ResolvedExpr::Literal(Literal::String(zero.to_string()));
+                    *lit_side = ResolvedExpr::Literal(Literal::String(zero_str()));
                 } else {
                     let raw = n.to_string();
-                    if let Ok(parsed) = crate::executor::coerce::parse_mysql_temporal_meta(
-                        &raw,
-                        SqlMode::EMPTY,
-                        TemporalKind::DateTime,
-                    ) {
-                        let normalized = if matches!(kind, TemporalKind::Date) {
-                            if let Some(date_only) = parsed.formatted.strip_suffix(" 00:00:00") {
-                                date_only.to_string()
-                            } else {
-                                parsed.formatted
-                            }
-                        } else {
-                            parsed.formatted
-                        };
-                        *lit_side = ResolvedExpr::Literal(Literal::String(normalized));
+                    if let Ok(parsed) =
+                        crate::executor::coerce::normalize_temporal_for_compare(&raw, kind, col_fsp)
+                    {
+                        *lit_side = ResolvedExpr::Literal(Literal::String(parsed.formatted));
                     }
                 }
             }
             ResolvedExpr::Literal(Literal::UnsignedInteger(n)) => {
                 if *n == 0 {
-                    let zero = if matches!(kind, TemporalKind::Date) {
-                        "0000-00-00"
-                    } else {
-                        "0000-00-00 00:00:00"
-                    };
-                    *lit_side = ResolvedExpr::Literal(Literal::String(zero.to_string()));
+                    *lit_side = ResolvedExpr::Literal(Literal::String(zero_str()));
                 } else {
                     let raw = n.to_string();
-                    if let Ok(parsed) = crate::executor::coerce::parse_mysql_temporal_meta(
-                        &raw,
-                        SqlMode::EMPTY,
-                        TemporalKind::DateTime,
-                    ) {
-                        let normalized = if matches!(kind, TemporalKind::Date) {
-                            if let Some(date_only) = parsed.formatted.strip_suffix(" 00:00:00") {
-                                date_only.to_string()
-                            } else {
-                                parsed.formatted
-                            }
-                        } else {
-                            parsed.formatted
-                        };
-                        *lit_side = ResolvedExpr::Literal(Literal::String(normalized));
+                    if let Ok(parsed) =
+                        crate::executor::coerce::normalize_temporal_for_compare(&raw, kind, col_fsp)
+                    {
+                        *lit_side = ResolvedExpr::Literal(Literal::String(parsed.formatted));
                     }
                 }
             }
