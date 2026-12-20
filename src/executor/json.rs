@@ -1071,6 +1071,553 @@ pub fn path_has_wildcard(path: &[PathLeg]) -> bool {
     })
 }
 
+/// Target SQL return type parsed from `JSON_VALUE(... RETURNING <type>)` or
+/// `JSON_TABLE` column definitions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonReturnType {
+    Char(Option<usize>),
+    Binary(Option<usize>),
+    Signed,
+    Unsigned,
+    Decimal { precision: u8, scale: u8 },
+    Float,
+    Double,
+    Date,
+    Time(u8),
+    DateTime(u8),
+    Year,
+    Json,
+}
+
+/// Parse a MySQL `JSON_VALUE RETURNING <type>` specification string.
+pub fn parse_json_return_type(
+    spec: &str,
+) -> crate::executor::error::ExecutorResult<JsonReturnType> {
+    use crate::executor::error::ExecutorError;
+    let s = spec.trim();
+    if s.is_empty() {
+        return Ok(JsonReturnType::Char(Some(512)));
+    }
+    let upper = s.to_ascii_uppercase();
+    let parse_paren_nums = |tail: &str| -> Vec<u32> {
+        tail.trim()
+            .trim_start_matches('(')
+            .trim_end_matches(')')
+            .split(',')
+            .filter_map(|p| p.trim().parse::<u32>().ok())
+            .collect()
+    };
+    if upper == "JSON" {
+        Ok(JsonReturnType::Json)
+    } else if upper == "SIGNED" || upper == "SIGNED INTEGER" || upper == "SIGNED INT" {
+        Ok(JsonReturnType::Signed)
+    } else if upper == "UNSIGNED" || upper == "UNSIGNED INTEGER" || upper == "UNSIGNED INT" {
+        Ok(JsonReturnType::Unsigned)
+    } else if upper == "FLOAT" || upper.starts_with("FLOAT(") {
+        Ok(JsonReturnType::Float)
+    } else if upper == "DOUBLE" || upper == "REAL" || upper.starts_with("DOUBLE(") {
+        Ok(JsonReturnType::Double)
+    } else if upper == "DATE" {
+        Ok(JsonReturnType::Date)
+    } else if upper == "YEAR" {
+        Ok(JsonReturnType::Year)
+    } else if upper == "TIME" || upper.starts_with("TIME(") {
+        let fsp = if let Some(rest) = upper.strip_prefix("TIME(") {
+            let n = parse_paren_nums(rest).first().copied().unwrap_or(0);
+            if n > 6 {
+                return Err(ExecutorError::mysql(
+                    1426,
+                    "42000",
+                    format!("Too-big precision {n} specified for 'CAST'. Maximum is 6."),
+                ));
+            }
+            n as u8
+        } else {
+            0
+        };
+        Ok(JsonReturnType::Time(fsp))
+    } else if upper == "DATETIME" || upper.starts_with("DATETIME(") {
+        let fsp = if let Some(rest) = upper.strip_prefix("DATETIME(") {
+            let n = parse_paren_nums(rest).first().copied().unwrap_or(0);
+            if n > 6 {
+                return Err(ExecutorError::mysql(
+                    1426,
+                    "42000",
+                    format!("Too-big precision {n} specified for 'CAST'. Maximum is 6."),
+                ));
+            }
+            n as u8
+        } else {
+            0
+        };
+        Ok(JsonReturnType::DateTime(fsp))
+    } else if upper == "DECIMAL" || upper.starts_with("DECIMAL(") {
+        if let Some(rest) = upper.strip_prefix("DECIMAL(") {
+            let nums = parse_paren_nums(rest);
+            let precision = nums.first().copied().unwrap_or(10).min(65) as u8;
+            let scale = nums.get(1).copied().unwrap_or(0).min(30) as u8;
+            Ok(JsonReturnType::Decimal { precision, scale })
+        } else {
+            Ok(JsonReturnType::Decimal {
+                precision: 10,
+                scale: 0,
+            })
+        }
+    } else if upper == "BINARY" || upper.starts_with("BINARY(") {
+        let len = upper
+            .strip_prefix("BINARY(")
+            .and_then(|r| parse_paren_nums(r).first().copied())
+            .map(|n| n as usize);
+        Ok(JsonReturnType::Binary(len))
+    } else if upper == "CHAR" || upper.starts_with("CHAR(") || upper.starts_with("VARCHAR(") {
+        let len = upper
+            .find('(')
+            .and_then(|idx| parse_paren_nums(&upper[idx + 1..]).first().copied())
+            .map(|n| n as usize);
+        Ok(JsonReturnType::Char(len))
+    } else {
+        Ok(JsonReturnType::Char(Some(512)))
+    }
+}
+
+/// Action taken by `JSON_VALUE` / `JSON_TABLE` on empty match or conversion error.
+#[derive(Debug, Clone)]
+pub enum JsonOnBehavior {
+    Null,
+    Error,
+    Default(super::datum::Datum),
+}
+
+/// Coerce a default datum to `target` for `DEFAULT expr ON EMPTY/ON ERROR`.
+pub fn coerce_json_default_datum(
+    d: &super::datum::Datum,
+    target: &JsonReturnType,
+) -> crate::executor::error::ExecutorResult<super::datum::Datum> {
+    use super::datum::Datum;
+    use crate::catalog::DataType;
+    if d.is_null() {
+        return Ok(Datum::Null);
+    }
+    match target {
+        JsonReturnType::Json => match d {
+            Datum::Json(_) => Ok(d.clone()),
+            Datum::String(s) => parse_json_str_strict(s, 1, "json_value").map(Datum::Json),
+            other => Ok(Datum::Json(datum_to_json(other))),
+        },
+        JsonReturnType::Char(_) => Ok(Datum::String(d.to_display_string())),
+        JsonReturnType::Binary(_) => match d {
+            Datum::Bytes(_) => Ok(d.clone()),
+            other => Ok(Datum::Bytes(other.to_display_string().into_bytes())),
+        },
+        JsonReturnType::Signed => super::eval::eval_cast(d, &DataType::BigInt),
+        JsonReturnType::Unsigned => super::eval::eval_cast(d, &DataType::BigIntUnsigned),
+        JsonReturnType::Decimal { precision, scale } => super::eval::eval_cast(
+            d,
+            &DataType::Decimal {
+                precision: *precision,
+                scale: *scale,
+            },
+        ),
+        JsonReturnType::Float => super::eval::eval_cast(d, &DataType::Float),
+        JsonReturnType::Double => super::eval::eval_cast(d, &DataType::Double),
+        JsonReturnType::Date => {
+            let s = d.to_display_string();
+            let norm = super::coerce::normalize_mysql_temporal(
+                &s,
+                crate::sql::SqlMode::DEFAULT,
+                crate::catalog::TemporalKind::Date,
+            )
+            .unwrap_or(s);
+            Ok(Datum::String(norm))
+        }
+        JsonReturnType::Time(_) => Ok(Datum::String(d.to_display_string())),
+        JsonReturnType::DateTime(_) => super::eval::eval_cast(d, &DataType::Timestamp),
+        JsonReturnType::Year => super::eval::eval_cast(d, &DataType::BigInt),
+    }
+}
+
+/// Convert a single extracted JSON value into `target`.
+///
+/// Returns `Err(msg)` when the JSON value cannot fit or convert cleanly into
+/// `target` (e.g., compound value into numeric, negative into UNSIGNED,
+/// precision overflow, string exceeding `CHAR(n)`).
+pub fn convert_json_to_return_type(
+    val: &Value,
+    target: &JsonReturnType,
+    allow_compound_as_char: bool,
+) -> Result<super::datum::Datum, String> {
+    use super::datum::Datum;
+    if matches!(target, JsonReturnType::Json) {
+        return Ok(Datum::Json(val.clone()));
+    }
+    if val.is_null() {
+        return Ok(Datum::Null);
+    }
+    match target {
+        JsonReturnType::Json => unreachable!(),
+        JsonReturnType::Char(max_len) => {
+            let s = match val {
+                Value::String(st) => st.clone(),
+                Value::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+                Value::Number(n) => n.to_string(),
+                Value::Array(_) | Value::Object(_) => {
+                    if !allow_compound_as_char {
+                        return Err("cannot convert JSON array/object to CHAR".to_string());
+                    }
+                    format_mysql_json(val)
+                }
+                Value::Null => unreachable!(),
+            };
+            if let Some(limit) = max_len {
+                if s.chars().count() > *limit {
+                    return Err(format!("Data too long (max {limit})"));
+                }
+            }
+            Ok(Datum::String(s))
+        }
+        JsonReturnType::Binary(max_len) => {
+            let b = match val {
+                Value::String(st) => st.as_bytes().to_vec(),
+                Value::Bool(b) => {
+                    if *b {
+                        b"true".to_vec()
+                    } else {
+                        b"false".to_vec()
+                    }
+                }
+                Value::Number(n) => n.to_string().into_bytes(),
+                Value::Array(_) | Value::Object(_) => {
+                    if !allow_compound_as_char {
+                        return Err("cannot convert JSON array/object to BINARY".to_string());
+                    }
+                    format_mysql_json(val).into_bytes()
+                }
+                Value::Null => unreachable!(),
+            };
+            if let Some(limit) = max_len {
+                if b.len() > *limit {
+                    return Err(format!("Data too long (max {limit})"));
+                }
+            }
+            Ok(Datum::Bytes(b))
+        }
+        JsonReturnType::Signed => match val {
+            Value::Bool(b) => Ok(Datum::Int(i64::from(*b))),
+            Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Ok(Datum::Int(i))
+                } else if let Some(u) = n.as_u64() {
+                    i64::try_from(u)
+                        .map(Datum::Int)
+                        .map_err(|_| "BIGINT value is out of range".to_string())
+                } else if let Some(f) = n.as_f64() {
+                    let r = f.round();
+                    if r.is_finite() && r >= i64::MIN as f64 && r <= i64::MAX as f64 {
+                        Ok(Datum::Int(r as i64))
+                    } else {
+                        Err("BIGINT value is out of range".to_string())
+                    }
+                } else {
+                    Err("Invalid integer".to_string())
+                }
+            }
+            Value::String(s) => {
+                let t = s.trim();
+                if let Ok(i) = t.parse::<i64>() {
+                    Ok(Datum::Int(i))
+                } else if let Ok(f) = t.parse::<f64>() {
+                    let r = f.round();
+                    if r.is_finite() && r >= i64::MIN as f64 && r <= i64::MAX as f64 {
+                        Ok(Datum::Int(r as i64))
+                    } else {
+                        Err("BIGINT value is out of range".to_string())
+                    }
+                } else {
+                    Err(format!("Invalid integer value: '{s}'"))
+                }
+            }
+            _ => Err("Invalid JSON value for CAST to INTEGER".to_string()),
+        },
+        JsonReturnType::Unsigned => match val {
+            Value::Bool(b) => Ok(Datum::UnsignedInt(u64::from(*b))),
+            Value::Number(n) => {
+                if let Some(u) = n.as_u64() {
+                    Ok(Datum::UnsignedInt(u))
+                } else if let Some(i) = n.as_i64() {
+                    if i < 0 {
+                        Err("BIGINT UNSIGNED value is out of range".to_string())
+                    } else {
+                        Ok(Datum::UnsignedInt(i as u64))
+                    }
+                } else if let Some(f) = n.as_f64() {
+                    let r = f.round();
+                    if r.is_finite() && r >= 0.0 && r <= u64::MAX as f64 {
+                        Ok(Datum::UnsignedInt(r as u64))
+                    } else {
+                        Err("BIGINT UNSIGNED value is out of range".to_string())
+                    }
+                } else {
+                    Err("Invalid unsigned integer".to_string())
+                }
+            }
+            Value::String(s) => {
+                let t = s.trim();
+                if let Ok(u) = t.parse::<u64>() {
+                    Ok(Datum::UnsignedInt(u))
+                } else if let Ok(f) = t.parse::<f64>() {
+                    let r = f.round();
+                    if r.is_finite() && r >= 0.0 && r <= u64::MAX as f64 {
+                        Ok(Datum::UnsignedInt(r as u64))
+                    } else {
+                        Err("BIGINT UNSIGNED value is out of range".to_string())
+                    }
+                } else {
+                    Err(format!("Invalid unsigned integer value: '{s}'"))
+                }
+            }
+            _ => Err("Invalid JSON value for CAST to UNSIGNED".to_string()),
+        },
+        JsonReturnType::Decimal { precision, scale } => {
+            let num_str = match val {
+                Value::Bool(b) => if *b { "1" } else { "0" }.to_string(),
+                Value::Number(n) => n.to_string(),
+                Value::String(s) => s.trim().to_string(),
+                _ => return Err("Invalid JSON value for CAST to DECIMAL".to_string()),
+            };
+            let parsed_f = num_str
+                .parse::<f64>()
+                .map_err(|_| format!("Invalid DECIMAL value: '{num_str}'"))?;
+            if !parsed_f.is_finite() {
+                return Err("DECIMAL overflow".to_string());
+            }
+            let mult = 10_f64.powi(i32::from(*scale));
+            let scaled = (parsed_f * mult).round();
+            let max_abs = 10_f64.powi(i32::from(*precision));
+            if scaled.abs() >= max_abs {
+                return Err(format!(
+                    "Out of range value for DECIMAL({precision},{scale})"
+                ));
+            }
+            Ok(Datum::Decimal {
+                value: scaled as i128,
+                scale: *scale,
+            })
+        }
+        JsonReturnType::Float => {
+            let f = match val {
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Value::Number(n) => n.as_f64().ok_or_else(|| "Invalid float".to_string())?,
+                Value::String(s) => s
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("Invalid FLOAT value: '{s}'"))?,
+                _ => return Err("Invalid JSON value for CAST to FLOAT".to_string()),
+            };
+            let f32_v = f as f32;
+            if !f32_v.is_finite() {
+                return Err("FLOAT overflow".to_string());
+            }
+            Ok(Datum::Float(f64::from(f32_v)))
+        }
+        JsonReturnType::Double => {
+            let f = match val {
+                Value::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Value::Number(n) => n.as_f64().ok_or_else(|| "Invalid double".to_string())?,
+                Value::String(s) => s
+                    .trim()
+                    .parse::<f64>()
+                    .map_err(|_| format!("Invalid DOUBLE value: '{s}'"))?,
+                _ => return Err("Invalid JSON value for CAST to DOUBLE".to_string()),
+            };
+            if !f.is_finite() {
+                return Err("DOUBLE overflow".to_string());
+            }
+            Ok(Datum::Float(f))
+        }
+        JsonReturnType::Year => {
+            let y: i64 = match val {
+                Value::Number(n) => n
+                    .as_i64()
+                    .or_else(|| n.as_f64().map(|f| f.round() as i64))
+                    .ok_or_else(|| "Invalid YEAR".to_string())?,
+                Value::String(s) => s
+                    .trim()
+                    .parse::<i64>()
+                    .map_err(|_| format!("Invalid YEAR value: '{s}'"))?,
+                _ => return Err("Invalid JSON value for CAST to YEAR".to_string()),
+            };
+            let norm = if y == 0 {
+                0
+            } else if (1..=69).contains(&y) {
+                2000 + y
+            } else if (70..=99).contains(&y) {
+                1900 + y
+            } else if (1901..=2155).contains(&y) {
+                y
+            } else {
+                return Err(format!("Out of range YEAR value: {y}"));
+            };
+            Ok(Datum::Int(norm))
+        }
+        JsonReturnType::Date => {
+            let s = match val {
+                Value::String(st) => st.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err("Invalid JSON value for CAST to DATE".to_string()),
+            };
+            let norm = super::coerce::normalize_mysql_temporal(
+                &s,
+                crate::sql::SqlMode::DEFAULT,
+                crate::catalog::TemporalKind::Date,
+            )
+            .ok_or_else(|| format!("Invalid DATE value: '{s}'"))?;
+            Ok(Datum::String(norm))
+        }
+        JsonReturnType::Time(_fsp) => {
+            let s = match val {
+                Value::String(st) => st.trim().to_string(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err("Invalid JSON value for CAST to TIME".to_string()),
+            };
+            // Accept `[-][D ]HH:MM:SS[.fff]` or datetime's time portion.
+            let time_part = if let Some((_, t)) = s.split_once(' ') {
+                t.trim()
+            } else {
+                s.as_str()
+            };
+            let neg = time_part.starts_with('-');
+            let body = time_part.strip_prefix('-').unwrap_or(time_part);
+            let (hms, frac) = body
+                .split_once('.')
+                .map_or((body, None), |(a, b)| (a, Some(b)));
+            let parts: Vec<&str> = hms.split(':').collect();
+            if parts.len() != 3 {
+                return Err(format!("Invalid TIME value: '{s}'"));
+            }
+            let h: u32 = parts[0]
+                .parse()
+                .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
+            let m: u32 = parts[1]
+                .parse()
+                .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
+            let sec: u32 = parts[2]
+                .parse()
+                .map_err(|_| format!("Invalid TIME value: '{s}'"))?;
+            if h > 838 || m > 59 || sec > 59 {
+                return Err(format!("Invalid TIME value: '{s}'"));
+            }
+            let sign = if neg { "-" } else { "" };
+            let formatted = match frac {
+                Some(f) if !f.is_empty() && f.bytes().all(|b| b.is_ascii_digit()) => {
+                    format!("{sign}{h:02}:{m:02}:{sec:02}.{f}")
+                }
+                None => format!("{sign}{h:02}:{m:02}:{sec:02}"),
+                _ => return Err(format!("Invalid TIME value: '{s}'")),
+            };
+            Ok(Datum::String(formatted))
+        }
+        JsonReturnType::DateTime(_fsp) => {
+            let s = match val {
+                Value::String(st) => st.clone(),
+                Value::Number(n) => n.to_string(),
+                _ => return Err("Invalid JSON value for CAST to DATETIME".to_string()),
+            };
+            let norm = super::coerce::normalize_mysql_temporal(
+                &s,
+                crate::sql::SqlMode::DEFAULT,
+                crate::catalog::TemporalKind::Default,
+            )
+            .ok_or_else(|| format!("Invalid DATETIME value: '{s}'"))?;
+            Ok(Datum::String(norm))
+        }
+    }
+}
+
+/// Evaluate MySQL 8.0 `JSON_VALUE(doc, path [RETURNING type] [ON EMPTY] [ON ERROR])`.
+pub fn eval_json_value(
+    doc_arg: &super::datum::Datum,
+    path_arg: &super::datum::Datum,
+    type_spec: &str,
+    on_empty: &JsonOnBehavior,
+    on_error: &JsonOnBehavior,
+    vars: Option<&crate::server::session::UserVariables>,
+) -> crate::executor::error::ExecutorResult<super::datum::Datum> {
+    use super::datum::Datum;
+    use crate::executor::error::ExecutorError;
+
+    let target = parse_json_return_type(type_spec)?;
+    let doc = match parse_json_arg_strict(doc_arg, 1, "json_value") {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(Datum::Null),
+        Err(ExecutorError::Mysql {
+            code: 3141,
+            state,
+            message,
+        }) => match on_error {
+            JsonOnBehavior::Null => {
+                super::eval::push_eval_warning(vars, 3141, &state, &message);
+                return Ok(Datum::Null);
+            }
+            JsonOnBehavior::Default(d) => {
+                super::eval::push_eval_warning(vars, 3141, &state, &message);
+                return coerce_json_default_datum(d, &target);
+            }
+            JsonOnBehavior::Error => {
+                return Err(ExecutorError::mysql(3141, state, message));
+            }
+        },
+        Err(e) => return Err(e),
+    };
+    let Some(path) = parse_json_path_arg(path_arg)? else {
+        return Ok(Datum::Null);
+    };
+
+    let matches = json_extract_all(&doc, &path);
+    match matches.len() {
+        0 => match on_empty {
+            JsonOnBehavior::Null => Ok(Datum::Null),
+            JsonOnBehavior::Default(d) => coerce_json_default_datum(d, &target),
+            JsonOnBehavior::Error => Err(ExecutorError::mysql(
+                3665,
+                "22035",
+                "Missing value for JSON_TABLE column 'json_value'",
+            )),
+        },
+        1 => {
+            let val = matches[0];
+            match convert_json_to_return_type(val, &target, true) {
+                Ok(d) => Ok(d),
+                Err(msg) => match on_error {
+                    JsonOnBehavior::Null => Ok(Datum::Null),
+                    JsonOnBehavior::Default(d) => coerce_json_default_datum(d, &target),
+                    JsonOnBehavior::Error => Err(ExecutorError::mysql(3666, "2203F", msg)),
+                },
+            }
+        }
+        _ => match on_error {
+            JsonOnBehavior::Null => Ok(Datum::Null),
+            JsonOnBehavior::Default(d) => coerce_json_default_datum(d, &target),
+            JsonOnBehavior::Error => Err(ExecutorError::mysql(
+                3967,
+                "22034",
+                "More than one value was found by 'json_value' on the specified path.",
+            )),
+        },
+    }
+}
+
 /// Strictly parse a JSON function argument per MySQL 8.0:
 /// - `Datum::Null` -> `Ok(None)`
 /// - `Datum::Json(v)` -> validates depth & key lengths and returns `Ok(Some(v))`
@@ -1696,5 +2243,97 @@ mod tests {
         // Invalid regex pattern is silently ignored (RapidJSON behavior)
         let bad_regex = serde_json::json!({"type": "string", "pattern": "("});
         assert!(validate_json_schema_detailed(&bad_regex, &serde_json::json!("abc")).is_ok());
+    }
+
+    #[test]
+    fn test_eval_json_value_on_empty_and_on_error() {
+        use super::super::datum::Datum;
+        let doc = Datum::String(r#"["abc", "def"]"#.to_string());
+        let path = Datum::String("$[*]".to_string());
+
+        // Multiple matches: NULL ON ERROR (default)
+        assert_eq!(
+            eval_json_value(
+                &doc,
+                &path,
+                "",
+                &JsonOnBehavior::Null,
+                &JsonOnBehavior::Null,
+                None
+            )
+            .unwrap(),
+            Datum::Null
+        );
+        // Multiple matches: DEFAULT ON ERROR
+        assert_eq!(
+            eval_json_value(
+                &doc,
+                &path,
+                "",
+                &JsonOnBehavior::Null,
+                &JsonOnBehavior::Default(Datum::String("err".to_string())),
+                None,
+            )
+            .unwrap(),
+            Datum::String("err".to_string())
+        );
+        // Multiple matches: ERROR ON ERROR -> 3967
+        let err = eval_json_value(
+            &doc,
+            &path,
+            "",
+            &JsonOnBehavior::Null,
+            &JsonOnBehavior::Error,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::executor::error::ExecutorError::Mysql { code: 3967, .. }
+        ));
+
+        // Missing path: DEFAULT ON EMPTY & ERROR ON EMPTY -> 3665
+        let obj = Datum::String(r#"{"a": 1}"#.to_string());
+        let miss = Datum::String("$.missing".to_string());
+        assert_eq!(
+            eval_json_value(
+                &obj,
+                &miss,
+                "SIGNED",
+                &JsonOnBehavior::Default(Datum::Int(42)),
+                &JsonOnBehavior::Null,
+                None,
+            )
+            .unwrap(),
+            Datum::Int(42)
+        );
+        let err = eval_json_value(
+            &obj,
+            &miss,
+            "SIGNED",
+            &JsonOnBehavior::Error,
+            &JsonOnBehavior::Null,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            crate::executor::error::ExecutorError::Mysql { code: 3665, .. }
+        ));
+
+        // Negative into UNSIGNED triggers ON ERROR
+        let neg = Datum::String(r#"{"x": -123.45}"#.to_string());
+        assert_eq!(
+            eval_json_value(
+                &neg,
+                &Datum::String("$.x".to_string()),
+                "UNSIGNED",
+                &JsonOnBehavior::Null,
+                &JsonOnBehavior::Null,
+                None,
+            )
+            .unwrap(),
+            Datum::Null
+        );
     }
 }

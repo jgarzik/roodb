@@ -7091,7 +7091,7 @@ impl<'a> Resolver<'a> {
 
                 // MySQL 8.0 grammar requires the path argument of JSON_VALUE to be
                 // a string literal (e.g. `JSON_VALUE('{}', NULL)` is error 1064).
-                if name == "JSON_VALUE"
+                if (name == "JSON_VALUE" || name == "_ROODB_JSON_VALUE")
                     && args
                         .get(1)
                         .is_some_and(|a| !matches!(a, ResolvedExpr::Literal(Literal::String(_))))
@@ -7100,6 +7100,16 @@ impl<'a> Resolver<'a> {
                         "You have an error in your SQL syntax; JSON_VALUE path must be a string literal"
                             .to_string(),
                     ));
+                }
+                if name == "_ROODB_JSON_VALUE" {
+                    if let Some(ResolvedExpr::Literal(Literal::String(spec))) = args.get(2) {
+                        if let Err(crate::executor::ExecutorError::Mysql {
+                            code, message, ..
+                        }) = crate::executor::json::parse_json_return_type(spec)
+                        {
+                            return Err(SqlError::mysql(code, "42000", message));
+                        }
+                    }
                 }
 
                 // Validate collation compatibility across string-combining/comparing functions
@@ -13076,6 +13086,7 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
 
         // 2..=4 arguments
         "JSON_VALUE" => (2, 4),
+        "_ROODB_JSON_VALUE" => (7, 7),
 
         // 2..=5 / 2..=6 arguments
         "REGEXP_SUBSTR" => (2, 5),
@@ -13227,6 +13238,29 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         | "JSON_SEARCH"
         | "JSON_PRETTY" => Ok(DataType::Json),
         "JSON_QUOTE" | "JSON_UNQUOTE" | "JSON_TYPE" | "JSON_VALUE" => Ok(DataType::Text),
+        "_ROODB_JSON_VALUE" => {
+            let spec = match args.get(2) {
+                Some(ResolvedExpr::Literal(Literal::String(s))) => s.as_str(),
+                _ => "",
+            };
+            use crate::executor::json::{parse_json_return_type, JsonReturnType};
+            match parse_json_return_type(spec) {
+                Ok(JsonReturnType::Json) => Ok(DataType::Json),
+                Ok(JsonReturnType::Signed) => Ok(DataType::BigInt),
+                Ok(JsonReturnType::Unsigned) => Ok(DataType::BigIntUnsigned),
+                Ok(JsonReturnType::Float) => Ok(DataType::Float),
+                Ok(JsonReturnType::Double) => Ok(DataType::Double),
+                Ok(JsonReturnType::Decimal { precision, scale }) => {
+                    Ok(DataType::Decimal { precision, scale })
+                }
+                Ok(JsonReturnType::Date) => Ok(DataType::Text),
+                Ok(JsonReturnType::DateTime(_)) => Ok(DataType::Timestamp),
+                Ok(JsonReturnType::Year) => Ok(DataType::SmallInt),
+                Ok(JsonReturnType::Binary(_)) => Ok(DataType::Blob),
+                Ok(JsonReturnType::Char(Some(n))) => Ok(DataType::Varchar(n as u32)),
+                _ => Ok(DataType::Text),
+            }
+        }
         "JSON_VALID" | "JSON_CONTAINS" | "JSON_CONTAINS_PATH" | "JSON_OVERLAPS" | "JSON_LENGTH"
         | "JSON_DEPTH" | "JSON_STORAGE_SIZE" | "JSON_STORAGE_FREE" => Ok(DataType::BigInt),
         "JSON_SCHEMA_VALID" | "JSON_SCHEMA_VALIDATION_REPORT" => {

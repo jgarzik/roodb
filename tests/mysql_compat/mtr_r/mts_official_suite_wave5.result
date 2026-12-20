@@ -220,6 +220,11 @@ JSON_SCHEMA_VALID('{"type": "object"}', '{"a": 1}')
 1
 # === 10. JSON_VALUE 3141/3143, scalar extraction, and RETURNING ===
 SELECT JSON_VALUE('not json', '$');
+JSON_VALUE('not json', '$')
+NULL
+Warnings:
+Warning	3141	Invalid JSON text in argument 1 to function json_value: "Invalid value." at position 1.
+SELECT JSON_VALUE('not json', '$' ERROR ON ERROR);
 ERROR 22032: Invalid JSON text in argument 1 to function json_value: "Invalid value." at position 1.
 SELECT JSON_VALUE('{"a": 1}', 'bad_path');
 ERROR 42000: Invalid JSON path expression. The error is around character position 1.
@@ -228,7 +233,7 @@ JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.arr') AS ar
 JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.b') AS bool_val,
 JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.n') AS num_val;
 obj_val	arr_val	bool_val	num_val
-NULL	NULL	true	42
+{"x": 1}	[1, 2]	true	42
 SELECT JSON_VALUE('{"b": true}', '$.b' RETURNING SIGNED) AS b_signed,
 JSON_VALUE('{"b": false}', '$.b' RETURNING SIGNED) AS f_signed,
 JSON_VALUE('{"d": 123.45}', '$.d' RETURNING DECIMAL(10,2)) AS d_dec,

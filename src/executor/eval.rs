@@ -6493,52 +6493,36 @@ pub(crate) fn eval_function_upper(
                     "JSON_VALUE requires 2 arguments".to_string(),
                 ));
             }
-            if args[0].is_null() || args[1].is_null() {
-                return Ok(Datum::Null);
+            crate::executor::json::eval_json_value(
+                &args[0],
+                &args[1],
+                "",
+                &crate::executor::json::JsonOnBehavior::Null,
+                &crate::executor::json::JsonOnBehavior::Null,
+                vars,
+            )
+        }
+
+        "_ROODB_JSON_VALUE" => {
+            if args.len() != 7 {
+                return Err(ExecutorError::InvalidOperation(
+                    "_ROODB_JSON_VALUE requires 7 arguments".to_string(),
+                ));
             }
-            let typed_scalar = args.len() == 3;
-            let Some(doc) =
-                crate::executor::json::parse_json_arg_strict(&args[0], 1, "json_value")?
-            else {
-                return Ok(Datum::Null);
+            let type_spec = args[2].to_display_string();
+            let parse_behavior = |mode_datum: &Datum, def_datum: &Datum| match mode_datum
+                .to_display_string()
+                .as_str()
+            {
+                "ERROR" => crate::executor::json::JsonOnBehavior::Error,
+                "DEFAULT" => crate::executor::json::JsonOnBehavior::Default(def_datum.clone()),
+                _ => crate::executor::json::JsonOnBehavior::Null,
             };
-            let Some(path) = crate::executor::json::parse_json_path_arg(&args[1])? else {
-                return Ok(Datum::Null);
-            };
-            match crate::executor::json::json_extract(&doc, &path) {
-                Some(serde_json::Value::String(s)) => Ok(Datum::String(s.clone())),
-                Some(serde_json::Value::Number(n)) => {
-                    if typed_scalar {
-                        if let Some(i) = n.as_i64() {
-                            Ok(Datum::Int(i))
-                        } else if let Some(u) = n.as_u64() {
-                            Ok(Datum::UnsignedInt(u))
-                        } else if let Some(f) = n.as_f64() {
-                            Ok(Datum::Float(f))
-                        } else {
-                            Ok(Datum::String(n.to_string()))
-                        }
-                    } else {
-                        Ok(Datum::String(n.to_string()))
-                    }
-                }
-                Some(serde_json::Value::Bool(b)) => {
-                    if typed_scalar {
-                        Ok(Datum::Bool(*b))
-                    } else {
-                        Ok(Datum::String(if *b {
-                            "true".to_string()
-                        } else {
-                            "false".to_string()
-                        }))
-                    }
-                }
-                Some(serde_json::Value::Null) => Ok(Datum::Null),
-                // MySQL JSON_VALUE extracts scalars only; objects/arrays default to NULL (NULL ON ERROR)
-                Some(serde_json::Value::Array(_) | serde_json::Value::Object(_)) | None => {
-                    Ok(Datum::Null)
-                }
-            }
+            let on_empty = parse_behavior(&args[3], &args[4]);
+            let on_error = parse_behavior(&args[5], &args[6]);
+            crate::executor::json::eval_json_value(
+                &args[0], &args[1], &type_spec, &on_empty, &on_error, vars,
+            )
         }
 
         "JSON_KEYS" => {
@@ -7320,6 +7304,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "JSON_REMOVE",
     "JSON_REPLACE",
     "_ROODB_CONVERT_USING",
+    "_ROODB_JSON_VALUE",
     "JSON_SCHEMA_VALID",
     "JSON_SCHEMA_VALIDATION_REPORT",
     "JSON_SEARCH",
