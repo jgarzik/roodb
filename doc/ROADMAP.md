@@ -48,14 +48,15 @@ implementation effort.
   `COM_SET_OPTION`) for migration tools and SQL scripts.
 - [ ] Configurable TLS (`require_secure_transport`) so plaintext connections
   work when TLS is not required.
-- [ ] Core `JSON` query, indexing, and coercion features: `JSON_TABLE(...)`,
-  `JSON_VALUE(... RETURNING type [NULL|ERROR|DEFAULT expr ON EMPTY|ON ERROR])`,
-  `MEMBER OF (json_array)`, multi-valued array indexes
-  (`INDEX ((CAST(... AS type ARRAY)))`), JSON scalar subtyping (`UNSIGNED`,
-  `DECIMAL`, temporal, opaque) and MySQL JSON comparison precedence, path
-  `last`/`last-N` and slice ranges (`[1 to 3]`), wildcard/vacuous path errors
-  (`3149`, `3153`), max depth `100` (`3157`), exact parse error messages and
-  byte offsets, `JSON_MERGE` alias, and `JSON_SEARCH` escape/multi-path args.
+- [x] `JSON_TABLE(...)` table-valued function (standalone and correlated joins)
+  and `JSON_VALUE(... RETURNING type [NULL|ERROR|DEFAULT expr ON EMPTY|ON
+  ERROR])`, plus wildcard/vacuous path errors (`3149`, `3153`), max depth `100`
+  (`3157`), and exact RapidJSON parse error messages and byte offsets.
+- [ ] Remaining core `JSON` features: `MEMBER OF (json_array)`, multi-valued
+  array indexes (`INDEX ((CAST(... AS type ARRAY)))`), JSON scalar subtyping
+  (`UNSIGNED`, `DECIMAL`, temporal, opaque) and MySQL JSON comparison
+  precedence, path `last`/`last-N` and slice ranges (`[1 to 3]`), `JSON_MERGE`
+  alias, and `JSON_SEARCH` escape/multi-path args.
 - [ ] Functional (expression) indexes (`INDEX ((expr))`) and `PRIMARY KEY`
   prefix and `DESC` key parts.
 - [ ] Table partitioning (`PARTITION BY RANGE/LIST/HASH/KEY [COLUMNS]`,
@@ -143,9 +144,10 @@ implementation effort.
   GROUP|TIES|NO OTHERS}`, `RANGE INTERVAL` temporal frames, `IGNORE NULLS` /
   `RESPECT NULLS`, `FROM FIRST` / `FROM LAST`, and `BIT_AND`/`BIT_OR`/`BIT_XOR`
   as window functions.
+- [x] `ALTER TABLE ... WITH VALIDATION | WITHOUT VALIDATION` (plus error
+  `1221`).
 - [ ] Query, DDL, and optimizer completeness: `TABLE tbl [...]` and
   `VALUES ROW(...)` standalone statements, `CHECKSUM TABLE t [QUICK|EXTENDED]`,
-  `ALTER TABLE ... WITH VALIDATION | WITHOUT VALIDATION` (plus error `1221`),
   `CREATE/ALTER VIEW ALGORITHM={MERGE|TEMPTABLE}` persistence and enforcement,
   `SELECT ... INTO DUMPFILE`, `LOAD XML`, `N'...'` national string literals,
   compound `INTERVAL` units (`YEAR_MONTH`, `DAY_SECOND`, etc.), column

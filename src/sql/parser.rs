@@ -1769,7 +1769,48 @@ impl Parser {
     /// Parse a single SQL statement
     pub fn parse_one(sql: &str) -> SqlResult<Statement> {
         // Normalize MySQL-specific syntax that sqlparser doesn't handle
-        let normalized = Self::normalize_mysql_syntax(sql);
+        let mut normalized = Self::normalize_mysql_syntax(sql);
+        // Handle MySQL `ALTER TABLE ... [,] {WITH | WITHOUT} VALIDATION`.
+        // MySQL 8.0 only permits WITH/WITHOUT VALIDATION alongside ADD/CHANGE/MODIFY
+        // column operations; otherwise it raises ER_WRONG_USAGE (1221).
+        if contains_ascii_ci(&normalized, "ALTER") && contains_ascii_ci(&normalized, "VALIDATION") {
+            let trimmed_s = normalized.trim_end().trim_end_matches(';').trim_end();
+            let upper = trimmed_s.to_ascii_uppercase();
+            let suffix = if upper.ends_with("WITHOUT VALIDATION") {
+                Some(("WITHOUT VALIDATION", "WITHOUT VALIDATION".len()))
+            } else if upper.ends_with("WITH VALIDATION") {
+                Some(("WITH VALIDATION", "WITH VALIDATION".len()))
+            } else {
+                None
+            };
+            if let Some((clause_name, clen)) = suffix {
+                let before = trimmed_s[..trimmed_s.len() - clen].trim_end();
+                let before_clean = before.trim_end_matches(',').trim_end();
+                let before_upper = before_clean.to_ascii_uppercase();
+                let is_alter_table = before_upper.starts_with("ALTER TABLE ")
+                    || before_upper.starts_with("ALTER IGNORE TABLE ");
+                if is_alter_table {
+                    let has_col_op = before_upper.contains(" ADD COLUMN ")
+                        || before_upper.contains(" CHANGE ")
+                        || before_upper.contains(" MODIFY ")
+                        || (before_upper.contains(" ADD ")
+                            && !before_upper.contains(" ADD INDEX ")
+                            && !before_upper.contains(" ADD KEY ")
+                            && !before_upper.contains(" ADD UNIQUE ")
+                            && !before_upper.contains(" ADD PRIMARY ")
+                            && !before_upper.contains(" ADD CONSTRAINT ")
+                            && !before_upper.contains(" ADD FOREIGN "));
+                    if !has_col_op {
+                        return Err(SqlError::mysql(
+                            1221,
+                            "HY000",
+                            format!("Incorrect usage of ALTER TABLE and {clause_name}"),
+                        ));
+                    }
+                    normalized = Cow::Owned(before_clean.to_string());
+                }
+            }
+        }
         // Reject CREATE FULLTEXT/SPATIAL INDEX explicitly with MySQL error 1235.
         {
             let mut words = normalized.split_whitespace();

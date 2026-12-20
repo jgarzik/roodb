@@ -2428,7 +2428,12 @@ fn coerce_timestamp(
             }
         }
         Datum::Int(n) => {
-            let raw = n.to_string();
+            // MySQL 8.0 accepts 5-digit positive integers like `30304` as `030304` (2003-03-04).
+            let raw = if (10_000..100_000).contains(&n) {
+                format!("{n:06}")
+            } else {
+                n.to_string()
+            };
             let fsp = meta.fsp.unwrap_or(0).min(6);
             match parse_mysql_temporal_meta_fsp(&raw, ctx.sql_mode, meta.temporal_kind, fsp) {
                 Ok(parsed) => {
@@ -2445,7 +2450,11 @@ fn coerce_timestamp(
             }
         }
         Datum::UnsignedInt(n) => {
-            let raw = n.to_string();
+            let raw = if (10_000..100_000).contains(&n) {
+                format!("{n:06}")
+            } else {
+                n.to_string()
+            };
             let fsp = meta.fsp.unwrap_or(0).min(6);
             match parse_mysql_temporal_meta_fsp(&raw, ctx.sql_mode, meta.temporal_kind, fsp) {
                 Ok(parsed) => {

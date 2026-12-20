@@ -7801,7 +7801,13 @@ impl<'a> Resolver<'a> {
                     })?;
                 self.warn_deprecated_charset_collation(Some(cs_name), None);
                 let inner = self.resolve_expr(value, scope)?;
-                let decoded = if cs != crate::collation::CharsetId::Binary {
+                let decoded = if matches!(
+                    cs,
+                    crate::collation::CharsetId::Ucs2
+                        | crate::collation::CharsetId::Utf16
+                        | crate::collation::CharsetId::Utf16le
+                        | crate::collation::CharsetId::Utf32
+                ) {
                     if let ResolvedExpr::Literal(Literal::Blob(ref b)) = inner {
                         let s = match cs {
                             crate::collation::CharsetId::Ucs2
@@ -7819,13 +7825,7 @@ impl<'a> Resolver<'a> {
                                 }
                                 out
                             }
-                            crate::collation::CharsetId::Cp932 => {
-                                encoding_rs::SHIFT_JIS.decode(b).0.into_owned()
-                            }
-                            crate::collation::CharsetId::Latin1 => {
-                                encoding_rs::WINDOWS_1252.decode(b).0.into_owned()
-                            }
-                            _ => String::from_utf8_lossy(b).into_owned(),
+                            _ => unreachable!(),
                         };
                         ResolvedExpr::Literal(Literal::String(s))
                     } else {

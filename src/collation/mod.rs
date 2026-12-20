@@ -272,6 +272,7 @@ impl CharsetId {
     pub fn encode_wire_str(self, s: &str) -> std::borrow::Cow<'_, [u8]> {
         match self {
             Self::Cp932 => encoding_rs::SHIFT_JIS.encode(s).0,
+            Self::Latin1 => encoding_rs::WINDOWS_1252.encode(s).0,
             _ => std::borrow::Cow::Borrowed(s.as_bytes()),
         }
     }

@@ -1216,8 +1216,11 @@ fn parse_show_privileges(cur: &mut Cursor<'_>) -> Result<AclStatement, String> {
 pub fn extract_view_check_option(sql: &str) -> (crate::catalog::ViewCheckOption, String) {
     use crate::catalog::ViewCheckOption;
     let trimmed = sql.trim_end().trim_end_matches(';').trim_end();
-    // Quick bailout when "OPTION" is not at the end.
-    if trimmed.len() < 12 || !trimmed[trimmed.len() - 6..].eq_ignore_ascii_case("OPTION") {
+    // Quick bailout when "OPTION" is not at the end (slice bytes to stay
+    // UTF-8 char-boundary safe when trailing characters are multi-byte).
+    if trimmed.len() < 12
+        || !trimmed.as_bytes()[trimmed.len() - 6..].eq_ignore_ascii_case(b"OPTION")
+    {
         return (ViewCheckOption::None, sql.to_string());
     }
     // Tokenize trailing words outside quotes by scanning forward from start so
@@ -1799,5 +1802,19 @@ mod tests {
         assert!(stripped.contains("VIEW v1 AS SELECT 1"));
         assert!(!stripped.to_ascii_uppercase().contains("DEFINER"));
         assert!(!stripped.to_ascii_uppercase().contains("INVOKER"));
+    }
+
+    #[test]
+    fn test_extract_view_check_option_multibyte_utf8() {
+        // Must not panic when `trimmed.len() - 6` lands inside a multi-byte UTF-8 char.
+        let sql = "CREATE TABLE t1 ( gc VARCHAR( 20 ) charset latin1 GENERATED ALWAYS AS ( 'Å' ) )";
+        let (opt, out) = extract_view_check_option(sql);
+        assert_eq!(opt, crate::catalog::ViewCheckOption::None);
+        assert_eq!(out, sql);
+
+        let (opt, stripped) =
+            extract_view_check_option("CREATE VIEW v AS SELECT 'Å' WITH LOCAL CHECK OPTION;");
+        assert_eq!(opt, crate::catalog::ViewCheckOption::Local);
+        assert_eq!(stripped, "CREATE VIEW v AS SELECT 'Å'");
     }
 }

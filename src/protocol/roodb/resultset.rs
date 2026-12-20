@@ -399,7 +399,12 @@ pub fn encode_text_row_with_columns_and_charset(
     columns: &[OutputColumn],
     result_charset: Option<crate::collation::CharsetId>,
 ) -> Vec<u8> {
-    let transcode_cs = result_charset.filter(|cs| *cs == crate::collation::CharsetId::Cp932);
+    let transcode_cs = result_charset.filter(|cs| {
+        matches!(
+            cs,
+            crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1
+        )
+    });
     if columns.is_empty() && transcode_cs.is_none() {
         return encode_text_row(row);
     }

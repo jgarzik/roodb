@@ -212,10 +212,16 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
         for (i, col) in columns.iter().enumerate() {
             let tbl = tables.get(i).map(String::as_str).unwrap_or("");
             let mut def = ColumnDefinition41::from_output_column(col, tbl, schema);
-            if self.result_charset == Some(crate::collation::CharsetId::Cp932)
-                && def.character_set != crate::collation::CollationId::Binary.id()
-            {
-                def.character_set = crate::collation::CollationId::Cp932JapaneseCi.id();
+            if def.character_set != crate::collation::CollationId::Binary.id() {
+                match self.result_charset {
+                    Some(crate::collation::CharsetId::Cp932) => {
+                        def.character_set = crate::collation::CollationId::Cp932JapaneseCi.id();
+                    }
+                    Some(crate::collation::CharsetId::Latin1) => {
+                        def.character_set = crate::collation::CollationId::Latin1SwedishCi.id();
+                    }
+                    _ => {}
+                }
             }
             self.packet(&def.encode());
         }
@@ -243,7 +249,13 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
         let packet = match self.format {
             RowFormat::Text
                 if self.columns.is_empty()
-                    && self.result_charset != Some(crate::collation::CharsetId::Cp932) =>
+                    && !matches!(
+                        self.result_charset,
+                        Some(
+                            crate::collation::CharsetId::Cp932
+                                | crate::collation::CharsetId::Latin1
+                        )
+                    ) =>
             {
                 encode_text_row(row)
             }

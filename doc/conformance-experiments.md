@@ -186,3 +186,31 @@ Other suites at baseline (`2bb35d4`):
 - **Next experiment:** Drive high-ROI `gcol` and `engines/iuds` tests
   (`gcol_bugfixes_latin1`, `gcol_select_innodb`, `gcol_keys_innodb`,
   `type_bit_iuds`, `insert_calendar`, `update_delete_calendar`).
+
+## Experiment 6: UTF-8/sort regression fixes, `latin1` wire encoding, 5-digit `DATE`, and `WITH/WITHOUT VALIDATION` (`gcol`, `engines/iuds`)
+
+- **Hypothesis:** Fixing the UTF-8 char-boundary panic in
+  `extract_view_check_option`, restoring ASCII sort order in
+  `BUILTIN_FUNCTIONS`, scoping charset-introducer hex decoding to multi-byte
+  Unicode charsets, adding `latin1` outbound wire transcoding, zero-padding
+  5-digit positive integers for `DATE` coercion, and supporting `ALTER TABLE
+  ... WITH/WITHOUT VALIDATION` (with MySQL error `1221` when not paired with
+  column ADD/CHANGE/MODIFY) will resolve the `gcol_bugfixes_latin1` timeout and
+  `strings_charsets_update_delete` regression while advancing `gcol_keys_innodb`,
+  `gcol_select_innodb`, and `gcol_supported_sql_funcs_innodb`.
+- **Changes:** Byte-sliced suffix check in `src/sql/acl_stmt.rs` (+ unit test);
+  moved `_ROODB_CONVERT_USING` / `_ROODB_JSON_VALUE` into ASCII-sorted position
+  in `BUILTIN_FUNCTIONS`; restricted resolve-time `Literal::Blob` decoding in
+  `src/sql/resolver.rs` to `Ucs2`/`Utf16`/`Utf16le`/`Utf32`; added `Latin1`
+  CP1252 outbound transcoding in `src/collation/mod.rs` and
+  `src/protocol/roodb/{resultset.rs,sink.rs}`; zero-padded 5-digit integers in
+  `src/executor/coerce.rs`; parsed and validated `ALTER TABLE ... WITH/WITHOUT
+  VALIDATION` in `src/sql/parser.rs`.
+- **Result:** Confirmed. `engines/iuds/strings_charsets_update_delete` returns
+  to PASS (`engines/iuds`: 11/16), `gcol_bugfixes_latin1` completes in 0.03s
+  with matching `HEX(gc)` under both `latin1` and `utf8`,
+  `gcol_supported_sql_funcs_innodb` runs to completion, `gcol_keys_innodb`
+  advances from line 438 to line 703, and `gcol_select_innodb` clears the line
+  884 `WITH VALIDATION` error `1221` check. Curated MTR passes 215/215 (100%).
+- **Next experiment:** Inspect `engines/iuds/type_bit_iuds` (`BIT` vs string
+  comparison) and prepare fresh-eyes self-review of `main..updates`.
