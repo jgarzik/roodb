@@ -1426,9 +1426,9 @@ fn coerce_float(
     }
 
     let mut stored = if matches!(data_type, DataType::Float) {
-        (val as f32) as f64
+        (effective_val as f32) as f64
     } else {
-        val
+        effective_val
     };
     if stored == 0.0 {
         stored = 0.0;

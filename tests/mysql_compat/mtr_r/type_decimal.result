@@ -117,7 +117,7 @@ i	a	b
 SELECT i, ROUND(SUM(d1), 2) AS a, ROUND(SUM(d2), 2) AS b FROM t1 GROUP BY i
 HAVING a <> b ORDER BY i;
 i	a	b
-6	-51.4	0
+6	-51.40	0.00
 DROP TABLE t1;
 SELECT 1.5 + 2.5;
 1.5 + 2.5

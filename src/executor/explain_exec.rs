@@ -1936,11 +1936,20 @@ fn format_note_expr(expr: &ResolvedExpr, default_db: &str, tables: &[TableName])
             {
                 return format_note_expr(&args[0], default_db, tables);
             }
+            let display_name = if name.eq_ignore_ascii_case("__ROUND_VARSCALE") {
+                "round".to_string()
+            } else if name.eq_ignore_ascii_case("__TRUNCATE_VARSCALE") {
+                "truncate".to_string()
+            } else if name.eq_ignore_ascii_case("__HEX_SINGLE_BYTE") {
+                "hex".to_string()
+            } else {
+                name.to_ascii_lowercase()
+            };
             let rendered_args: Vec<String> = args
                 .iter()
                 .map(|a| format_note_expr(a, default_db, tables))
                 .collect();
-            format!("{}({})", name.to_ascii_lowercase(), rendered_args.join(","))
+            format!("{display_name}({})", rendered_args.join(","))
         }
         ResolvedExpr::Between {
             expr: inner,

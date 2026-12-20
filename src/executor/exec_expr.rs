@@ -762,7 +762,16 @@ impl ExecExpr {
                             _ => None,
                         }
                     }
-                    if is_time_col(left) || is_time_col(right) {
+                    let is_invalid_time_str_lit = |e: &ResolvedExpr| {
+                        matches!(
+                            e,
+                            ResolvedExpr::Literal(Literal::String(s))
+                                if crate::executor::coerce::parse_mysql_time_micros(s).is_none()
+                        )
+                    };
+                    if (is_time_col(left) && !is_invalid_time_str_lit(right))
+                        || (is_time_col(right) && !is_invalid_time_str_lit(left))
+                    {
                         l = wrap_fn("__TIME_TO_SORT_INT", l);
                         r = wrap_fn("__TIME_TO_SORT_INT", r);
                     } else if let (Some((members, ecol)), true) =

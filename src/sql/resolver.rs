@@ -6633,7 +6633,25 @@ impl<'a> Resolver<'a> {
                     crate::collation::derive_collation_many(&attrs, &name, for_cmp)?;
                 }
 
-                let name = if name == "HEX" && args.len() == 1 {
+                let is_const_literal = |e: &ResolvedExpr| match e {
+                    ResolvedExpr::Literal(_) => true,
+                    ResolvedExpr::UnaryOp {
+                        op: UnaryOp::Neg | UnaryOp::Plus,
+                        expr: inner,
+                        ..
+                    } => matches!(inner.as_ref(), ResolvedExpr::Literal(_)),
+                    _ => false,
+                };
+                let name = if (name == "ROUND" || name == "TRUNCATE")
+                    && args.len() == 2
+                    && !is_const_literal(&args[1])
+                {
+                    if name == "ROUND" {
+                        "__ROUND_VARSCALE".to_string()
+                    } else {
+                        "__TRUNCATE_VARSCALE".to_string()
+                    }
+                } else if name == "HEX" && args.len() == 1 {
                     let cs = args[0]
                         .collation_attr(self.connection_collation)
                         .collation
@@ -9502,10 +9520,13 @@ fn resolve_data_type(dt: &sp::DataType, column: &str) -> SqlResult<DataType> {
                     }
                     if *s as u64 > *p {
                         // FLOAT(M,D) with D>M → error 1427
-                        return Err(SqlError::InvalidOperation(format!(
-                            "Too big scale {} specified for column. Maximum is {}.",
-                            s, p
-                        )));
+                        return Err(SqlError::mysql(
+                            1427,
+                            "42000",
+                            format!(
+                                "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '{column}')."
+                            ),
+                        ));
                     }
                     // FLOAT(M,D): M is display width (max 255)
                     if *p > 255 {
@@ -9533,10 +9554,13 @@ fn resolve_data_type(dt: &sp::DataType, column: &str) -> SqlResult<DataType> {
                     )));
                 }
                 if *s as u64 > *p {
-                    return Err(SqlError::InvalidOperation(format!(
-                        "Too big scale {} specified for column. Maximum is {}.",
-                        s, p
-                    )));
+                    return Err(SqlError::mysql(
+                        1427,
+                        "42000",
+                        format!(
+                            "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '{column}')."
+                        ),
+                    ));
                 }
                 // DOUBLE(M,D): M is display width (max 255)
                 if *p > 255 {
@@ -11484,6 +11508,26 @@ impl<'a> Resolver<'a> {
         let ResolvedExpr::Column(c) = col_side else {
             return;
         };
+        if c.data_type == DataType::Text && c.type_meta.text_kind == crate::catalog::TextKind::Time
+        {
+            if let ResolvedExpr::Literal(Literal::String(s)) = lit_side {
+                let fsp = c.type_meta.fsp.unwrap_or(0).min(6);
+                let d = crate::executor::datum::Datum::String(s.clone());
+                if let Ok(formatted) = crate::executor::coerce::cast_datum_to_time(&d, fsp) {
+                    *s = formatted;
+                } else if crate::executor::coerce::parse_mysql_time_micros(s).is_none() {
+                    self.push_warning(
+                        1292,
+                        "22007",
+                        format!(
+                            "Incorrect time value: '{}' for column '{}' at row 1",
+                            s, c.name
+                        ),
+                    );
+                }
+            }
+            return;
+        }
         if c.data_type != DataType::Timestamp {
             return;
         }

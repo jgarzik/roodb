@@ -169,9 +169,9 @@ GROUP BY p.dept_id
 ORDER BY d.id;
 department	avg_salary	total_hours
 Engineering	108333.33	400
-Marketing	77500	90
+Marketing	77500.00	90
 Sales	81666.67	255
-Support	66500	210
+Support	66500.00	210
 # --- Derived table with HAVING ---
 SELECT d.name, sub.high_earners
 FROM departments d
@@ -215,10 +215,10 @@ ORDER BY e.id;
 name	salary	diff_from_avg	dept_avg
 Alice	120000.00	34200.000000	108333.33
 Charlie	110000.00	24200.000000	108333.33
-Diana	80000.00	-5800.000000	77500
+Diana	80000.00	-5800.000000	77500.00
 Frank	85000.00	-800.000000	81666.67
 Grace	90000.00	4200.000000	81666.67
-Jack	68000.00	-17800.000000	66500
+Jack	68000.00	-17800.000000	66500.00
 # --- Derived table with DISTINCT ---
 SELECT DISTINCT sub.dept_id, sub.project_name
 FROM (

@@ -626,21 +626,33 @@ impl PhysicalPlan {
 
             PhysicalPlan::Filter { input, .. } => input.output_columns_with_collation(conn_col),
 
-            PhysicalPlan::Project { expressions, .. } => expressions
-                .iter()
-                .enumerate()
-                .map(|(i, (expr, alias))| OutputColumn {
-                    id: i,
-                    name: alias.clone(),
-                    data_type: expr.data_type(),
-                    nullable: expr.is_nullable(),
-                    collation: expr.expr_collation(conn_col),
-                    type_meta: match expr {
-                        crate::planner::logical::ResolvedExpr::Column(c) => c.type_meta,
-                        _ => Default::default(),
-                    },
-                })
-                .collect(),
+            PhysicalPlan::Project { input, expressions } => {
+                let input_cols = input.output_columns_with_collation(conn_col);
+                expressions
+                    .iter()
+                    .enumerate()
+                    .map(|(i, (expr, alias))| OutputColumn {
+                        id: i,
+                        name: alias.clone(),
+                        data_type: expr.data_type(),
+                        nullable: expr.is_nullable(),
+                        collation: expr.expr_collation(conn_col),
+                        type_meta: match expr {
+                            crate::planner::logical::ResolvedExpr::Column(c) => {
+                                if c.type_meta == Default::default() {
+                                    input_cols
+                                        .get(c.index)
+                                        .map(|ic| ic.type_meta)
+                                        .unwrap_or_default()
+                                } else {
+                                    c.type_meta
+                                }
+                            }
+                            _ => Default::default(),
+                        },
+                    })
+                    .collect()
+            }
 
             PhysicalPlan::NestedLoopJoin { left, right, .. }
             | PhysicalPlan::HashJoin { left, right, .. } => {
@@ -667,7 +679,10 @@ impl PhysicalPlan {
                         data_type: expr.data_type(),
                         nullable: expr.is_nullable(),
                         collation: expr.expr_collation(conn_col),
-                        type_meta: Default::default(),
+                        type_meta: match expr {
+                            crate::planner::logical::ResolvedExpr::Column(c) => c.type_meta,
+                            _ => Default::default(),
+                        },
                     })
                     .collect();
                 let offset = cols.len();
@@ -684,13 +699,32 @@ impl PhysicalPlan {
                         } else {
                             conn_col
                         };
+                    let type_meta = match agg.args.first() {
+                        Some(crate::planner::logical::ResolvedExpr::Column(c)) => {
+                            match agg.name.to_ascii_uppercase().as_str() {
+                                "MIN" | "MAX" | "SUM" => crate::catalog::ColumnTypeMeta {
+                                    float_scale: c.type_meta.float_scale,
+                                    ..Default::default()
+                                },
+                                "AVG" => crate::catalog::ColumnTypeMeta {
+                                    float_scale: c
+                                        .type_meta
+                                        .float_scale
+                                        .map(|d| d.saturating_add(4)),
+                                    ..Default::default()
+                                },
+                                _ => Default::default(),
+                            }
+                        }
+                        _ => Default::default(),
+                    };
                     cols.push(OutputColumn {
                         id: offset + i,
                         name: alias.clone(),
                         data_type: agg.result_type.clone(),
                         nullable: true,
                         collation,
-                        type_meta: Default::default(),
+                        type_meta,
                     });
                 }
                 cols

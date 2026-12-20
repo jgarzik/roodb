@@ -108,10 +108,10 @@ JOIN countries co ON ci.country_id = co.id
 GROUP BY co.continent
 ORDER BY co.continent;
 continent	num_bookings	total_nights	avg_price
-Asia	2	9	200
-Europe	2	8	285
+Asia	2	9	200.00
+Europe	2	8	285.00
 North America	3	13	316.67
-South America	1	5	95
+South America	1	5	95.00
 # --- Mixed INNER/LEFT JOIN chain ---
 SELECT ci.name AS city, h.name AS hotel, b.id AS booking_id
 FROM cities ci

@@ -3267,7 +3267,7 @@ pub(crate) fn eval_function_upper(
             }
         }
 
-        "ROUND" => {
+        "ROUND" | "__ROUND_VARSCALE" => {
             if args.is_empty() {
                 return Err(ExecutorError::InvalidOperation(
                     "ROUND requires 1-2 arguments".to_string(),
@@ -3276,11 +3276,81 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
+            let preserve_dec_scale = name_upper == "__ROUND_VARSCALE";
             let decimals = if args.len() >= 2 {
-                args[1].as_int().unwrap_or(0)
+                if args[1].is_null() {
+                    return Ok(Datum::Null);
+                }
+                match &args[1] {
+                    Datum::UnsignedInt(u) => i64::try_from(*u).unwrap_or(i64::MAX),
+                    other => other.as_int().unwrap_or(0),
+                }
             } else {
                 0
             };
+            // Exact decimal rounding (half-away-from-zero). When the 2nd arg is
+            // non-constant (`__ROUND_VARSCALE`), MySQL preserves arg0's scale.
+            if let Datum::Decimal { value, scale } = args[0] {
+                let s = i64::from(scale);
+                let d = decimals.clamp(-30, 30);
+                let shift = s - d;
+                let rounded_at_d = if shift <= 0 {
+                    let mul = 10_i128.checked_pow((-shift) as u32);
+                    match mul.and_then(|m| value.checked_mul(m)) {
+                        Some(v) => v,
+                        None => value,
+                    }
+                } else if shift >= 39 {
+                    0
+                } else {
+                    let div = 10_i128.pow(shift as u32);
+                    let q = value / div;
+                    let r = value % div;
+                    let half = div / 2;
+                    if r.abs() >= half {
+                        if value >= 0 {
+                            q + 1
+                        } else {
+                            q - 1
+                        }
+                    } else {
+                        q
+                    }
+                };
+                if d < 0 {
+                    let out_scale = if preserve_dec_scale { scale } else { 0 };
+                    let mul_pow = ((-d) + i64::from(out_scale)) as u32;
+                    let scaled = 10_i128
+                        .checked_pow(mul_pow)
+                        .and_then(|m| rounded_at_d.checked_mul(m))
+                        .unwrap_or(0);
+                    return Ok(Datum::Decimal {
+                        value: scaled,
+                        scale: out_scale,
+                    });
+                }
+                let target_scale = if preserve_dec_scale {
+                    scale.max(d as u8)
+                } else {
+                    (d as u8).min(scale)
+                };
+                let extra = i64::from(target_scale) - d;
+                let final_val = if extra > 0 {
+                    10_i128
+                        .checked_pow(extra as u32)
+                        .and_then(|m| rounded_at_d.checked_mul(m))
+                        .unwrap_or(rounded_at_d)
+                } else if extra < 0 {
+                    let div = 10_i128.pow((-extra) as u32);
+                    rounded_at_d / div
+                } else {
+                    rounded_at_d
+                };
+                return Ok(Datum::Decimal {
+                    value: final_val,
+                    scale: target_scale,
+                });
+            }
             // For integer types with negative decimals, use integer arithmetic
             // to avoid float precision loss on large values
             if decimals < 0 {
@@ -3319,9 +3389,13 @@ pub(crate) fn eval_function_upper(
 
             let val = args[0].as_float().unwrap_or(0.0);
             let factor = 10_f64.powi(decimals as i32);
-            // Handle extreme decimals: when factor overflows, result rounds to 0
+            // MySQL uses round-half-to-even (IEEE 754 rint) for FLOAT/DOUBLE
+            // and half-away-from-zero for exact numeric types.
+            let is_approx = matches!(args[0], Datum::Float(_));
             let rounded = if factor.is_infinite() || factor == 0.0 {
                 0.0
+            } else if is_approx {
+                (val * factor).round_ties_even() / factor
             } else {
                 (val * factor).round() / factor
             };
@@ -3332,16 +3406,67 @@ pub(crate) fn eval_function_upper(
             }
         }
 
-        "TRUNCATE" => {
+        "TRUNCATE" | "__TRUNCATE_VARSCALE" => {
             if args.len() != 2 {
                 return Err(ExecutorError::InvalidOperation(
                     "TRUNCATE requires 2 arguments".to_string(),
                 ));
             }
-            if args[0].is_null() {
+            if args[0].is_null() || args[1].is_null() {
                 return Ok(Datum::Null);
             }
-            let decimals = args[1].as_int().unwrap_or(0);
+            let preserve_dec_scale = name_upper == "__TRUNCATE_VARSCALE";
+            let decimals = match &args[1] {
+                Datum::UnsignedInt(u) => i64::try_from(*u).unwrap_or(i64::MAX),
+                other => other.as_int().unwrap_or(0),
+            };
+            if let Datum::Decimal { value, scale } = args[0] {
+                let s = i64::from(scale);
+                let d = decimals.clamp(-30, 30);
+                let shift = s - d;
+                let trunc_at_d = if shift <= 0 {
+                    10_i128
+                        .checked_pow((-shift) as u32)
+                        .and_then(|m| value.checked_mul(m))
+                        .unwrap_or(value)
+                } else if shift >= 39 {
+                    0
+                } else {
+                    value / 10_i128.pow(shift as u32)
+                };
+                if d < 0 {
+                    let out_scale = if preserve_dec_scale { scale } else { 0 };
+                    let mul_pow = ((-d) + i64::from(out_scale)) as u32;
+                    let scaled = 10_i128
+                        .checked_pow(mul_pow)
+                        .and_then(|m| trunc_at_d.checked_mul(m))
+                        .unwrap_or(0);
+                    return Ok(Datum::Decimal {
+                        value: scaled,
+                        scale: out_scale,
+                    });
+                }
+                let target_scale = if preserve_dec_scale {
+                    scale.max(d as u8)
+                } else {
+                    (d as u8).min(scale)
+                };
+                let extra = i64::from(target_scale) - d;
+                let final_val = if extra > 0 {
+                    10_i128
+                        .checked_pow(extra as u32)
+                        .and_then(|m| trunc_at_d.checked_mul(m))
+                        .unwrap_or(trunc_at_d)
+                } else if extra < 0 {
+                    trunc_at_d / 10_i128.pow((-extra) as u32)
+                } else {
+                    trunc_at_d
+                };
+                return Ok(Datum::Decimal {
+                    value: final_val,
+                    scale: target_scale,
+                });
+            }
             let val = args[0].as_float().unwrap_or(0.0);
             let factor = 10_f64.powi(decimals as i32);
             Ok(Datum::Float((val * factor).trunc() / factor))
@@ -6807,8 +6932,8 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "GET_FORMAT",
     "GET_LOCK",
     "GREATEST",
-    "GROUP_CONCAT",
     "GROUPING",
+    "GROUP_CONCAT",
     "HEX",
     "HOUR",
     "IF",
@@ -6864,8 +6989,8 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "LEFT",
     "LEN",
     "LENGTH",
-    "LOAD_FILE",
     "LN",
+    "LOAD_FILE",
     "LOCALTIME",
     "LOCALTIMESTAMP",
     "LOCATE",
@@ -7003,6 +7128,8 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "__EXTRACT",
     "__HEX_SINGLE_BYTE",
     "__INTERVAL",
+    "__ROUND_VARSCALE",
+    "__TRUNCATE_VARSCALE",
 ];
 
 /// Return `true` if `name_upper` (an uppercase unqualified function name) is a

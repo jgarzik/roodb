@@ -317,9 +317,11 @@ impl PartInterval {
         if datum.is_null() {
             return (None, true);
         }
-        // Prefix-truncated string/bytes columns cannot prove exactness from
-        // the truncated index key alone.
-        let exact = !spec.is_prefix_truncated();
+        // Prefix-truncated string/bytes columns and single-precision FLOAT
+        // columns (whose f32 index bound can round an f64 literal like
+        // '99999.99999' up to 100000.0) cannot prove inequality exactness from
+        // the index bound alone.
+        let exact = !spec.is_prefix_truncated() && !matches!(spec.data_type, DataType::Float);
         let bound = for_bound(datum, inclusive, Some(&spec.data_type), lower);
         match bound {
             Bound::Nothing => (None, true),

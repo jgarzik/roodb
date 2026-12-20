@@ -297,7 +297,7 @@ fn format_mysql_float32(val: f32) -> String {
             } else {
                 format!("{}.{}", &sig[..1], &sig[1..])
             };
-            let sign = if exp >= 0 { "+" } else { "-" };
+            let sign = if exp >= 0 { "" } else { "-" };
             format!("{m}e{sign}{:02}", exp.abs())
         }
     };
@@ -316,7 +316,13 @@ fn format_column_float(f: f64, col: &OutputColumn) -> Option<String> {
     }
     let clean = if f == 0.0 { 0.0 } else { f };
     if let Some(scale) = col.type_meta.float_scale {
-        return Some(format!("{:.prec$}", clean, prec = scale as usize));
+        let s = format!("{:.prec$}", clean, prec = scale as usize);
+        if let Some(rest) = s.strip_prefix('-') {
+            if rest.bytes().all(|b| b == b'0' || b == b'.') {
+                return Some(rest.to_string());
+            }
+        }
+        return Some(s);
     }
     if matches!(col.data_type, DataType::Float) {
         return Some(format_mysql_float32(clean as f32));
