@@ -2857,6 +2857,12 @@ impl Parser {
             }
         }
 
+        // MySQL `CREATE SCHEMA ...` is an exact synonym for `CREATE DATABASE ...`,
+        // and sqlparser only accepts `CHARACTER SET`/`COLLATE` options on `CREATE DATABASE`.
+        if word_eq(0, "CREATE") && word_eq(1, "SCHEMA") {
+            return Cow::Owned(format!("CREATE DATABASE{}", &sql[toks[1].end..]));
+        }
+
         // Top-level `ALTER DATABASE|SCHEMA [db] [DEFAULT] CHARACTER SET|CHARSET [=] cs [[DEFAULT] COLLATE [=] col]`
         if word_eq(0, "ALTER") && (word_eq(1, "DATABASE") || word_eq(1, "SCHEMA")) {
             let mut k = 2usize;

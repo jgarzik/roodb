@@ -644,6 +644,31 @@ impl<'a> Resolver<'a> {
             } => {
                 use crate::collation::CollationId;
                 let raw_name = database_name(&db_name);
+                let emit_utf8_deprecations =
+                    |cs: Option<&str>, col_spec: Option<&str>, resolved: CollationId| {
+                        if cs.is_some_and(|c| c.trim().eq_ignore_ascii_case("utf8")) {
+                            self.push_warning(
+                                3719,
+                                "HY000",
+                                "'utf8' is currently an alias for the character set UTF8MB3, \
+                             but will be an alias for UTF8MB4 in a future release. Please \
+                             consider using UTF8MB4 in order to be unambiguous.",
+                            );
+                        }
+                        if col_spec.is_some()
+                            && resolved.charset() == crate::collation::CharsetId::Utf8mb3
+                        {
+                            self.push_warning(
+                            3778,
+                            "HY000",
+                            format!(
+                                "'{}' is a collation of the deprecated character set UTF8MB3. \
+                                 Please consider using UTF8MB4 with an appropriate collation instead.",
+                                resolved.sql_name()
+                            ),
+                        );
+                        }
+                    };
                 if let Some(target) = raw_name.strip_prefix(crate::sql::parser::ALTER_DB_SENTINEL) {
                     let target_name = if target.is_empty() {
                         self.database.clone().ok_or(SqlError::NoDatabaseSelected)?
@@ -656,6 +681,11 @@ impl<'a> Resolver<'a> {
                         default_collation.as_deref(),
                         inherited,
                     )?;
+                    emit_utf8_deprecations(
+                        default_charset.as_deref(),
+                        default_collation.as_deref(),
+                        collation,
+                    );
                     Ok(ResolvedStatement::AlterDatabase {
                         name: target_name,
                         collation,
@@ -666,6 +696,11 @@ impl<'a> Resolver<'a> {
                         default_collation.as_deref(),
                         crate::catalog::DEFAULT_SCHEMA_COLLATION,
                     )?;
+                    emit_utf8_deprecations(
+                        default_charset.as_deref(),
+                        default_collation.as_deref(),
+                        collation,
+                    );
                     check_ident_len(&raw_name)?;
                     Ok(ResolvedStatement::CreateDatabase {
                         name: raw_name,
@@ -12728,6 +12763,7 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
         | "LTRIM"
         | "RTRIM"
         | "REVERSE"
+        | "SOUNDEX"
         | "SPACE"
         | "QUOTE"
         | "COMPRESS"
@@ -13043,8 +13079,8 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         }
         "JSON_ARRAYAGG" | "JSON_OBJECTAGG" => Ok(DataType::Json),
         "HEX" | "UNHEX" => Ok(DataType::Text),
-        "LPAD" | "RPAD" | "LEFT" | "RIGHT" | "REVERSE" | "REPEAT" | "SPACE" | "REPLACE"
-        | "INSERT" | "_ROODB_INSERT" => Ok(DataType::Text),
+        "LPAD" | "RPAD" | "LEFT" | "RIGHT" | "REVERSE" | "SOUNDEX" | "REPEAT" | "SPACE"
+        | "REPLACE" | "INSERT" | "_ROODB_INSERT" => Ok(DataType::Text),
         "STRCMP" => Ok(DataType::BigInt),
         "GROUP_CONCAT" => Ok(DataType::Text),
         "GROUPING" => Ok(DataType::BigIntUnsigned),

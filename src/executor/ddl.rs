@@ -5041,6 +5041,7 @@ pub struct CreateTableAs {
     user_variables: crate::server::session::UserVariables,
     raft_node: Option<Arc<RaftNode>>,
     source: Box<dyn Executor>,
+    source_col_names: Vec<String>,
     txn_context: Option<TransactionContext>,
     diagnostics: Vec<crate::sql::DiagnosticCondition>,
     done: bool,
@@ -5065,6 +5066,7 @@ pub struct CreateTableAsParams {
     pub user_variables: crate::server::session::UserVariables,
     pub raft_node: Option<Arc<RaftNode>>,
     pub source: Box<dyn Executor>,
+    pub source_col_names: Vec<String>,
     pub txn_context: Option<TransactionContext>,
 }
 
@@ -5087,6 +5089,7 @@ impl CreateTableAs {
             user_variables: params.user_variables,
             raft_node: params.raft_node,
             source: params.source,
+            source_col_names: params.source_col_names,
             txn_context: params.txn_context,
             diagnostics: Vec::new(),
             done: false,
@@ -5294,6 +5297,49 @@ impl Executor for CreateTableAs {
             }
         };
 
+        // Map source SELECT columns by name into `self.columns` slots so CTAS
+        // with extra explicit columns or generated columns aligns every field.
+        let src_schema = &self.source_col_names;
+        let needs_remap = src_schema.len() != self.columns.len()
+            || src_schema
+                .iter()
+                .zip(self.columns.iter())
+                .any(|(sc, tc)| !sc.eq_ignore_ascii_case(&tc.name));
+        let col_slot_map: Vec<Option<usize>> = if needs_remap {
+            self.columns
+                .iter()
+                .map(|tc| {
+                    if tc.generated.is_some() {
+                        None
+                    } else {
+                        src_schema
+                            .iter()
+                            .position(|sc| sc.eq_ignore_ascii_case(&tc.name))
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let default_vals: Vec<Datum> = if needs_remap {
+            self.columns
+                .iter()
+                .map(|tc| {
+                    if tc.generated.is_some() {
+                        Datum::Null
+                    } else if let Some(ref d) = tc.default {
+                        super::eval::eval_default_datum(d, Some(&self.user_variables))
+                    } else if tc.nullable {
+                        Datum::Null
+                    } else {
+                        Datum::default_for_type(&tc.data_type)
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         let mut src_batch = Vec::with_capacity(super::DEFAULT_BATCH_SIZE);
         let mut batches = 0usize;
         loop {
@@ -5306,7 +5352,20 @@ impl Executor for CreateTableAs {
                 break;
             }
             batches += 1;
-            for mut row in src_batch.drain(..) {
+            for src_row in src_batch.drain(..) {
+                let mut row = if needs_remap {
+                    let vals = col_slot_map
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, slot)| match slot {
+                            Some(src_idx) => src_row.get(*src_idx).cloned().unwrap_or(Datum::Null),
+                            None => default_vals[idx].clone(),
+                        })
+                        .collect();
+                    Row::new(vals)
+                } else {
+                    src_row
+                };
                 if !ctas_constraints.generated_cols.is_empty() {
                     let strict = super::eval::StrictFlags::from_vars(&self.user_variables);
                     let sql_mode = if strict.strict_trans_tables {

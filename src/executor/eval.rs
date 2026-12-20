@@ -2942,6 +2942,19 @@ pub(crate) fn eval_function_upper(
             }
         }
 
+        "SOUNDEX" => {
+            if args.len() != 1 {
+                return Err(ExecutorError::InvalidOperation(
+                    "SOUNDEX requires 1 argument".to_string(),
+                ));
+            }
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let s = args[0].to_display_string();
+            Ok(Datum::String(mysql_soundex(&s)))
+        }
+
         "REPEAT" => {
             if args.len() != 2 {
                 return Err(ExecutorError::InvalidOperation(
@@ -7089,6 +7102,7 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "SIGN",
     "SIN",
     "SLEEP",
+    "SOUNDEX",
     "SPACE",
     "SQRT",
     "STD",
@@ -8895,6 +8909,43 @@ pub fn datum_to_literal(datum: &Datum) -> Literal {
         Datum::Decimal { value, scale } => Literal::Decimal(*value, *scale),
         _ => Literal::String(datum.to_display_string()),
     }
+}
+
+fn mysql_soundex(s: &str) -> String {
+    fn code(c: char) -> u8 {
+        match c.to_ascii_uppercase() {
+            'B' | 'F' | 'P' | 'V' => b'1',
+            'C' | 'G' | 'J' | 'K' | 'Q' | 'S' | 'X' | 'Z' => b'2',
+            'D' | 'T' => b'3',
+            'L' => b'4',
+            'M' | 'N' => b'5',
+            'R' => b'6',
+            _ => 0,
+        }
+    }
+    let mut chars = s.chars().skip_while(|c| !c.is_alphabetic());
+    let Some(first) = chars.next() else {
+        return String::new();
+    };
+    let mut out = String::new();
+    out.push(first.to_ascii_uppercase());
+    let mut last_code = code(first);
+    for ch in chars {
+        if !ch.is_alphabetic() {
+            continue;
+        }
+        let c = code(ch);
+        if c != 0 && c != last_code {
+            out.push(c as char);
+        }
+        if c != 0 {
+            last_code = c;
+        }
+    }
+    while out.len() < 4 {
+        out.push('0');
+    }
+    out
 }
 
 fn json_schema_contains_ref(val: &serde_json::Value) -> bool {

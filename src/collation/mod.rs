@@ -49,6 +49,7 @@ pub enum CharsetId {
     Cp866 = 14,
     Filename = 15,
     Utf16le = 16,
+    Swe7 = 17,
 }
 
 impl CharsetId {
@@ -73,6 +74,7 @@ impl CharsetId {
         Self::Cp866,
         Self::Filename,
         Self::Utf16le,
+        Self::Swe7,
     ];
 
     /// Parse a SQL character set name (case-insensitive; `utf8` aliases `utf8mb3`).
@@ -95,6 +97,7 @@ impl CharsetId {
             "cp866" => Some(Self::Cp866),
             "filename" => Some(Self::Filename),
             "utf16le" => Some(Self::Utf16le),
+            "swe7" => Some(Self::Swe7),
             _ => None,
         }
     }
@@ -136,6 +139,7 @@ impl CharsetId {
             Self::Cp866 => "cp866",
             Self::Filename => "filename",
             Self::Utf16le => "utf16le",
+            Self::Swe7 => "swe7",
         }
     }
 
@@ -158,6 +162,7 @@ impl CharsetId {
             Self::Cp866 => CollationId::Cp866GeneralCi,
             Self::Filename => CollationId::Filename,
             Self::Utf16le => CollationId::Utf16leGeneralCi,
+            Self::Swe7 => CollationId::Swe7SwedishCi,
         }
     }
 
@@ -180,6 +185,7 @@ impl CharsetId {
             Self::Cp866 => CollationId::Cp866Bin,
             Self::Filename => CollationId::Filename,
             Self::Utf16le => CollationId::Utf16leBin,
+            Self::Swe7 => CollationId::Swe7Bin,
         }
     }
 
@@ -198,7 +204,8 @@ impl CharsetId {
             | Self::Cp1251
             | Self::Cp1250
             | Self::Latin5
-            | Self::Cp866 => 1,
+            | Self::Cp866
+            | Self::Swe7 => 1,
         }
     }
 
@@ -221,6 +228,7 @@ impl CharsetId {
             Self::Cp866 => "DOS Russian",
             Self::Filename => "MySQL filename charset",
             Self::Utf16le => "UTF-16LE Unicode",
+            Self::Swe7 => "7bit Swedish",
         }
     }
 
@@ -368,8 +376,14 @@ pub enum CollationId {
     Cp1251GeneralCs = 52,
     /// `cp1250_general_ci` — default for `cp1250`, PAD SPACE.
     Cp1250GeneralCi = 26,
+    /// `cp1250_croatian_ci` — Croatian order, PAD SPACE.
+    Cp1250CroatianCi = 44,
     /// `cp1250_bin` — PAD SPACE.
     Cp1250Bin = 66,
+    /// `swe7_swedish_ci` — default for `swe7`, PAD SPACE.
+    Swe7SwedishCi = 10,
+    /// `swe7_bin` — PAD SPACE.
+    Swe7Bin = 82,
     /// `latin5_turkish_ci` — default for `latin5`, PAD SPACE.
     Latin5TurkishCi = 30,
     /// `latin5_bin` — PAD SPACE.
@@ -451,7 +465,10 @@ impl CollationId {
         Self::Cp1251Bin,
         Self::Cp1251GeneralCs,
         Self::Cp1250GeneralCi,
+        Self::Cp1250CroatianCi,
         Self::Cp1250Bin,
+        Self::Swe7SwedishCi,
+        Self::Swe7Bin,
         Self::Latin5TurkishCi,
         Self::Latin5Bin,
         Self::Cp866GeneralCi,
@@ -517,7 +534,10 @@ impl CollationId {
             50 => Some(Self::Cp1251Bin),
             52 => Some(Self::Cp1251GeneralCs),
             26 => Some(Self::Cp1250GeneralCi),
+            44 => Some(Self::Cp1250CroatianCi),
             66 => Some(Self::Cp1250Bin),
+            10 => Some(Self::Swe7SwedishCi),
+            82 => Some(Self::Swe7Bin),
             30 => Some(Self::Latin5TurkishCi),
             78 => Some(Self::Latin5Bin),
             36 => Some(Self::Cp866GeneralCi),
@@ -579,7 +599,10 @@ impl CollationId {
             "cp1251_bin" => Some(Self::Cp1251Bin),
             "cp1251_general_cs" => Some(Self::Cp1251GeneralCs),
             "cp1250_general_ci" => Some(Self::Cp1250GeneralCi),
+            "cp1250_croatian_ci" => Some(Self::Cp1250CroatianCi),
             "cp1250_bin" => Some(Self::Cp1250Bin),
+            "swe7_swedish_ci" => Some(Self::Swe7SwedishCi),
+            "swe7_bin" => Some(Self::Swe7Bin),
             "latin5_turkish_ci" => Some(Self::Latin5TurkishCi),
             "latin5_bin" => Some(Self::Latin5Bin),
             "cp866_general_ci" => Some(Self::Cp866GeneralCi),
@@ -640,7 +663,10 @@ impl CollationId {
             Self::Cp1251Bin => "cp1251_bin",
             Self::Cp1251GeneralCs => "cp1251_general_cs",
             Self::Cp1250GeneralCi => "cp1250_general_ci",
+            Self::Cp1250CroatianCi => "cp1250_croatian_ci",
             Self::Cp1250Bin => "cp1250_bin",
+            Self::Swe7SwedishCi => "swe7_swedish_ci",
+            Self::Swe7Bin => "swe7_bin",
             Self::Latin5TurkishCi => "latin5_turkish_ci",
             Self::Latin5Bin => "latin5_bin",
             Self::Cp866GeneralCi => "cp866_general_ci",
@@ -703,7 +729,8 @@ impl CollationId {
             Self::Koi8rGeneralCi | Self::Koi8rBin => CharsetId::Koi8r,
             Self::Latin2GeneralCi | Self::Latin2Bin | Self::Latin2CzechCs => CharsetId::Latin2,
             Self::Cp1251GeneralCi | Self::Cp1251Bin | Self::Cp1251GeneralCs => CharsetId::Cp1251,
-            Self::Cp1250GeneralCi | Self::Cp1250Bin => CharsetId::Cp1250,
+            Self::Cp1250GeneralCi | Self::Cp1250CroatianCi | Self::Cp1250Bin => CharsetId::Cp1250,
+            Self::Swe7SwedishCi | Self::Swe7Bin => CharsetId::Swe7,
             Self::Latin5TurkishCi | Self::Latin5Bin => CharsetId::Latin5,
             Self::Cp866GeneralCi | Self::Cp866Bin => CharsetId::Cp866,
             Self::Filename => CharsetId::Filename,
@@ -759,6 +786,7 @@ impl CollationId {
                 | Self::Latin2Bin
                 | Self::Cp1251Bin
                 | Self::Cp1250Bin
+                | Self::Swe7Bin
                 | Self::Latin5Bin
                 | Self::Cp866Bin
                 | Self::Filename
@@ -858,6 +886,8 @@ impl CollationId {
             | Self::Latin2GeneralCi
             | Self::Cp1251GeneralCi
             | Self::Cp1250GeneralCi
+            | Self::Cp1250CroatianCi
+            | Self::Swe7SwedishCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => general_ci_sort_key(text, out),
             Self::Utf8mb4Bin
@@ -874,6 +904,7 @@ impl CollationId {
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
+            | Self::Swe7Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => pad_bin_sort_key(text, out),
             Self::Latin1SwedishCi => single_byte_pad_sort_key(text, latin1_swedish_ci_weight, out),
@@ -919,6 +950,8 @@ impl CollationId {
             | Self::Latin2GeneralCi
             | Self::Cp1251GeneralCi
             | Self::Cp1250GeneralCi
+            | Self::Cp1250CroatianCi
+            | Self::Swe7SwedishCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => general_ci_weight_string(text),
             Self::Utf8mb4Bin
@@ -935,6 +968,7 @@ impl CollationId {
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
+            | Self::Swe7Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => text.trim_end_matches(' ').as_bytes().to_vec(),
             Self::Latin1SwedishCi => single_byte_weight_string(text, latin1_swedish_ci_weight),
@@ -979,6 +1013,8 @@ impl CollationId {
             | Self::Latin2GeneralCi
             | Self::Cp1251GeneralCi
             | Self::Cp1250GeneralCi
+            | Self::Cp1250CroatianCi
+            | Self::Swe7SwedishCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => general_ci_cmp_str(a, b),
             Self::Utf8mb4Bin
@@ -995,6 +1031,7 @@ impl CollationId {
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
+            | Self::Swe7Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => pad_bin_cmp(a, b),
             Self::Latin1SwedishCi => single_byte_pad_cmp(a, b, latin1_swedish_ci_weight),
@@ -1048,6 +1085,8 @@ impl CollationId {
             | Self::Latin2GeneralCi
             | Self::Cp1251GeneralCi
             | Self::Cp1250GeneralCi
+            | Self::Cp1250CroatianCi
+            | Self::Swe7SwedishCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => general_ci_weight(a) == general_ci_weight(b),
             Self::Latin1SwedishCi => latin1_swedish_ci_weight(a) == latin1_swedish_ci_weight(b),
@@ -1079,6 +1118,7 @@ impl CollationId {
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
+            | Self::Swe7Bin
             | Self::Latin5Bin
             | Self::Cp866Bin
             | Self::Filename => false,
@@ -1205,6 +1245,8 @@ impl CollationId {
             | Self::Latin2GeneralCi
             | Self::Cp1251GeneralCi
             | Self::Cp1250GeneralCi
+            | Self::Cp1250CroatianCi
+            | Self::Swe7SwedishCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => {
                 let ok = general_ci_like_prefix(prefix, &mut lower);
@@ -1224,6 +1266,7 @@ impl CollationId {
             | Self::Cp1251Bin
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
+            | Self::Swe7Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => {
                 let ok = pad_bin_like_prefix(prefix, &mut lower);
@@ -1489,7 +1532,8 @@ pub fn derive_collation(
             | CharsetId::Cp1251
             | CharsetId::Cp1250
             | CharsetId::Latin5
-            | CharsetId::Cp866 => 2,
+            | CharsetId::Cp866
+            | CharsetId::Swe7 => 2,
             CharsetId::Utf8mb3 | CharsetId::Ucs2 => 3,
             CharsetId::Utf8mb4
             | CharsetId::Utf16
@@ -1874,7 +1918,10 @@ mod tests {
             CollationId::Cp1251Bin,
             CollationId::Cp1251GeneralCs,
             CollationId::Cp1250GeneralCi,
+            CollationId::Cp1250CroatianCi,
             CollationId::Cp1250Bin,
+            CollationId::Swe7SwedishCi,
+            CollationId::Swe7Bin,
             CollationId::Latin5TurkishCi,
             CollationId::Latin5Bin,
             CollationId::Cp866GeneralCi,

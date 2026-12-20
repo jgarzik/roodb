@@ -2204,6 +2204,11 @@ impl ExecutorEngine {
                 comment,
                 source,
             } => {
+                let source_col_names = source
+                    .output_columns()
+                    .into_iter()
+                    .map(|c| c.name)
+                    .collect();
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
                 Ok(Box::new(CreateTableAs::new(CreateTableAsParams {
                     name: name.clone(),
@@ -2222,6 +2227,7 @@ impl ExecutorEngine {
                     user_variables: self.user_variables.clone(),
                     raft_node: self.raft_node.clone(),
                     source: source_exec,
+                    source_col_names,
                     txn_context: self.writer_context(),
                 })))
             }
