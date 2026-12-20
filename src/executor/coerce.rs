@@ -549,6 +549,62 @@ fn extract_leading_decimal_prefix(s: &str) -> Option<(i128, u8)> {
 
 /// True if `trimmed` is a finite decimal/scientific numeric string (rejecting
 /// Rust's `f64::from_str` spellings `"nan"`, `"inf"`, `"-inf"`, `"infinity"`).
+enum SciDecimalParse {
+    Value(f64),
+    Overflow { negative: bool },
+    Underflow { negative: bool },
+    Invalid,
+}
+
+/// Parse a scientific-notation decimal string (`[+-]mantissa[eE][+-]exp`),
+/// matching MySQL's `string2decimal` exponent bounds (`u64` positive / `i64` negative).
+fn parse_sci_decimal_str(trimmed: &str) -> Option<SciDecimalParse> {
+    let e_pos = trimmed.find(['e', 'E'])?;
+    let mant_str = &trimmed[..e_pos];
+    let exp_str = &trimmed[e_pos + 1..];
+    if mant_str.is_empty() || exp_str.is_empty() {
+        return None;
+    }
+    let mant_f = parse_finite_f64_strict(mant_str)?;
+    let (exp_neg, exp_digits) = if let Some(rest) = exp_str.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = exp_str.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, exp_str)
+    };
+    if exp_digits.is_empty() || !exp_digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    // MySQL rejects positive exponents > u64::MAX and negative exponents < i64::MIN
+    // (1366 Incorrect decimal value).
+    if exp_neg {
+        if exp_str.parse::<i64>().is_err() {
+            return Some(SciDecimalParse::Invalid);
+        }
+    } else if exp_digits.parse::<u64>().is_err() {
+        return Some(SciDecimalParse::Invalid);
+    }
+    if mant_f == 0.0 {
+        return Some(SciDecimalParse::Value(0.0));
+    }
+    let neg = mant_f.is_sign_negative();
+    let val = parse_finite_f64_strict(trimmed).unwrap_or(if exp_neg {
+        0.0
+    } else if neg {
+        f64::NEG_INFINITY
+    } else {
+        f64::INFINITY
+    });
+    if !val.is_finite() {
+        Some(SciDecimalParse::Overflow { negative: neg })
+    } else if val == 0.0 {
+        Some(SciDecimalParse::Underflow { negative: neg })
+    } else {
+        Some(SciDecimalParse::Value(val))
+    }
+}
+
 fn parse_finite_f64_strict(trimmed: &str) -> Option<f64> {
     let first = trimmed.as_bytes().first().copied()?;
     if !matches!(first, b'0'..=b'9' | b'+' | b'-' | b'.') {
@@ -924,18 +980,67 @@ fn coerce_decimal(
             }
             if let Some((u, sc)) = parse_exact_decimal_prefix(trimmed) {
                 Ok((u, sc))
-            } else if let Some(f) = parse_finite_f64_strict(trimmed) {
-                if !f.is_finite() {
-                    Err(f.is_sign_negative())
-                } else {
-                    let factor = 10f64.powi(i32::from(scale));
-                    let scaled = (f * factor).round();
-                    if !scaled.is_finite() || scaled < min_unscaled as f64 {
-                        Err(true)
-                    } else if scaled >= (i128::MAX as f64) || scaled > max_unscaled as f64 {
-                        Err(false)
-                    } else {
-                        Ok((scaled as i128, scale))
+            } else if let Some(sci_res) = parse_sci_decimal_str(trimmed) {
+                match sci_res {
+                    SciDecimalParse::Invalid => {
+                        let msg = format!(
+                            "Incorrect decimal value: '{}' for column '{}' at row {}",
+                            s, ctx.col_name, ctx.row_num
+                        );
+                        if ctx.is_strict() {
+                            return Err(ExecutorError::mysql(1366, "HY000", msg));
+                        }
+                        return Ok(CoercionOutcome::with_diag(
+                            Datum::Decimal { value: 0, scale },
+                            DiagnosticLevel::Warning,
+                            1366,
+                            msg,
+                        ));
+                    }
+                    SciDecimalParse::Overflow { negative } => Err(negative),
+                    SciDecimalParse::Underflow { negative } => {
+                        if meta.unsigned && negative {
+                            Err(true)
+                        } else {
+                            diags.push(DiagnosticCondition {
+                                level: DiagnosticLevel::Note,
+                                code: 1265,
+                                sqlstate: "01000".to_string(),
+                                message: format!(
+                                    "Data truncated for column '{}' at row {}",
+                                    ctx.col_name, ctx.row_num
+                                ),
+                            });
+                            Ok((0, scale))
+                        }
+                    }
+                    SciDecimalParse::Value(f) => {
+                        if !f.is_finite() {
+                            Err(f.is_sign_negative())
+                        } else if meta.unsigned && f < 0.0 {
+                            Err(true)
+                        } else {
+                            let factor = 10f64.powi(i32::from(scale));
+                            let scaled = (f * factor).round();
+                            if !scaled.is_finite() || scaled < min_unscaled as f64 {
+                                Err(true)
+                            } else if scaled >= (i128::MAX as f64) || scaled > max_unscaled as f64 {
+                                Err(false)
+                            } else {
+                                if f != 0.0 && scaled == 0.0 {
+                                    diags.push(DiagnosticCondition {
+                                        level: DiagnosticLevel::Note,
+                                        code: 1265,
+                                        sqlstate: "01000".to_string(),
+                                        message: format!(
+                                            "Data truncated for column '{}' at row {}",
+                                            ctx.col_name, ctx.row_num
+                                        ),
+                                    });
+                                }
+                                Ok((scaled as i128, scale))
+                            }
+                        }
                     }
                 }
             } else if let Some((u, sc)) = extract_leading_decimal_prefix(trimmed) {
@@ -1049,22 +1154,26 @@ fn coerce_decimal(
                     None => Err(val < 0),
                 }
             } else {
-                let diff = src_scale - scale;
-                let (rounded, had_frac) = round_decimal_to_i128(val, diff);
-                if had_frac {
-                    // MySQL 8.0: fractional truncation of DECIMAL produces Note 1265
-                    // (does not fail even in strict mode).
-                    diags.push(DiagnosticCondition {
-                        level: DiagnosticLevel::Note,
-                        code: 1265,
-                        sqlstate: "01000".to_string(),
-                        message: format!(
-                            "Data truncated for column '{}' at row {}",
-                            ctx.col_name, ctx.row_num
-                        ),
-                    });
+                if meta.unsigned && val < 0 {
+                    Err(true)
+                } else {
+                    let diff = src_scale - scale;
+                    let (rounded, had_frac) = round_decimal_to_i128(val, diff);
+                    if had_frac && rounded >= min_unscaled && rounded <= max_unscaled {
+                        // MySQL 8.0: fractional truncation of DECIMAL produces Note 1265
+                        // only when the rounded value is in range (out-of-range emits only 1264).
+                        diags.push(DiagnosticCondition {
+                            level: DiagnosticLevel::Note,
+                            code: 1265,
+                            sqlstate: "01000".to_string(),
+                            message: format!(
+                                "Data truncated for column '{}' at row {}",
+                                ctx.col_name, ctx.row_num
+                            ),
+                        });
+                    }
+                    Ok((rounded, scale))
                 }
-                Ok((rounded, scale))
             }
         }
     };
@@ -1155,6 +1264,23 @@ fn coerce_float(
             let trimmed = s.trim();
             if let Some(f) = parse_finite_f64_strict(trimmed) {
                 f
+            } else if let Some((f, has_trailing)) = parse_leading_f64(trimmed) {
+                if has_trailing {
+                    let msg = format!(
+                        "Data truncated for column '{}' at row {}",
+                        ctx.col_name, ctx.row_num
+                    );
+                    if ctx.is_strict() {
+                        return Err(ExecutorError::mysql(1265, "01000", msg));
+                    }
+                    diags.push(DiagnosticCondition {
+                        level: DiagnosticLevel::Warning,
+                        code: 1265,
+                        sqlstate: "01000".to_string(),
+                        message: msg,
+                    });
+                }
+                f
             } else {
                 let msg = format!(
                     "Incorrect double value: '{}' for column '{}' at row {}",
@@ -1175,11 +1301,25 @@ fn coerce_float(
         _ => 0.0,
     };
 
-    let max_abs = match data_type {
+    let type_max = match data_type {
         DataType::Float => f32::MAX as f64,
         _ => f64::MAX,
     };
-    let out_of_range = !val.is_finite() || val.abs() > max_abs || (meta.unsigned && val < 0.0);
+    let (limit, max_abs) = match (meta.display_width, meta.float_scale) {
+        (Some(m), Some(d)) if m >= d => {
+            let int_digits = i32::from(m - d);
+            let lim = 10f64.powi(int_digits);
+            let max_v = (lim - 10f64.powi(-i32::from(d))).min(type_max);
+            (Some(lim), max_v)
+        }
+        _ => (None, type_max),
+    };
+    let out_of_range = !val.is_finite()
+        || (meta.unsigned && val < 0.0)
+        || match limit {
+            Some(lim) => val.abs() >= lim,
+            None => val.abs() > max_abs,
+        };
     if out_of_range {
         let msg = format!(
             "Out of range value for column '{}' at row {}",
@@ -1188,13 +1328,19 @@ fn coerce_float(
         if ctx.is_strict() {
             return Err(ExecutorError::mysql(1264, "22003", msg));
         }
-        let clamped = if val.is_nan() || (meta.unsigned && val < 0.0) {
+        let mut clamped = if val.is_nan() || (meta.unsigned && val < 0.0) {
             0.0
         } else if val.is_sign_negative() {
             -max_abs
         } else {
             max_abs
         };
+        if matches!(data_type, DataType::Float) {
+            clamped = (clamped as f32) as f64;
+        }
+        if clamped == 0.0 {
+            clamped = 0.0;
+        }
         diags.push(DiagnosticCondition {
             level: DiagnosticLevel::Warning,
             code: 1264,
@@ -1207,10 +1353,62 @@ fn coerce_float(
         });
     }
 
+    let mut stored = if matches!(data_type, DataType::Float) {
+        (val as f32) as f64
+    } else {
+        val
+    };
+    if stored == 0.0 {
+        stored = 0.0;
+    }
+
     Ok(CoercionOutcome {
-        value: Datum::Float(val),
+        value: Datum::Float(stored),
         diagnostics: diags,
     })
+}
+
+/// Parse a leading floating-point prefix from a trimmed string (MySQL `strtod` semantics).
+/// Returns `Some((value, has_trailing_non_whitespace))` when at least one digit was parsed.
+fn parse_leading_f64(trimmed: &str) -> Option<(f64, bool)> {
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+        i += 1;
+    }
+    let mut saw_digit = false;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        saw_digit = true;
+        i += 1;
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            saw_digit = true;
+            i += 1;
+        }
+    }
+    if !saw_digit {
+        return None;
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        let exp_start = i;
+        i += 1;
+        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+        }
+        let digit_start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == digit_start {
+            i = exp_start;
+        }
+    }
+    let prefix = &trimmed[..i];
+    let val = prefix.parse::<f64>().ok()?;
+    let has_trailing = !trimmed[i..].trim().is_empty();
+    Some((val, has_trailing))
 }
 
 fn coerce_string(

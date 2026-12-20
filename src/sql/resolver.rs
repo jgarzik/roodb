@@ -9166,19 +9166,23 @@ fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
             unsigned: true,
             ..Default::default()
         },
-        sp::DataType::Float(sp::ExactNumberInfo::PrecisionAndScale(p, _))
-        | sp::DataType::Double(sp::ExactNumberInfo::PrecisionAndScale(p, _)) => ColumnTypeMeta {
+        sp::DataType::Float(sp::ExactNumberInfo::PrecisionAndScale(p, s))
+        | sp::DataType::Double(sp::ExactNumberInfo::PrecisionAndScale(p, s)) => ColumnTypeMeta {
             display_width: opt_u64_to_width(&Some(*p)),
+            float_scale: Some((*s).clamp(0, 30) as u8),
             ..Default::default()
         },
         sp::DataType::FloatUnsigned(info) | sp::DataType::DoubleUnsigned(info) => {
-            let display_width = match info {
-                sp::ExactNumberInfo::PrecisionAndScale(p, _) => opt_u64_to_width(&Some(*p)),
-                _ => None,
+            let (display_width, float_scale) = match info {
+                sp::ExactNumberInfo::PrecisionAndScale(p, s) => {
+                    (opt_u64_to_width(&Some(*p)), Some((*s).clamp(0, 30) as u8))
+                }
+                _ => (None, None),
             };
             ColumnTypeMeta {
                 unsigned: true,
                 display_width,
+                float_scale,
                 ..Default::default()
             }
         }
@@ -9224,8 +9228,9 @@ fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
             text_kind: crate::catalog::TextKind::Long,
             ..Default::default()
         },
-        sp::DataType::Time(_, _) => ColumnTypeMeta {
+        sp::DataType::Time(fsp, _) => ColumnTypeMeta {
             text_kind: crate::catalog::TextKind::Time,
+            fsp: fsp.map(|n| n.min(6) as u8),
             ..Default::default()
         },
         sp::DataType::TinyBlob => ColumnTypeMeta {
@@ -9248,12 +9253,24 @@ fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
             temporal_kind: crate::catalog::TemporalKind::Date,
             ..Default::default()
         },
-        sp::DataType::Datetime(_) | sp::DataType::Datetime64(_, _) => ColumnTypeMeta {
+        sp::DataType::Datetime(fsp) => ColumnTypeMeta {
             temporal_kind: crate::catalog::TemporalKind::DateTime,
+            fsp: fsp.map(|n| n.min(6) as u8),
             ..Default::default()
         },
-        sp::DataType::Timestamp(_, _) | sp::DataType::TimestampNtz(_) => ColumnTypeMeta {
+        sp::DataType::Datetime64(fsp, _) => ColumnTypeMeta {
+            temporal_kind: crate::catalog::TemporalKind::DateTime,
+            fsp: Some((*fsp).min(6) as u8),
+            ..Default::default()
+        },
+        sp::DataType::Timestamp(fsp, _) => ColumnTypeMeta {
             temporal_kind: crate::catalog::TemporalKind::Timestamp,
+            fsp: fsp.map(|n| n.min(6) as u8),
+            ..Default::default()
+        },
+        sp::DataType::TimestampNtz(fsp) => ColumnTypeMeta {
+            temporal_kind: crate::catalog::TemporalKind::Timestamp,
+            fsp: fsp.map(|n| n.min(6) as u8),
             ..Default::default()
         },
         sp::DataType::Custom(name, _) => {
@@ -9450,14 +9467,45 @@ fn resolve_data_type(dt: &sp::DataType, column: &str) -> SqlResult<DataType> {
         | sp::DataType::DecUnsigned(info)
         | sp::DataType::BigNumeric(info)
         | sp::DataType::BigDecimal(info) => {
-            let (p, s) = match info {
-                sp::ExactNumberInfo::None => (10, 0),
-                sp::ExactNumberInfo::Precision(p) => (*p as u8, 0),
-                sp::ExactNumberInfo::PrecisionAndScale(p, s) => (*p as u8, *s as u8),
+            let (raw_p, raw_s) = match info {
+                sp::ExactNumberInfo::None => (10u64, 0i64),
+                sp::ExactNumberInfo::Precision(p) => (*p, 0i64),
+                sp::ExactNumberInfo::PrecisionAndScale(p, s) => (*p, *s),
             };
+            if raw_s > 30 {
+                return Err(SqlError::mysql(
+                    1425,
+                    "42000",
+                    format!(
+                        "Too big scale {} specified for column '{}'. Maximum is 30.",
+                        raw_s, column
+                    ),
+                ));
+            }
+            if raw_p > 65 {
+                return Err(SqlError::mysql(
+                    1426,
+                    "42000",
+                    format!(
+                        "Too-big precision {} specified for '{}'. Maximum is 65.",
+                        raw_p, column
+                    ),
+                ));
+            }
+            let p = if raw_p == 0 { 10 } else { raw_p };
+            if raw_s < 0 || raw_s as u64 > p {
+                return Err(SqlError::mysql(
+                    1427,
+                    "42000",
+                    format!(
+                        "For float(M,D), double(M,D) or decimal(M,D), M must be >= D (column '{}').",
+                        column
+                    ),
+                ));
+            }
             Ok(DataType::Decimal {
-                precision: p.min(65),
-                scale: s.min(30),
+                precision: p as u8,
+                scale: raw_s as u8,
             })
         }
         // Varchar — promote to Text if too large (MySQL silently converts)
@@ -12085,6 +12133,43 @@ mod tests {
                 matches!(bit_type(width, "b"), Err(SqlError::Mysql { code, .. }) if code == expected)
             );
         }
+    }
+
+    #[test]
+    fn decimal_precision_and_scale_validation() {
+        use sqlparser::ast::{DataType as SpType, ExactNumberInfo};
+        assert_eq!(
+            resolve_data_type(
+                &SpType::Decimal(ExactNumberInfo::PrecisionAndScale(65, 30)),
+                "d"
+            )
+            .unwrap(),
+            DataType::Decimal {
+                precision: 65,
+                scale: 30
+            }
+        );
+        assert!(matches!(
+            resolve_data_type(
+                &SpType::Decimal(ExactNumberInfo::PrecisionAndScale(66, 0)),
+                "d"
+            ),
+            Err(SqlError::Mysql { code: 1426, .. })
+        ));
+        assert!(matches!(
+            resolve_data_type(
+                &SpType::Decimal(ExactNumberInfo::PrecisionAndScale(40, 31)),
+                "d"
+            ),
+            Err(SqlError::Mysql { code: 1425, .. })
+        ));
+        assert!(matches!(
+            resolve_data_type(
+                &SpType::Decimal(ExactNumberInfo::PrecisionAndScale(5, 10)),
+                "d"
+            ),
+            Err(SqlError::Mysql { code: 1427, .. })
+        ));
     }
 
     #[test]

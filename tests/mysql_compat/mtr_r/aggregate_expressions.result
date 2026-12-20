@@ -77,7 +77,7 @@ ORDER BY p.category;
 category	avg_revenue_per_sale	avg_net_per_sale
 clothing	773.75	746.25
 electronics	1062.5	1036.25
-food	392.189999999999998	374.689999999999998
+food	392.19	374.69
 # --- MIN/MAX of computed expressions ---
 SELECT p.category,
 MIN(s.qty * p.unit_price) AS min_sale_value,

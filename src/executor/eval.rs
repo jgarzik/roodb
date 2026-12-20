@@ -731,7 +731,7 @@ fn promote_to_numeric(d: &Datum) -> std::borrow::Cow<'_, Datum> {
     match d {
         // MySQL: TRUE=1, FALSE=0 in numeric context
         Datum::Bool(b) => std::borrow::Cow::Owned(Datum::Int(if *b { 1 } else { 0 })),
-        Datum::Bit { value, .. } => std::borrow::Cow::Owned(Datum::Int(*value as i64)),
+        Datum::Bit { value, .. } => std::borrow::Cow::Owned(Datum::UnsignedInt(*value)),
         Datum::Decimal { .. } => std::borrow::Cow::Borrowed(d),
         // MySQL: hex literals (Bytes) become unsigned integers in numeric context
         Datum::Bytes(b) => std::borrow::Cow::Owned(Datum::UnsignedInt(bytes_to_u64(b))),
@@ -1775,7 +1775,7 @@ pub fn coerce_to_column_type(
             Datum::Int(_),
             DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt
         ) | (Datum::UnsignedInt(_), DataType::BigIntUnsigned)
-            | (Datum::Float(_), DataType::Float | DataType::Double)
+            | (Datum::Float(_), DataType::Double)
             | (Datum::String(_), DataType::Varchar(_) | DataType::Text)
             | (Datum::Bool(_), DataType::Boolean)
             | (Datum::Bytes(_), DataType::Blob)
@@ -1924,18 +1924,32 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
             }
             _ => Ok(Datum::UnsignedInt(0)),
         },
-        DataType::Double | DataType::Float => match val {
-            Datum::Int(i) => Ok(Datum::Float(*i as f64)),
-            Datum::UnsignedInt(u) => Ok(Datum::Float(*u as f64)),
-            Datum::Float(f) => Ok(Datum::Float(*f)),
-            Datum::Bool(b) => Ok(Datum::Float(if *b { 1.0 } else { 0.0 })),
-            Datum::String(s) => Ok(Datum::Float(s.parse::<f64>().unwrap_or(0.0))),
-            Datum::Decimal { value, scale } => {
-                let divisor = 10f64.powi(*scale as i32);
-                Ok(Datum::Float(*value as f64 / divisor))
-            }
-            _ => Ok(Datum::Float(0.0)),
-        },
+        DataType::Double | DataType::Float => {
+            let f = match val {
+                Datum::Int(i) => *i as f64,
+                Datum::UnsignedInt(u) => *u as f64,
+                Datum::Float(f) => *f,
+                Datum::Bool(b) => {
+                    if *b {
+                        1.0
+                    } else {
+                        0.0
+                    }
+                }
+                Datum::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+                Datum::Decimal { value, scale } => {
+                    let divisor = 10f64.powi(*scale as i32);
+                    *value as f64 / divisor
+                }
+                _ => 0.0,
+            };
+            let narrowed = if matches!(target, DataType::Float) {
+                (f as f32) as f64
+            } else {
+                f
+            };
+            Ok(Datum::Float(if narrowed == 0.0 { 0.0 } else { narrowed }))
+        }
         DataType::Varchar(max_len) => {
             let mut s = match val {
                 Datum::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
@@ -3817,6 +3831,20 @@ pub(crate) fn eval_function_upper(
             // is for the evaluator of stored routines, which cannot.
             let duration = sleep_duration(args)?;
             Ok(Datum::Int(i64::from(super::cancel::wait(duration))))
+        }
+
+        "__FLOAT32_ROUND" => {
+            let f = match &args[0] {
+                Datum::Null => return Ok(Datum::Null),
+                Datum::Float(v) => *v,
+                Datum::Int(i) => *i as f64,
+                Datum::UnsignedInt(u) => *u as f64,
+                Datum::Decimal { value, scale } => *value as f64 / 10f64.powi(i32::from(*scale)),
+                Datum::String(s) => s.trim().parse::<f64>().unwrap_or(0.0),
+                other => other.numeric_as_f64().unwrap_or(0.0),
+            };
+            let v = (f as f32) as f64;
+            Ok(Datum::Float(if v == 0.0 { 0.0 } else { v }))
         }
 
         "CONNECTION_ID" => Ok(Datum::Int(get_connection_id(vars) as i64)),

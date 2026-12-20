@@ -2361,6 +2361,7 @@ impl QueryEngine {
                         )
                         .await?;
                         self.after_locked_schema_change(plan).await;
+                        self.emit_ddl_deprecation_warnings(plan);
                         return self.send_ok().await;
                     }
                     if !took_exclusive_for_alter {
@@ -2388,6 +2389,7 @@ impl QueryEngine {
                             .await?;
                         // A RENAME among the operations moves the table's lock.
                         self.after_locked_schema_change(plan).await;
+                        self.emit_ddl_deprecation_warnings(plan);
                         return self.send_ok().await;
                     }
                 }
@@ -2611,6 +2613,14 @@ impl QueryEngine {
                     "Warning",
                     1681,
                     "Specifying number of digits for floating point data types is deprecated and will be removed in a future release."
+                        .to_string(),
+                );
+            }
+            if meta.has_deprecated_float_decimal_unsigned(data_type) {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release."
                         .to_string(),
                 );
             }
@@ -6658,6 +6668,17 @@ impl QueryEngine {
                     "Warning",
                     1681,
                     "Specifying number of digits for floating point data types is deprecated and will be removed in a future release."
+                        .to_string(),
+                );
+            }
+            if col
+                .type_meta
+                .has_deprecated_float_decimal_unsigned(&col.data_type)
+            {
+                self.session.add_warning(
+                    "Warning",
+                    1681,
+                    "UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release."
                         .to_string(),
                 );
             }

@@ -110,7 +110,7 @@ ORDER BY co.continent;
 continent	num_bookings	total_nights	avg_price
 Asia	2	9	200
 Europe	2	8	285
-North America	3	13	316.670000000000016
+North America	3	13	316.67
 South America	1	5	95
 # --- Mixed INNER/LEFT JOIN chain ---
 SELECT ci.name AS city, h.name AS hotel, b.id AS booking_id

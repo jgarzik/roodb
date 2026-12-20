@@ -72,7 +72,7 @@ id	price
 2	19.99
 SELECT SUM(price) FROM t2;
 SUM(price)
-59.969999999999999
+59.97
 DROP TABLE t2;
 SELECT 1.1 + 2.22;
 1.1 + 2.22

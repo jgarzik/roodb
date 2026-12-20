@@ -142,7 +142,7 @@ Calculator:2	2	75
 Computer:1	2	1400
 Computer:2	2	1350
 Phone:3	2	10
-TV:1	2	133.333333333333343
+TV:1	2	133.33333333333334
 TV:2	2	100
 SELECT product, country, year, SUM(profit) FROM t1,t2 WHERE
 t1.country_id=t2.country_id GROUP BY product, country, year

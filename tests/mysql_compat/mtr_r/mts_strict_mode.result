@@ -80,6 +80,8 @@ DROP TABLE t_int;
 # DECIMAL(p,s) scale, trailing zeros, rounding (Note 1265), overflow (1264)
 #------------------------------------------------------------------------
 CREATE TABLE t_dec (id INT PRIMARY KEY, d DECIMAL(6,3), du DECIMAL(6,2) UNSIGNED);
+Warnings:
+Warning	1681	UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release.
 INSERT INTO t_dec VALUES (1, 100.55, 12.3);
 INSERT INTO t_dec VALUES (2, 1.2346, 9.995);
 Warnings:

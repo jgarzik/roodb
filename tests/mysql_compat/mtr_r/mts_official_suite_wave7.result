@@ -190,6 +190,9 @@ c2 VARCHAR(10) UNICODE BINARY,
 n1 NUMERIC UNSIGNED,
 n2 NUMERIC(10, 2) UNSIGNED
 );
+Warnings:
+Warning	1681	UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release.
+Warning	1681	UNSIGNED for decimal and floating point data types is deprecated and support for it will be removed in a future release.
 INSERT INTO w7_ddl VALUES ('x', 'y', 42, 12.34);
 SELECT * FROM w7_ddl;
 c1	c2	n1	n2

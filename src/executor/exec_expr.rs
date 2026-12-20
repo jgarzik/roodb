@@ -710,6 +710,44 @@ impl ExecExpr {
                 );
                 let mut l = Self::compile_with_collation(left, conn_col);
                 let mut r = Self::compile_with_collation(right, conn_col);
+                let is_cmp = matches!(
+                    op,
+                    BinaryOp::Eq
+                        | BinaryOp::NotEq
+                        | BinaryOp::Spaceship
+                        | BinaryOp::Lt
+                        | BinaryOp::LtEq
+                        | BinaryOp::Gt
+                        | BinaryOp::GtEq
+                );
+                if is_cmp {
+                    let is_float_col = |e: &ResolvedExpr| matches!(e, ResolvedExpr::Column(c) if c.data_type == DataType::Float);
+                    let is_const_literal = |e: &ResolvedExpr| {
+                        matches!(
+                            e,
+                            ResolvedExpr::Literal(_)
+                                | ResolvedExpr::UnaryOp {
+                                    op: UnaryOp::Neg,
+                                    ..
+                                }
+                        )
+                    };
+                    if is_float_col(left) && is_const_literal(right) {
+                        r = ExecExpr::Function {
+                            name: "__FLOAT32_ROUND".to_string(),
+                            name_upper: "__FLOAT32_ROUND".to_string(),
+                            args: vec![r],
+                            collation,
+                        };
+                    } else if is_float_col(right) && is_const_literal(left) {
+                        l = ExecExpr::Function {
+                            name: "__FLOAT32_ROUND".to_string(),
+                            name_upper: "__FLOAT32_ROUND".to_string(),
+                            args: vec![l],
+                            collation,
+                        };
+                    }
+                }
                 if is_arith
                     && left.data_type() == DataType::Timestamp
                     && (right.data_type().is_numeric() || right.data_type() == DataType::Timestamp)

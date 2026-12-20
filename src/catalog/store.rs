@@ -36,7 +36,7 @@ pub fn table_key(name: &TableName) -> Vec<u8> {
 
 /// The row a table's record is stored as: its name and the encoded record.
 fn table_row(record: &TableRecord) -> Vec<u8> {
-    let encoded = bincode::serialize(record).expect("a table definition serialises");
+    let encoded = serde_json::to_vec(record).expect("a table definition serialises");
     encode(
         SYSTEM_TABLES,
         &Row::new(vec![
@@ -52,7 +52,13 @@ fn table_row(record: &TableRecord) -> Vec<u8> {
 pub fn decode_table(row: &[u8]) -> Option<TableRecord> {
     let row = decode(SYSTEM_TABLES, row)?;
     match row.values().get(2)? {
-        Datum::Bytes(encoded) => bincode::deserialize(encoded).ok(),
+        Datum::Bytes(encoded) => {
+            if encoded.first() == Some(&b'{') {
+                serde_json::from_slice(encoded).ok()
+            } else {
+                bincode::deserialize(encoded).ok()
+            }
+        }
         _ => None,
     }
 }

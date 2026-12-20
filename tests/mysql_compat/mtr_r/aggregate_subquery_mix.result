@@ -154,7 +154,7 @@ SELECT AVG(salary) AS dept_avg FROM employees GROUP BY dept_id
 ) sub
 );
 name	avg_sal
-Engineering	111666.669999999998254
+Engineering	111666.67
 # --- Department employee count with project count via JOIN ---
 SELECT d.name,
 COUNT(DISTINCT e.id) AS emp_count,

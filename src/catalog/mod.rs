@@ -269,9 +269,16 @@ pub struct ColumnTypeMeta {
     /// True for fixed-length `BINARY(n)` (zero-padded to `binary_len`), false for `VARBINARY(n)`.
     #[serde(default)]
     pub fixed_binary: bool,
-    /// Explicit display width specified on an integer column (e.g. `INT(5)` -> `Some(5)`).
+    /// Explicit display width specified on an integer column (e.g. `INT(5)` -> `Some(5)`),
+    /// or total digits `M` on `FLOAT(M, D)` / `DOUBLE(M, D)`.
     #[serde(default)]
     pub display_width: Option<u8>,
+    /// Explicit decimal scale `D` on `FLOAT(M, D)` / `DOUBLE(M, D)`.
+    #[serde(default)]
+    pub float_scale: Option<u8>,
+    /// Explicit fractional seconds precision `fsp` (`0..=6`) on `TIME`/`DATETIME`/`TIMESTAMP`.
+    #[serde(default)]
+    pub fsp: Option<u8>,
     /// Column declared `ZEROFILL` (implies `unsigned` and left-pads output with `'0'`).
     #[serde(default)]
     pub zerofill: bool,
@@ -414,6 +421,16 @@ impl ColumnTypeMeta {
     pub const fn has_deprecated_float_digits(&self, data_type: &DataType) -> bool {
         self.display_width.is_some() && matches!(data_type, DataType::Float | DataType::Double)
     }
+
+    /// Whether `UNSIGNED` was declared on `DECIMAL`, `FLOAT`, or `DOUBLE`
+    /// (MySQL 8.0 warning 1681).
+    pub const fn has_deprecated_float_decimal_unsigned(&self, data_type: &DataType) -> bool {
+        self.unsigned
+            && matches!(
+                data_type,
+                DataType::Decimal { .. } | DataType::Float | DataType::Double
+            )
+    }
 }
 
 /// Persisted member list for MySQL `ENUM(...)` and `SET(...)` columns.
@@ -516,6 +533,9 @@ pub struct ColumnDef {
     /// Generated column metadata (`GENERATED ALWAYS AS (expr) [VIRTUAL | STORED]`).
     #[serde(default)]
     pub generated: Option<GeneratedColumnDef>,
+    /// Column comment declared via `COMMENT '...'`.
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 fn default_schema_collation() -> CollationId {
@@ -547,6 +567,7 @@ impl ColumnDef {
             default_is_expr: false,
             on_update_current_timestamp: false,
             generated: None,
+            comment: None,
         }
     }
 
@@ -957,6 +978,9 @@ pub struct TableDef {
     /// Default table collation (inherited by new string columns without explicit COLLATE).
     #[serde(default = "default_schema_collation")]
     pub default_collation: CollationId,
+    /// Table comment declared via `COMMENT = '...'`.
+    #[serde(default)]
+    pub comment: Option<String>,
 }
 
 impl TableDef {
@@ -975,6 +999,7 @@ impl TableDef {
             indexes: Vec::new(),
             is_temporary: false,
             default_collation: DEFAULT_SCHEMA_COLLATION,
+            comment: None,
         }
     }
 

@@ -66,7 +66,7 @@ insert into t1 values (30.13,'nem'),(20.98,'monty'),(10.45,'sinisa');
 insert into t1 values (5.2,'nem'),(8.64,'monty'),(11.12,'sinisa');
 select sum(num) from t1;
 sum(num)
-147.580000000000013
+147.57999897003174
 drop table t1;
 CREATE TABLE t1 (a int, b int);
 select count(b), sum(b), avg(b), min(b), max(b) from t1;
