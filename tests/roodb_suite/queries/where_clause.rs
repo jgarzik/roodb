@@ -700,3 +700,148 @@ async fn test_review_wave2_query_temporal_numeric_semantics() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_review2_commit1_index_prefix_and_temporal_dml_cmp() {
+    let server = TestServer::start("review2_c1").await;
+    let mut conn = server.connect().await;
+
+    // Finding #1: Secondary index (a, yr YEAR) must still return rows & DELETE rows by leading `a`.
+    conn.query_drop(
+        "CREATE TABLE sec_yr (id INT PRIMARY KEY, a INT, yr YEAR, v INT, KEY k (a, yr))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "INSERT INTO sec_yr VALUES (1, 5, 2024, 10), (2, 5, 2025, 20), (3, 9, 2024, 30)",
+    )
+    .await
+    .unwrap();
+    let r1: Vec<(i32,)> = conn
+        .query("SELECT v FROM sec_yr WHERE a = 5 ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(r1, vec![(10,), (20,)]);
+    conn.query_drop("DELETE FROM sec_yr WHERE a = 5")
+        .await
+        .unwrap();
+    let r1_after: Vec<(i32,)> = conn.query("SELECT id FROM sec_yr").await.unwrap();
+    assert_eq!(r1_after, vec![(3,)]);
+
+    // Finding #2: DELETE/UPDATE by leading column of composite PK (customer_id, yr YEAR).
+    conn.query_drop(
+        "CREATE TABLE pk_yr (customer_id INT, yr YEAR, v INT, PRIMARY KEY (customer_id, yr))",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT INTO pk_yr VALUES (42, 2024, 1), (42, 2025, 2), (99, 2024, 3)")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE pk_yr SET v = v + 10 WHERE customer_id = 42")
+        .await
+        .unwrap();
+    let u_rows: Vec<(i32,)> = conn
+        .query("SELECT v FROM pk_yr WHERE customer_id = 42 ORDER BY yr")
+        .await
+        .unwrap();
+    assert_eq!(u_rows, vec![(11,), (12,)]);
+    conn.query_drop("DELETE FROM pk_yr WHERE customer_id = 42")
+        .await
+        .unwrap();
+    let d_rows: Vec<(i32,)> = conn.query("SELECT customer_id FROM pk_yr").await.unwrap();
+    assert_eq!(d_rows, vec![(99,)]);
+
+    // Finding #5: ALTER TABLE MODIFY changing DATETIME -> DATETIME(6) must rebuild stored rows & index keys.
+    conn.query_drop("CREATE TABLE alt_fsp (id INT PRIMARY KEY, dt DATETIME, KEY(dt))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO alt_fsp VALUES (1, '2020-01-01 10:00:00')")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE alt_fsp MODIFY dt DATETIME(6)")
+        .await
+        .unwrap();
+    let alt_rows: Vec<(i32,)> = conn
+        .query("SELECT id FROM alt_fsp WHERE dt = '2020-01-01 10:00:00'")
+        .await
+        .unwrap();
+    assert_eq!(alt_rows, vec![(1,)]);
+
+    // Finding #6: UPDATE/DELETE by DATETIME(6) PRIMARY KEY & DATETIME PRIMARY KEY with date-only param.
+    conn.query_drop("CREATE TABLE dt6_pk (dt DATETIME(6) PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dt6_pk VALUES ('2020-01-01 12:00:00.000000', 0)")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE dt6_pk SET v = 1 WHERE dt = '2020-01-01 12:00:00'")
+        .await
+        .unwrap();
+    let v_dt6: i32 = conn
+        .query_first("SELECT v FROM dt6_pk")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(v_dt6, 1);
+    conn.query_drop("CREATE TABLE dt0_pk (dt DATETIME PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dt0_pk VALUES ('2020-01-01 00:00:00', 7)")
+        .await
+        .unwrap();
+    conn.exec_drop("DELETE FROM dt0_pk WHERE dt = ?", ("2020-01-01",))
+        .await
+        .unwrap();
+    let rem_dt0: i64 = conn
+        .query_first("SELECT COUNT(*) FROM dt0_pk")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rem_dt0, 0);
+
+    // Finding #7: Non-indexed DATETIME(6) column compared with ?, NOW(), and DATETIME(0) column.
+    conn.query_drop("CREATE TABLE dt_noidx (id INT, dt6 DATETIME(6))")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE dt_zero (id INT, dt0 DATETIME)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dt_noidx VALUES (1, '2020-01-01 10:00:00.000000')")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO dt_zero VALUES (1, '2020-01-01 10:00:00')")
+        .await
+        .unwrap();
+    let p_rows: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM dt_noidx WHERE dt6 = ?",
+            ("2020-01-01 10:00:00",),
+        )
+        .await
+        .unwrap();
+    assert_eq!(p_rows, vec![(1,)]);
+    let j_rows: Vec<(i32,)> = conn
+        .query("SELECT dt_noidx.id FROM dt_noidx JOIN dt_zero ON dt_noidx.dt6 = dt_zero.dt0")
+        .await
+        .unwrap();
+    assert_eq!(j_rows, vec![(1,)]);
+    let in_rows: Vec<(i32,)> = conn
+        .exec(
+            "SELECT id FROM dt_noidx WHERE dt6 IN (?)",
+            ("2020-01-01 10:00:00",),
+        )
+        .await
+        .unwrap();
+    assert_eq!(in_rows, vec![(1,)]);
+
+    // Finding #17: CAST(x AS DATE) must strip the time part.
+    let d_only: String = conn
+        .query_first("SELECT CAST('2020-01-01 10:00:00' AS DATE)")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d_only, "2020-01-01");
+
+    drop(conn);
+    server.shutdown().await;
+}

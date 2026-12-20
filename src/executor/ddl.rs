@@ -371,6 +371,10 @@ pub fn apply_alter_table_ops(
                         || existing.type_meta.is_year != type_meta.is_year
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
+                        || existing.type_meta.fsp != type_meta.fsp
+                        || existing.type_meta.temporal_kind != type_meta.temporal_kind
+                        || existing.type_meta.float_scale != type_meta.float_scale
+                        || existing.type_meta.display_width != type_meta.display_width
                         || existing.enum_set != *enum_set
                         || existing.generated != *generated
                     {
@@ -511,6 +515,10 @@ pub fn apply_alter_table_ops(
                         || existing.type_meta.is_year != type_meta.is_year
                         || existing.type_meta.binary_len != type_meta.binary_len
                         || existing.type_meta.fixed_binary != type_meta.fixed_binary
+                        || existing.type_meta.fsp != type_meta.fsp
+                        || existing.type_meta.temporal_kind != type_meta.temporal_kind
+                        || existing.type_meta.float_scale != type_meta.float_scale
+                        || existing.type_meta.display_width != type_meta.display_width
                         || existing.enum_set != *enum_set
                         || existing.generated != *generated
                     {

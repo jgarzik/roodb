@@ -742,6 +742,14 @@ impl ExecExpr {
                         )
                     };
                     let is_year_col = |e: &ResolvedExpr| matches!(e, ResolvedExpr::Column(c) if c.type_meta.is_year);
+                    let is_temporal_col = |e: &ResolvedExpr| {
+                        matches!(e, ResolvedExpr::Column(c) if c.data_type == DataType::Timestamp)
+                            || matches!(
+                                e,
+                                ResolvedExpr::Function { name, .. }
+                                    if name == "__CAST_DATETIME" || name == "__CAST_DATE"
+                            )
+                    };
                     let is_float_approx_literal = |e: &ResolvedExpr| match e {
                         ResolvedExpr::Literal(
                             Literal::Float(_)
@@ -838,6 +846,9 @@ impl ExecExpr {
                         r = wrap_fn("__YEAR_COERCE", r);
                     } else if is_year_col(right) && !is_year_col(left) {
                         l = wrap_fn("__YEAR_COERCE", l);
+                    } else if is_temporal_col(left) || is_temporal_col(right) {
+                        l = wrap_fn("__TEMPORAL_CMP_NORM", l);
+                        r = wrap_fn("__TEMPORAL_CMP_NORM", r);
                     } else if is_float_col(left) && is_float_approx_literal(right) {
                         r = wrap_fn("__FLOAT32_ROUND", r);
                     } else if is_float_col(right) && is_float_approx_literal(left) {
@@ -983,6 +994,14 @@ impl ExecExpr {
                 );
                 let is_year_expr =
                     matches!(expr.as_ref(), ResolvedExpr::Column(c) if c.type_meta.is_year);
+                let is_temporal_expr = matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Column(c) if c.data_type == DataType::Timestamp
+                ) || matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Function { name, .. }
+                        if name == "__CAST_DATETIME" || name == "__CAST_DATE"
+                );
                 let wrap_fn = |name: &str, arg: ExecExpr| ExecExpr::Function {
                     name: name.to_string(),
                     name_upper: name.to_string(),
@@ -999,6 +1018,10 @@ impl ExecExpr {
                 } else if is_year_expr {
                     lo_c = wrap_fn("__YEAR_COERCE", lo_c);
                     hi_c = wrap_fn("__YEAR_COERCE", hi_c);
+                } else if is_temporal_expr {
+                    e_c = wrap_fn("__TEMPORAL_CMP_NORM", e_c);
+                    lo_c = wrap_fn("__TEMPORAL_CMP_NORM", lo_c);
+                    hi_c = wrap_fn("__TEMPORAL_CMP_NORM", hi_c);
                 }
                 ExecExpr::Between {
                     expr: Box::new(e_c),
@@ -1037,6 +1060,33 @@ impl ExecExpr {
                     let wrap_fn = |arg: ExecExpr| ExecExpr::Function {
                         name: "__TIME_TO_SORT_INT".to_string(),
                         name_upper: "__TIME_TO_SORT_INT".to_string(),
+                        args: vec![arg],
+                        collation,
+                    };
+                    let lhs_expr = Box::new(wrap_fn(*compiled_lhs));
+                    let compiled_items: Vec<ExecExpr> = list
+                        .iter()
+                        .map(|e| wrap_fn(Self::compile_with_collation(e, conn_col)))
+                        .collect();
+                    return ExecExpr::InDynamic {
+                        expr: lhs_expr,
+                        list: compiled_items,
+                        negated: *negated,
+                        collation,
+                    };
+                }
+                let lhs_is_temporal = matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Column(c) if c.data_type == DataType::Timestamp
+                ) || matches!(
+                    expr.as_ref(),
+                    ResolvedExpr::Function { name, .. }
+                        if name == "__CAST_DATETIME" || name == "__CAST_DATE"
+                );
+                if lhs_is_temporal {
+                    let wrap_fn = |arg: ExecExpr| ExecExpr::Function {
+                        name: "__TEMPORAL_CMP_NORM".to_string(),
+                        name_upper: "__TEMPORAL_CMP_NORM".to_string(),
                         args: vec![arg],
                         collation,
                     };

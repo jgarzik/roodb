@@ -4161,6 +4161,48 @@ pub(crate) fn eval_function_upper(
             }
         }
 
+        "__CAST_DATE" => {
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            let raw = args[0].to_display_string();
+            match super::coerce::parse_mysql_temporal_meta_fsp(
+                &raw,
+                crate::sql::SqlMode::EMPTY,
+                crate::catalog::TemporalKind::Date,
+                0,
+            ) {
+                Ok(parsed) => Ok(Datum::String(parsed.formatted)),
+                Err(_) => {
+                    push_eval_warning(
+                        vars,
+                        1292,
+                        "22007",
+                        &format!("Incorrect date value: '{raw}'"),
+                    );
+                    Ok(Datum::Null)
+                }
+            }
+        }
+
+        "__TEMPORAL_CMP_NORM" => {
+            if args[0].is_null() {
+                return Ok(Datum::Null);
+            }
+            if matches!(args[0], Datum::Int(0) | Datum::UnsignedInt(0)) {
+                return Ok(Datum::String("0000-00-00 00:00:00".to_string()));
+            }
+            let raw = args[0].to_display_string();
+            match super::coerce::normalize_temporal_for_compare(
+                &raw,
+                crate::catalog::TemporalKind::DateTime,
+                0,
+            ) {
+                Ok(parsed) => Ok(Datum::String(parsed.formatted)),
+                Err(_) => Ok(args[0].clone()),
+            }
+        }
+
         "__CAST_DATETIME" => {
             if args[0].is_null() {
                 return Ok(Datum::Null);

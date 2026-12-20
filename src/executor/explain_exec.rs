@@ -263,12 +263,12 @@ fn public_visible_schemas(def: &TableDef) -> Vec<KeySchema> {
             }
         }
         if valid && !parts.is_empty() {
-            out.push(KeySchema {
-                index_id: idx.id,
-                index_name: idx.name.clone(),
-                unique: idx.unique,
+            out.push(KeySchema::for_index(
+                idx.id,
+                idx.name.clone(),
                 parts,
-            });
+                idx.unique,
+            ));
         }
     }
     out

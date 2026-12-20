@@ -7364,6 +7364,16 @@ impl<'a> Resolver<'a> {
                         order_by: Vec::new(),
                     });
                 }
+                if matches!(data_type, sp::DataType::Date) {
+                    return Ok(ResolvedExpr::Function {
+                        name: "__CAST_DATE".to_string(),
+                        args: vec![resolved_expr],
+                        distinct: false,
+                        result_type: DataType::Timestamp,
+                        separator: None,
+                        order_by: Vec::new(),
+                    });
+                }
                 if let sp::DataType::Datetime(fsp_opt) | sp::DataType::Timestamp(fsp_opt, _) =
                     data_type
                 {

@@ -2211,15 +2211,15 @@ impl PhysicalPlanner {
                 return None;
             }
             let mut parts = Vec::with_capacity(pk_idx.parts.len());
-            let mut truncated = false;
-            for part in &pk_idx.parts {
+            let mut usable_prefix = pk_idx.parts.len();
+            for (pos, part) in pk_idx.parts.iter().enumerate() {
                 let col_idx = table_def.get_column_index_by_id(part.column_id)?;
                 let col = &table_def.columns[col_idx];
-                if col.type_meta.text_kind == crate::catalog::TextKind::Time
-                    || col.type_meta.is_year
+                if usable_prefix == pk_idx.parts.len()
+                    && (col.type_meta.text_kind == crate::catalog::TextKind::Time
+                        || col.type_meta.is_year)
                 {
-                    truncated = true;
-                    break;
+                    usable_prefix = pos;
                 }
                 parts.push(
                     KeyColumnSpec::plain(col_idx, col.data_type.clone())
@@ -2229,23 +2229,25 @@ impl PhysicalPlanner {
                         .with_temporal(col.type_meta.temporal_kind, col.type_meta.fsp.unwrap_or(0)),
                 );
             }
-            if parts.is_empty() {
+            if usable_prefix == 0 {
                 return None;
             }
-            return Some(KeySchema::new(parts, !truncated));
+            return Some(KeySchema::new(parts, true).with_usable_prefix(usable_prefix));
         }
         let pk_cols = table_def.primary_key()?;
         if pk_cols.is_empty() {
             return None;
         }
         let mut parts = Vec::with_capacity(pk_cols.len());
-        let mut truncated = false;
-        for col_name in &pk_cols {
+        let mut usable_prefix = pk_cols.len();
+        for (pos, col_name) in pk_cols.iter().enumerate() {
             let idx = table_def.get_column_index(col_name)?;
             let col = &table_def.columns[idx];
-            if col.type_meta.text_kind == crate::catalog::TextKind::Time || col.type_meta.is_year {
-                truncated = true;
-                break;
+            if usable_prefix == pk_cols.len()
+                && (col.type_meta.text_kind == crate::catalog::TextKind::Time
+                    || col.type_meta.is_year)
+            {
+                usable_prefix = pos;
             }
             parts.push(
                 KeyColumnSpec::plain(idx, col.data_type.clone())
@@ -2253,10 +2255,10 @@ impl PhysicalPlanner {
                     .with_temporal(col.type_meta.temporal_kind, col.type_meta.fsp.unwrap_or(0)),
             );
         }
-        if parts.is_empty() {
+        if usable_prefix == 0 {
             return None;
         }
-        Some(KeySchema::new(parts, !truncated))
+        Some(KeySchema::new(parts, true).with_usable_prefix(usable_prefix))
     }
 
     fn combine_and(parts: Vec<ResolvedExpr>) -> Option<ResolvedExpr> {
@@ -2286,18 +2288,18 @@ impl PhysicalPlanner {
             }
             let mut parts = Vec::with_capacity(idx.parts.len());
             let mut valid = true;
-            let mut truncated = false;
-            for part in &idx.parts {
+            let mut usable_prefix = idx.parts.len();
+            for (pos, part) in idx.parts.iter().enumerate() {
                 let Some(col_idx) = table_def.get_column_index_by_id(part.column_id) else {
                     valid = false;
                     break;
                 };
                 let col = &table_def.columns[col_idx];
-                if col.type_meta.text_kind == crate::catalog::TextKind::Time
-                    || col.type_meta.is_year
+                if usable_prefix == idx.parts.len()
+                    && (col.type_meta.text_kind == crate::catalog::TextKind::Time
+                        || col.type_meta.is_year)
                 {
-                    truncated = true;
-                    break;
+                    usable_prefix = pos;
                 }
                 parts.push(
                     KeyColumnSpec::plain(col_idx, col.data_type.clone())
@@ -2308,13 +2310,11 @@ impl PhysicalPlanner {
                         .with_temporal(col.type_meta.temporal_kind, col.type_meta.fsp.unwrap_or(0)),
                 );
             }
-            if valid && !parts.is_empty() {
-                schemas.push(KeySchema::for_index(
-                    idx.id,
-                    idx.name.clone(),
-                    parts,
-                    idx.unique && !truncated,
-                ));
+            if valid && usable_prefix > 0 {
+                schemas.push(
+                    KeySchema::for_index(idx.id, idx.name.clone(), parts, idx.unique)
+                        .with_usable_prefix(usable_prefix),
+                );
             }
         }
         schemas
@@ -2619,8 +2619,9 @@ impl PhysicalPlanner {
         // Each entry is `(col_index, descending, usable_for_order, collation)`.
         let mut effective_parts: Vec<(usize, bool, bool, crate::collation::CollationId)> =
             Vec::with_capacity(schema.len() + 2);
-        for part in &schema.parts {
-            let usable = !part.is_prefix_truncated()
+        for (pos, part) in schema.parts.iter().enumerate() {
+            let usable = pos < schema.usable_prefix_len
+                && !part.is_prefix_truncated()
                 && !matches!(part.data_type, DataType::Json | DataType::Geometry);
             effective_parts.push((part.col_index, part.descending, usable, part.collation));
         }
@@ -3100,9 +3101,13 @@ impl PhysicalPlanner {
         let remaining_filter = Self::combine_and(ext.residual);
         let index = schema.index_id;
         let index_name = schema.index_name.clone();
-        let plain_parts = schema.parts.iter().all(|p| {
-            !p.descending && !p.is_prefix_truncated() && !matches!(p.data_type, DataType::Timestamp)
-        }) && (!schema.is_primary() || schema.unique);
+        let plain_parts = schema.usable_prefix_len == schema.len()
+            && schema.parts.iter().all(|p| {
+                !p.descending
+                    && !p.is_prefix_truncated()
+                    && !matches!(p.data_type, DataType::Timestamp)
+            })
+            && (!schema.is_primary() || schema.unique);
 
         match ext.source {
             RangeSource::Static(range_set) => {
@@ -3381,7 +3386,14 @@ impl PhysicalPlanner {
             return DmlAccessPlan::full_scan(Some(ResolvedExpr::Literal(Literal::Boolean(false))));
         }
 
-        if schema.is_primary() && allow_point_fast_path {
+        let dml_plain_parts = schema.unique
+            && schema.usable_prefix_len == schema.len()
+            && schema.parts.iter().all(|p| {
+                !p.descending
+                    && !p.is_prefix_truncated()
+                    && !matches!(p.data_type, DataType::Timestamp)
+            });
+        if schema.is_primary() && allow_point_fast_path && dml_plain_parts {
             match &ext.source {
                 RangeSource::Static(range_set) => {
                     if let Some(points) = range_set.all_full_points(&schema) {

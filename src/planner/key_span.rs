@@ -150,16 +150,23 @@ pub struct KeySchema {
     /// SQL index name (`"PRIMARY"` or secondary index name).
     pub index_name: String,
     pub parts: Vec<KeyColumnSpec>,
+    /// Number of leading `parts` eligible for predicate bound extraction and
+    /// key-order satisfaction (less than `parts.len()` when a later key column
+    /// is `TIME` or `YEAR`, while `parts` retains the full stored key layout
+    /// for decoding and splitting index keys).
+    pub usable_prefix_len: usize,
     /// Whether a full key (all parts fixed, non-NULL) uniquely identifies at most one row.
     pub unique: bool,
 }
 
 impl KeySchema {
     pub fn new(parts: Vec<KeyColumnSpec>, unique: bool) -> Self {
+        let usable_prefix_len = parts.len();
         Self {
             index_id: ROWS,
             index_name: "PRIMARY".to_string(),
             parts,
+            usable_prefix_len,
             unique,
         }
     }
@@ -170,12 +177,20 @@ impl KeySchema {
         parts: Vec<KeyColumnSpec>,
         unique: bool,
     ) -> Self {
+        let usable_prefix_len = parts.len();
         Self {
             index_id,
             index_name,
             parts,
+            usable_prefix_len,
             unique,
         }
+    }
+
+    #[must_use]
+    pub fn with_usable_prefix(mut self, len: usize) -> Self {
+        self.usable_prefix_len = len.min(self.parts.len());
+        self
     }
 
     pub fn single(col_index: usize, data_type: DataType, unique: bool) -> Self {
@@ -183,6 +198,7 @@ impl KeySchema {
             index_id: ROWS,
             index_name: "PRIMARY".to_string(),
             parts: vec![KeyColumnSpec::plain(col_index, data_type)],
+            usable_prefix_len: 1,
             unique,
         }
     }
@@ -200,7 +216,9 @@ impl KeySchema {
     }
 
     pub fn part_position(&self, col_index: usize) -> Option<usize> {
-        self.parts.iter().position(|p| p.col_index == col_index)
+        self.parts[..self.usable_prefix_len]
+            .iter()
+            .position(|p| p.col_index == col_index)
     }
 }
 
