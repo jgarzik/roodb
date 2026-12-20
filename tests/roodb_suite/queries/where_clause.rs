@@ -963,3 +963,128 @@ async fn test_review2_commit3_decimal_tz_fixed_xml_json_interval() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_review2_commit4_outfile_implicit_defaults_multi_update() {
+    let server = TestServer::start("review2_commit4").await;
+    let mut conn = server.connect().await;
+
+    // Finding #10: Single-byte non-Latin1 charsets in OUTFILE transcode accurately.
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "Привет",
+            roodb::collation::CharsetId::Cp1251
+        ),
+        vec![0xCF, 0xF0, 0xE8, 0xE2, 0xE5, 0xF2]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "Привет",
+            roodb::collation::CharsetId::Koi8r
+        ),
+        vec![0xF0, 0xD2, 0xC9, 0xD7, 0xC5, 0xD4]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "Привет",
+            roodb::collation::CharsetId::Cp866
+        ),
+        vec![0x8F, 0xE0, 0xA8, 0xA2, 0xA5, 0xE2]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "Łódź",
+            roodb::collation::CharsetId::Latin2
+        ),
+        vec![0xA3, 0xF3, 0x64, 0xBC]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "İstanbul",
+            roodb::collation::CharsetId::Latin5
+        ),
+        vec![0xDD, 0x73, 0x74, 0x61, 0x6E, 0x62, 0x75, 0x6C]
+    );
+    assert_eq!(
+        roodb::sql::load_data::encode_outfile_string_for_charset(
+            "€Ł",
+            roodb::collation::CharsetId::Cp1250
+        ),
+        vec![0x80, 0xA3]
+    );
+
+    // Finding #16: INSERT IGNORE ... SELECT NULL, ADD COLUMN NOT NULL, and ODKU NULL
+    // store typed implicit defaults ('0000-00-00', '00:00:00', first ENUM member).
+    conn.query_drop(
+        "CREATE TABLE t_imp (id INT PRIMARY KEY, d DATE NOT NULL, tm TIME NOT NULL, e ENUM('alpha', 'beta') NOT NULL)",
+    )
+    .await
+    .unwrap();
+    conn.query_drop("INSERT IGNORE INTO t_imp SELECT 1, NULL, NULL, NULL")
+        .await
+        .unwrap();
+    let imp_rows: Vec<(i32, String, String, String)> = conn
+        .query("SELECT id, CAST(d AS CHAR), CAST(tm AS CHAR), CAST(e AS CHAR) FROM t_imp")
+        .await
+        .unwrap();
+    assert_eq!(
+        imp_rows,
+        vec![(
+            1,
+            "0000-00-00".to_string(),
+            "00:00:00".to_string(),
+            "alpha".to_string()
+        )]
+    );
+    conn.query_drop("SET sql_mode = ''").await.unwrap();
+    let found_zero: Vec<(i32,)> = conn
+        .query("SELECT id FROM t_imp WHERE d = '0000-00-00'")
+        .await
+        .unwrap();
+    assert_eq!(found_zero, vec![(1,)]);
+    conn.query_drop("SET sql_mode = DEFAULT").await.unwrap();
+
+    conn.query_drop("ALTER TABLE t_imp ADD COLUMN d2 DATE NOT NULL")
+        .await
+        .unwrap();
+    let d2_val: String = conn
+        .query_first("SELECT CAST(d2 AS CHAR) FROM t_imp WHERE id = 1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d2_val, "0000-00-00");
+
+    conn.query_drop(
+        "INSERT IGNORE INTO t_imp VALUES (1, '2020-01-01', '01:02:03', 'beta', '2020-01-01') \
+         ON DUPLICATE KEY UPDATE d = NULL",
+    )
+    .await
+    .unwrap();
+    let d_after_odku: String = conn
+        .query_first("SELECT CAST(d AS CHAR) FROM t_imp WHERE id = 1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(d_after_odku, "0000-00-00");
+
+    // Finding #19: Multi-table UPDATE reports matched rows separately from changed rows.
+    conn.query_drop("CREATE TABLE mu1 (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE mu2 (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO mu1 VALUES (1, 5), (2, 5), (3, 1)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO mu2 VALUES (1), (2), (3)")
+        .await
+        .unwrap();
+    conn.query_drop("UPDATE mu1 JOIN mu2 ON mu1.id = mu2.id SET mu1.v = 5")
+        .await
+        .unwrap();
+    assert_eq!(conn.info(), "Rows matched: 3  Changed: 1  Warnings: 0");
+
+    drop(conn);
+    server.shutdown().await;
+}

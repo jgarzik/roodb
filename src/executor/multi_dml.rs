@@ -268,6 +268,7 @@ pub struct MultiUpdate {
     trigger_host: Option<Arc<dyn TriggerHost>>,
     ignore: bool,
     rows_updated: u64,
+    rows_matched: u64,
     done: bool,
     diagnostics: Vec<crate::sql::DiagnosticCondition>,
 }
@@ -307,6 +308,7 @@ impl MultiUpdate {
             trigger_host,
             ignore,
             rows_updated: 0,
+            rows_matched: 0,
             done: false,
             diagnostics: Vec::new(),
         }
@@ -346,8 +348,10 @@ impl MultiUpdate {
         live_rows_cache: &mut HashMap<(TableId, Vec<u8>), Row>,
         eval_join_row: &mut Row,
         rows_updated: &mut u64,
+        rows_matched: &mut u64,
         diagnostics: &mut Vec<crate::sql::DiagnosticCondition>,
     ) -> ExecutorResult<()> {
+        *rows_matched += 1;
         if staged.skipped {
             if staged.new_lock && !ctx.locks_gaps() {
                 ctx.unlock_record(&staged.current_key);
@@ -442,6 +446,7 @@ impl MultiUpdate {
 impl Executor for MultiUpdate {
     async fn open(&mut self) -> ExecutorResult<()> {
         self.rows_updated = 0;
+        self.rows_matched = 0;
         self.diagnostics.clear();
         self.done = false;
         self.source.open().await
@@ -616,6 +621,7 @@ impl Executor for MultiUpdate {
                                 &mut live_rows_cache,
                                 &mut eval_join_row,
                                 &mut self.rows_updated,
+                                &mut self.rows_matched,
                                 &mut self.diagnostics,
                             )
                             .await
@@ -826,6 +832,7 @@ impl Executor for MultiUpdate {
                             &mut live_rows_cache,
                             &mut eval_join_row,
                             &mut self.rows_updated,
+                            &mut self.rows_matched,
                             &mut self.diagnostics,
                         )
                         .await
@@ -839,7 +846,11 @@ impl Executor for MultiUpdate {
         }
 
         self.done = true;
-        out.push(Row::new(vec![Datum::Int(self.rows_updated as i64)]));
+        out.push(Row::new(vec![
+            Datum::Int(self.rows_updated as i64),
+            Datum::Int(0),
+            Datum::Int(self.rows_matched as i64),
+        ]));
         Ok(())
     }
 

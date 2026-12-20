@@ -369,9 +369,9 @@ impl SessionStorage {
                 let (d, _) = decode_datum(encoded)?;
                 sources.push(ColumnSource::NewDefault(d));
             } else if !col.nullable {
-                sources.push(ColumnSource::NewDefault(Datum::default_for_type(
-                    &col.data_type,
-                )));
+                sources.push(ColumnSource::NewDefault(
+                    crate::executor::coerce::implicit_default_for_column_def(col),
+                ));
             } else {
                 sources.push(ColumnSource::NewDefault(Datum::Null));
             }
@@ -637,7 +637,7 @@ impl SessionStorage {
                 if let Some(ref def_str) = col.default {
                     crate::executor::eval::eval_default_datum(def_str, None)
                 } else if !col.nullable {
-                    Datum::default_for_type(&col.data_type)
+                    crate::executor::coerce::implicit_default_for_column_def(col)
                 } else {
                     Datum::Null
                 }

@@ -328,7 +328,7 @@ impl Executor for Insert {
                 } else if col.nullable {
                     Datum::Null
                 } else {
-                    Datum::default_for_type(&col.data_type)
+                    super::coerce::implicit_default_for_resolved_column(col)
                 }
             })
             .collect();

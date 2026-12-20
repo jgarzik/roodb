@@ -436,7 +436,7 @@ pub async fn execute_load_data_reader<R: std::io::BufRead + Send>(
                             *datum = if let Some(ref d) = col.default {
                                 super::eval::eval_default_datum(d, Some(user_variables))
                             } else {
-                                Datum::default_for_type(&col.data_type)
+                                super::coerce::implicit_default_for_column_def(col)
                             };
                         } else {
                             return Err(ExecutorError::NullValue(format!(

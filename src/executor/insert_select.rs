@@ -360,7 +360,9 @@ impl InsertSelect {
                                 Some(&self.user_variables),
                             )
                         } else {
-                            Datum::default_for_type(&self.columns[col_idx].data_type)
+                            super::coerce::implicit_default_for_resolved_column(
+                                &self.columns[col_idx],
+                            )
                         };
                     } else {
                         return Err(super::error::ExecutorError::NullValue(format!(

@@ -2540,6 +2540,7 @@ impl QueryEngine {
             executor.open().await?;
             let mut affected = 0u64;
             let mut last_insert_id = 0u64;
+            let mut matched_rows: Option<u64> = None;
             let mut batch = Vec::with_capacity(4);
             loop {
                 batch.clear();
@@ -2559,6 +2560,10 @@ impl QueryEngine {
                         Some(Datum::Int(id)) => last_insert_id = *id as u64,
                         Some(Datum::UnsignedInt(id)) => last_insert_id = *id,
                         _ => {}
+                    }
+                    // Optional third datum carries matched row count (e.g. MultiUpdate)
+                    if let Some(Datum::Int(m)) = row.get_opt(2) {
+                        matched_rows = Some(matched_rows.unwrap_or(0) + *m as u64);
                     }
                 }
             }
@@ -2617,7 +2622,7 @@ impl QueryEngine {
             } else if matches!(plan, PhysicalPlan::MultiUpdate { .. }) {
                 Some(format!(
                     "Rows matched: {}  Changed: {}  Warnings: {}",
-                    affected,
+                    matched_rows.unwrap_or(affected),
                     affected,
                     self.session.diagnostics.warning_count()
                 ))
@@ -9395,39 +9400,22 @@ impl QueryEngine {
             format_outfile_row(row, &cols, &spec, &mut buf);
         }
 
-        let mut file = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&out_path)
-        {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+        if let Err(e) = write_outfile_new_or_cleanup(&out_path, |f| f.write_all(&buf)) {
+            if e.kind() == std::io::ErrorKind::AlreadyExists {
                 self.send_error(
                     1086,
                     states::GENERAL_ERROR,
                     &format!("File '{}' already exists", spec.file_path),
                 )
                 .await?;
-                return Ok(Some(()));
-            }
-            Err(e) => {
+            } else {
                 self.send_error(
                     1,
                     states::GENERAL_ERROR,
                     &format!("Can't create/write to file '{}' ({})", spec.file_path, e),
                 )
                 .await?;
-                return Ok(Some(()));
             }
-        };
-
-        if let Err(e) = file.write_all(&buf) {
-            self.send_error(
-                1,
-                states::GENERAL_ERROR,
-                &format!("Can't create/write to file '{}' ({})", spec.file_path, e),
-            )
-            .await?;
             return Ok(Some(()));
         }
 
@@ -12520,4 +12508,57 @@ fn validate_trigger_row_refs(def: &crate::catalog::TriggerDef) -> Result<(), (u1
         }
     }
     Ok(())
+}
+
+/// Create `out_path` exclusively (`create_new`) and run `write_fn` on the open
+/// file. If `write_fn` fails, close the handle and delete the newly created
+/// partial file so subsequent retries are not blocked by error 1086.
+fn write_outfile_new_or_cleanup(
+    out_path: &std::path::Path,
+    write_fn: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(out_path)?;
+    if let Err(e) = write_fn(&mut file) {
+        drop(file);
+        let _ = std::fs::remove_file(out_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod outfile_cleanup_tests {
+    use super::write_outfile_new_or_cleanup;
+    use std::io::Write;
+
+    #[test]
+    fn failed_outfile_write_removes_partial_file_so_retry_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("export.tsv");
+
+        let err = write_outfile_new_or_cleanup(&path, |f| {
+            f.write_all(b"partial")?;
+            Err(std::io::Error::new(
+                std::io::ErrorKind::StorageFull,
+                "disk full",
+            ))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::StorageFull);
+        assert!(
+            !path.exists(),
+            "partial file must be removed after failed write"
+        );
+
+        // Retry with the same path succeeds instead of failing with AlreadyExists.
+        write_outfile_new_or_cleanup(&path, |f| f.write_all(b"complete\n")).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"complete\n");
+
+        // Existing completed file is still protected by create_new (AlreadyExists).
+        let exists_err = write_outfile_new_or_cleanup(&path, |_| Ok(())).unwrap_err();
+        assert_eq!(exists_err.kind(), std::io::ErrorKind::AlreadyExists);
+    }
 }

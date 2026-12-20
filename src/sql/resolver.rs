@@ -11030,7 +11030,7 @@ fn encode_missing_default(col: &ColumnDef) -> SqlResult<Option<Vec<u8>>> {
                 .map_err(|e| SqlError::InvalidOperation(e.to_string()))?
         }
         None if col.nullable => Datum::Null,
-        None => Datum::default_for_type(&col.data_type),
+        None => crate::executor::coerce::implicit_default_for_column_def(col),
     };
     if datum.is_null() {
         return Ok(None);

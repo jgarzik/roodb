@@ -5431,7 +5431,7 @@ impl Executor for CreateTableAs {
                     } else if tc.nullable {
                         Datum::Null
                     } else {
-                        Datum::default_for_type(&tc.data_type)
+                        super::coerce::implicit_default_for_column_def(tc)
                     }
                 })
                 .collect()

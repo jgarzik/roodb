@@ -2924,37 +2924,62 @@ fn parse_mysql_temporal_meta_inner(
     })
 }
 
-/// Return the MySQL implicit default value for a column when omitted in
-/// non-strict mode or `INSERT IGNORE`, honoring `ColumnTypeMeta` subtypes
-/// (`TIME`, `DATE`, `DATETIME`/`TIMESTAMP`, `ENUM`, `SET`, `YEAR`).
-pub fn implicit_default_for_resolved_column(
-    col: &crate::planner::logical::ResolvedColumn,
+fn implicit_default_for_parts(
+    data_type: &crate::catalog::DataType,
+    type_meta: &crate::catalog::ColumnTypeMeta,
+    enum_set: Option<&crate::catalog::EnumSetDef>,
 ) -> Datum {
     use crate::catalog::{DataType, EnumSetDef, TemporalKind, TextKind};
-    if let Some(ref es) = col.enum_set {
-        return match &**es {
+    if let Some(es) = enum_set {
+        return match es {
             EnumSetDef::Enum(members) => {
                 Datum::String(members.first().cloned().unwrap_or_default())
             }
             EnumSetDef::Set(_) => Datum::String(String::new()),
         };
     }
-    match &col.data_type {
-        DataType::Text if col.type_meta.text_kind == TextKind::Time => {
-            let fsp = col.type_meta.fsp.unwrap_or(0).min(6);
+    match data_type {
+        DataType::Text if type_meta.text_kind == TextKind::Time => {
+            let fsp = type_meta.fsp.unwrap_or(0).min(6);
             Datum::String(format_mysql_time(false, 0, 0, fsp))
         }
-        DataType::Timestamp => match col.type_meta.temporal_kind {
+        DataType::Timestamp => match type_meta.temporal_kind {
             TemporalKind::Date => Datum::String("0000-00-00".to_string()),
-            _ => Datum::String("0000-00-00 00:00:00".to_string()),
+            _ => {
+                let fsp = type_meta.fsp.unwrap_or(0).min(6);
+                if fsp > 0 {
+                    Datum::String(format!(
+                        "0000-00-00 00:00:00.{:0width$}",
+                        0,
+                        width = fsp as usize
+                    ))
+                } else {
+                    Datum::String("0000-00-00 00:00:00".to_string())
+                }
+            }
         },
         DataType::TinyInt | DataType::SmallInt | DataType::Int | DataType::BigInt
-            if col.type_meta.unsigned =>
+            if type_meta.unsigned =>
         {
             Datum::Int(0)
         }
         other => Datum::default_for_type(other),
     }
+}
+
+/// Return the MySQL implicit default value for a column when omitted in
+/// non-strict mode or `INSERT IGNORE`, honoring `ColumnTypeMeta` subtypes
+/// (`TIME`, `DATE`, `DATETIME`/`TIMESTAMP`, `ENUM`, `SET`, `YEAR`).
+pub fn implicit_default_for_resolved_column(
+    col: &crate::planner::logical::ResolvedColumn,
+) -> Datum {
+    implicit_default_for_parts(&col.data_type, &col.type_meta, col.enum_set.as_deref())
+}
+
+/// Return the MySQL implicit default value for a catalog [`ColumnDef`], honoring
+/// `ColumnTypeMeta` subtypes (`TIME`, `DATE`, `DATETIME`/`TIMESTAMP`, `ENUM`, `SET`, `YEAR`).
+pub fn implicit_default_for_column_def(col: &crate::catalog::ColumnDef) -> Datum {
+    implicit_default_for_parts(&col.data_type, &col.type_meta, col.enum_set.as_ref())
 }
 
 pub(crate) fn is_plausible_temporal_string(s: &str, sql_mode: SqlMode) -> bool {

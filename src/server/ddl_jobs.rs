@@ -240,12 +240,56 @@ impl Drop for ActiveJobGuard {
 }
 
 /// Replicated primary-driven schema-change job runner.
+/// Maximum in-memory row buffer size for `ALTER TABLE ... ORDER BY` on a
+/// keyless table before failing with MySQL error 1038 (Out of sort memory).
+const DEFAULT_MAX_KEYLESS_ORDER_BY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Estimate the heap memory footprint of one decoded row buffered in memory
+/// during a keyless `ALTER TABLE ... ORDER BY` rebuild.
+fn estimate_row_sort_bytes(row: &Row) -> usize {
+    let mut bytes = std::mem::size_of::<Row>() + row.len() * std::mem::size_of::<Datum>();
+    for i in 0..row.len() {
+        if let Some(d) = row.get_opt(i) {
+            bytes += match d {
+                Datum::String(s) => s.len(),
+                Datum::Bytes(b) => b.len(),
+                Datum::Geometry(b) => b.len(),
+                Datum::Json(v) => v.to_string().len(),
+                _ => 0,
+            };
+        }
+    }
+    bytes
+}
+
+/// Account `row` against the keyless `ORDER BY` sort memory budget, returning
+/// MySQL error 1038 when `limit` would be exceeded.
+fn check_keyless_sort_budget(
+    accumulated: &mut usize,
+    row: &Row,
+    limit: usize,
+) -> Result<(), DdlJobError> {
+    let next = accumulated.saturating_add(estimate_row_sort_bytes(row));
+    if next > limit {
+        return Err(DdlJobError::Executor(
+            crate::executor::error::ExecutorError::mysql(
+                1038,
+                "HY001",
+                "Out of sort memory, consider increasing server sort buffer size",
+            ),
+        ));
+    }
+    *accumulated = next;
+    Ok(())
+}
+
 pub struct DdlJobRunner {
     storage: Arc<dyn StorageEngine>,
     catalog: Arc<RwLock<Catalog>>,
     txn_manager: Arc<TransactionManager>,
     raft_node: Arc<RaftNode>,
     batch_size: usize,
+    max_keyless_sort_bytes: usize,
     active_jobs: Arc<Mutex<HashSet<u64>>>,
 }
 
@@ -263,6 +307,7 @@ impl DdlJobRunner {
             txn_manager,
             raft_node,
             batch_size: batch_size.max(1),
+            max_keyless_sort_bytes: DEFAULT_MAX_KEYLESS_ORDER_BY_BYTES,
             active_jobs: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -910,9 +955,9 @@ impl DdlJobRunner {
                     decode_datum(encoded).map_err(|e| DdlJobError::Internal(e.to_string()))?;
                 sources.push(ColumnSource::NewDefault(d));
             } else if !col.nullable {
-                sources.push(ColumnSource::NewDefault(Datum::default_for_type(
-                    &col.data_type,
-                )));
+                sources.push(ColumnSource::NewDefault(
+                    crate::executor::coerce::implicit_default_for_column_def(col),
+                ));
             } else {
                 sources.push(ColumnSource::NewDefault(Datum::Null));
             }
@@ -989,6 +1034,7 @@ impl DdlJobRunner {
         let empty_user_vars = crate::server::session::UserVariables::default();
         let sort_keyless = !order_by.is_empty() && pk_col_indices.is_empty();
         let mut collected_rows: Vec<Row> = Vec::new();
+        let mut collected_sort_bytes: usize = 0;
 
         // Stream all live rows from `old_table_id` into `new_table_id` in chunks.
         loop {
@@ -1128,6 +1174,11 @@ impl DdlJobRunner {
                     .map_err(DdlJobError::Executor)?;
                 }
                 if sort_keyless {
+                    check_keyless_sort_budget(
+                        &mut collected_sort_bytes,
+                        &new_row,
+                        self.max_keyless_sort_bytes,
+                    )?;
                     collected_rows.push(new_row);
                     last_old_rk = old_rk;
                     continue;
@@ -1502,5 +1553,25 @@ mod tests {
         let k1 = job_storage_key(1);
         let k2 = job_storage_key(2);
         assert!(k1 < k2);
+    }
+
+    #[test]
+    fn keyless_sort_budget_rejects_oversized_rows_with_1038() {
+        let row = Row::new(vec![Datum::String("x".repeat(512))]);
+        let mut used = 0usize;
+        check_keyless_sort_budget(&mut used, &row, 1024).unwrap();
+        assert!(used >= 512);
+        let err = check_keyless_sort_budget(&mut used, &row, 1024).unwrap_err();
+        match err {
+            DdlJobError::Executor(crate::executor::error::ExecutorError::Mysql {
+                code,
+                state,
+                ..
+            }) => {
+                assert_eq!(code, 1038);
+                assert_eq!(state, "HY001");
+            }
+            other => panic!("expected MySQL 1038 sort memory error, got {other:?}"),
+        }
     }
 }

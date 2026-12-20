@@ -266,7 +266,7 @@ impl<'a> RowMutator<'a> {
                     let fallback = if let Some(ref default_expr) = col.default_value {
                         super::eval::eval_default_datum(default_expr, None)
                     } else {
-                        Datum::default_for_type(&col.data_type)
+                        super::coerce::implicit_default_for_resolved_column(col)
                     };
                     row.set(col_idx, fallback)?;
                 } else {
@@ -686,7 +686,7 @@ impl<'a> RowMutator<'a> {
                     new_val = if let Some(ref default_expr) = self.columns[*col_idx].default_value {
                         super::eval::eval_default_datum(default_expr, Some(opts.user_variables))
                     } else {
-                        Datum::default_for_type(&self.columns[*col_idx].data_type)
+                        super::coerce::implicit_default_for_resolved_column(&self.columns[*col_idx])
                     };
                 } else {
                     return Err(ExecutorError::NullValue(format!(
