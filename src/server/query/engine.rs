@@ -1992,10 +1992,27 @@ impl QueryEngine {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
 
+            let sql_auto_is_null_id = {
+                use crate::sql::{SysVar, SysVarScope};
+                let enabled = matches!(
+                    self.read_sysvar(SysVarScope::Session, SysVar::SqlAutoIsNull),
+                    Datum::Int(1) | Datum::UnsignedInt(1) | Datum::Bool(true)
+                );
+                if enabled {
+                    match self.session.get_user_variable("__sys_last_insert_id") {
+                        Datum::Int(i) if i > 0 => Some(i as u64),
+                        Datum::UnsignedInt(u) if u > 0 => Some(u),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            };
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
                 .with_connection_collation(self.session.collation_connection)
                 .with_sql_mode(self.session.sql_mode())
+                .with_sql_auto_is_null_id(sql_auto_is_null_id)
                 .with_routine_locals(self.routine_locals.as_ref())
                 .with_raw_sql(effective_trimmed);
             let resolved = resolver.resolve(stmt).map_err(PlanError::Sql)?;
@@ -2576,6 +2593,13 @@ impl QueryEngine {
             // Write DML results to session for LAST_INSERT_ID()/ROW_COUNT().
             // A statement that generated no value leaves LAST_INSERT_ID()
             // as it was.
+            if matches!(
+                plan,
+                PhysicalPlan::Insert { .. } | PhysicalPlan::InsertSelect { .. }
+            ) {
+                self.session
+                    .set_user_variable("__sys_insert_id", Datum::UnsignedInt(0));
+            }
             if last_insert_id != 0 {
                 let id_datum = if last_insert_id > i64::MAX as u64 {
                     Datum::UnsignedInt(last_insert_id)

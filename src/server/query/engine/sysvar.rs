@@ -151,8 +151,16 @@ impl QueryEngine {
             | SysVar::HaveQueryCache
             | SysVar::HaveSymlink => Datum::String("NO".to_string()),
             SysVar::LogBin => bool_datum(false),
-            SysVar::Identity | SysVar::LastInsertId | SysVar::InsertId => {
+            SysVar::Identity | SysVar::LastInsertId => {
                 let val = self.session.get_user_variable("__sys_last_insert_id");
+                match val {
+                    Datum::Int(i) if i >= 0 => Datum::UnsignedInt(i as u64),
+                    Datum::UnsignedInt(u) => Datum::UnsignedInt(u),
+                    _ => Datum::UnsignedInt(0),
+                }
+            }
+            SysVar::InsertId => {
+                let val = self.session.get_user_variable("__sys_insert_id");
                 match val {
                     Datum::Int(i) if i >= 0 => Datum::UnsignedInt(i as u64),
                     Datum::UnsignedInt(u) => Datum::UnsignedInt(u),
@@ -1139,10 +1147,16 @@ impl QueryEngine {
                 }
                 Ok(())
             }
-            SysVar::LastInsertId | SysVar::Identity | SysVar::InsertId => {
+            SysVar::LastInsertId | SysVar::Identity => {
                 let v = parse_uint_rhs(var.sql_name(), rhs, 0, 0, u64::MAX, &mut self.session)?;
                 self.session
                     .set_user_variable("__sys_last_insert_id", Datum::UnsignedInt(v));
+                Ok(())
+            }
+            SysVar::InsertId => {
+                let v = parse_uint_rhs(var.sql_name(), rhs, 0, 0, u64::MAX, &mut self.session)?;
+                self.session
+                    .set_user_variable("__sys_insert_id", Datum::UnsignedInt(v));
                 Ok(())
             }
             SysVar::RandSeed1 | SysVar::RandSeed2 | SysVar::PseudoThreadId => {

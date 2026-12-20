@@ -734,14 +734,25 @@ impl ExecExpr {
                     };
                     let is_year_col = |e: &ResolvedExpr| matches!(e, ResolvedExpr::Column(c) if c.type_meta.is_year);
                     let is_float_approx_literal = |e: &ResolvedExpr| match e {
-                        ResolvedExpr::Literal(Literal::Float(_) | Literal::String(_)) => true,
+                        ResolvedExpr::Literal(
+                            Literal::Float(_)
+                            | Literal::String(_)
+                            | Literal::Decimal(_, _)
+                            | Literal::Placeholder(_),
+                        )
+                        | ResolvedExpr::UserVariable { .. } => true,
                         ResolvedExpr::UnaryOp {
                             op: UnaryOp::Neg,
                             expr,
                             ..
                         } => matches!(
                             expr.as_ref(),
-                            ResolvedExpr::Literal(Literal::Float(_) | Literal::String(_))
+                            ResolvedExpr::Literal(
+                                Literal::Float(_)
+                                    | Literal::String(_)
+                                    | Literal::Decimal(_, _)
+                                    | Literal::Placeholder(_)
+                            )
                         ),
                         _ => false,
                     };

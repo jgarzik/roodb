@@ -541,6 +541,10 @@ pub struct ColumnDef {
     /// Column comment declared via `COMMENT '...'`.
     #[serde(default)]
     pub comment: Option<String>,
+    /// `true` after `ALTER TABLE ... ALTER col DROP DEFAULT`, which removes even
+    /// an implicit `DEFAULT NULL` on nullable columns (MySQL 1364 on omitted insert).
+    #[serde(default)]
+    pub default_dropped: bool,
 }
 
 fn default_schema_collation() -> CollationId {
@@ -573,6 +577,7 @@ impl ColumnDef {
             on_update_current_timestamp: false,
             generated: None,
             comment: None,
+            default_dropped: false,
         }
     }
 

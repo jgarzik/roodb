@@ -70,6 +70,9 @@ pub struct Resolver<'a> {
     raw_sql: Option<&'a str>,
     /// Active session SQL mode (used for `PIPES_AS_CONCAT`, `HIGH_NOT_PRECEDENCE`, etc.).
     sql_mode: crate::sql::SqlMode,
+    /// When `sql_auto_is_null = 1` and `LAST_INSERT_ID() > 0`, rewrite
+    /// `WHERE auto_inc_col IS NULL` to `auto_inc_col = id`.
+    sql_auto_is_null_id: Option<u64>,
     /// Non-fatal warnings recorded during name/expression resolution (e.g. 1287).
     warnings: RefCell<Vec<crate::sql::DiagnosticCondition>>,
 }
@@ -95,6 +98,7 @@ impl<'a> Resolver<'a> {
             routine_locals: None,
             raw_sql: None,
             sql_mode: crate::sql::SqlMode::DEFAULT,
+            sql_auto_is_null_id: None,
             warnings: RefCell::new(Vec::new()),
         }
     }
@@ -119,6 +123,7 @@ impl<'a> Resolver<'a> {
             routine_locals: None,
             raw_sql: None,
             sql_mode: crate::sql::SqlMode::DEFAULT,
+            sql_auto_is_null_id: None,
             warnings: RefCell::new(Vec::new()),
         }
     }
@@ -218,6 +223,12 @@ impl<'a> Resolver<'a> {
     /// Set the session SQL mode used during resolution (e.g. `PIPES_AS_CONCAT`).
     pub fn with_sql_mode(mut self, sql_mode: crate::sql::SqlMode) -> Self {
         self.sql_mode = sql_mode;
+        self
+    }
+
+    /// Enable MySQL `SQL_AUTO_IS_NULL` rewrite for `WHERE auto_inc_col IS NULL`.
+    pub fn with_sql_auto_is_null_id(mut self, id: Option<u64>) -> Self {
+        self.sql_auto_is_null_id = id;
         self
     }
 
@@ -2052,7 +2063,10 @@ impl<'a> Resolver<'a> {
                     if col_def.default.is_some() {
                         // Apply column DEFAULT for unspecified columns
                         full_row[idx] = resolve_column_default_expr(col_def);
-                    } else if !col_def.nullable && !defer_not_null && col_def.generated.is_none() {
+                    } else if (!col_def.nullable || col_def.default_dropped)
+                        && !defer_not_null
+                        && col_def.generated.is_none()
+                    {
                         // Defer omitted NOT NULL check to execution where sql_mode is known
                         // (strict -> Error 1364; non-strict/IGNORE -> Warning 1364 + implicit default).
                         full_row[idx] = ResolvedExpr::Function {
@@ -2375,7 +2389,10 @@ impl<'a> Resolver<'a> {
             if !col_def.auto_increment && !specified_indices.contains(&idx) {
                 if col_def.default.is_some() {
                     full_row[idx] = resolve_column_default_expr(col_def);
-                } else if !col_def.nullable && !has_before_insert && col_def.generated.is_none() {
+                } else if (!col_def.nullable || col_def.default_dropped)
+                    && !has_before_insert
+                    && col_def.generated.is_none()
+                {
                     full_row[idx] = ResolvedExpr::Function {
                         name: "__ROODB_OMITTED_NOT_NULL".to_string(),
                         args: Vec::new(),
@@ -2576,6 +2593,7 @@ impl<'a> Resolver<'a> {
                 routine_locals: None,
                 raw_sql: None,
                 sql_mode: self.sql_mode,
+                sql_auto_is_null_id: None,
                 warnings: RefCell::new(Vec::new()),
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
@@ -5311,11 +5329,16 @@ impl<'a> Resolver<'a> {
                 }
 
                 // Resolve filter
-                let resolved_filter = select
+                let mut resolved_filter = select
                     .selection
                     .as_ref()
                     .map(|f| self.resolve_expr(f, &scope))
                     .transpose()?;
+                if let (Some(id), Some(ref mut filter_expr)) =
+                    (self.sql_auto_is_null_id, &mut resolved_filter)
+                {
+                    rewrite_sql_auto_is_null(filter_expr, &scope, id);
+                }
 
                 // Resolve GROUP BY — MySQL allows referencing SELECT aliases in GROUP BY
                 // When a name matches both a table column AND a SELECT alias,
@@ -5784,6 +5807,7 @@ impl<'a> Resolver<'a> {
                         routine_locals: None,
                         raw_sql: None,
                         sql_mode: self.sql_mode,
+                        sql_auto_is_null_id: None,
                         warnings: RefCell::new(Vec::new()),
                     };
                     // The view is used, and through it whatever its query
@@ -7644,6 +7668,28 @@ impl<'a> Resolver<'a> {
             if let Some(vexpr) = table_info.view_exprs.get(&name.to_lowercase()) {
                 return Ok(vexpr.clone());
             }
+            if name.eq_ignore_ascii_case("_rowid") {
+                if let Some(local_idx) = table_info.rowid_col_idx {
+                    if let Some(col_info) = table_info.columns.get(local_idx) {
+                        return Ok(ResolvedExpr::Column(ResolvedColumn {
+                            table: table_name.to_string(),
+                            name: name.to_string(),
+                            index: table_info.global_index(local_idx),
+                            data_type: col_info.1.clone(),
+                            nullable: col_info.2,
+                            default_value: None,
+                            is_outer_ref: is_outer,
+                            collation: col_info.3,
+                            type_meta: table_info
+                                .col_metas
+                                .get(local_idx)
+                                .copied()
+                                .unwrap_or_default(),
+                            enum_set: table_info.col_enum_sets.get(local_idx).cloned().flatten(),
+                        }));
+                    }
+                }
+            }
             Err(SqlError::ColumnNotFound(name.to_string()))
         } else {
             let mut found_expr: Option<ResolvedExpr> = None;
@@ -7693,6 +7739,37 @@ impl<'a> Resolver<'a> {
                         return Err(SqlError::AmbiguousColumn(name.to_string()));
                     }
                     found_expr = Some(vexpr.clone());
+                } else if lower_name == "_rowid" {
+                    if let Some(local_idx) = table_info.rowid_col_idx {
+                        if let Some(col_info) = table_info.columns.get(local_idx) {
+                            let global_idx = table_info.global_index(local_idx);
+                            if !scope.suppressed_cols.contains(&global_idx) {
+                                if found.is_some() || found_expr.is_some() {
+                                    return Err(SqlError::AmbiguousColumn(name.to_string()));
+                                }
+                                found = Some(ResolvedColumn {
+                                    table: table_alias.clone(),
+                                    name: name.to_string(),
+                                    index: global_idx,
+                                    data_type: col_info.1.clone(),
+                                    nullable: col_info.2,
+                                    default_value: None,
+                                    is_outer_ref: is_outer,
+                                    collation: col_info.3,
+                                    type_meta: table_info
+                                        .col_metas
+                                        .get(local_idx)
+                                        .copied()
+                                        .unwrap_or_default(),
+                                    enum_set: table_info
+                                        .col_enum_sets
+                                        .get(local_idx)
+                                        .cloned()
+                                        .flatten(),
+                                });
+                            }
+                        }
+                    }
                 }
             }
             if let Some(ref odku_new) = scope.odku_new {
@@ -8788,6 +8865,11 @@ struct TableInfo {
     /// Computed (non-updatable) view column expressions resolved over the base
     /// table, indexed by lowercase view column name.
     view_exprs: HashMap<String, ResolvedExpr>,
+    /// Local column index backing MySQL's `_rowid` pseudo-column (single-column
+    /// integer PRIMARY KEY or first single-column NOT NULL UNIQUE integer key).
+    rowid_col_idx: Option<usize>,
+    /// Local column index of a `NOT NULL AUTO_INCREMENT` column (for `SQL_AUTO_IS_NULL`).
+    auto_inc_col_idx: Option<usize>,
 }
 
 impl TableInfo {
@@ -8935,6 +9017,9 @@ impl Scope {
             None
         };
 
+        let rowid_col_idx = find_rowid_col_idx(table_def);
+        let auto_inc_col_idx = table_def.columns.iter().position(|c| c.auto_increment);
+
         // Store with original case but also support case-insensitive lookups
         self.tables.insert(
             alias.to_lowercase(),
@@ -8961,6 +9046,8 @@ impl Scope {
                 column_offset,
                 col_indices: None,
                 view_exprs: HashMap::new(),
+                rowid_col_idx,
+                auto_inc_col_idx,
             },
         );
 
@@ -9024,6 +9111,8 @@ impl Scope {
                 column_offset,
                 col_indices: Some(col_indices),
                 view_exprs,
+                rowid_col_idx: None,
+                auto_inc_col_idx: None,
             },
         );
         self.table_order.push((alias.to_lowercase(), column_offset));
@@ -9060,6 +9149,8 @@ impl Scope {
                 column_offset,
                 col_indices: None,
                 view_exprs: HashMap::new(),
+                rowid_col_idx: None,
+                auto_inc_col_idx: None,
             },
         );
 
@@ -9380,10 +9471,92 @@ fn opt_u64_to_width(w: &Option<u64>) -> Option<u8> {
 
 /// Extract typed `ENUM(...)` / `SET(...)` member lists from a parsed SQL column type,
 /// enforcing MySQL's 64-element limit on `SET` and 65,535-element limit on `ENUM` (error 1097).
+fn find_rowid_col_idx(table_def: &crate::catalog::TableDef) -> Option<usize> {
+    let is_int = |dt: &DataType| {
+        matches!(
+            dt,
+            DataType::TinyInt
+                | DataType::SmallInt
+                | DataType::Int
+                | DataType::BigInt
+                | DataType::BigIntUnsigned
+        )
+    };
+    if let Some(pk) = table_def.primary_index() {
+        if pk.parts.len() == 1 {
+            if let Some(pos) = table_def
+                .columns
+                .iter()
+                .position(|c| c.id == pk.parts[0].column_id)
+            {
+                if is_int(&table_def.columns[pos].data_type) {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+    for idx in &table_def.indexes {
+        if !idx.is_primary() && idx.unique && idx.is_public() && idx.parts.len() == 1 {
+            if let Some(pos) = table_def
+                .columns
+                .iter()
+                .position(|c| c.id == idx.parts[0].column_id)
+            {
+                let c = &table_def.columns[pos];
+                if !c.nullable && is_int(&c.data_type) {
+                    return Some(pos);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn rewrite_sql_auto_is_null(expr: &mut ResolvedExpr, scope: &Scope, last_id: u64) {
+    match expr {
+        ResolvedExpr::IsNull {
+            expr: inner,
+            negated: false,
+        } => {
+            if let ResolvedExpr::Column(ref col) = **inner {
+                let is_auto_inc = scope.tables.values().any(|ti| {
+                    ti.auto_inc_col_idx
+                        .is_some_and(|local_idx| ti.global_index(local_idx) == col.index)
+                });
+                if is_auto_inc {
+                    let lit = if last_id > i64::MAX as u64 {
+                        Literal::UnsignedInteger(last_id)
+                    } else {
+                        Literal::Integer(last_id as i64)
+                    };
+                    let col_expr = inner.as_ref().clone();
+                    *expr = ResolvedExpr::BinaryOp {
+                        left: Box::new(col_expr),
+                        op: BinaryOp::Eq,
+                        right: Box::new(ResolvedExpr::Literal(lit)),
+                        result_type: DataType::Boolean,
+                    };
+                }
+            }
+        }
+        ResolvedExpr::BinaryOp {
+            left,
+            op: BinaryOp::And,
+            right,
+            ..
+        } => {
+            rewrite_sql_auto_is_null(left, scope, last_id);
+            rewrite_sql_auto_is_null(right, scope, last_id);
+        }
+        _ => {}
+    }
+}
+
 fn extract_enum_set_def(
     dt: &sp::DataType,
     col_name: &str,
 ) -> SqlResult<Option<crate::catalog::EnumSetDef>> {
+    const MAX_ENUM_SET_ELEM_LEN: usize = 255;
     match dt {
         sp::DataType::Enum(values, _) => {
             if values.len() > 65_535 {
@@ -9393,13 +9566,23 @@ fn extract_enum_set_def(
                     format!("Too many strings for column {col_name} and ENUM"),
                 ));
             }
-            let members = values
+            let members: Vec<String> = values
                 .iter()
                 .map(|m| match m {
                     sp::EnumMember::Name(s) => s.clone(),
                     sp::EnumMember::NamedValue(s, _) => s.clone(),
                 })
                 .collect();
+            if members
+                .iter()
+                .any(|m| m.chars().count() > MAX_ENUM_SET_ELEM_LEN)
+            {
+                return Err(SqlError::mysql(
+                    3505,
+                    "HY000",
+                    format!("Too long enumeration/set value for column {col_name}."),
+                ));
+            }
             Ok(Some(crate::catalog::EnumSetDef::Enum(members)))
         }
         sp::DataType::Set(values) => {
@@ -9408,6 +9591,16 @@ fn extract_enum_set_def(
                     1097,
                     "HY000",
                     format!("Too many strings for column {col_name} and SET"),
+                ));
+            }
+            if values
+                .iter()
+                .any(|m| m.chars().count() > MAX_ENUM_SET_ELEM_LEN)
+            {
+                return Err(SqlError::mysql(
+                    3505,
+                    "HY000",
+                    format!("Too long enumeration/set value for column {col_name}."),
                 ));
             }
             Ok(Some(crate::catalog::EnumSetDef::Set(values.clone())))

@@ -230,7 +230,10 @@ fn coerce_enum_set(
             }
             let s = match &datum {
                 Datum::String(s) => s.as_str(),
-                Datum::Bytes(b) => std::str::from_utf8(b).unwrap_or(""),
+                Datum::Bytes(b) => match std::str::from_utf8(b) {
+                    Ok(s) => s,
+                    Err(_) => return enum_set_truncated(ctx, String::new()),
+                },
                 _ => return enum_set_truncated(ctx, String::new()),
             };
             if let Some(m) = members.iter().find(|m| enum_set_member_eq(s, m, collation)) {
@@ -275,7 +278,10 @@ fn coerce_enum_set(
 
             let s = match &datum {
                 Datum::String(s) => s.as_str(),
-                Datum::Bytes(b) => std::str::from_utf8(b).unwrap_or(""),
+                Datum::Bytes(b) => match std::str::from_utf8(b) {
+                    Ok(s) => s,
+                    Err(_) => return enum_set_truncated(ctx, String::new()),
+                },
                 _ => return enum_set_truncated(ctx, String::new()),
             };
             // MySQL strips trailing spaces from the whole SET string once, NOT
@@ -1381,7 +1387,7 @@ fn coerce_float(
     };
     let effective_val = if let Some(d) = meta.float_scale {
         let scale = 10f64.powi(i32::from(d));
-        (val * scale).round() / scale
+        (val * scale).round_ties_even() / scale
     } else {
         val
     };

@@ -397,6 +397,7 @@ pub fn apply_alter_table_ops(
                     col.nullable = *nullable;
                     col.default = default.clone();
                     col.default_is_expr = *default_is_expr;
+                    col.default_dropped = false;
                     col.on_update_current_timestamp = *on_update_current_timestamp;
                     col.generated = generated.clone();
                     col.auto_increment = *auto_increment;
@@ -540,6 +541,7 @@ pub fn apply_alter_table_ops(
                     col.nullable = *nullable;
                     col.default = default.clone();
                     col.default_is_expr = *default_is_expr;
+                    col.default_dropped = false;
                     col.on_update_current_timestamp = *on_update_current_timestamp;
                     col.generated = generated.clone();
                     col.auto_increment = *auto_increment;
@@ -645,6 +647,7 @@ pub fn apply_alter_table_ops(
                     })?;
                 col.default = Some(default.clone());
                 col.default_is_expr = *is_expr;
+                col.default_dropped = false;
             }
 
             AlterTableOp::AlterColumnDropDefault { name } => {
@@ -658,6 +661,7 @@ pub fn apply_alter_table_ops(
                     })?;
                 col.default = None;
                 col.default_is_expr = false;
+                col.default_dropped = true;
             }
 
             AlterTableOp::AlterColumnSetNotNull { name } => {
@@ -1233,6 +1237,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 };
                 col.default = default.clone();
                 col.default_is_expr = *default_is_expr;
+                col.default_dropped = false;
                 col.on_update_current_timestamp = *on_update_current_timestamp;
                 col.generated = generated.clone();
                 col.auto_increment = *auto_increment;
@@ -1365,6 +1370,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                 };
                 col.default = default.clone();
                 col.default_is_expr = *default_is_expr;
+                col.default_dropped = false;
                 col.on_update_current_timestamp = *on_update_current_timestamp;
                 col.generated = generated.clone();
                 col.auto_increment = *auto_increment;
@@ -1467,6 +1473,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     })?;
                 col.default = Some(default.clone());
                 col.default_is_expr = *is_expr;
+                col.default_dropped = false;
             }
 
             AlterTableOp::AlterColumnDropDefault { name } => {
@@ -1480,6 +1487,7 @@ pub(crate) fn apply_alter_table_ops_for_rebuild(
                     })?;
                 col.default = None;
                 col.default_is_expr = false;
+                col.default_dropped = true;
             }
 
             AlterTableOp::AlterColumnSetNotNull { name } => {
@@ -3394,6 +3402,78 @@ impl_one_shot_ddl!(RenameTable);
 /// Format a column's literal `DEFAULT` clause matching MySQL 8.0 `SHOW CREATE TABLE`
 /// conventions (single-quoting bare numeric/boolean defaults, preserving
 /// `NULL`, `CURRENT_TIMESTAMP*`, already-quoted strings, and bit/charset literals).
+fn format_default_literal_for_col(col: &crate::catalog::ColumnDef, raw: &str) -> String {
+    let t = raw.trim();
+    if t.eq_ignore_ascii_case("NULL")
+        || t.to_ascii_uppercase().starts_with("CURRENT_TIMESTAMP")
+        || t.starts_with("b'")
+        || t.starts_with("B'")
+        || t.starts_with('_')
+    {
+        return t.to_string();
+    }
+    if let crate::catalog::DataType::Decimal { scale, .. } = col.data_type {
+        let inner = t
+            .strip_prefix('\'')
+            .and_then(|s| s.strip_suffix('\''))
+            .unwrap_or(t)
+            .trim();
+        let (sign, rest) = if let Some(r) = inner.strip_prefix('-') {
+            ("-", r)
+        } else if let Some(r) = inner.strip_prefix('+') {
+            ("", r)
+        } else {
+            ("", inner)
+        };
+        let (int_part, frac_part) = rest.split_once('.').unwrap_or((rest, ""));
+        if !int_part.is_empty()
+            && int_part.bytes().all(|b| b.is_ascii_digit())
+            && frac_part.bytes().all(|b| b.is_ascii_digit())
+        {
+            let s = usize::from(scale);
+            let formatted = if s == 0 {
+                format!("{sign}{int_part}")
+            } else if frac_part.len() >= s {
+                format!("{sign}{int_part}.{}", &frac_part[..s])
+            } else {
+                format!(
+                    "{sign}{int_part}.{frac_part}{}",
+                    "0".repeat(s - frac_part.len())
+                )
+            };
+            return format!("'{formatted}'");
+        }
+    }
+    if col.data_type == crate::catalog::DataType::Blob && col.type_meta.fixed_binary {
+        if let Some(target_len) = col.type_meta.binary_len {
+            let inner = t
+                .strip_prefix('\'')
+                .and_then(|s| s.strip_suffix('\''))
+                .map(|s| s.replace("''", "'"))
+                .unwrap_or_else(|| t.to_string());
+            let byte_len = inner.len();
+            let pad = (target_len as usize).saturating_sub(byte_len);
+            let mut out = String::with_capacity(inner.len() + pad * 2 + 2);
+            out.push('\'');
+            for b in inner.bytes() {
+                if b == b'\'' {
+                    out.push_str("''");
+                } else if b == 0 {
+                    out.push_str("\\0");
+                } else {
+                    out.push(b as char);
+                }
+            }
+            for _ in 0..pad {
+                out.push_str("\\0");
+            }
+            out.push('\'');
+            return out;
+        }
+    }
+    format_default_literal(raw)
+}
+
 fn format_default_literal(raw: &str) -> String {
     let t = raw.trim();
     if t.eq_ignore_ascii_case("NULL")
@@ -3417,6 +3497,9 @@ fn format_default_literal(raw: &str) -> String {
 /// this nullable column (`TEXT`/`BLOB` columns have no implicit default;
 /// `JSON`, `BINARY(n)`/`VARBINARY(n)`, `ENUM`/`SET`, `TIME`, and `GEOMETRY` do).
 fn omits_implicit_default_null(col: &crate::catalog::ColumnDef) -> bool {
+    if col.default_dropped {
+        return true;
+    }
     match col.data_type {
         crate::catalog::DataType::Blob => col.type_meta.binary_len.is_none(),
         crate::catalog::DataType::Text => {
@@ -3529,7 +3612,10 @@ pub fn reconstruct_create_table(
             if col.default_is_expr {
                 col_str.push_str(&format!(" DEFAULT ({default})"));
             } else {
-                col_str.push_str(&format!(" DEFAULT {}", format_default_literal(default)));
+                col_str.push_str(&format!(
+                    " DEFAULT {}",
+                    format_default_literal_for_col(col, default)
+                ));
             }
         } else if col.nullable
             && col.generated.is_none()
