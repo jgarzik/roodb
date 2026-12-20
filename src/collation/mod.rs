@@ -376,14 +376,8 @@ pub enum CollationId {
     Cp1251GeneralCs = 52,
     /// `cp1250_general_ci` — default for `cp1250`, PAD SPACE.
     Cp1250GeneralCi = 26,
-    /// `cp1250_croatian_ci` — Croatian order, PAD SPACE.
-    Cp1250CroatianCi = 44,
     /// `cp1250_bin` — PAD SPACE.
     Cp1250Bin = 66,
-    /// `swe7_swedish_ci` — default for `swe7`, PAD SPACE.
-    Swe7SwedishCi = 10,
-    /// `swe7_bin` — PAD SPACE.
-    Swe7Bin = 82,
     /// `latin5_turkish_ci` — default for `latin5`, PAD SPACE.
     Latin5TurkishCi = 30,
     /// `latin5_bin` — PAD SPACE.
@@ -418,6 +412,13 @@ pub enum CollationId {
     Utf8mb4Ja0900AsCsKs = 304,
     /// `utf8mb4_0900_bin` — UTF-8 codepoint/byte order, NO PAD.
     Utf8mb40900Bin = 309,
+    /// `cp1250_croatian_ci` — Croatian order, PAD SPACE.
+    /// Appended after v1 variants to preserve bincode enum discriminant indices.
+    Cp1250CroatianCi = 44,
+    /// `swe7_swedish_ci` — default for `swe7`, PAD SPACE.
+    Swe7SwedishCi = 10,
+    /// `swe7_bin` — PAD SPACE.
+    Swe7Bin = 82,
 }
 
 impl CollationId {

@@ -132,13 +132,55 @@ pub struct MigrationStep {
     pub apply: MigrationStepFn,
 }
 
+/// Format `1 -> 2` migration step: rewrite `system.tables` rows from v1 bincode
+/// `TableRecord` payloads to v2 self-describing JSON payloads.
+fn migrate_v1_to_v2<'a>(
+    ctx: &'a mut MigrationContext<'a>,
+) -> MigrationFuture<'a, StorageResult<()>> {
+    Box::pin(async move {
+        let tables_prefix = crate::executor::encoding::table_key_prefix(
+            crate::catalog::system_tables::system_table_id(
+                crate::catalog::system_tables::SYSTEM_TABLES,
+            ),
+        );
+        ctx.rewrite_all_tables(|key, _seq, val| {
+            let Some(bytes) = val else {
+                return Ok(Some((key.to_vec(), None)));
+            };
+            if key.starts_with(&tables_prefix) {
+                let migrated = crate::catalog::store::migrate_table_row_v1_to_v2(bytes)
+                    .ok_or_else(|| {
+                        StorageError::Manifest(format!(
+                            "failed to decode format-v1 system.tables record for {:?}",
+                            crate::catalog::store::table_of_key(key)
+                        ))
+                    })?;
+                Ok(Some((key.to_vec(), Some(migrated))))
+            } else {
+                Ok(Some((key.to_vec(), Some(bytes.to_vec()))))
+            }
+        })
+        .await
+    })
+}
+
 /// Registered sequential migration steps for production data directories.
 ///
-/// Format version 1 is the initial unified format, so no prior format steps
-/// exist yet. When bumping [`DATA_FORMAT_VERSION`] from `N` to `N + 1`, append
-/// a [`MigrationStep`] here (preserving format `N`'s readers apart from the
-/// current engine) and add a committed fixture archive under `tests/fixtures/`.
-pub const MIGRATION_STEPS: &[MigrationStep] = &[];
+/// Format version 1 is the initial unified format. When bumping
+/// [`DATA_FORMAT_VERSION`] from `N` to `N + 1`, append a [`MigrationStep`]
+/// here (preserving format `N`'s readers apart from the current engine) and
+/// keep the committed fixture archive under `tests/fixtures/`.
+pub const MIGRATION_STEPS: &[MigrationStep] = &[MigrationStep {
+    from_version: 1,
+    to_version: 2,
+    description: "encode system.tables definitions as self-describing JSON",
+    changes_log_format: false,
+    readers: OldFormatReaders {
+        read_sstable: read_sstable_v1,
+        read_raft_log: read_raft_log_v1,
+    },
+    apply: migrate_v1_to_v2,
+}];
 
 /// Whether opening a data directory of an older format migrates it or refuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -910,6 +952,10 @@ mod tests {
             engine.put(b"u:overwritten", b"old").await.unwrap();
             engine.close().await.unwrap();
         }
+        // Stamp MANIFEST as format version 1 to simulate a pre-v2 directory.
+        let mut manifest = Manifest::inspect(dir).unwrap().unwrap();
+        manifest.format_version = 1;
+        persist(&io, dir, &manifest).await.unwrap();
 
         // 2. Append committed Raft log entries that were NOT yet applied to
         // SSTables (simulating a crash right before upgrade).

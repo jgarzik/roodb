@@ -52,15 +52,178 @@ fn table_row(record: &TableRecord) -> Vec<u8> {
 pub fn decode_table(row: &[u8]) -> Option<TableRecord> {
     let row = decode(SYSTEM_TABLES, row)?;
     match row.values().get(2)? {
-        Datum::Bytes(encoded) => {
-            if encoded.first() == Some(&b'{') {
-                serde_json::from_slice(encoded).ok()
-            } else {
-                bincode::deserialize(encoded).ok()
-            }
-        }
+        Datum::Bytes(encoded) => serde_json::from_slice(encoded).ok(),
         _ => None,
     }
+}
+
+/// Format-v1 (bincode) on-disk layouts kept exclusively for the `1 -> 2`
+/// data-directory migration step (`src/storage/migration.rs`).
+mod v1 {
+    use serde::Deserialize;
+
+    use crate::catalog::{
+        BlobKind, CheckConstraintDef, ColumnDef, ColumnTypeMeta, Constraint, DataType, EnumSetDef,
+        ForeignKeyDef, GeneratedColumnDef, IndexDef, IndexPart, IndexState, TableDef, TableName,
+        TemporalKind, TextKind,
+    };
+    use crate::collation::CollationId;
+    use crate::executor::encoding::{IndexId, TableId};
+
+    use super::TableRecord;
+
+    #[derive(Deserialize)]
+    pub(super) struct TableRecordV1 {
+        def: TableDefV1,
+    }
+
+    #[derive(Deserialize)]
+    struct ColumnTypeMetaV1 {
+        unsigned: bool,
+        medium_int: bool,
+        is_year: bool,
+        binary_len: Option<u32>,
+        fixed_binary: bool,
+        display_width: Option<u8>,
+        zerofill: bool,
+        text_kind: TextKind,
+        blob_kind: BlobKind,
+        temporal_kind: TemporalKind,
+        fixed_char: bool,
+    }
+
+    #[derive(Deserialize)]
+    struct ColumnDefV1 {
+        id: u32,
+        missing: Option<Vec<u8>>,
+        name: String,
+        data_type: DataType,
+        nullable: bool,
+        default: Option<String>,
+        auto_increment: bool,
+        collation: CollationId,
+        type_meta: ColumnTypeMetaV1,
+        enum_set: Option<EnumSetDef>,
+        default_is_expr: bool,
+        on_update_current_timestamp: bool,
+        generated: Option<GeneratedColumnDef>,
+    }
+
+    #[derive(Deserialize)]
+    struct IndexDefV1 {
+        id: IndexId,
+        name: String,
+        parts: Vec<IndexPart>,
+        unique: bool,
+        visible: bool,
+        comment: String,
+        state: IndexState,
+    }
+
+    #[derive(Deserialize)]
+    struct TableDefV1 {
+        id: TableId,
+        version: u64,
+        name: TableName,
+        next_column_id: u32,
+        columns: Vec<ColumnDefV1>,
+        constraints: Vec<Constraint>,
+        foreign_keys: Vec<ForeignKeyDef>,
+        check_constraints: Vec<CheckConstraintDef>,
+        next_index_id: IndexId,
+        indexes: Vec<IndexDefV1>,
+        is_temporary: bool,
+        default_collation: CollationId,
+    }
+
+    impl From<TableRecordV1> for TableRecord {
+        fn from(v1: TableRecordV1) -> Self {
+            let d = v1.def;
+            TableRecord {
+                def: TableDef {
+                    id: d.id,
+                    version: d.version,
+                    name: d.name,
+                    next_column_id: d.next_column_id,
+                    columns: d
+                        .columns
+                        .into_iter()
+                        .map(|c| ColumnDef {
+                            id: c.id,
+                            missing: c.missing,
+                            name: c.name,
+                            data_type: c.data_type,
+                            nullable: c.nullable,
+                            default: c.default,
+                            auto_increment: c.auto_increment,
+                            collation: c.collation,
+                            type_meta: ColumnTypeMeta {
+                                unsigned: c.type_meta.unsigned,
+                                explicit_unsigned: false,
+                                medium_int: c.type_meta.medium_int,
+                                is_year: c.type_meta.is_year,
+                                binary_len: c.type_meta.binary_len,
+                                fixed_binary: c.type_meta.fixed_binary,
+                                display_width: c.type_meta.display_width,
+                                float_scale: None,
+                                fsp: None,
+                                zerofill: c.type_meta.zerofill,
+                                text_kind: c.type_meta.text_kind,
+                                blob_kind: c.type_meta.blob_kind,
+                                temporal_kind: c.type_meta.temporal_kind,
+                                fixed_char: c.type_meta.fixed_char,
+                            },
+                            enum_set: c.enum_set,
+                            default_is_expr: c.default_is_expr,
+                            on_update_current_timestamp: c.on_update_current_timestamp,
+                            generated: c.generated,
+                            comment: None,
+                            default_dropped: false,
+                        })
+                        .collect(),
+                    constraints: d.constraints,
+                    foreign_keys: d.foreign_keys,
+                    check_constraints: d.check_constraints,
+                    next_index_id: d.next_index_id,
+                    indexes: d
+                        .indexes
+                        .into_iter()
+                        .map(|i| IndexDef {
+                            id: i.id,
+                            name: i.name,
+                            parts: i.parts,
+                            unique: i.unique,
+                            visible: i.visible,
+                            comment: i.comment,
+                            explicit_using_btree: false,
+                            state: i.state,
+                        })
+                        .collect(),
+                    is_temporary: d.is_temporary,
+                    default_collation: d.default_collation,
+                    comment: None,
+                },
+            }
+        }
+    }
+}
+
+/// Convert a format-v1 `system.tables` row (bincode payload) into a format-v2
+/// `system.tables` row (self-describing JSON payload). Returns `None` if the
+/// row cannot be decoded as either v1 bincode or v2 JSON.
+pub(crate) fn migrate_table_row_v1_to_v2(row_bytes: &[u8]) -> Option<Vec<u8>> {
+    let row = decode(SYSTEM_TABLES, row_bytes)?;
+    let Datum::Bytes(encoded) = row.values().get(2)? else {
+        return None;
+    };
+    let record: TableRecord = if encoded.first() == Some(&b'{') {
+        serde_json::from_slice(encoded).ok()?
+    } else {
+        bincode::deserialize::<v1::TableRecordV1>(encoded)
+            .ok()?
+            .into()
+    };
+    Some(table_row(&record))
 }
 
 /// The change that stores a new table.
