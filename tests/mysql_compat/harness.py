@@ -619,6 +619,9 @@ _MASTER_OPT_DYNAMIC_INT_VARS = {
     "auto_increment_increment": ("auto_increment_increment", True),
     "auto_increment_offset": ("auto_increment_offset", True),
 }
+_MASTER_OPT_DYNAMIC_BOOL_VARS = {
+    "local_infile": ("local_infile", False),
+}
 _MASTER_OPT_DYNAMIC_STR_VARS = {
     "sql_mode": ("sql_mode", True),
     "default_time_zone": ("time_zone", True),
@@ -654,17 +657,28 @@ def _posix_tz_to_mysql_offset(tz: str) -> Optional[str]:
     return None
 
 
-def _parse_master_opt_server_flags(test_file: str) -> List[str]:
-    """Return supported RooDB CLI startup flags declared in `<stem>-master.opt`."""
+def _read_opt_files(test_file: str) -> str:
+    """Read suite-level `suite.opt` and per-test `<stem>-master.opt` if present."""
     if not test_file.endswith(".test"):
-        return []
-    opt_file = test_file[:-5] + "-master.opt"
-    if not os.path.exists(opt_file):
-        return []
-    try:
-        with open(opt_file, "r", encoding="latin-1") as f:
-            raw = f.read()
-    except OSError:
+        return ""
+    parts: List[str] = []
+    for opt_file in (
+        os.path.join(os.path.dirname(test_file), "suite.opt"),
+        test_file[:-5] + "-master.opt",
+    ):
+        if os.path.exists(opt_file):
+            try:
+                with open(opt_file, "r", encoding="latin-1") as f:
+                    parts.append(f.read())
+            except OSError:
+                pass
+    return "\n".join(parts)
+
+
+def _parse_master_opt_server_flags(test_file: str) -> List[str]:
+    """Return supported RooDB CLI startup flags declared in `suite.opt` / `<stem>-master.opt`."""
+    raw = _read_opt_files(test_file)
+    if not raw:
         return []
 
     flags: List[str] = []
@@ -686,16 +700,9 @@ def _parse_master_opt_server_flags(test_file: str) -> List[str]:
 
 def _parse_master_opt_sql(test_file: str) -> str:
     """Return silent `SET GLOBAL`/`SET SESSION` preamble lines for any
-    supported dynamic sysvars declared in `<stem>-master.opt`."""
-    if not test_file.endswith(".test"):
-        return ""
-    opt_file = test_file[:-5] + "-master.opt"
-    if not os.path.exists(opt_file):
-        return ""
-    try:
-        with open(opt_file, "r", encoding="latin-1") as f:
-            raw = f.read()
-    except OSError:
+    supported dynamic sysvars declared in `suite.opt` / `<stem>-master.opt`."""
+    raw = _read_opt_files(test_file)
+    if not raw:
         return ""
 
     stmts: List[str] = []
@@ -711,6 +718,12 @@ def _parse_master_opt_sql(test_file: str) -> str:
             if body.startswith("loose-"):
                 body = body[6:]
             if "=" not in body:
+                key_norm = body.lower().replace("-", "_")
+                if key_norm in _MASTER_OPT_DYNAMIC_BOOL_VARS:
+                    var_name, set_session = _MASTER_OPT_DYNAMIC_BOOL_VARS[key_norm]
+                    stmts.append(f"SET GLOBAL {var_name} = ON;")
+                    if set_session:
+                        stmts.append(f"SET SESSION {var_name} = ON;")
                 continue
             key, val = body.split("=", 1)
             key_norm = key.lower().replace("-", "_")
@@ -723,7 +736,19 @@ def _parse_master_opt_sql(test_file: str) -> str:
                     stmts.append(f"SET GLOBAL time_zone = '{offset}';")
                     stmts.append(f"SET SESSION time_zone = '{offset}';")
                 continue
-            if key_norm in _MASTER_OPT_DYNAMIC_INT_VARS:
+            if key_norm in _MASTER_OPT_DYNAMIC_BOOL_VARS:
+                var_name, set_session = _MASTER_OPT_DYNAMIC_BOOL_VARS[key_norm]
+                low = val.lower()
+                if low in ("1", "true", "on"):
+                    bval = "ON"
+                elif low in ("0", "false", "off"):
+                    bval = "OFF"
+                else:
+                    continue
+                stmts.append(f"SET GLOBAL {var_name} = {bval};")
+                if set_session:
+                    stmts.append(f"SET SESSION {var_name} = {bval};")
+            elif key_norm in _MASTER_OPT_DYNAMIC_INT_VARS:
                 var_name, set_session = _MASTER_OPT_DYNAMIC_INT_VARS[key_norm]
                 if val.isdigit():
                     stmts.append(f"SET GLOBAL {var_name} = {val};")
@@ -859,6 +884,7 @@ def run_test_on_worker(
     test_env["MYSQL_UNIX_PORT"] = worker.sock_path
     test_env["MYSQL_TCP_PORT"] = str(worker.port)
     test_env["MYSQL_HOST"] = HOST
+    test_env["BIG_TEST"] = "1"
     mysql_bin = shutil.which("mysql")
     if mysql_bin:
         test_env["MYSQL"] = (

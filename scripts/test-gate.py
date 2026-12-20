@@ -613,6 +613,8 @@ def main() -> int:
 
     strict = sub.add_parser("conformance", help="Require 100% applicable MySQL tests")
     add_common_flags(strict, default_fail_fast=True)
+    strict.add_argument("--suite", nargs="+", default=["all"],
+                        help="Official suites to qualify (default: all)")
     strict.add_argument("--profile", choices=["fast", "release"], default="fast")
     strict.add_argument("--timeout", type=int, default=60)
     strict.add_argument("--json-report", default=os.path.join(PROJECT_ROOT, "target/conformance.json"))
@@ -633,6 +635,7 @@ def main() -> int:
                                 *cargo_profile_args(args.profile), "-j", str(rust_jobs)]),
                 Stage("conformance", [
                     sys.executable, os.path.join(MYSQL_COMPAT_DIR, "conformance.py"),
+                    "--suite", *args.suite,
                     "--profile", args.profile, "--jobs", str(workers),
                     "--timeout", str(args.timeout), "--json-report", args.json_report,
                 ]),

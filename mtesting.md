@@ -29,9 +29,12 @@ nice python3 scripts/test-gate.py conformance --jobs 8
 The gate inventories Linux MySQL 8.0.46, checks the sorted relative test
 paths against `tests/mysql_compat/conformance.json`, and starts each case
 with its own data directory and server. It reads upstream platform rules
-from `collections/disabled.def`. Review inventory changes and justify every
-additional exclusion in the manifest. An unsupported feature or a failing
-test does not qualify for exclusion.
+from `collections/disabled.def` and applies audited architectural exclusions
+from `conformance.json` (`exclude_suites`, static transitive
+`exclude_includes`, and per-test `exclude`). Review inventory changes and
+justify every exclusion in the manifest. An unsupported portable SQL feature
+or a failing test does not qualify for exclusion. Pass `--suite NAME ...` to
+qualify a subset of suites while still validating the full package inventory.
 
 Inspect `target/conformance.json` for per-case results, exclusion reasons,
 support files and the percentage of applicable cases that pass. The gate
