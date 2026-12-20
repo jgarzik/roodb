@@ -29,9 +29,9 @@ drop table t1;
 create table t1(a year);
 insert ignore into t1 values (2000.5), ('2000.5'), ('2001a'), ('2.001E3');
 Warnings:
-Warning	1264	Out of range value for column 'a' at row 2
-Warning	1264	Out of range value for column 'a' at row 3
-Warning	1264	Out of range value for column 'a' at row 4
+Warning	1366	Incorrect integer value: '2000.5' for column 'a' at row 2
+Warning	1366	Incorrect integer value: '2001a' for column 'a' at row 3
+Warning	1366	Incorrect integer value: '2.001E3' for column 'a' at row 4
 select * from t1;
 a
 2001

@@ -874,8 +874,11 @@ fn coerce_year(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionO
             let trimmed = s.trim();
             if trimmed == "0000" {
                 Some(0)
-            } else if trimmed == "0" || trimmed == "00" {
-                // MySQL YEAR: string '0' or '00' converts to 2000; numeric 0 stays 0.
+            } else if !trimmed.is_empty()
+                && trimmed.len() <= 3
+                && trimmed.bytes().all(|b| b == b'0')
+            {
+                // MySQL YEAR: string '0', '00', or '000' converts to 2000; numeric 0 stays 0.
                 Some(2000)
             } else if let Ok(v) = trimmed.parse::<i64>() {
                 match v {
@@ -894,7 +897,21 @@ fn coerce_year(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionO
                     .ok()
                     .filter(|&y| y == 0 || (1901..=2155).contains(&y))
             } else {
-                None
+                // Non-numeric strings like '' or 'abcd' emit Warning/Error 1366
+                // (`Incorrect integer value`) rather than 1264 (`Out of range`).
+                let msg = format!(
+                    "Incorrect integer value: '{}' for column '{}' at row {}",
+                    s, ctx.col_name, ctx.row_num
+                );
+                if ctx.is_strict() {
+                    return Err(ExecutorError::mysql(1366, "HY000", msg));
+                }
+                return Ok(CoercionOutcome::with_diag(
+                    Datum::Int(0),
+                    DiagnosticLevel::Warning,
+                    1366,
+                    msg,
+                ));
             }
         }
         Datum::Timestamp(ms) => {
@@ -2159,31 +2176,73 @@ fn coerce_timestamp(
     ctx: CoerceContext<'_>,
 ) -> ExecutorResult<CoercionOutcome> {
     use crate::catalog::TemporalKind;
+    let push_date_truncation_note = |diags: &mut Vec<DiagnosticCondition>, raw: &str| {
+        if ctx.sql_mode.is_strict() {
+            diags.push(DiagnosticCondition {
+                level: DiagnosticLevel::Note,
+                code: 1292,
+                sqlstate: "01000".to_string(),
+                message: format!(
+                    "Incorrect date value: '{}' for column '{}' at row {}",
+                    raw, ctx.col_name, ctx.row_num
+                ),
+            });
+        } else {
+            diags.push(DiagnosticCondition {
+                level: DiagnosticLevel::Note,
+                code: 1265,
+                sqlstate: "01000".to_string(),
+                message: format!(
+                    "Data truncated for column '{}' at row {}",
+                    ctx.col_name, ctx.row_num
+                ),
+            });
+        }
+    };
     match datum {
         Datum::Timestamp(ms) => {
             let secs = ms.div_euclid(1000);
             let days = secs.div_euclid(86400);
             let tod = secs.rem_euclid(86400);
             let (y, m, d) = days_to_ymd_year(days);
-            let formatted = match meta.temporal_kind {
-                TemporalKind::Date => format!("{y:04}-{m:02}-{d:02}"),
-                _ => format!(
-                    "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
-                    tod / 3600,
-                    (tod % 3600) / 60,
-                    tod % 60
-                ),
-            };
-            Ok(CoercionOutcome::clean(Datum::String(formatted)))
+            let dt_str = format!(
+                "{y:04}-{m:02}-{d:02} {:02}:{:02}:{:02}",
+                tod / 3600,
+                (tod % 3600) / 60,
+                tod % 60
+            );
+            match meta.temporal_kind {
+                TemporalKind::Date => {
+                    let mut diags = Vec::new();
+                    push_date_truncation_note(&mut diags, &dt_str);
+                    Ok(CoercionOutcome {
+                        value: Datum::String(format!("{y:04}-{m:02}-{d:02}")),
+                        diagnostics: diags,
+                    })
+                }
+                _ => Ok(CoercionOutcome::clean(Datum::String(dt_str))),
+            }
         }
         Datum::Int(n) => {
-            if let Some(formatted) =
-                normalize_mysql_temporal(&n.to_string(), ctx.sql_mode, meta.temporal_kind)
+            let raw = n.to_string();
+            if let Some(parsed) = parse_mysql_temporal_meta(&raw, ctx.sql_mode, meta.temporal_kind)
             {
-                Ok(CoercionOutcome::clean(Datum::String(formatted)))
+                let mut diags = Vec::new();
+                if matches!(meta.temporal_kind, TemporalKind::Date) && parsed.had_time {
+                    push_date_truncation_note(&mut diags, &raw);
+                }
+                Ok(CoercionOutcome {
+                    value: Datum::String(parsed.formatted),
+                    diagnostics: diags,
+                })
             } else {
+                let kind_word = if matches!(meta.temporal_kind, TemporalKind::Date) {
+                    "date"
+                } else {
+                    "datetime"
+                };
                 let msg = format!(
-                    "Incorrect datetime value: '{}' for column '{}' at row {}",
+                    "Incorrect {kind_word} value: '{}' for column '{}' at row {}",
                     n, ctx.col_name, ctx.row_num
                 );
                 if ctx.is_strict() {
@@ -2204,23 +2263,54 @@ fn coerce_timestamp(
             }
         }
         Datum::UnsignedInt(n) => {
-            if let Some(formatted) =
-                normalize_mysql_temporal(&n.to_string(), ctx.sql_mode, meta.temporal_kind)
+            let raw = n.to_string();
+            if let Some(parsed) = parse_mysql_temporal_meta(&raw, ctx.sql_mode, meta.temporal_kind)
             {
-                Ok(CoercionOutcome::clean(Datum::String(formatted)))
+                let mut diags = Vec::new();
+                if matches!(meta.temporal_kind, TemporalKind::Date) && parsed.had_time {
+                    push_date_truncation_note(&mut diags, &raw);
+                }
+                Ok(CoercionOutcome {
+                    value: Datum::String(parsed.formatted),
+                    diagnostics: diags,
+                })
             } else {
                 Ok(CoercionOutcome::clean(datum))
             }
         }
         Datum::String(ref s) => {
             let trimmed = s.trim();
-            if let Some(formatted) =
-                normalize_mysql_temporal(trimmed, ctx.sql_mode, meta.temporal_kind)
+            if let Some(parsed) =
+                parse_mysql_temporal_meta(trimmed, ctx.sql_mode, meta.temporal_kind)
             {
-                Ok(CoercionOutcome::clean(Datum::String(formatted)))
+                let mut diags = Vec::new();
+                if let Some((ch, pos)) = parsed.deprecated_delim {
+                    diags.push(DiagnosticCondition {
+                        level: DiagnosticLevel::Warning,
+                        code: 4095,
+                        sqlstate: "HY000".to_string(),
+                        message: format!(
+                            "Delimiter '{ch}' in position {pos} in datetime value '{trimmed}' \
+                             at row {} is deprecated. Prefer the standard '-'.",
+                            ctx.row_num
+                        ),
+                    });
+                }
+                if matches!(meta.temporal_kind, TemporalKind::Date) && parsed.had_time {
+                    push_date_truncation_note(&mut diags, trimmed);
+                }
+                Ok(CoercionOutcome {
+                    value: Datum::String(parsed.formatted),
+                    diagnostics: diags,
+                })
             } else {
+                let kind_word = if matches!(meta.temporal_kind, TemporalKind::Date) {
+                    "date"
+                } else {
+                    "datetime"
+                };
                 let msg = format!(
-                    "Incorrect datetime value: '{}' for column '{}' at row {}",
+                    "Incorrect {kind_word} value: '{}' for column '{}' at row {}",
                     s, ctx.col_name, ctx.row_num
                 );
                 if ctx.is_strict() {
@@ -2244,6 +2334,12 @@ fn coerce_timestamp(
     }
 }
 
+struct ParsedTemporalMeta {
+    formatted: String,
+    deprecated_delim: Option<(char, usize)>,
+    had_time: bool,
+}
+
 fn expand_two_digit_year(y: u32) -> u32 {
     if y < 70 {
         2000 + y
@@ -2262,6 +2358,14 @@ pub(crate) fn normalize_mysql_temporal(
     sql_mode: SqlMode,
     kind: crate::catalog::TemporalKind,
 ) -> Option<String> {
+    parse_mysql_temporal_meta(s, sql_mode, kind).map(|p| p.formatted)
+}
+
+fn parse_mysql_temporal_meta(
+    s: &str,
+    sql_mode: SqlMode,
+    kind: crate::catalog::TemporalKind,
+) -> Option<ParsedTemporalMeta> {
     use crate::catalog::TemporalKind;
     let trimmed = s.trim();
     if trimmed.is_empty() || !trimmed.as_bytes()[0].is_ascii_digit() {
@@ -2276,6 +2380,7 @@ pub(crate) fn normalize_mysql_temporal(
         }
         _ => (trimmed, None),
     };
+    let mut deprecated_delim: Option<(char, usize)> = None;
     let (year, month, day, hour, minute, second, has_time) =
         if main_str.bytes().all(|b| b.is_ascii_digit()) {
             match main_str.len() {
@@ -2340,6 +2445,9 @@ pub(crate) fn normalize_mysql_temporal(
                     }
                 } else if b.is_ascii_punctuation() || b == b' ' || b == b'T' || b == b't' {
                     if let Some(st) = cur_start.take() {
+                        if groups.is_empty() && b != b'-' {
+                            deprecated_delim = Some((b as char, idx));
+                        }
                         groups.push(&trimmed[st..idx]);
                     }
                 } else {
@@ -2402,21 +2510,24 @@ pub(crate) fn normalize_mysql_temporal(
         }
     }
 
-    match kind {
-        TemporalKind::Date => Some(format!("{year:04}-{month:02}-{day:02}")),
-        TemporalKind::DateTime | TemporalKind::Timestamp => Some(format!(
-            "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
-        )),
+    let formatted = match kind {
+        TemporalKind::Date => format!("{year:04}-{month:02}-{day:02}"),
+        TemporalKind::DateTime | TemporalKind::Timestamp => {
+            format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
+        }
         TemporalKind::Default => {
             if has_time {
-                Some(format!(
-                    "{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}"
-                ))
+                format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}")
             } else {
-                Some(format!("{year:04}-{month:02}-{day:02}"))
+                format!("{year:04}-{month:02}-{day:02}")
             }
         }
-    }
+    };
+    Some(ParsedTemporalMeta {
+        formatted,
+        deprecated_delim,
+        had_time: has_time,
+    })
 }
 
 /// Return the MySQL implicit default value for a column when omitted in

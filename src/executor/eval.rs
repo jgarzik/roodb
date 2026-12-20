@@ -4234,8 +4234,12 @@ pub(crate) fn eval_function_upper(
             let s1 = args[0].to_display_string();
             let s2 = args[1].to_display_string();
             let is_datetime = s1.contains('-');
-            // Parse the time-only part (arg2 is always a time value)
-            let time_secs = parse_time_hms_to_secs(&s2);
+            // Parse arg2 as a MySQL TIME value (accepts 'D HH:MM:SS' as well as 'HH:MM:SS')
+            let Some(time_secs) =
+                super::coerce::parse_mysql_time_micros(&s2).map(|us| us / 1_000_000)
+            else {
+                return Ok(Datum::Null);
+            };
             if is_datetime {
                 // For datetime: parse properly and adjust
                 match parse_to_parts(&s1) {
