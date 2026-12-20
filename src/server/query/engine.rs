@@ -981,7 +981,7 @@ impl QueryEngine {
             }
             result => result,
         };
-        self.report_warnings(false);
+        self.report_warnings(false, 0);
         self.end_of_statement();
         result
     }
@@ -1428,9 +1428,15 @@ impl QueryEngine {
         // here (rather than inside recursive `handle_query_inner`) preserves
         // `@@warning_count`/`@@error_count` across `SET @w = @@warning_count`,
         // `DO`, SQL `EXECUTE`, and `Ran::Stale` replans.
-        if !is_diagnostic(sql) {
+        let is_diag = is_diagnostic(sql);
+        if !is_diag {
             self.session.clear_warnings();
         }
+        let diag_before = if is_diag {
+            self.session.diagnostics.warning_count()
+        } else {
+            0
+        };
         self.registration.begin(
             "Query",
             stage_of(sql),
@@ -1447,17 +1453,29 @@ impl QueryEngine {
             }
             result => result,
         };
-        self.report_warnings(is_diagnostic(sql));
+        let diag_own = if is_diag {
+            u16::try_from(
+                self.session
+                    .diagnostics
+                    .warning_count()
+                    .saturating_sub(diag_before),
+            )
+            .unwrap_or(u16::MAX)
+        } else {
+            0
+        };
+        self.report_warnings(is_diag, diag_own);
         self.end_of_statement();
         result
     }
 
     /// Put the statement's warning count in the reply that ends it. A
-    /// diagnostic statement (`SHOW WARNINGS`) shows the last statement's
-    /// warnings and counts none of its own, as in MySQL.
-    fn report_warnings(&mut self, diagnostic: bool) {
+    /// diagnostic statement (`SHOW WARNINGS`, `GET DIAGNOSTICS`) leaves prior
+    /// diagnostics intact and reports only any warnings it generated itself
+    /// (e.g. warning 1758 for an invalid condition number).
+    fn report_warnings(&mut self, diagnostic: bool, diag_own_warnings: u16) {
         let count = if diagnostic {
-            0
+            diag_own_warnings
         } else {
             self.session.warning_count()
         };
@@ -1861,16 +1879,18 @@ impl QueryEngine {
         }
 
         // Extract optional trailing `WITH [CASCADED|LOCAL] CHECK OPTION` for CREATE VIEW
-        let (extracted_check_option, cleaned_view_sql) = if starts_with_ci("CREATE ") {
-            let (co, stripped) = crate::sql::acl_stmt::extract_view_check_option(effective_trimmed);
-            if co != crate::catalog::ViewCheckOption::None {
-                (co, Some(stripped))
+        let (extracted_check_option, cleaned_view_sql) =
+            if crate::sql::acl_stmt::starts_with_create_view(effective_trimmed) {
+                let (co, stripped) =
+                    crate::sql::acl_stmt::extract_view_check_option(effective_trimmed);
+                if co != crate::catalog::ViewCheckOption::None {
+                    (co, Some(stripped))
+                } else {
+                    (co, None)
+                }
             } else {
-                (co, None)
-            }
-        } else {
-            (crate::catalog::ViewCheckOption::None, None)
-        };
+                (crate::catalog::ViewCheckOption::None, None)
+            };
         let parse_input = if let Some(ref s) = cleaned_view_sql {
             s.as_str()
         } else if extracted_definer.is_some() || extracted_security.is_some() {
@@ -7072,18 +7092,26 @@ impl QueryEngine {
                         };
                         // Execute preparable Query/DML statements with real bound
                         // parameters (preserving `?` column headers and typed values)
-                        // in text protocol format.
-                        if let Ok(mut stmts) = crate::sql::parser::parse_statements(&sql_text) {
-                            if stmts.len() == 1
+                        // in text protocol format. Exclude `SELECT ... INTO ...` so it
+                        // flows through `handle_query`'s `extract_select_into` pre-pass.
+                        if let Ok(stmt) = Parser::parse_one(&sql_text) {
+                            let has_select_into = matches!(
+                                &stmt,
+                                sqlparser::ast::Statement::Query(q)
+                                    if matches!(
+                                        q.body.as_ref(),
+                                        sqlparser::ast::SetExpr::Select(s) if s.into.is_some()
+                                    )
+                            );
+                            if !has_select_into
                                 && matches!(
-                                    stmts[0],
+                                    stmt,
                                     sqlparser::ast::Statement::Query(_)
                                         | sqlparser::ast::Statement::Insert(_)
                                         | sqlparser::ast::Statement::Update(_)
                                         | sqlparser::ast::Statement::Delete(_)
                                 )
                             {
-                                let stmt = stmts.remove(0);
                                 let expected =
                                     usize::from(super::prepared::count_placeholders(&stmt));
                                 if expected != params.len() {
@@ -7100,54 +7128,59 @@ impl QueryEngine {
                                     return Ok(Some(()));
                                 }
                                 // Match MySQL 8.0 SQL prepared statement parameter type
-                                // latching: the first non-NULL EXECUTE establishes each
-                                // `?` slot's inferred type, so subsequent string arguments
-                                // coerce to a previously latched numeric type.
+                                // latching: the first successful non-NULL EXECUTE establishes
+                                // each `?` slot's inferred type; subsequent arguments coerce
+                                // to that latched type.
                                 let mut params = params;
-                                if let Some(entry) = self.session.sql_prepared_stmts.get_mut(&name)
-                                {
-                                    if entry.param_types.len() < params.len() {
-                                        entry.param_types.resize(params.len(), None);
-                                    }
+                                let mut pending_latches: Vec<(usize, crate::catalog::DataType)> =
+                                    Vec::new();
+                                if let Some(entry) = self.session.sql_prepared_stmts.get(&name) {
                                     for (i, p) in params.iter_mut().enumerate() {
                                         if p.is_null() {
                                             continue;
                                         }
-                                        if let Some(ref latched) = entry.param_types[i] {
-                                            if let Datum::String(s) = p {
-                                                let trimmed = s.trim();
-                                                match latched {
-                                                    crate::catalog::DataType::BigInt => {
-                                                        if let Ok(v) = trimmed.parse::<i64>() {
-                                                            *p = Datum::Int(v);
-                                                        }
+                                        if let Some(Some(latched)) = entry.param_types.get(i) {
+                                            match (latched, &*p) {
+                                                (
+                                                    crate::catalog::DataType::BigInt,
+                                                    Datum::String(s),
+                                                ) => {
+                                                    if let Ok(v) = s.trim().parse::<i64>() {
+                                                        *p = Datum::Int(v);
                                                     }
-                                                    crate::catalog::DataType::BigIntUnsigned => {
-                                                        if let Ok(v) = trimmed.parse::<u64>() {
-                                                            *p = Datum::UnsignedInt(v);
-                                                        }
+                                                }
+                                                (
+                                                    crate::catalog::DataType::BigIntUnsigned,
+                                                    Datum::String(s),
+                                                ) => {
+                                                    if let Ok(v) = s.trim().parse::<u64>() {
+                                                        *p = Datum::UnsignedInt(v);
                                                     }
-                                                    crate::catalog::DataType::Double => {
-                                                        if let Ok(v) = trimmed.parse::<f64>() {
+                                                }
+                                                (
+                                                    crate::catalog::DataType::Double,
+                                                    Datum::String(s),
+                                                ) => {
+                                                    if let Ok(v) = s.trim().parse::<f64>() {
+                                                        if v.is_finite() {
                                                             *p = Datum::Float(v);
                                                         }
                                                     }
-                                                    crate::catalog::DataType::Decimal {
-                                                        ..
-                                                    } => {
-                                                        if let Ok(d) =
-                                                            crate::executor::eval::eval_cast(
-                                                                p, latched,
-                                                            )
-                                                        {
-                                                            *p = d;
-                                                        }
-                                                    }
-                                                    _ => {}
                                                 }
+                                                (
+                                                    crate::catalog::DataType::Decimal { .. },
+                                                    Datum::String(_),
+                                                ) => {
+                                                    if let Ok(d) =
+                                                        crate::executor::eval::eval_cast(p, latched)
+                                                    {
+                                                        *p = d;
+                                                    }
+                                                }
+                                                _ => {}
                                             }
                                         } else {
-                                            entry.param_types[i] = match p {
+                                            let inferred = match p {
                                                 Datum::Int(_) => {
                                                     Some(crate::catalog::DataType::BigInt)
                                                 }
@@ -7171,18 +7204,36 @@ impl QueryEngine {
                                                 }
                                                 _ => None,
                                             };
+                                            if let Some(dt) = inferred {
+                                                pending_latches.push((i, dt));
+                                            }
                                         }
                                     }
                                 }
+                                let param_count = params.len();
                                 let bound_params: Arc<[Datum]> = if params.is_empty() {
                                     crate::executor::exec_expr::empty_params()
                                 } else {
                                     Arc::from(params)
                                 };
-                                return self
+                                let ok = self
                                     .execute_sql_prepared_stmt(&sql_text, &stmt, bound_params)
-                                    .await
-                                    .map(|()| Some(()));
+                                    .await?;
+                                if ok && !pending_latches.is_empty() {
+                                    if let Some(entry) =
+                                        self.session.sql_prepared_stmts.get_mut(&name)
+                                    {
+                                        if entry.param_types.len() < param_count {
+                                            entry.param_types.resize(param_count, None);
+                                        }
+                                        for (idx, dt) in pending_latches {
+                                            if entry.param_types[idx].is_none() {
+                                                entry.param_types[idx] = Some(dt);
+                                            }
+                                        }
+                                    }
+                                }
+                                return Ok(Some(()));
                             }
                         }
                         let values: Vec<_> = {
@@ -7218,29 +7269,51 @@ impl QueryEngine {
 
     /// Execute a SQL `PREPARE`/`EXECUTE` statement with real bound parameters
     /// in text-protocol mode (preserving `?` column headers and typed values).
+    /// Returns `Ok(true)` if planning, authorization, and execution succeeded.
     fn execute_sql_prepared_stmt<'a>(
         &'a mut self,
         sql_text: &'a str,
         parsed_stmt: &'a sqlparser::ast::Statement,
         bound_params: Arc<[Datum]>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ProtocolResult<()>> + Send + 'a>> {
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ProtocolResult<bool>> + Send + 'a>>
+    {
         Box::pin(async move {
             type Planned = (
                 Arc<crate::executor::exec_expr::CompiledPlan>,
                 Arc<[crate::sql::PrivilegeRequirement]>,
                 PlanUse,
+                Vec<crate::sql::DiagnosticCondition>,
             );
             let plan_result: Result<Planned, PlanError> = (|| {
                 let temp_map = self.temp.table_defs_snapshot();
                 let catalog_guard = self.catalog.read();
+                let sql_auto_is_null_id = {
+                    let enabled = matches!(
+                        self.session.get_user_variable("__sys_sql_auto_is_null"),
+                        Datum::Int(1) | Datum::UnsignedInt(1) | Datum::Bool(true)
+                    );
+                    if enabled {
+                        match self.session.get_user_variable("__sys_last_insert_id") {
+                            Datum::Int(i) if i > 0 => Some(i as u64),
+                            Datum::UnsignedInt(u) if u > 0 => Some(u),
+                            _ => None,
+                        }
+                    } else {
+                        None
+                    }
+                };
 
                 let resolver = Resolver::new_with_placeholders(&catalog_guard)
                     .for_session(temp_map.as_ref(), self.session.database.clone())
                     .with_connection_collation(self.session.collation_connection)
+                    .with_sql_mode(self.session.sql_mode())
+                    .with_sql_auto_is_null_id(sql_auto_is_null_id)
+                    .with_routine_locals(self.routine_locals.as_ref())
                     .with_raw_sql(sql_text);
                 let resolved = resolver
                     .resolve(parsed_stmt.clone())
                     .map_err(PlanError::Sql)?;
+                let resolve_warnings = resolver.take_warnings();
                 let plan_use = PlanUse::of(&resolver, &catalog_guard);
 
                 let required_privileges: Arc<[crate::sql::PrivilegeRequirement]> = self
@@ -7264,26 +7337,44 @@ impl QueryEngine {
                         self.session.collation_connection,
                     ),
                 );
-                Ok((compiled, required_privileges, plan_use))
+                Ok((compiled, required_privileges, plan_use, resolve_warnings))
             })();
 
-            let (compiled, required_privileges, plan_use) = match plan_result {
+            let (compiled, required_privileges, plan_use, resolve_warnings) = match plan_result {
                 Ok(p) => p,
-                Err(PlanError::Sql(e)) => return self.send_sql_error(&e).await,
-                Err(PlanError::Planner(e)) => return self.send_planner_error(&e).await,
+                Err(PlanError::Sql(e)) => {
+                    self.send_sql_error(&e).await?;
+                    return Ok(false);
+                }
+                Err(PlanError::Planner(e)) => {
+                    self.send_planner_error(&e).await?;
+                    return Ok(false);
+                }
             };
 
             let auth = match self.authorize_requirements(&required_privileges) {
                 Ok(a) => a,
-                Err(e) => return self.send_authz_error(&e).await,
+                Err(e) => {
+                    self.send_authz_error(&e).await?;
+                    return Ok(false);
+                }
             };
+
+            for diag in &resolve_warnings {
+                if self.rows_as_ok && diag.code == 1287 {
+                    continue;
+                }
+                self.session
+                    .push_diagnostic(diag.level, diag.code, &diag.sqlstate, &diag.message);
+            }
 
             match self
                 .run_compiled_plan(&auth, &compiled, Arc::clone(&bound_params), plan_use)
                 .await?
             {
-                Ran::Done => Ok(()),
+                Ran::Done => Ok(true),
                 Ran::Stale => {
+                    self.session.clear_warnings();
                     self.execute_sql_prepared_stmt(sql_text, parsed_stmt, bound_params)
                         .await
                 }
@@ -7308,9 +7399,9 @@ impl QueryEngine {
         if stmt.stacked {
             return self
                 .send_error(
-                    1758,
-                    states::GENERAL_ERROR,
-                    "Diagnostics area is not stacked",
+                    1904,
+                    "0Z002",
+                    "Stacked diagnostics accessed without active handler",
                 )
                 .await;
         }
@@ -7328,15 +7419,7 @@ impl QueryEngine {
                     let val = match item.as_str() {
                         "NUMBER" => Datum::Int(number),
                         "ROW_COUNT" => row_count.clone(),
-                        _ => {
-                            return self
-                                .send_error(
-                                    codes::ER_PARSE_ERROR,
-                                    states::SYNTAX_ERROR,
-                                    &format!("Unknown diagnostics item '{item}'"),
-                                )
-                                .await;
-                        }
+                        _ => unreachable!("validated by parse_get_diagnostics"),
                     };
                     self.session.set_user_variable(&var_name, val);
                 }
@@ -7352,7 +7435,12 @@ impl QueryEngine {
                             .get(&var_name)
                             .cloned()
                             .unwrap_or(Datum::Null);
-                        d.as_int().unwrap_or(0)
+                        d.as_int()
+                            .or_else(|| match &d {
+                                Datum::String(s) => s.trim().parse::<i64>().ok(),
+                                _ => None,
+                            })
+                            .unwrap_or(0)
                     }
                 };
                 let cond = if cond_num >= 1 {
@@ -7379,15 +7467,7 @@ impl QueryEngine {
                         "CONSTRAINT_CATALOG" | "CONSTRAINT_SCHEMA" | "CONSTRAINT_NAME"
                         | "CATALOG_NAME" | "SCHEMA_NAME" | "TABLE_NAME" | "COLUMN_NAME"
                         | "CURSOR_NAME" => Datum::String(String::new()),
-                        _ => {
-                            return self
-                                .send_error(
-                                    codes::ER_PARSE_ERROR,
-                                    states::SYNTAX_ERROR,
-                                    &format!("Unknown diagnostics condition item '{item}'"),
-                                )
-                                .await;
-                        }
+                        _ => unreachable!("validated by parse_get_diagnostics"),
                     };
                     self.session.set_user_variable(&var_name, val);
                 }
@@ -9653,7 +9733,7 @@ impl QueryEngine {
             }
             other => other,
         };
-        self.report_warnings(false);
+        self.report_warnings(false, 0);
         self.end_of_statement();
         result
     }

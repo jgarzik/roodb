@@ -298,7 +298,7 @@ impl<'a> RowMutator<'a> {
                 &[],
                 &self.constraints.user_variables,
             );
-            let val = crate::executor::exec_expr::evaluate(expr, &eval_ctx)?;
+            let val = eval!(expr, &eval_ctx)?;
             if !val.as_bool().unwrap_or(false) {
                 return Err(ExecutorError::mysql(
                     1369,

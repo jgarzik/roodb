@@ -2173,13 +2173,20 @@ impl ExecutorEngine {
                     for (col, _) in &t.assignments {
                         compiled_assigns.push((col.clone(), Self::take_expr(exprs, cursor)));
                     }
+                    let mut compiled_view_checks = Vec::with_capacity(t.view_checks.len());
+                    for (vname, _) in &t.view_checks {
+                        compiled_view_checks.push((vname.clone(), Self::take_expr(exprs, cursor)));
+                    }
+                    let constraints = self
+                        .table_constraints(&t.table)?
+                        .with_view_check_options(compiled_view_checks);
                     exec_targets.push(MultiUpdateTargetExec {
                         table: t.table.clone(),
                         layout: self.table_layout(&t.table)?,
                         columns: self.table_resolved_columns(&t.table)?,
                         pk_column_indices: t.pk_column_indices.clone(),
                         indexes: self.table_indexes(&t.table)?,
-                        constraints: self.table_constraints(&t.table)?,
+                        constraints,
                         col_offset: t.col_offset,
                         key_col_index: t.key_col_index,
                         assignments: compiled_assigns,

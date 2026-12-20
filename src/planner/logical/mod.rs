@@ -797,6 +797,9 @@ pub struct ResolvedMultiUpdateTarget {
     pub assignments: Vec<ResolvedAssignment>,
     /// Optional view security boundary when updating through an updatable view.
     pub view_security: Option<ViewSecurity>,
+    /// View `WITH CHECK OPTION` predicates `(view_name, predicate)` when
+    /// updating through an updatable view.
+    pub view_checks: Vec<(String, ResolvedExpr)>,
 }
 
 /// Resolved assignment for UPDATE

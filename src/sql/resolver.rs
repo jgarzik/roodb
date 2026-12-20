@@ -3269,6 +3269,7 @@ impl<'a> Resolver<'a> {
                 Option<HashMap<String, ViewColTarget>>,
             ),
         > = HashMap::new();
+        let mut target_view_checks: HashMap<usize, Vec<(String, ResolvedExpr)>> = HashMap::new();
         for &f_idx in &target_factor_indices {
             let meta = &metas[f_idx];
             if meta.is_derived {
@@ -3292,9 +3293,13 @@ impl<'a> Resolver<'a> {
                 )
             })?;
             reject_info_schema_write(raw_name)?;
-            let res = self.resolve_updatable_target(raw_name, "UPDATE")?;
-            reject_info_schema_write(&res.0)?;
-            unwrapped.insert(f_idx, res);
+            let (base, def, sec, filter, map, _order, checks) =
+                self.resolve_updatable_target_ordered(raw_name, "UPDATE")?;
+            reject_info_schema_write(&base)?;
+            unwrapped.insert(f_idx, (base, def, sec, filter, map));
+            if !checks.is_empty() {
+                target_view_checks.insert(f_idx, checks);
+            }
         }
 
         // Enforce MySQL 1706 (ER_MULTI_UPDATE_KEY_CONFLICT):
@@ -3592,6 +3597,7 @@ impl<'a> Resolver<'a> {
                 key_col_index,
                 assignments: per_target_assigns.remove(&f_idx).unwrap_or_default(),
                 view_security: vs.clone(),
+                view_checks: target_view_checks.remove(&f_idx).unwrap_or_default(),
             });
         }
 

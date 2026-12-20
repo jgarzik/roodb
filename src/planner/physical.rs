@@ -80,6 +80,7 @@ pub struct PhysicalMultiUpdateTarget {
     pub key_col_index: usize,
     pub pk_column_indices: Vec<usize>,
     pub assignments: Vec<(ResolvedColumn, ResolvedExpr)>,
+    pub view_checks: Vec<(String, ResolvedExpr)>,
 }
 
 /// Physical plan node
@@ -4181,6 +4182,7 @@ impl PhysicalPlanner {
                             key_col_index: t.key_col_index,
                             pk_column_indices,
                             assignments,
+                            view_checks: t.view_checks,
                         }
                     })
                     .collect();

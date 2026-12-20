@@ -3996,6 +3996,9 @@ fn compile_plan_exprs(
                 for (_, expr) in &target.assignments {
                     push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
                 }
+                for (_, expr) in &target.view_checks {
+                    push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+                }
             }
         }
         PhysicalPlan::JsonTable { table, .. } => {

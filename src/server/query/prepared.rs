@@ -114,7 +114,7 @@ pub(crate) fn is_diagnostic(sql: &str) -> bool {
         text.strip_prefix(mark).map(str::trim_start)
     }
 
-    let trimmed = sql.trim_start();
+    let trimmed = crate::sql::diagnostics::strip_leading_sql_comments(sql);
     if let Some(rest) = keyword(trimmed, "GET") {
         let rest = keyword(rest, "CURRENT")
             .or_else(|| keyword(rest, "STACKED"))
