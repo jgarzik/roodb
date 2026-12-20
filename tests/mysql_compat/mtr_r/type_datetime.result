@@ -31,9 +31,9 @@ INSERT INTO t1 VALUES('2001-05-20','2001-05-20 01:01:01');
 SELECT f1, f2, f1 > f2, f1 = f2, f1 < f2 FROM t1 ORDER BY f1;
 f1	f2	f1 > f2	f1 = f2	f1 < f2
 2001-01-01	2001-01-01 01:01:01	0	0	1
-2001-02-05	2001-02-05 00:00:00	0	0	1
+2001-02-05	2001-02-05 00:00:00	0	1	0
 2001-03-10	2001-03-09 01:01:01	1	0	0
-2001-04-15	2001-04-15 00:00:00	0	0	1
+2001-04-15	2001-04-15 00:00:00	0	1	0
 2001-05-20	2001-05-20 01:01:01	0	0	1
 DROP TABLE t1;
 CREATE TABLE t1 (f1 date, f2 datetime);
@@ -48,6 +48,8 @@ f2
 2001-03-09 01:01:01
 SELECT f1, f2 FROM t1 WHERE f1 BETWEEN f2 AND f2 ORDER BY f1;
 f1	f2
+2001-02-05	2001-02-05 00:00:00
+2001-04-15	2001-04-15 00:00:00
 SELECT f2 FROM t1 WHERE '2001-04-10 12:34:56' BETWEEN f2 AND '2001-05-01' ORDER BY f2;
 f2
 2001-01-01 01:01:01
@@ -153,6 +155,19 @@ CAST('2008-01-01' AS DATE) < CAST('NULL' AS DATE) AS n8,
 CAST('NULL' AS DATE) < CAST('NULL' AS DATE) AS n9;
 n1	n2	n3	n4	n5	n6	n7	n8	n9
 0	0	1	NULL	NULL	NULL	NULL	NULL	NULL
+Warnings:
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
+Warning	1292	Incorrect date value: 'NULL'
 CREATE TABLE t1 (a DATETIME);
 INSERT INTO t1 VALUES ('2001-01-01 10:10:10');
 INSERT INTO t1 VALUES ('2001-01-01 10:10:11');
