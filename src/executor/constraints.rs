@@ -2333,6 +2333,15 @@ fn validate_generated_ast(
                 ),
             ));
         }
+        sp::Expr::Tuple(_) => {
+            return Err(ExecutorError::mysql(
+                3764,
+                "HY000",
+                format!(
+                    "Expression of generated column '{gen_col_name}' cannot refer to a row value."
+                ),
+            ));
+        }
         sp::Expr::Identifier(ident) => {
             if ident.value.starts_with('@') {
                 return Err(ExecutorError::mysql(

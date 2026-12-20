@@ -1071,7 +1071,21 @@ impl<'a> Resolver<'a> {
             // Merge: explicit columns first, then derived columns from SELECT
             let mut merged = columns;
             for dc in derived_columns {
-                if !merged.iter().any(|c| c.name.eq_ignore_ascii_case(&dc.name)) {
+                if let Some(existing) = merged
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(&dc.name))
+                {
+                    if existing.generated.is_some() {
+                        return Err(SqlError::mysql(
+                            3105,
+                            "HY000",
+                            format!(
+                                "The value specified for generated column '{}' in table '{}' is not allowed.",
+                                existing.name, name.table
+                            ),
+                        ));
+                    }
+                } else {
                     merged.push(dc);
                 }
             }
@@ -6029,9 +6043,16 @@ impl<'a> Resolver<'a> {
                     sp::SelectItemQualifiedWildcardKind::ObjectName(name) => name.to_string(),
                     sp::SelectItemQualifiedWildcardKind::Expr(expr) => expr.to_string(),
                 };
+                let lookup_key = table
+                    .rsplit('.')
+                    .next()
+                    .unwrap_or(&table)
+                    .trim_matches('`')
+                    .to_lowercase();
                 let table_info = scope
                     .tables
                     .get(&table)
+                    .or_else(|| scope.tables.get(&lookup_key))
                     .ok_or_else(|| SqlError::TableNotFound(table.to_string()))?;
 
                 let columns: Vec<_> = table_info
@@ -10598,6 +10619,14 @@ fn validate_index_spec_with_binary_bounds(
                 ));
             }
             DataType::Geometry => {
+                if col_def.generated.as_ref().is_some_and(|g| !g.stored) {
+                    return Err(SqlError::mysql(
+                        3106,
+                        "HY000",
+                        "'Spatial index on virtual generated column' is not supported for generated columns."
+                            .to_string(),
+                    ));
+                }
                 return Err(SqlError::NotSupportedYet(
                     "indexing GEOMETRY columns".to_string(),
                 ));

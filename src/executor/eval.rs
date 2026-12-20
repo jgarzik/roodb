@@ -3188,7 +3188,7 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            Ok(Datum::Float(args[0].as_float().unwrap_or(0.0).sqrt()))
+            Ok(float_or_null(args[0].as_float().unwrap_or(0.0).sqrt()))
         }
 
         "CEIL" | "CEILING" => {

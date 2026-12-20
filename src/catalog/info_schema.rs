@@ -64,6 +64,8 @@ pub enum InfoSchemaTable {
     ViewTableUsage,
     /// Active InnoDB transactions (`INFORMATION_SCHEMA.INNODB_TRX`).
     InnodbTrx,
+    /// Optimizer trace buffer (`INFORMATION_SCHEMA.OPTIMIZER_TRACE`).
+    OptimizerTrace,
 }
 
 impl InfoSchemaTable {
@@ -96,6 +98,7 @@ impl InfoSchemaTable {
             "COLUMN_PRIVILEGES" => Some(Self::ColumnPrivileges),
             "VIEW_TABLE_USAGE" => Some(Self::ViewTableUsage),
             "INNODB_TRX" => Some(Self::InnodbTrx),
+            "OPTIMIZER_TRACE" => Some(Self::OptimizerTrace),
             _ => None,
         }
     }
@@ -127,6 +130,7 @@ impl InfoSchemaTable {
             Self::ColumnPrivileges => "COLUMN_PRIVILEGES",
             Self::ViewTableUsage => "VIEW_TABLE_USAGE",
             Self::InnodbTrx => "INNODB_TRX",
+            Self::OptimizerTrace => "OPTIMIZER_TRACE",
         }
     }
 
@@ -157,6 +161,7 @@ impl InfoSchemaTable {
             Self::ColumnPrivileges,
             Self::ViewTableUsage,
             Self::InnodbTrx,
+            Self::OptimizerTrace,
         ]
     }
 
@@ -495,6 +500,12 @@ impl InfoSchemaTable {
                 i("trx_is_read_only", false),
                 i("trx_autocommit_non_locking", false),
             ],
+            Self::OptimizerTrace => vec![
+                t("QUERY", false),
+                t("TRACE", false),
+                i("MISSING_BYTES_BEYOND_MAX_MEM_SIZE", false),
+                i("INSUFFICIENT_PRIVILEGES", false),
+            ],
         }
     }
 
@@ -567,7 +578,8 @@ impl InfoSchemaTable {
             | Self::SchemaPrivileges
             | Self::TablePrivileges
             | Self::ColumnPrivileges
-            | Self::InnodbTrx => Vec::new(),
+            | Self::InnodbTrx
+            | Self::OptimizerTrace => Vec::new(),
         };
         let Some(eff) = privs else {
             return rows;
@@ -664,7 +676,8 @@ fn filter_info_schema_rows(
         | InfoSchemaTable::SchemaPrivileges
         | InfoSchemaTable::TablePrivileges
         | InfoSchemaTable::ColumnPrivileges
-        | InfoSchemaTable::InnodbTrx => rows,
+        | InfoSchemaTable::InnodbTrx
+        | InfoSchemaTable::OptimizerTrace => rows,
     }
 }
 
