@@ -10824,6 +10824,20 @@ fn extract_alter_column_options(
             sp::ColumnOption::Unique(_) => {
                 out.inline_unique = true;
             }
+            sp::ColumnOption::ForeignKey(fk) => {
+                if out.generated.is_some() {
+                    return Err(SqlError::mysql(
+                        1064,
+                        "42000",
+                        format!(
+                            "You have an error in your SQL syntax; check the manual that \
+                             corresponds to your MySQL server version for the right syntax to use \
+                             near 'references {}' at line 1",
+                            fk.foreign_table
+                        ),
+                    ));
+                }
+            }
             sp::ColumnOption::DialectSpecific(tokens) => {
                 let token_str: String = tokens
                     .iter()

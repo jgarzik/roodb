@@ -1130,7 +1130,26 @@ fn sql_excerpt_at(sql: &str, line: usize, col: usize) -> &str {
         .nth(col.saturating_sub(1))
         .map(|(i, _)| i)
         .unwrap_or(line_slice.len());
-    let rest = &line_slice[byte_off..];
+    // MySQL's yacc grammar rejects `GENERATED ... AS (SELECT ...)` right at `SELECT`,
+    // whereas sqlparser consumes `SELECT` before failing on the following token.
+    let prefix = line_slice[..byte_off].trim_end();
+    let adjusted_off = if prefix.len() >= 6
+        && prefix[prefix.len() - 6..].eq_ignore_ascii_case("SELECT")
+        && prefix[..prefix.len() - 6].trim_end().ends_with('(')
+    {
+        let before_sel = prefix[..prefix.len() - 6].trim_end();
+        let before_paren = before_sel[..before_sel.len() - 1].trim_end();
+        if before_paren.len() >= 2
+            && before_paren[before_paren.len() - 2..].eq_ignore_ascii_case("AS")
+        {
+            prefix.len() - 6
+        } else {
+            byte_off
+        }
+    } else {
+        byte_off
+    };
+    let rest = &line_slice[adjusted_off..];
     if rest.len() <= 80 {
         rest
     } else {
@@ -1139,6 +1158,226 @@ fn sql_excerpt_at(sql: &str, line: usize, col: usize) -> &str {
             end -= 1;
         }
         &rest[..end]
+    }
+}
+
+/// Rewrite table-level `) charset <name>` (only when `)` closes back to paren
+/// depth 0) into `) DEFAULT CHARSET=<name>`, leaving column-level
+/// `VARCHAR(20) charset latin1` untouched for `RE_COL_CHARSET`.
+fn rewrite_table_charset_outside_parens(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0i32;
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && q != b'`' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    if i < len && bytes[i] == q {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = (depth - 1).max(0);
+            if depth == 0 {
+                let mut p = i + 1;
+                while p < len && bytes[p].is_ascii_whitespace() {
+                    p += 1;
+                }
+                if p > i + 1
+                    && p + 7 <= len
+                    && bytes[p..p + 7].eq_ignore_ascii_case(b"CHARSET")
+                    && (p + 7 == len || !bytes[p + 7].is_ascii_alphanumeric())
+                {
+                    let mut q = p + 7;
+                    while q < len && bytes[q].is_ascii_whitespace() {
+                        q += 1;
+                    }
+                    let name_start = q;
+                    while q < len && (bytes[q].is_ascii_alphanumeric() || bytes[q] == b'_') {
+                        q += 1;
+                    }
+                    if q > name_start {
+                        let buf = out.get_or_insert_with(|| String::with_capacity(len + 16));
+                        buf.push_str(&sql[last..i]);
+                        buf.push_str(") DEFAULT CHARSET=");
+                        buf.push_str(&sql[name_start..q]);
+                        last = q;
+                        i = q;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
+    }
+}
+
+/// Convert double-quoted member literals inside `ENUM("a","b")` and `SET("a","b")`
+/// to single-quoted strings so `sqlparser` 0.61 parses them cleanly.
+fn rewrite_enum_set_double_quotes(sql: &str) -> Cow<'_, str> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut out: Option<String> = None;
+    let mut last = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            let q = b;
+            i += 1;
+            while i < len {
+                if bytes[i] == b'\\' && q != b'`' && i + 1 < len {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    i += 1;
+                    if i < len && bytes[i] == q {
+                        i += 1;
+                        continue;
+                    }
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if !word.eq_ignore_ascii_case("ENUM") && !word.eq_ignore_ascii_case("SET") {
+                continue;
+            }
+            let mut p = i;
+            while p < len && bytes[p].is_ascii_whitespace() {
+                p += 1;
+            }
+            if p >= len || bytes[p] != b'(' {
+                continue;
+            }
+            // Scan inside `ENUM(...)` / `SET(...)` converting `"..."` -> `'...'`.
+            let open = p;
+            p += 1;
+            let mut has_dq = false;
+            let mut inner = String::new();
+            let mut ok = true;
+            while p < len && bytes[p] != b')' {
+                if bytes[p] == b'"' {
+                    has_dq = true;
+                    p += 1;
+                    inner.push('\'');
+                    while p < len {
+                        if bytes[p] == b'\\' && p + 1 < len {
+                            let next = bytes[p + 1];
+                            if next == b'"' {
+                                inner.push('"');
+                            } else {
+                                inner.push('\\');
+                                inner.push(next as char);
+                            }
+                            p += 2;
+                            continue;
+                        }
+                        if bytes[p] == b'"' {
+                            p += 1;
+                            if p < len && bytes[p] == b'"' {
+                                inner.push('"');
+                                p += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        if bytes[p] == b'\'' {
+                            inner.push_str("''");
+                            p += 1;
+                            continue;
+                        }
+                        let ch = sql[p..].chars().next().unwrap();
+                        inner.push(ch);
+                        p += ch.len_utf8();
+                    }
+                    inner.push('\'');
+                } else if bytes[p] == b'\'' {
+                    let s = p;
+                    p += 1;
+                    while p < len {
+                        if bytes[p] == b'\\' && p + 1 < len {
+                            p += 2;
+                            continue;
+                        }
+                        if bytes[p] == b'\'' {
+                            p += 1;
+                            if p < len && bytes[p] == b'\'' {
+                                p += 1;
+                                continue;
+                            }
+                            break;
+                        }
+                        p += 1;
+                    }
+                    inner.push_str(&sql[s..p]);
+                } else if bytes[p] == b'(' {
+                    ok = false;
+                    break;
+                } else {
+                    let ch = sql[p..].chars().next().unwrap();
+                    inner.push(ch);
+                    p += ch.len_utf8();
+                }
+            }
+            if ok && has_dq && p < len && bytes[p] == b')' {
+                let buf = out.get_or_insert_with(|| String::with_capacity(len));
+                buf.push_str(&sql[last..=open]);
+                buf.push_str(&inner);
+                buf.push(')');
+                last = p + 1;
+                i = p + 1;
+                continue;
+            }
+            continue;
+        }
+        i += 1;
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&sql[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(sql),
     }
 }
 
@@ -1459,8 +1698,6 @@ impl Parser {
         static RE_LONG_BYTE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bLONG\s+BYTE\b").unwrap());
         static RE_LONG: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)\bLONG\b").unwrap());
-        static RE_CHARSET: LazyLock<Regex> =
-            LazyLock::new(|| Regex::new(r"(?i)\)\s+charset\s+(\w+)").unwrap());
         static RE_SERIAL_DEFAULT_VALUE: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bSERIAL\s+DEFAULT\s+VALUE\b").unwrap());
         static RE_DOUBLE_PRECISION_PARENS: LazyLock<Regex> =
@@ -1695,9 +1932,10 @@ impl Parser {
             }
         }
 
-        // Replace bare `) charset <name>` and column-level `charset <name>`
+        // Replace table-level `) charset <name>` (at paren depth 0) and
+        // column-level `charset <name>` (inside column definitions).
         if contains_ascii_ci(&cur, "CHARSET") {
-            if let Cow::Owned(s) = RE_CHARSET.replace_all(&cur, ") DEFAULT CHARSET=$1") {
+            if let Cow::Owned(s) = rewrite_table_charset_outside_parens(&cur) {
                 cur = Cow::Owned(s);
             }
             if contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER") {
@@ -1706,6 +1944,16 @@ impl Parser {
                 {
                     cur = Cow::Owned(s);
                 }
+            }
+        }
+
+        // MySQL allows double-quoted member strings inside `ENUM("a","b")` / `SET("a","b")`.
+        if (contains_ascii_ci(&cur, "ENUM") || contains_ascii_ci(&cur, "SET"))
+            && cur.contains('"')
+            && (contains_ascii_ci(&cur, "CREATE") || contains_ascii_ci(&cur, "ALTER"))
+        {
+            if let Cow::Owned(s) = rewrite_enum_set_double_quotes(&cur) {
+                cur = Cow::Owned(s);
             }
         }
 

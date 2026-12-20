@@ -630,21 +630,9 @@ impl TypeChecker {
                     ));
                 }
             }
-            for (idx, ob) in select.order_by.iter().enumerate() {
-                if let Some(col) = Self::first_ungrouped_column(&ob.expr, &[], &determined) {
-                    return Err(SqlError::mysql(
-                        1140,
-                        "42000",
-                        format!(
-                            "In aggregated query without GROUP BY, expression #{} of ORDER BY clause \
-                             contains nonaggregated column '{}'; this is incompatible with \
-                             sql_mode=only_full_group_by",
-                            idx + 1,
-                            Self::format_col_for_ofgb(select, col)
-                        ),
-                    ));
-                }
-            }
+            // MySQL 8.0: an aggregated query without GROUP BY produces at most
+            // one row, so ORDER BY is a no-op and does not violate
+            // ONLY_FULL_GROUP_BY even when referencing non-aggregated columns.
             return Ok(());
         }
 

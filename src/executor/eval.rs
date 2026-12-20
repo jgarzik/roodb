@@ -3643,7 +3643,11 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            Ok(Datum::Float(args[0].as_float().unwrap_or(0.0).asin()))
+            let x = args[0].as_float().unwrap_or(0.0);
+            if !(-1.0..=1.0).contains(&x) {
+                return Ok(Datum::Null);
+            }
+            Ok(Datum::Float(x.asin()))
         }
 
         "ACOS" => {
@@ -3655,7 +3659,11 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            Ok(Datum::Float(args[0].as_float().unwrap_or(0.0).acos()))
+            let x = args[0].as_float().unwrap_or(0.0);
+            if !(-1.0..=1.0).contains(&x) {
+                return Ok(Datum::Null);
+            }
+            Ok(Datum::Float(x.acos()))
         }
 
         "ATAN" | "ATAN2" => {

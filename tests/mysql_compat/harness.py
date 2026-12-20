@@ -475,6 +475,7 @@ class RooDbWorker:
                 "SET GLOBAL read_only = DEFAULT;\n"
                 "SET GLOBAL super_read_only = DEFAULT;\n"
                 "SET GLOBAL optimizer_trace = DEFAULT;\n"
+                "SET GLOBAL end_markers_in_json = DEFAULT;\n"
                 "SET GLOBAL session_track_system_variables = DEFAULT;\n"
                 "SET GLOBAL expire_logs_days = DEFAULT;\n"
                 "SET GLOBAL thread_cache_size = DEFAULT;\n"
