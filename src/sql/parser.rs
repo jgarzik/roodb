@@ -128,6 +128,7 @@ fn is_numeric_column_type(name: &str) -> bool {
         "DECIMAL",
         "DEC",
         "NUMERIC",
+        "FIXED",
         "FLOAT",
         "DOUBLE",
         "REAL",
@@ -1711,10 +1712,6 @@ impl Parser {
             LazyLock::new(|| Regex::new(r"(?i)\bDOUBLE\s+PRECISION\s*\(").unwrap());
         static RE_REAL_PARENS: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bREAL\s*\(").unwrap());
-        static RE_FIXED_TYPE: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"(?i)(^|[^=\w])FIXED(\s*(?:\(|UNSIGNED\b|SIGNED\b|ZEROFILL\b|NOT\s+NULL\b|NULL\b|DEFAULT\b|COMMENT\b|PRIMARY\b|UNIQUE\b|KEY\b|,|\)))")
-                .unwrap()
-        });
         static RE_COL_CHARSET: LazyLock<Regex> =
             LazyLock::new(|| Regex::new(r"(?i)\bCHARSET\s+([A-Za-z0-9_]+)\b").unwrap());
         static RE_QUOTED_CHARSET: LazyLock<Regex> = LazyLock::new(|| {
@@ -1969,13 +1966,6 @@ impl Parser {
                     cur = Cow::Owned(s);
                 }
             }
-            if contains_ascii_ci(&cur, "FIXED") {
-                if let Cow::Owned(s) =
-                    replace_regex_outside_quotes(&cur, &RE_FIXED_TYPE, "${1}DECIMAL${2}")
-                {
-                    cur = Cow::Owned(s);
-                }
-            }
         }
 
         // Replace table-level `) charset <name>` (at paren depth 0) and
@@ -2035,7 +2025,8 @@ impl Parser {
                     || contains_ascii_ci(&cur, "ADD")
                     || contains_ascii_ci(&cur, "COMMENT")
                     || contains_ascii_ci(&cur, "ORDER")
-                    || contains_ascii_ci(&cur, "SIGNED")))
+                    || contains_ascii_ci(&cur, "SIGNED")
+                    || contains_ascii_ci(&cur, "FIXED")))
             || (contains_ascii_ci(&cur, "DROP") && contains_ascii_ci(&cur, "INDEX"))
             || (contains_ascii_ci(&cur, "SHOW")
                 && (contains_ascii_ci(&cur, "INDEX") || contains_ascii_ci(&cur, "KEYS")))
@@ -3495,16 +3486,41 @@ impl Parser {
                     idx += 2;
                     continue;
                 }
-                // SIGNED is the default numeric column attribute. Limit this
-                // normalization to type positions so CAST AS SIGNED survives.
+                // SIGNED is the default numeric column attribute, and FIXED is
+                // a MySQL synonym for DECIMAL. Limit these normalizations to
+                // column type positions so CAST AS SIGNED and columns/indexes
+                // named `fixed` survive untouched.
                 let type_position = if in_create_body {
-                    clause_start_idx.is_some_and(|start| idx == start + 1)
+                    clause_start_idx.is_some_and(|start| {
+                        idx == start + 1
+                            && !(word_eq(start, "PRIMARY")
+                                || word_eq(start, "UNIQUE")
+                                || word_eq(start, "KEY")
+                                || word_eq(start, "INDEX")
+                                || word_eq(start, "CONSTRAINT")
+                                || word_eq(start, "FOREIGN")
+                                || word_eq(start, "CHECK")
+                                || word_eq(start, "FULLTEXT")
+                                || word_eq(start, "SPATIAL"))
+                    })
                 } else {
                     alter_clause_start_idx.is_some_and(|start| {
                         let change = word_eq(start, "CHANGE");
                         let column = word_eq(start + 1, "COLUMN");
-                        (change || word_eq(start, "ADD") || word_eq(start, "MODIFY"))
-                            && idx == start + 2 + usize::from(change) + usize::from(column)
+                        let is_col_op = change
+                            || word_eq(start, "MODIFY")
+                            || (word_eq(start, "ADD")
+                                && !(word_eq(start + 1, "PRIMARY")
+                                    || word_eq(start + 1, "UNIQUE")
+                                    || word_eq(start + 1, "KEY")
+                                    || word_eq(start + 1, "INDEX")
+                                    || word_eq(start + 1, "CONSTRAINT")
+                                    || word_eq(start + 1, "FOREIGN")
+                                    || word_eq(start + 1, "CHECK")
+                                    || word_eq(start + 1, "FULLTEXT")
+                                    || word_eq(start + 1, "SPATIAL")
+                                    || word_eq(start + 1, "PARTITION")));
+                        is_col_op && idx == start + 2 + usize::from(change) + usize::from(column)
                     })
                 };
                 if type_position && is_numeric_column_type(text) {
@@ -3521,9 +3537,11 @@ impl Parser {
                     if word_eq(after, "SIGNED") {
                         edits.push((toks[after].start, toks[after].end, String::new()));
                     }
-                    // sqlparser only accepts UNSIGNED on the DECIMAL spelling.
-                    if (word_eq(idx, "NUMERIC") || word_eq(idx, "DEC"))
-                        && word_eq(after, "UNSIGNED")
+                    // sqlparser does not support MySQL's FIXED synonym, and only
+                    // accepts UNSIGNED on the DECIMAL spelling.
+                    if word_eq(idx, "FIXED")
+                        || ((word_eq(idx, "NUMERIC") || word_eq(idx, "DEC"))
+                            && word_eq(after, "UNSIGNED"))
                     {
                         edits.push((tok.start, tok.end, "DECIMAL".to_string()));
                     }

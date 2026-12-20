@@ -146,74 +146,108 @@ pub fn json_extract<'a>(doc: &'a Value, path: &[PathLeg]) -> Option<&'a Value> {
     Some(current)
 }
 
-/// Extract with wildcard support — returns all matching values
+/// Extract with wildcard support — returns all matching values in document order,
+/// deduplicating matched nodes by identity across every leg (including `**` and
+/// `[0]` scalar auto-wrapping) so repeated wildcards cannot duplicate results or
+/// blow up combinatorially.
 pub fn json_extract_all<'a>(doc: &'a Value, path: &[PathLeg]) -> Vec<&'a Value> {
-    if path.is_empty() {
-        return vec![doc];
+    let mut current: Vec<&'a Value> = vec![doc];
+    let mut i = 0;
+    while i < path.len() {
+        if current.is_empty() {
+            break;
+        }
+        let leg = &path[i];
+        // Collapse consecutive `**` legs — `****` matches the exact same
+        // descendant-or-self set as a single `**`.
+        if matches!(leg, PathLeg::DoubleWildcard) {
+            while i + 1 < path.len() && matches!(path[i + 1], PathLeg::DoubleWildcard) {
+                i += 1;
+            }
+        }
+        let mut next: Vec<&'a Value> = Vec::new();
+        let mut seen: std::collections::HashSet<*const Value> = std::collections::HashSet::new();
+        match leg {
+            PathLeg::Key(key) => {
+                for node in &current {
+                    if let Some(obj) = node.as_object() {
+                        if let Some(val) = obj.get(key) {
+                            if seen.insert(val as *const Value) {
+                                next.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+            PathLeg::Index(idx) => {
+                for node in &current {
+                    if let Some(arr) = node.as_array() {
+                        if let Some(val) = arr.get(*idx) {
+                            if seen.insert(val as *const Value) {
+                                next.push(val);
+                            }
+                        }
+                    } else if *idx == 0 {
+                        // MySQL 8.0 auto-wraps non-array JSON values as a 1-element
+                        // array when indexed with [0].
+                        if seen.insert(*node as *const Value) {
+                            next.push(*node);
+                        }
+                    }
+                }
+            }
+            PathLeg::ObjectWildcard => {
+                for node in &current {
+                    if let Some(obj) = node.as_object() {
+                        for val in obj.values() {
+                            if seen.insert(val as *const Value) {
+                                next.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+            PathLeg::ArrayWildcard => {
+                for node in &current {
+                    if let Some(arr) = node.as_array() {
+                        for val in arr {
+                            if seen.insert(val as *const Value) {
+                                next.push(val);
+                            }
+                        }
+                    }
+                }
+            }
+            PathLeg::DoubleWildcard => {
+                for node in &current {
+                    collect_descendants_unique(node, &mut seen, &mut next);
+                }
+            }
+        }
+        current = next;
+        i += 1;
     }
-    let leg = &path[0];
-    let rest = &path[1..];
-    match leg {
-        PathLeg::Key(key) => {
-            if let Some(obj) = doc.as_object() {
-                if let Some(val) = obj.get(key) {
-                    return json_extract_all(val, rest);
-                }
-            }
-            Vec::new()
-        }
-        PathLeg::Index(idx) => {
-            if let Some(arr) = doc.as_array() {
-                if let Some(val) = arr.get(*idx) {
-                    return json_extract_all(val, rest);
-                }
-            } else if *idx == 0 {
-                // MySQL 8.0 auto-wraps non-array JSON values as a 1-element
-                // array when indexed with [0].
-                return json_extract_all(doc, rest);
-            }
-            Vec::new()
-        }
-        PathLeg::ObjectWildcard => {
-            if let Some(obj) = doc.as_object() {
-                let mut results = Vec::new();
-                for val in obj.values() {
-                    results.extend(json_extract_all(val, rest));
-                }
-                return results;
-            }
-            Vec::new()
-        }
-        PathLeg::ArrayWildcard => {
-            if let Some(arr) = doc.as_array() {
-                let mut results = Vec::new();
-                for val in arr {
-                    results.extend(json_extract_all(val, rest));
-                }
-                return results;
-            }
-            Vec::new()
-        }
-        PathLeg::DoubleWildcard => {
-            let mut results = Vec::new();
-            collect_double_wildcard(doc, rest, &mut results);
-            results
-        }
-    }
+    current
 }
 
-fn collect_double_wildcard<'a>(doc: &'a Value, rest: &[PathLeg], results: &mut Vec<&'a Value>) {
-    // Match `rest` starting at the current node, then recursively at all descendants.
-    results.extend(json_extract_all(doc, rest));
+fn collect_descendants_unique<'a>(
+    doc: &'a Value,
+    seen: &mut std::collections::HashSet<*const Value>,
+    out: &mut Vec<&'a Value>,
+) {
+    if !seen.insert(doc as *const Value) {
+        return;
+    }
+    out.push(doc);
     match doc {
         Value::Object(obj) => {
             for val in obj.values() {
-                collect_double_wildcard(val, rest, results);
+                collect_descendants_unique(val, seen, out);
             }
         }
         Value::Array(arr) => {
             for val in arr {
-                collect_double_wildcard(val, rest, results);
+                collect_descendants_unique(val, seen, out);
             }
         }
         _ => {}

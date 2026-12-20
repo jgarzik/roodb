@@ -549,6 +549,90 @@ pub(crate) fn parse_exact_decimal_prefix(prefix: &str) -> Option<(i128, u8)> {
     Some((unscaled, scale))
 }
 
+/// Parse an arbitrarily long plain decimal string (`[+-]?(\d+(\.\d*)?|\.\d+)`)
+/// directly to the target `scale`, rounding half-away-from-zero when extra
+/// fractional digits are discarded.
+///
+/// Returns `None` if `trimmed` is not a plain decimal string (e.g., scientific
+/// notation or trailing non-numeric text), `Some(Err(negative))` if the rounded
+/// value overflows `i128` or is negative for an `UNSIGNED` column, and
+/// `Some(Ok((unscaled, scale, had_nonzero_trunc)))` on success.
+fn parse_long_plain_decimal_to_scale(
+    trimmed: &str,
+    scale: u8,
+    unsigned: bool,
+) -> Option<Result<(i128, u8, bool), bool>> {
+    let (negative, rest) = if let Some(r) = trimmed.strip_prefix('-') {
+        (true, r)
+    } else if let Some(r) = trimmed.strip_prefix('+') {
+        (false, r)
+    } else {
+        (false, trimmed)
+    };
+    let (int_part, frac_part) = match rest.split_once('.') {
+        Some((a, b)) => (a, b),
+        None => (rest, ""),
+    };
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
+    if !int_part.bytes().all(|b| b.is_ascii_digit())
+        || !frac_part.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    let int_trimmed = int_part.trim_start_matches('0');
+    let any_nonzero = !int_trimmed.is_empty() || frac_part.bytes().any(|b| b != b'0');
+    if !any_nonzero {
+        return Some(Ok((0, scale, false)));
+    }
+    if unsigned && negative {
+        return Some(Err(true));
+    }
+
+    let scale_usize = usize::from(scale);
+    let kept_len = frac_part.len().min(scale_usize);
+    let dropped = &frac_part[kept_len..];
+    let had_nonzero_trunc = dropped.bytes().any(|b| b != b'0');
+    let round_up = dropped.as_bytes().first().is_some_and(|&b| b >= b'5');
+
+    let mut digits = Vec::with_capacity(int_trimmed.len() + scale_usize + 1);
+    digits.extend_from_slice(int_trimmed.as_bytes());
+    digits.extend_from_slice(&frac_part.as_bytes()[..kept_len]);
+    digits.resize(int_trimmed.len() + scale_usize, b'0');
+
+    if round_up {
+        let mut carry = true;
+        for d in digits.iter_mut().rev() {
+            if *d < b'9' {
+                *d += 1;
+                carry = false;
+                break;
+            }
+            *d = b'0';
+        }
+        if carry {
+            digits.insert(0, b'1');
+        }
+    }
+
+    let Some(start) = digits.iter().position(|&b| b != b'0') else {
+        return Some(Ok((0, scale, had_nonzero_trunc)));
+    };
+    let sig = &digits[start..];
+    let mut num_str = String::with_capacity(sig.len() + usize::from(negative));
+    if negative {
+        num_str.push('-');
+    }
+    for &b in sig {
+        num_str.push(b as char);
+    }
+    match num_str.parse::<i128>() {
+        Ok(v) => Some(Ok((v, scale, had_nonzero_trunc))),
+        Err(_) => Some(Err(negative)),
+    }
+}
+
 /// Extract the leading decimal prefix (`[+-]?(\d+(\.\d*)?|\.\d+)`) from a
 /// string that has trailing non-numeric characters (e.g. `"12.34abc"` -> `"12.34"`).
 fn extract_leading_decimal_prefix(s: &str) -> Option<(i128, u8)> {
@@ -1045,6 +1129,26 @@ fn coerce_decimal(
             }
             if let Some((u, sc)) = parse_exact_decimal_prefix(trimmed) {
                 Ok((u, sc))
+            } else if let Some(long_res) =
+                parse_long_plain_decimal_to_scale(trimmed, scale, meta.unsigned)
+            {
+                match long_res {
+                    Ok((u, sc, had_trunc)) => {
+                        if had_trunc && u >= min_unscaled && u <= max_unscaled {
+                            diags.push(DiagnosticCondition {
+                                level: DiagnosticLevel::Note,
+                                code: 1265,
+                                sqlstate: "01000".to_string(),
+                                message: format!(
+                                    "Data truncated for column '{}' at row {}",
+                                    ctx.col_name, ctx.row_num
+                                ),
+                            });
+                        }
+                        Ok((u, sc))
+                    }
+                    Err(neg) => Err(neg),
+                }
             } else if let Some(sci_res) = parse_sci_decimal_str(trimmed) {
                 match sci_res {
                     SciDecimalParse::Invalid => {

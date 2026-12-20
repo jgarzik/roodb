@@ -845,3 +845,121 @@ async fn test_review2_commit1_index_prefix_and_temporal_dml_cmp() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_review2_commit3_decimal_tz_fixed_xml_json_interval() {
+    let server = TestServer::start("review2_c3").await;
+    let mut conn = server.connect().await;
+
+    // Finding #4: Long decimal string with 40 fractional digits must round to column scale, not 0.00/1.00.
+    conn.query_drop("CREATE TABLE long_dec (id INT PRIMARY KEY, d DECIMAL(10,2))")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "INSERT INTO long_dec VALUES \
+         (1, '0.3333333333333333333333333333333333333333'), \
+         (2, '1.2365678901234567890123456789012345678901')",
+    )
+    .await
+    .unwrap();
+    let decs: Vec<(i32, String)> = conn
+        .query("SELECT id, CAST(d AS CHAR) FROM long_dec ORDER BY id")
+        .await
+        .unwrap();
+    assert_eq!(decs, vec![(1, "0.33".to_string()), (2, "1.24".to_string())]);
+
+    // Finding #8: TIMESTAMP DEFAULT CURRENT_TIMESTAMP stays consistent (UTC) across different session time_zones.
+    conn.query_drop(
+        "CREATE TABLE tz_ts (id INT PRIMARY KEY, ts TIMESTAMP DEFAULT CURRENT_TIMESTAMP)",
+    )
+    .await
+    .unwrap();
+    let mut conn_a = server.connect().await;
+    let mut conn_b = server.connect().await;
+    conn_a.query_drop("SET time_zone = '+09:00'").await.unwrap();
+    conn_b.query_drop("SET time_zone = '+00:00'").await.unwrap();
+    conn_a
+        .query_drop("INSERT INTO tz_ts (id) VALUES (1)")
+        .await
+        .unwrap();
+    conn_b
+        .query_drop("INSERT INTO tz_ts (id) VALUES (2)")
+        .await
+        .unwrap();
+    let ordered: Vec<(i32,)> = conn
+        .query("SELECT id FROM tz_ts ORDER BY ts, id")
+        .await
+        .unwrap();
+    assert_eq!(ordered, vec![(1,), (2,)]);
+    drop(conn_a);
+    drop(conn_b);
+
+    // Finding #11: Unquoted column named `fixed` in CREATE TABLE, KEY(fixed), and CTAS.
+    conn.query_drop("CREATE TABLE has_fixed (id INT, fixed INT, v FIXED(6,2), KEY (fixed))")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO has_fixed VALUES (1, 42, 3.14)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE has_fixed_copy AS SELECT id, fixed, v FROM has_fixed")
+        .await
+        .unwrap();
+    let fx: Vec<(i32, i32, String)> = conn
+        .query("SELECT id, fixed, CAST(v AS CHAR) FROM has_fixed_copy")
+        .await
+        .unwrap();
+    assert_eq!(fx, vec![(1, 42, "3.14".to_string())]);
+    conn.query_drop("CREATE TABLE idx_fixed (id INT, KEY fixed (id))")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE has_fixed ADD COLUMN f2 FIXED(6,2) UNSIGNED")
+        .await
+        .unwrap();
+
+    // Finding #13: EXTRACTVALUE parses XML tree and returns only direct text of matched nodes.
+    let (ev1, ev2, ev3, ev4): (String, String, String, String) = conn
+        .query_first(
+            "SELECT EXTRACTVALUE('<a><b>x</b></a>', '/a'), \
+             EXTRACTVALUE('<a><b/><b>x</b></a>', '/a/b'), \
+             EXTRACTVALUE('<a><b>x</b><b>y</b></a>', '//b[1]'), \
+             EXTRACTVALUE('<a><b id=\"7\">x</b></a>', '/a/b/@id')",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ev1, "");
+    assert_eq!(ev2, "x");
+    assert_eq!(ev3, "x");
+    assert_eq!(ev4, "7");
+    let bad_xpath: Result<Option<String>, _> = conn
+        .query_first("SELECT EXTRACTVALUE('<a><b>x</b></a>', '//b[@id=\"1\"]')")
+        .await;
+    assert!(bad_xpath.is_err(), "unsupported XPath must return an error");
+
+    // Finding #14: JSON_EXTRACT with $** wildcard deduplicates matched elements.
+    let (jw1, jw2): (String, String) = conn
+        .query_first(
+            "SELECT JSON_EXTRACT('[1]', '$**[0]'), \
+             JSON_EXTRACT('[[[[1]]]]', '$**[*]**[*]**[*]**[*]')",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(jw1, "[1]");
+    assert_eq!(jw2, "[1]");
+
+    // Finding #15: Compound INTERVAL out-of-range / overflow returns NULL instead of garbage/wrap.
+    let (iv1, iv2): (Option<String>, Option<String>) = conn
+        .query_first(
+            "SELECT DATE_ADD('2020-01-01', INTERVAL '9000 0' YEAR_MONTH), \
+             DATE_ADD('2020-01-01', INTERVAL '9999999999999999 0:0:0' DAY_SECOND)",
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(iv1, None);
+    assert_eq!(iv2, None);
+
+    drop(conn);
+    server.shutdown().await;
+}

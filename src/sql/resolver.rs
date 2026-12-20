@@ -11986,9 +11986,19 @@ pub fn resolve_default_expr(expr: &str) -> ResolvedExpr {
         || (upper.starts_with("LOCALTIMESTAMP(") && upper.ends_with(')'))
         || (upper.starts_with("LOCALTIME(") && upper.ends_with(')'));
     if is_current_ts {
+        // Keep column default timestamps in UTC so sessions with different
+        // `time_zone` settings write mutually consistent `TIMESTAMP` values.
+        let fsp_args = upper
+            .split_once('(')
+            .and_then(|(_, rest)| rest.strip_suffix(')'))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|s| s.parse::<i64>().ok())
+            .map(|n| vec![ResolvedExpr::Literal(Literal::Integer(n))])
+            .unwrap_or_default();
         return ResolvedExpr::Function {
-            name: "CURRENT_TIMESTAMP".to_string(),
-            args: Vec::new(),
+            name: "UTC_TIMESTAMP".to_string(),
+            args: fsp_args,
             distinct: false,
             result_type: DataType::Timestamp,
             separator: None,
@@ -12000,7 +12010,7 @@ pub fn resolve_default_expr(expr: &str) -> ResolvedExpr {
         "CURRENT_DATE" | "CURRENT_DATE()" | "CURDATE" | "CURDATE()"
     ) {
         return ResolvedExpr::Function {
-            name: "CURDATE".to_string(),
+            name: "UTC_DATE".to_string(),
             args: Vec::new(),
             distinct: false,
             result_type: DataType::Timestamp,
@@ -12013,7 +12023,7 @@ pub fn resolve_default_expr(expr: &str) -> ResolvedExpr {
         "CURRENT_TIME" | "CURRENT_TIME()" | "CURTIME" | "CURTIME()"
     ) {
         return ResolvedExpr::Function {
-            name: "CURTIME".to_string(),
+            name: "UTC_TIME".to_string(),
             args: Vec::new(),
             distinct: false,
             result_type: DataType::Text,
