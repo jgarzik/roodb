@@ -50,17 +50,48 @@ fn table_row(record: &TableRecord) -> Vec<u8> {
 /// The record in a row of `system.tables` (the row as changes carry it,
 /// without a version header). `None` if it is not one.
 pub fn decode_table(row: &[u8]) -> Option<TableRecord> {
+    decode_table_for_format(row, crate::storage::DATA_FORMAT_VERSION)
+}
+
+/// Decode a `system.tables` row under a specific on-disk `format_version`:
+/// format 1 accepts v1 bincode (or JSON); format >= 2 accepts JSON only.
+pub fn decode_table_for_format(row: &[u8], format_version: u32) -> Option<TableRecord> {
     let row = decode(SYSTEM_TABLES, row)?;
-    match row.values().get(2)? {
-        Datum::Bytes(encoded) => serde_json::from_slice(encoded).ok(),
-        _ => None,
+    let Datum::Bytes(encoded) = row.values().get(2)? else {
+        return None;
+    };
+    if format_version <= 1 && encoded.first() != Some(&b'{') {
+        bincode::deserialize::<v1::TableRecordV1>(encoded)
+            .ok()
+            .map(Into::into)
+    } else {
+        serde_json::from_slice(encoded).ok()
     }
+}
+
+/// Encode a `TableRecord` into a v2 JSON `system.tables` row value.
+pub(crate) fn encode_table_row(record: &TableRecord) -> Vec<u8> {
+    table_row(record)
+}
+
+#[cfg(test)]
+pub(crate) fn encode_table_row_v1_for_test(record: &TableRecord) -> Vec<u8> {
+    let v1_rec: v1::TableRecordV1 = record.clone().into();
+    let encoded = bincode::serialize(&v1_rec).expect("v1 table record serializes");
+    encode(
+        SYSTEM_TABLES,
+        &Row::new(vec![
+            Datum::String(record.def.name.database.clone()),
+            Datum::String(record.def.name.table.clone()),
+            Datum::Bytes(encoded),
+        ]),
+    )
 }
 
 /// Format-v1 (bincode) on-disk layouts kept exclusively for the `1 -> 2`
 /// data-directory migration step (`src/storage/migration.rs`).
 mod v1 {
-    use serde::Deserialize;
+    use serde::{Deserialize, Serialize};
 
     use crate::catalog::{
         BlobKind, CheckConstraintDef, ColumnDef, ColumnTypeMeta, Constraint, DataType, EnumSetDef,
@@ -72,12 +103,12 @@ mod v1 {
 
     use super::TableRecord;
 
-    #[derive(Deserialize)]
+    #[derive(Serialize, Deserialize)]
     pub(super) struct TableRecordV1 {
         def: TableDefV1,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Serialize, Deserialize)]
     struct ColumnTypeMetaV1 {
         unsigned: bool,
         medium_int: bool,
@@ -92,7 +123,7 @@ mod v1 {
         fixed_char: bool,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Serialize, Deserialize)]
     struct ColumnDefV1 {
         id: u32,
         missing: Option<Vec<u8>>,
@@ -109,7 +140,7 @@ mod v1 {
         generated: Option<GeneratedColumnDef>,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Serialize, Deserialize)]
     struct IndexDefV1 {
         id: IndexId,
         name: String,
@@ -120,7 +151,7 @@ mod v1 {
         state: IndexState,
     }
 
-    #[derive(Deserialize)]
+    #[derive(Serialize, Deserialize)]
     struct TableDefV1 {
         id: TableId,
         version: u64,
@@ -206,24 +237,71 @@ mod v1 {
             }
         }
     }
-}
 
-/// Convert a format-v1 `system.tables` row (bincode payload) into a format-v2
-/// `system.tables` row (self-describing JSON payload). Returns `None` if the
-/// row cannot be decoded as either v1 bincode or v2 JSON.
-pub(crate) fn migrate_table_row_v1_to_v2(row_bytes: &[u8]) -> Option<Vec<u8>> {
-    let row = decode(SYSTEM_TABLES, row_bytes)?;
-    let Datum::Bytes(encoded) = row.values().get(2)? else {
-        return None;
-    };
-    let record: TableRecord = if encoded.first() == Some(&b'{') {
-        serde_json::from_slice(encoded).ok()?
-    } else {
-        bincode::deserialize::<v1::TableRecordV1>(encoded)
-            .ok()?
-            .into()
-    };
-    Some(table_row(&record))
+    #[cfg(test)]
+    impl From<TableRecord> for TableRecordV1 {
+        fn from(r: TableRecord) -> Self {
+            let d = r.def;
+            Self {
+                def: TableDefV1 {
+                    id: d.id,
+                    version: d.version,
+                    name: d.name,
+                    next_column_id: d.next_column_id,
+                    columns: d
+                        .columns
+                        .into_iter()
+                        .map(|c| ColumnDefV1 {
+                            id: c.id,
+                            missing: c.missing,
+                            name: c.name,
+                            data_type: c.data_type,
+                            nullable: c.nullable,
+                            default: c.default,
+                            auto_increment: c.auto_increment,
+                            collation: c.collation,
+                            type_meta: ColumnTypeMetaV1 {
+                                unsigned: c.type_meta.unsigned,
+                                medium_int: c.type_meta.medium_int,
+                                is_year: c.type_meta.is_year,
+                                binary_len: c.type_meta.binary_len,
+                                fixed_binary: c.type_meta.fixed_binary,
+                                display_width: c.type_meta.display_width,
+                                zerofill: c.type_meta.zerofill,
+                                text_kind: c.type_meta.text_kind,
+                                blob_kind: c.type_meta.blob_kind,
+                                temporal_kind: c.type_meta.temporal_kind,
+                                fixed_char: c.type_meta.fixed_char,
+                            },
+                            enum_set: c.enum_set,
+                            default_is_expr: c.default_is_expr,
+                            on_update_current_timestamp: c.on_update_current_timestamp,
+                            generated: c.generated,
+                        })
+                        .collect(),
+                    constraints: d.constraints,
+                    foreign_keys: d.foreign_keys,
+                    check_constraints: d.check_constraints,
+                    next_index_id: d.next_index_id,
+                    indexes: d
+                        .indexes
+                        .into_iter()
+                        .map(|i| IndexDefV1 {
+                            id: i.id,
+                            name: i.name,
+                            parts: i.parts,
+                            unique: i.unique,
+                            visible: i.visible,
+                            comment: i.comment,
+                            state: i.state,
+                        })
+                        .collect(),
+                    is_temporary: d.is_temporary,
+                    default_collation: d.default_collation,
+                },
+            }
+        }
+    }
 }
 
 /// The change that stores a new table.

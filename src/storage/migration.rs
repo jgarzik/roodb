@@ -132,30 +132,136 @@ pub struct MigrationStep {
     pub apply: MigrationStepFn,
 }
 
+/// Inspect fractional seconds precision (`0..=6`) in a stored temporal string
+/// (`YYYY-MM-DD HH:MM:SS.ffffff` or `HH:MM:SS.ffffff`).
+fn observed_temporal_fsp(s: &str) -> u8 {
+    let Some((_, frac)) = s.trim().split_once('.') else {
+        return 0;
+    };
+    let digits = frac
+        .bytes()
+        .take_while(|b| b.is_ascii_digit())
+        .count()
+        .min(6);
+    digits as u8
+}
+
 /// Format `1 -> 2` migration step: rewrite `system.tables` rows from v1 bincode
-/// `TableRecord` payloads to v2 self-describing JSON payloads.
+/// `TableRecord` payloads to v2 self-describing JSON payloads, inferring
+/// fractional seconds precision (`fsp`) for migrated `DATETIME`/`TIMESTAMP`/
+/// `TIME` columns from existing stored rows.
 fn migrate_v1_to_v2<'a>(
     ctx: &'a mut MigrationContext<'a>,
 ) -> MigrationFuture<'a, StorageResult<()>> {
     Box::pin(async move {
-        let tables_prefix = crate::executor::encoding::table_key_prefix(
-            crate::catalog::system_tables::system_table_id(
-                crate::catalog::system_tables::SYSTEM_TABLES,
-            ),
-        );
+        use crate::catalog::{DataType, TemporalKind, TextKind};
+        use crate::executor::encoding::{parse_table_index_key, table_key_prefix, TableId, ROWS};
+        use crate::executor::rowcodec::TableLayout;
+        use crate::executor::Datum;
+        use std::collections::HashMap;
+
+        let tables_prefix = table_key_prefix(crate::catalog::system_tables::system_table_id(
+            crate::catalog::system_tables::SYSTEM_TABLES,
+        ));
+
+        // 1. Scan latest live entries to discover all v1 table definitions and
+        //    infer observed fractional-seconds precision for temporal columns.
+        let entries = ctx.read_all_entries().await?;
+        let mut latest_live: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
+        for (k, _seq, v) in entries {
+            latest_live.entry(k).or_insert(v);
+        }
+
+        let mut temporal_tables: HashMap<TableId, (TableLayout, Vec<(usize, u32)>)> =
+            HashMap::new();
+        for (key, val) in &latest_live {
+            let Some(bytes) = val.as_deref() else {
+                continue;
+            };
+            if !key.starts_with(&tables_prefix) {
+                continue;
+            }
+            let Some(rec) = crate::catalog::store::decode_table_for_format(bytes, 1) else {
+                continue;
+            };
+            let cols: Vec<(usize, u32)> = rec
+                .def
+                .columns
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| {
+                    (c.data_type == DataType::Timestamp
+                        && !matches!(c.type_meta.temporal_kind, TemporalKind::Date))
+                        || (c.data_type == DataType::Text
+                            && c.type_meta.text_kind == TextKind::Time)
+                })
+                .map(|(idx, c)| (idx, c.id))
+                .collect();
+            if !cols.is_empty() {
+                if let Ok(shape) = rec.def.row_shape() {
+                    let layout = TableLayout::new(rec.def.id, shape);
+                    temporal_tables.insert(rec.def.id, (layout, cols));
+                }
+            }
+        }
+
+        let mut inferred_fsp: HashMap<(TableId, u32), u8> = HashMap::new();
+        if !temporal_tables.is_empty() {
+            for (key, val) in &latest_live {
+                let Some(bytes) = val.as_deref() else {
+                    continue;
+                };
+                let Some((tid, idx_id)) = parse_table_index_key(key) else {
+                    continue;
+                };
+                if idx_id != ROWS {
+                    continue;
+                }
+                let Some((layout, cols)) = temporal_tables.get(&tid) else {
+                    continue;
+                };
+                let Ok(row) = layout.decode(bytes) else {
+                    continue;
+                };
+                for &(col_idx, col_id) in cols {
+                    if let Some(Datum::String(s)) = row.get_opt(col_idx) {
+                        let fsp = observed_temporal_fsp(s);
+                        if fsp > 0 {
+                            let entry = inferred_fsp.entry((tid, col_id)).or_insert(0);
+                            *entry = (*entry).max(fsp);
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Rewrite `system.tables` rows from v1 bincode to v2 JSON, carrying
+        //    inferred `fsp` onto temporal columns so existing fractional rows
+        //    keep exact precision after upgrade.
         ctx.rewrite_all_tables(|key, _seq, val| {
             let Some(bytes) = val else {
                 return Ok(Some((key.to_vec(), None)));
             };
             if key.starts_with(&tables_prefix) {
-                let migrated = crate::catalog::store::migrate_table_row_v1_to_v2(bytes)
-                    .ok_or_else(|| {
+                let mut rec =
+                    crate::catalog::store::decode_table_for_format(bytes, 1).ok_or_else(|| {
                         StorageError::Manifest(format!(
                             "failed to decode format-v1 system.tables record for {:?}",
                             crate::catalog::store::table_of_key(key)
                         ))
                     })?;
-                Ok(Some((key.to_vec(), Some(migrated))))
+                let tid = rec.def.id;
+                for col in &mut rec.def.columns {
+                    if col.type_meta.fsp.is_none() {
+                        if let Some(&obs) = inferred_fsp.get(&(tid, col.id)) {
+                            col.type_meta.fsp = Some(obs);
+                        }
+                    }
+                }
+                Ok(Some((
+                    key.to_vec(),
+                    Some(crate::catalog::store::encode_table_row(&rec)),
+                )))
             } else {
                 Ok(Some((key.to_vec(), Some(bytes.to_vec()))))
             }
@@ -174,7 +280,7 @@ pub const MIGRATION_STEPS: &[MigrationStep] = &[MigrationStep {
     from_version: 1,
     to_version: 2,
     description: "encode system.tables definitions as self-describing JSON",
-    changes_log_format: false,
+    changes_log_format: true,
     readers: OldFormatReaders {
         read_sstable: read_sstable_v1,
         read_raft_log: read_raft_log_v1,
@@ -1303,5 +1409,133 @@ mod tests {
                 .exists());
             verify_migrated_v3_dir(run_dir.path()).await;
         }
+    }
+
+    #[tokio::test]
+    async fn v1_to_v2_replays_unapplied_ddl_and_preserves_temporal_fsp() {
+        use crate::catalog::store::{
+            decode_table, encode_table_row_v1_for_test, table_key, TableRecord,
+        };
+        use crate::catalog::{ColumnDef, Constraint, DataType, TableDef, TableName, TemporalKind};
+        use crate::executor::encoding::TableId;
+        use crate::executor::rowcodec::TableLayout;
+        use crate::executor::{Datum, Row};
+        use crate::storage::StorageRead;
+
+        let dir = tempfile::tempdir().unwrap();
+        let io = test_io();
+
+        // Build two format-v1 tables: `events` persisted in SSTables with a
+        // fractional DATETIME value, and `unapplied_t` only in the Raft log.
+        let mut dt_col = ColumnDef::new("ts", DataType::Timestamp);
+        dt_col.type_meta.temporal_kind = TemporalKind::DateTime;
+        let mut events_def = TableDef::new(TableName::new("test", "events"))
+            .column(ColumnDef::new("id", DataType::Int).nullable(false))
+            .column(dt_col)
+            .constraint(Constraint::PrimaryKey(vec!["id".to_string()]));
+        events_def.id = TableId(100);
+        let events_rec = TableRecord {
+            def: events_def.clone(),
+        };
+        let events_key = table_key(&events_def.name);
+        let events_v1_val = encode_table_row_v1_for_test(&events_rec);
+        let events_layout = TableLayout::new(events_def.id, events_def.row_shape().unwrap());
+        let row_key = events_layout.encode_pk(&[Datum::Int(1)]);
+        let row_val = events_layout
+            .encode(&Row::new(vec![
+                Datum::Int(1),
+                Datum::String("2020-01-01 10:00:00.500000".to_string()),
+            ]))
+            .unwrap();
+
+        let mut unapplied_def = TableDef::new(TableName::new("test", "unapplied_t"))
+            .column(ColumnDef::new("k", DataType::Int).nullable(false))
+            .constraint(Constraint::PrimaryKey(vec!["k".to_string()]));
+        unapplied_def.id = TableId(101);
+        let unapplied_rec = TableRecord {
+            def: unapplied_def.clone(),
+        };
+        let unapplied_key = table_key(&unapplied_def.name);
+        let unapplied_v1_val = encode_table_row_v1_for_test(&unapplied_rec);
+
+        {
+            let engine: Arc<dyn StorageEngine> = Arc::new(
+                LsmEngine::open(
+                    io.clone(),
+                    LsmConfig {
+                        dir: dir.path().to_path_buf(),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            write_schema_version(&engine, 1).await.unwrap();
+            engine.put(&events_key, &events_v1_val).await.unwrap();
+            engine.put(&row_key, &row_val).await.unwrap();
+            engine.close().await.unwrap();
+        }
+        let mut manifest = Manifest::inspect(dir.path()).unwrap().unwrap();
+        manifest.format_version = 1;
+        persist(&io, dir.path(), &manifest).await.unwrap();
+
+        // Append committed but unapplied v1 bincode CREATE TABLE to Raft log.
+        let raft_dir = dir.path().join(LOG_DIR);
+        let cfg = LogStoreConfig {
+            dir: raft_dir,
+            durability: Durability::Os,
+            segment_bytes: 64 * 1024,
+            cache_bytes: 1024 * 1024,
+        };
+        let mut log = LogStore::open(io.clone(), cfg).await.unwrap();
+        log.save_vote(&Vote::new_committed(1, 1)).await.unwrap();
+        let e0 = Entry::new_blank(log_id::<TypeConfig>(1, 1, 0));
+        let e1 = Entry::new_normal(
+            log_id::<TypeConfig>(1, 1, 1),
+            Command::DataChange(ChangeSet::new_with_changes(vec![RowChange::insert(
+                unapplied_key.clone(),
+                unapplied_v1_val,
+            )])),
+        );
+        let (tx, rx) = TypeConfig::oneshot();
+        log.append(vec![e0, e1], IOFlushed::signal(tx))
+            .await
+            .unwrap();
+        rx.await.unwrap().unwrap();
+        log.save_committed(Some(log_id::<TypeConfig>(1, 1, 1)))
+            .await
+            .unwrap();
+        log.close().await;
+
+        // Run real production 1 -> 2 migration.
+        let outcome = migrate_data_dir(&io, dir.path(), MigrationPolicy::Auto)
+            .await
+            .unwrap();
+        assert_eq!(
+            outcome,
+            MigrationOutcome::Migrated {
+                from: 1,
+                to: DATA_FORMAT_VERSION,
+                steps: vec![2],
+            }
+        );
+
+        // Open as v2 engine and verify both tables decoded as v2 JSON and fsp == Some(6).
+        let engine = LsmEngine::open(
+            io.clone(),
+            LsmConfig {
+                dir: dir.path().to_path_buf(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let events_v2 = engine.get(&events_key).await.unwrap().unwrap();
+        let events_decoded = decode_table(&events_v2).expect("v2 JSON events table");
+        assert_eq!(events_decoded.def.columns[1].type_meta.fsp, Some(6));
+        let unapplied_v2 = engine.get(&unapplied_key).await.unwrap().unwrap();
+        let unapplied_decoded = decode_table(&unapplied_v2).expect("v2 JSON unapplied_t table");
+        assert_eq!(unapplied_decoded.def.name, unapplied_def.name);
+        engine.close().await.unwrap();
     }
 }
