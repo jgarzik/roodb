@@ -68,6 +68,7 @@ lazy_static = "1"
 
 # Hex encoding
 hex = "0.4"
+encoding_rs = "0.8"
 
 # SQL function support
 sha2 = "0.10"

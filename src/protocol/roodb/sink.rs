@@ -15,7 +15,8 @@ use super::handshake::status_flags;
 use super::packet::MAX_PACKET_SIZE;
 use super::resultset::{
     encode_column_count, encode_eof_ok_packet, encode_eof_packet, encode_err_packet,
-    encode_ok_packet_with_info, encode_text_row, encode_text_row_with_columns, ColumnDefinition41,
+    encode_ok_packet_with_info, encode_text_row, encode_text_row_with_columns_and_charset,
+    ColumnDefinition41,
 };
 
 /// Row encoding for result sets.
@@ -52,6 +53,8 @@ pub struct RooDbSink<W> {
     ps_multi_results: bool,
     /// Columns of the result set being sent (binary rows need the types)
     columns: Vec<OutputColumn>,
+    /// Active `@@SESSION.character_set_results` for wire text encoding.
+    result_charset: Option<crate::collation::CharsetId>,
     pending: Option<Terminator>,
 }
 
@@ -67,6 +70,7 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> RooDbSink<W> {
             multi_results: false,
             ps_multi_results: false,
             columns: Vec::new(),
+            result_charset: Some(crate::collation::CharsetId::Utf8mb4),
             pending: None,
         }
     }
@@ -207,7 +211,12 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
         self.packet(&encode_column_count(columns.len() as u64));
         for (i, col) in columns.iter().enumerate() {
             let tbl = tables.get(i).map(String::as_str).unwrap_or("");
-            let def = ColumnDefinition41::from_output_column(col, tbl, schema);
+            let mut def = ColumnDefinition41::from_output_column(col, tbl, schema);
+            if self.result_charset == Some(crate::collation::CharsetId::Cp932)
+                && def.character_set != crate::collation::CollationId::Binary.id()
+            {
+                def.character_set = crate::collation::CollationId::Cp932JapaneseCi.id();
+            }
             self.packet(&def.encode());
         }
         if !self.deprecate_eof {
@@ -232,8 +241,15 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
 
     fn row(&mut self, row: &Row) {
         let packet = match self.format {
-            RowFormat::Text if self.columns.is_empty() => encode_text_row(row),
-            RowFormat::Text => encode_text_row_with_columns(row, &self.columns),
+            RowFormat::Text
+                if self.columns.is_empty()
+                    && self.result_charset != Some(crate::collation::CharsetId::Cp932) =>
+            {
+                encode_text_row(row)
+            }
+            RowFormat::Text => {
+                encode_text_row_with_columns_and_charset(row, &self.columns, self.result_charset)
+            }
             RowFormat::Binary => encode_binary_row(row, &self.columns),
         };
         self.packet(&packet);
@@ -254,6 +270,10 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
             Some(Terminator::Ok(info, _)) => info.warnings = count,
             None => {}
         }
+    }
+
+    fn set_result_charset(&mut self, charset: Option<crate::collation::CharsetId>) {
+        self.result_charset = charset;
     }
 
     fn error(&mut self, error: &QueryError) {

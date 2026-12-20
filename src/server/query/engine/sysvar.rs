@@ -1053,6 +1053,7 @@ impl QueryEngine {
                     self.global_sysvars.write().character_set_results = cs_opt;
                 } else {
                     self.session.character_set_results = cs_opt;
+                    self.out.set_result_charset(cs_opt);
                 }
                 Ok(())
             }

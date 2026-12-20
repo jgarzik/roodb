@@ -392,13 +392,24 @@ pub fn format_datum_raw_bytes(datum: &Datum, col: Option<&OutputColumn>) -> Opti
 }
 
 /// Encode a result set row (text protocol), applying `FLOAT(M, D)` / `DOUBLE(M, D)`
-/// scale formatting, single-precision `FLOAT` formatting, and `ZEROFILL` zero-padding.
-pub fn encode_text_row_with_columns(row: &Row, columns: &[OutputColumn]) -> Vec<u8> {
-    if columns.is_empty() {
+/// scale formatting, single-precision `FLOAT` formatting, `ZEROFILL` zero-padding,
+/// and optional `character_set_results` transcoding for string values.
+pub fn encode_text_row_with_columns_and_charset(
+    row: &Row,
+    columns: &[OutputColumn],
+    result_charset: Option<crate::collation::CharsetId>,
+) -> Vec<u8> {
+    let transcode_cs = result_charset.filter(|cs| *cs == crate::collation::CharsetId::Cp932);
+    if columns.is_empty() && transcode_cs.is_none() {
         return encode_text_row(row);
     }
     let mut buf = Vec::new();
     for (idx, datum) in row.iter().enumerate() {
+        if let (Some(cs), Datum::String(s)) = (transcode_cs, datum) {
+            let encoded = cs.encode_wire_str(s);
+            buf.extend_from_slice(&super::packet::encode_length_encoded_bytes(&encoded));
+            continue;
+        }
         match format_datum_raw_bytes(datum, columns.get(idx)) {
             None => buf.push(0xfb),
             Some(bytes) => {
@@ -407,6 +418,12 @@ pub fn encode_text_row_with_columns(row: &Row, columns: &[OutputColumn]) -> Vec<
         }
     }
     buf
+}
+
+/// Encode a result set row (text protocol), applying `FLOAT(M, D)` / `DOUBLE(M, D)`
+/// scale formatting, single-precision `FLOAT` formatting, and `ZEROFILL` zero-padding.
+pub fn encode_text_row_with_columns(row: &Row, columns: &[OutputColumn]) -> Vec<u8> {
+    encode_text_row_with_columns_and_charset(row, columns, None)
 }
 
 /// Encode column count packet

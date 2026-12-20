@@ -3881,6 +3881,8 @@ impl QueryEngine {
                 self.session.collation_connection = crate::collation::CollationId::DEFAULT;
                 self.session.character_set_client = crate::collation::CharsetId::Utf8mb4;
                 self.session.character_set_results = Some(crate::collation::CharsetId::Utf8mb4);
+                self.out
+                    .set_result_charset(self.session.character_set_results);
                 return self.send_ok().await.map(Some);
             }
             let tokens: Vec<&str> = rest.split_whitespace().collect();
@@ -3948,6 +3950,8 @@ impl QueryEngine {
                 self.session.collation_connection = col;
                 self.session.character_set_client = cs;
                 self.session.character_set_results = Some(cs);
+                self.out
+                    .set_result_charset(self.session.character_set_results);
                 return self.send_ok().await.map(Some);
             }
         }
@@ -3986,6 +3990,8 @@ impl QueryEngine {
                 .unwrap_or(crate::collation::CollationId::DEFAULT);
             self.session.character_set_client = cs;
             self.session.character_set_results = Some(cs);
+            self.out
+                .set_result_charset(self.session.character_set_results);
             self.session.collation_connection = db_col;
             return self.send_ok().await.map(Some);
         }
