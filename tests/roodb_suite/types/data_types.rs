@@ -960,3 +960,63 @@ async fn test_null_all_types() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn numeric_column_attributes_and_bit_widths() {
+    let server = TestServer::start("numeric_ddl").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop("CREATE TABLE numeric_ddl (i INT SIGNED, d DECIMAL(10,5) SIGNED, b BIT(64))")
+        .await
+        .unwrap();
+    conn.query_drop("ALTER TABLE numeric_ddl MODIFY COLUMN i BIGINT SIGNED")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO numeric_ddl VALUES (-5, -2.75, 1)")
+        .await
+        .unwrap();
+
+    for (statement, code, state, message) in [
+        (
+            "CREATE TABLE bit_zero (bad BIT(0))",
+            3013,
+            "HY000",
+            "Invalid size for column 'bad'.",
+        ),
+        (
+            "ALTER TABLE numeric_ddl ADD bad BIT(65)",
+            1439,
+            "42000",
+            "Display width out of range for column 'bad' (max = 64)",
+        ),
+        (
+            "ALTER TABLE numeric_ddl MODIFY b BIT(257)",
+            1439,
+            "42000",
+            "Display width out of range for column 'b' (max = 64)",
+        ),
+        (
+            "ALTER TABLE numeric_ddl CHANGE b other BIT(4294967296)",
+            1439,
+            "42000",
+            "Display width out of range for column 'other' (max = 4294967295)",
+        ),
+    ] {
+        let error = conn.query_drop(statement).await.unwrap_err();
+        let mysql_async::Error::Server(error) = error else {
+            panic!("{statement}: {error}");
+        };
+        assert_eq!(error.code, code, "{statement}");
+        assert_eq!(error.state, state);
+        assert_eq!(error.message, message);
+    }
+    let row: (i64, String) = conn
+        .query_first("SELECT i, d FROM numeric_ddl")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(row, (-5, "-2.75000".into()));
+    conn.query_drop("DROP TABLE numeric_ddl").await.unwrap();
+    drop(conn);
+    server.shutdown().await;
+}

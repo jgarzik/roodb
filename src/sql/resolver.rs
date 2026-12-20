@@ -1100,7 +1100,7 @@ impl<'a> Resolver<'a> {
                 } => {
                     let opts = extract_alter_column_options(options, &col_name.value)?;
                     let (new_type, type_meta) =
-                        convert_data_type_with_meta(data_type, opts.zerofill)?;
+                        convert_data_type_with_meta(data_type, opts.zerofill, &col_name.value)?;
                     let enum_set = extract_enum_set_def(data_type, &col_name.value)?;
                     let collation = resolve_alter_column_collation(
                         &new_type,
@@ -1144,7 +1144,7 @@ impl<'a> Resolver<'a> {
                 } => {
                     let opts = extract_alter_column_options(options, &new_name.value)?;
                     let (new_type, type_meta) =
-                        convert_data_type_with_meta(data_type, opts.zerofill)?;
+                        convert_data_type_with_meta(data_type, opts.zerofill, &new_name.value)?;
                     let enum_set = extract_enum_set_def(data_type, &new_name.value)?;
                     let collation = resolve_alter_column_collation(
                         &new_type,
@@ -8908,7 +8908,7 @@ fn convert_column_def_with_default(
             }
         }
     }
-    let (data_type, type_meta) = convert_data_type_with_meta(&col.data_type, zerofill)?;
+    let (data_type, type_meta) = convert_data_type_with_meta(&col.data_type, zerofill, &name)?;
     let enum_set = extract_enum_set_def(&col.data_type, &name)?;
 
     let mut col_def = ColumnDef::new(name, data_type.clone())
@@ -9036,8 +9036,9 @@ fn convert_column_def_with_default(
 pub fn convert_data_type_with_meta(
     dt: &sp::DataType,
     zerofill: bool,
+    column: &str,
 ) -> SqlResult<(DataType, crate::catalog::ColumnTypeMeta)> {
-    let mut data_type = convert_data_type(dt)?;
+    let mut data_type = resolve_data_type(dt, column)?;
     let mut meta = extract_type_meta(dt);
     if zerofill {
         meta.zerofill = true;
@@ -9295,6 +9296,33 @@ fn extract_type_meta(dt: &sp::DataType) -> crate::catalog::ColumnTypeMeta {
 
 /// Convert data type
 pub fn convert_data_type(dt: &sp::DataType) -> SqlResult<DataType> {
+    resolve_data_type(dt, "")
+}
+
+fn bit_type(width: u64, column: &str) -> SqlResult<DataType> {
+    match width {
+        0 => Err(SqlError::mysql(
+            3013,
+            "HY000",
+            format!("Invalid size for column '{column}'."),
+        )),
+        1..=64 => Ok(DataType::Bit(width as u8)),
+        _ => {
+            let max = if width > u32::MAX as u64 {
+                u32::MAX
+            } else {
+                64
+            };
+            Err(SqlError::mysql(
+                1439,
+                "42000",
+                format!("Display width out of range for column '{column}' (max = {max})"),
+            ))
+        }
+    }
+}
+
+fn resolve_data_type(dt: &sp::DataType, column: &str) -> SqlResult<DataType> {
     match dt {
         // Boolean
         sp::DataType::Boolean | sp::DataType::Bool => Ok(DataType::Boolean),
@@ -9471,13 +9499,9 @@ pub fn convert_data_type(dt: &sp::DataType) -> SqlResult<DataType> {
         | sp::DataType::LongBlob
         | sp::DataType::Bytes(_)
         | sp::DataType::Bytea => Ok(DataType::Blob),
-        sp::DataType::Bit(len) => {
-            let width = len.unwrap_or(1) as u8;
-            Ok(DataType::Bit(width.clamp(1, 64)))
-        }
+        sp::DataType::Bit(len) => bit_type(len.unwrap_or(1), column),
         sp::DataType::BitVarying(len) | sp::DataType::VarBit(len) => {
-            let width = len.unwrap_or(64) as u8;
-            Ok(DataType::Bit(width.clamp(1, 64)))
+            bit_type(len.unwrap_or(64), column)
         }
         // Timestamp
         sp::DataType::Date | sp::DataType::Date32 => Ok(DataType::Timestamp),
@@ -12049,6 +12073,18 @@ mod tests {
         catalog.create_table(orders).unwrap();
 
         catalog
+    }
+
+    #[test]
+    fn bit_width_is_checked_before_narrowing() {
+        for width in 1..=64 {
+            assert_eq!(bit_type(width, "b").unwrap(), DataType::Bit(width as u8));
+        }
+        for (width, expected) in [(0, 3013), (65, 1439), (257, 1439), (u64::MAX, 1439)] {
+            assert!(
+                matches!(bit_type(width, "b"), Err(SqlError::Mysql { code, .. }) if code == expected)
+            );
+        }
     }
 
     #[test]
