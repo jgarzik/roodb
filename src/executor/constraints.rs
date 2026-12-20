@@ -1246,6 +1246,8 @@ pub struct TableConstraints {
     /// Compiled generated columns (`GENERATED ALWAYS AS (...) [VIRTUAL | STORED]`),
     /// evaluated in column order after `BEFORE` triggers and before `CHECK`/indexes.
     pub generated_cols: Vec<CompiledGeneratedCol>,
+    /// Table name for qualifying generated-column coercion error messages.
+    pub table_name: Option<String>,
     /// Compiled `WITH [CASCADED|LOCAL] CHECK OPTION` predicates for DML through
     /// updatable views: `(qualified_view_name, compiled_predicate)`.
     pub view_check_options: Vec<(String, Arc<ExecExpr>)>,
@@ -1275,6 +1277,7 @@ impl TableConstraints {
             cascade_depth: 0,
             on_update_ts_cols: Vec::new(),
             generated_cols: Vec::new(),
+            table_name: None,
             view_check_options: Vec::new(),
         }
     }
@@ -1325,6 +1328,7 @@ impl TableConstraints {
             cascade_depth,
             on_update_ts_cols,
             generated_cols,
+            table_name: Some(table_def.name.table.clone()),
             view_check_options: Vec::new(),
         })
     }
@@ -1351,6 +1355,7 @@ impl TableConstraints {
             &self.generated_cols,
             row,
             &self.user_variables,
+            self.table_name.as_deref(),
             sql_mode,
             ignore,
             row_num,
@@ -2654,6 +2659,7 @@ pub fn eval_compiled_generated_columns(
     generated_cols: &[CompiledGeneratedCol],
     row: &mut Row,
     vars: &UserVariables,
+    table_name: Option<&str>,
     sql_mode: crate::sql::SqlMode,
     ignore: bool,
     row_num: u64,
@@ -2690,7 +2696,7 @@ pub fn eval_compiled_generated_columns(
             &g.col_def,
             super::coerce::CoerceContext {
                 col_name: &g.col_def.name,
-                table_name: None,
+                table_name,
                 row_num,
                 sql_mode,
                 ignore,

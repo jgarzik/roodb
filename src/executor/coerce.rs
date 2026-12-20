@@ -2428,46 +2428,49 @@ fn coerce_timestamp(
             }
         }
         Datum::Int(n) => {
-            // MySQL 8.0 accepts 5-digit positive integers like `30304` as `030304` (2003-03-04).
+            // MySQL 8.0 accepts 5-digit positive integers like `30304` as `030304` (2003-03-04),
+            // while still reporting the original unpadded value in error messages.
+            let orig = n.to_string();
             let raw = if (10_000..100_000).contains(&n) {
                 format!("{n:06}")
             } else {
-                n.to_string()
+                orig.clone()
             };
             let fsp = meta.fsp.unwrap_or(0).min(6);
             match parse_mysql_temporal_meta_fsp(&raw, ctx.sql_mode, meta.temporal_kind, fsp) {
                 Ok(parsed) => {
                     let mut diags = Vec::new();
                     if matches!(meta.temporal_kind, TemporalKind::Date) && parsed.had_time {
-                        push_date_truncation_note(&mut diags, &raw);
+                        push_date_truncation_note(&mut diags, &orig);
                     }
                     Ok(CoercionOutcome {
                         value: Datum::String(parsed.formatted),
                         diagnostics: diags,
                     })
                 }
-                Err(err) => temporal_err(&raw, err),
+                Err(err) => temporal_err(&orig, err),
             }
         }
         Datum::UnsignedInt(n) => {
+            let orig = n.to_string();
             let raw = if (10_000..100_000).contains(&n) {
                 format!("{n:06}")
             } else {
-                n.to_string()
+                orig.clone()
             };
             let fsp = meta.fsp.unwrap_or(0).min(6);
             match parse_mysql_temporal_meta_fsp(&raw, ctx.sql_mode, meta.temporal_kind, fsp) {
                 Ok(parsed) => {
                     let mut diags = Vec::new();
                     if matches!(meta.temporal_kind, TemporalKind::Date) && parsed.had_time {
-                        push_date_truncation_note(&mut diags, &raw);
+                        push_date_truncation_note(&mut diags, &orig);
                     }
                     Ok(CoercionOutcome {
                         value: Datum::String(parsed.formatted),
                         diagnostics: diags,
                     })
                 }
-                Err(err) => temporal_err(&raw, err),
+                Err(err) => temporal_err(&orig, err),
             }
         }
         Datum::String(ref s) => {

@@ -10,7 +10,7 @@ use crate::executor::row::Row;
 use crate::planner::logical::OutputColumn;
 use crate::server::query::{OkInfo, QueryError, ResponseSink, Status};
 
-use super::binary::encode_binary_row;
+use super::binary::encode_binary_row_with_charset;
 use super::handshake::status_flags;
 use super::packet::MAX_PACKET_SIZE;
 use super::resultset::{
@@ -213,14 +213,10 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
             let tbl = tables.get(i).map(String::as_str).unwrap_or("");
             let mut def = ColumnDefinition41::from_output_column(col, tbl, schema);
             if def.character_set != crate::collation::CollationId::Binary.id() {
-                match self.result_charset {
-                    Some(crate::collation::CharsetId::Cp932) => {
-                        def.character_set = crate::collation::CollationId::Cp932JapaneseCi.id();
+                if let Some(cs) = self.result_charset {
+                    if col.collation.charset() != cs {
+                        def.character_set = cs.default_collation().id();
                     }
-                    Some(crate::collation::CharsetId::Latin1) => {
-                        def.character_set = crate::collation::CollationId::Latin1SwedishCi.id();
-                    }
-                    _ => {}
                 }
             }
             self.packet(&def.encode());
@@ -231,9 +227,21 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
         }
 
         // Binary rows always need column types; text rows need them for ZEROFILL,
-        // fixed-scale FLOAT(M,D)/DOUBLE(M,D), and single-precision FLOAT formatting.
+        // fixed-scale FLOAT(M,D)/DOUBLE(M,D), single-precision FLOAT formatting,
+        // and charset transcoding (to respect binary columns and per-column charsets).
         self.columns.clear();
+        let needs_charset_cols = match self.result_charset {
+            Some(crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1) => true,
+            None => columns.iter().any(|c| {
+                matches!(
+                    c.collation.charset(),
+                    crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1
+                )
+            }),
+            _ => false,
+        };
         if self.format == RowFormat::Binary
+            || needs_charset_cols
             || columns.iter().any(|c| {
                 c.type_meta.zerofill
                     || c.type_meta.is_year
@@ -247,22 +255,13 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
 
     fn row(&mut self, row: &Row) {
         let packet = match self.format {
-            RowFormat::Text
-                if self.columns.is_empty()
-                    && !matches!(
-                        self.result_charset,
-                        Some(
-                            crate::collation::CharsetId::Cp932
-                                | crate::collation::CharsetId::Latin1
-                        )
-                    ) =>
-            {
-                encode_text_row(row)
-            }
+            RowFormat::Text if self.columns.is_empty() => encode_text_row(row),
             RowFormat::Text => {
                 encode_text_row_with_columns_and_charset(row, &self.columns, self.result_charset)
             }
-            RowFormat::Binary => encode_binary_row(row, &self.columns),
+            RowFormat::Binary => {
+                encode_binary_row_with_charset(row, &self.columns, self.result_charset)
+            }
         };
         self.packet(&packet);
     }

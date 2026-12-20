@@ -1159,6 +1159,7 @@ impl DdlJobRunner {
                         &compiled_generated,
                         &mut new_row,
                         &empty_user_vars,
+                        Some(&new_def.name.table),
                         sql_mode,
                         false,
                         row_num,

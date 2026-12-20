@@ -393,29 +393,47 @@ pub fn format_datum_raw_bytes(datum: &Datum, col: Option<&OutputColumn>) -> Opti
 
 /// Encode a result set row (text protocol), applying `FLOAT(M, D)` / `DOUBLE(M, D)`
 /// scale formatting, single-precision `FLOAT` formatting, `ZEROFILL` zero-padding,
-/// and optional `character_set_results` transcoding for string values.
+/// and optional `character_set_results` transcoding for non-binary string values.
 pub fn encode_text_row_with_columns_and_charset(
     row: &Row,
     columns: &[OutputColumn],
     result_charset: Option<crate::collation::CharsetId>,
 ) -> Vec<u8> {
-    let transcode_cs = result_charset.filter(|cs| {
-        matches!(
-            cs,
-            crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1
-        )
-    });
-    if columns.is_empty() && transcode_cs.is_none() {
+    let needs_transcode = match result_charset {
+        Some(crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1) => true,
+        None => columns.iter().any(|c| {
+            matches!(
+                c.collation.charset(),
+                crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1
+            )
+        }),
+        _ => false,
+    };
+    if columns.is_empty() && !needs_transcode {
         return encode_text_row(row);
     }
     let mut buf = Vec::new();
     for (idx, datum) in row.iter().enumerate() {
-        if let (Some(cs), Datum::String(s)) = (transcode_cs, datum) {
-            let encoded = cs.encode_wire_str(s);
-            buf.extend_from_slice(&super::packet::encode_length_encoded_bytes(&encoded));
-            continue;
+        let col = columns.get(idx);
+        if let Datum::String(s) = datum {
+            let is_binary_col =
+                col.is_some_and(|c| c.collation == crate::collation::CollationId::Binary);
+            if !is_binary_col {
+                let effective_cs = match result_charset {
+                    Some(cs) => Some(cs),
+                    None => col.map(|c| c.collation.charset()),
+                };
+                if let Some(
+                    cs @ (crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1),
+                ) = effective_cs
+                {
+                    let encoded = cs.encode_wire_str(s);
+                    buf.extend_from_slice(&super::packet::encode_length_encoded_bytes(&encoded));
+                    continue;
+                }
+            }
         }
-        match format_datum_raw_bytes(datum, columns.get(idx)) {
+        match format_datum_raw_bytes(datum, col) {
             None => buf.push(0xfb),
             Some(bytes) => {
                 buf.extend_from_slice(&super::packet::encode_length_encoded_bytes(&bytes))

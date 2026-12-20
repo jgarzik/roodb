@@ -7812,14 +7812,45 @@ impl<'a> Resolver<'a> {
                         let s = match cs {
                             crate::collation::CharsetId::Ucs2
                             | crate::collation::CharsetId::Utf16 => {
-                                encoding_rs::UTF_16BE.decode(b).0.into_owned()
+                                let padded: std::borrow::Cow<'_, [u8]> = if b.len() % 2 == 1 {
+                                    let mut v = Vec::with_capacity(b.len() + 1);
+                                    v.push(0);
+                                    v.extend_from_slice(b);
+                                    std::borrow::Cow::Owned(v)
+                                } else {
+                                    std::borrow::Cow::Borrowed(b)
+                                };
+                                encoding_rs::UTF_16BE
+                                    .decode_without_bom_handling(&padded)
+                                    .0
+                                    .into_owned()
                             }
                             crate::collation::CharsetId::Utf16le => {
-                                encoding_rs::UTF_16LE.decode(b).0.into_owned()
+                                let padded: std::borrow::Cow<'_, [u8]> = if b.len() % 2 == 1 {
+                                    let mut v = Vec::with_capacity(b.len() + 1);
+                                    v.push(0);
+                                    v.extend_from_slice(b);
+                                    std::borrow::Cow::Owned(v)
+                                } else {
+                                    std::borrow::Cow::Borrowed(b)
+                                };
+                                encoding_rs::UTF_16LE
+                                    .decode_without_bom_handling(&padded)
+                                    .0
+                                    .into_owned()
                             }
                             crate::collation::CharsetId::Utf32 => {
+                                let pad = (4 - (b.len() % 4)) % 4;
+                                let padded: std::borrow::Cow<'_, [u8]> = if pad > 0 {
+                                    let mut v = Vec::with_capacity(b.len() + pad);
+                                    v.resize(pad, 0);
+                                    v.extend_from_slice(b);
+                                    std::borrow::Cow::Owned(v)
+                                } else {
+                                    std::borrow::Cow::Borrowed(b)
+                                };
                                 let mut out = String::new();
-                                for &chunk in b.as_chunks::<4>().0 {
+                                for &chunk in padded.as_chunks::<4>().0 {
                                     let cp = u32::from_be_bytes(chunk);
                                     out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                                 }

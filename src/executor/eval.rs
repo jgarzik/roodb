@@ -7017,29 +7017,35 @@ pub(crate) fn eval_function_upper(
                     }
                     let decoded = match cs {
                         crate::collation::CharsetId::Ucs2 | crate::collation::CharsetId::Utf16 => {
-                            let (cow, _, _) = encoding_rs::UTF_16BE.decode(b);
-                            cow.into_owned()
+                            encoding_rs::UTF_16BE
+                                .decode_without_bom_handling(b)
+                                .0
+                                .into_owned()
                         }
-                        crate::collation::CharsetId::Utf16le => {
-                            let (cow, _, _) = encoding_rs::UTF_16LE.decode(b);
-                            cow.into_owned()
-                        }
+                        crate::collation::CharsetId::Utf16le => encoding_rs::UTF_16LE
+                            .decode_without_bom_handling(b)
+                            .0
+                            .into_owned(),
                         crate::collation::CharsetId::Utf32 => {
+                            let (chunks, rem) = b.as_chunks::<4>();
                             let mut s = String::new();
-                            for &chunk in b.as_chunks::<4>().0 {
+                            for &chunk in chunks {
                                 let cp = u32::from_be_bytes(chunk);
                                 s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
                             }
+                            if !rem.is_empty() {
+                                s.push('\u{FFFD}');
+                            }
                             s
                         }
-                        crate::collation::CharsetId::Cp932 => {
-                            let (cow, _, _) = encoding_rs::SHIFT_JIS.decode(b);
-                            cow.into_owned()
-                        }
-                        crate::collation::CharsetId::Latin1 => {
-                            let (cow, _, _) = encoding_rs::WINDOWS_1252.decode(b);
-                            cow.into_owned()
-                        }
+                        crate::collation::CharsetId::Cp932 => encoding_rs::SHIFT_JIS
+                            .decode_without_bom_handling(b)
+                            .0
+                            .into_owned(),
+                        crate::collation::CharsetId::Latin1 => encoding_rs::WINDOWS_1252
+                            .decode_without_bom_handling(b)
+                            .0
+                            .into_owned(),
                         _ => String::from_utf8_lossy(b).into_owned(),
                     };
                     Ok(Datum::String(decoded))

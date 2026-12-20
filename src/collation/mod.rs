@@ -268,14 +268,42 @@ impl CharsetId {
     }
 
     /// Encode a UTF-8 result string for the MySQL wire protocol according to
-    /// `character_set_results`.
+    /// `character_set_results`, replacing unmappable characters with `?` (0x3F)
+    /// just like MySQL (never WHATWG HTML numeric entities).
     pub fn encode_wire_str(self, s: &str) -> std::borrow::Cow<'_, [u8]> {
         match self {
-            Self::Cp932 => encoding_rs::SHIFT_JIS.encode(s).0,
-            Self::Latin1 => encoding_rs::WINDOWS_1252.encode(s).0,
+            Self::Cp932 => encode_with_qmark_replacement(encoding_rs::SHIFT_JIS, s),
+            Self::Latin1 => encode_with_qmark_replacement(encoding_rs::WINDOWS_1252, s),
             _ => std::borrow::Cow::Borrowed(s.as_bytes()),
         }
     }
+}
+
+/// Encode `s` with `encoding`, substituting ASCII `?` (0x3F) for any character
+/// that cannot be represented in the target character set.
+fn encode_with_qmark_replacement<'a>(
+    encoding: &'static encoding_rs::Encoding,
+    s: &'a str,
+) -> std::borrow::Cow<'a, [u8]> {
+    if s.is_ascii() {
+        return std::borrow::Cow::Borrowed(s.as_bytes());
+    }
+    let mut encoder = encoding.new_encoder();
+    let mut out = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 256];
+    let mut src = s;
+    loop {
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(src, &mut buf, true);
+        out.extend_from_slice(&buf[..written]);
+        src = &src[read..];
+        match result {
+            encoding_rs::EncoderResult::InputEmpty => break,
+            encoding_rs::EncoderResult::OutputFull => continue,
+            encoding_rs::EncoderResult::Unmappable(_) => out.push(b'?'),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Map a single MySQL `latin1` (Windows-1252) byte to its Unicode scalar value.
@@ -2012,6 +2040,13 @@ mod tests {
         assert_eq!(
             CharsetId::Cp932.decode_wire_sql(&jp_bytes),
             "あいうえお アイウエオ"
+        );
+        // Unmappable characters must be replaced with `?`, never HTML entities.
+        assert_eq!(CharsetId::Latin1.encode_wire_str("日本語").as_ref(), b"???");
+        assert_eq!(CharsetId::Cp932.encode_wire_str("a😀b").as_ref(), b"a?b");
+        assert_eq!(
+            CharsetId::Latin1.encode_wire_str("€Å").as_ref(),
+            &[0x80, 0xC5]
         );
     }
 }
