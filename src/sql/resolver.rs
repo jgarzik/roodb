@@ -2584,6 +2584,67 @@ impl<'a> Resolver<'a> {
     /// Resolve a DML target name to its underlying base table, unwrapping simple
     /// single-table updatable views and refusing non-updatable views with MySQL
     /// error 1288 (UPDATE/DELETE) or 1471 (INSERT).
+    /// Return whether a view's `SELECT` definition is updatable according to
+    /// MySQL 8.0 rules (used to reject `WITH CHECK OPTION` on non-updatable
+    /// views with MySQL error 1368).
+    pub fn is_view_query_updatable(
+        &self,
+        stmt: &sp::Statement,
+        resolved: &ResolvedStatement,
+    ) -> bool {
+        let sp::Statement::Query(query) = stmt else {
+            return false;
+        };
+        if query.limit_clause.is_some() || query.with.is_some() {
+            return false;
+        }
+        let sp::SetExpr::Select(select) = query.body.as_ref() else {
+            return false;
+        };
+        if select.distinct.is_some()
+            || select.having.is_some()
+            || !matches!(&select.group_by, sp::GroupByExpr::Expressions(v, _) if v.is_empty())
+            || select.from.len() != 1
+            || !select.from[0].joins.is_empty()
+        {
+            return false;
+        }
+        let sp::TableFactor::Table { name, .. } = &select.from[0].relation else {
+            return false;
+        };
+        let ResolvedStatement::Select(resolved_sel) = resolved else {
+            return false;
+        };
+        let has_agg_or_win = resolved_sel.columns.iter().any(|item| match item {
+            ResolvedSelectItem::Expr { expr, .. } => expr_has_aggregate_or_window(expr),
+            ResolvedSelectItem::Columns(_) => false,
+        });
+        if has_agg_or_win {
+            return false;
+        }
+        // Require at least one direct base-table column in the projection
+        // (rejecting constant-only or derived-expression-only views).
+        let has_updatable_col = resolved_sel.columns.iter().any(|item| match item {
+            ResolvedSelectItem::Columns(_) => true,
+            ResolvedSelectItem::Expr { expr, .. } => matches!(expr, ResolvedExpr::Column(_)),
+        });
+        if !has_updatable_col {
+            return false;
+        }
+        // Verify the referenced table/view is itself an updatable base table or view.
+        let Ok(target_name) = self.canonical(name) else {
+            return false;
+        };
+        if crate::catalog::info_schema::is_virtual_table(&target_name) {
+            return false;
+        }
+        if self.table(&target_name).is_some() {
+            return true;
+        }
+        self.resolve_updatable_target(&target_name, "UPDATE")
+            .is_ok()
+    }
+
     #[allow(clippy::type_complexity)]
     fn resolve_updatable_target(
         &self,

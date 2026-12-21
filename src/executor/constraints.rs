@@ -2761,10 +2761,10 @@ pub fn eval_check_constraint(
         ));
     }
     if matches!(val, Datum::Null) || val.as_bool().unwrap_or(true) {
-        // Discard any per-call Error 3934 diagnostics when the overall CHECK
-        // predicate passed (e.g. `CHECK (JSON_SCHEMA_VALID(s, j) OR x > 0)`).
+        // Discard only per-call Error 3934 diagnostics when the overall CHECK
+        // predicate passed, keeping any unrelated warnings (e.g. 1292) intact.
         if super::eval::has_eval_error_since(user_variables, snap, 3934) {
-            super::eval::truncate_eval_warnings(user_variables, snap);
+            super::eval::remove_eval_errors_since(user_variables, snap, 3934);
         }
         Ok(())
     } else {

@@ -2028,22 +2028,7 @@ impl QueryEngine {
             let temp_map = self.temp.table_defs_snapshot();
             let catalog_guard = self.catalog.read();
 
-            let sql_auto_is_null_id = {
-                use crate::sql::{SysVar, SysVarScope};
-                let enabled = matches!(
-                    self.read_sysvar(SysVarScope::Session, SysVar::SqlAutoIsNull),
-                    Datum::Int(1) | Datum::UnsignedInt(1) | Datum::Bool(true)
-                );
-                if enabled {
-                    match self.session.get_user_variable("__sys_last_insert_id") {
-                        Datum::Int(i) if i > 0 => Some(i as u64),
-                        Datum::UnsignedInt(u) if u > 0 => Some(u),
-                        _ => None,
-                    }
-                } else {
-                    None
-                }
-            };
+            let sql_auto_is_null_id = self.current_sql_auto_is_null_id();
             let resolver = Resolver::new(&catalog_guard)
                 .for_session(temp_map.as_ref(), self.session.database.clone())
                 .with_connection_collation(self.session.collation_connection)
@@ -7267,6 +7252,25 @@ impl QueryEngine {
         Ok(None)
     }
 
+    /// Read the active `sql_auto_is_null` last-insert-id rewrite target, shared
+    /// between direct queries and SQL `PREPARE`/`EXECUTE`.
+    fn current_sql_auto_is_null_id(&self) -> Option<u64> {
+        use crate::sql::{SysVar, SysVarScope};
+        let enabled = matches!(
+            self.read_sysvar(SysVarScope::Session, SysVar::SqlAutoIsNull),
+            Datum::Int(1) | Datum::UnsignedInt(1) | Datum::Bool(true)
+        );
+        if enabled {
+            match self.session.get_user_variable("__sys_last_insert_id") {
+                Datum::Int(i) if i > 0 => Some(i as u64),
+                Datum::UnsignedInt(u) if u > 0 => Some(u),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    }
+
     /// Execute a SQL `PREPARE`/`EXECUTE` statement with real bound parameters
     /// in text-protocol mode (preserving `?` column headers and typed values).
     /// Returns `Ok(true)` if planning, authorization, and execution succeeded.
@@ -7287,21 +7291,7 @@ impl QueryEngine {
             let plan_result: Result<Planned, PlanError> = (|| {
                 let temp_map = self.temp.table_defs_snapshot();
                 let catalog_guard = self.catalog.read();
-                let sql_auto_is_null_id = {
-                    let enabled = matches!(
-                        self.session.get_user_variable("__sys_sql_auto_is_null"),
-                        Datum::Int(1) | Datum::UnsignedInt(1) | Datum::Bool(true)
-                    );
-                    if enabled {
-                        match self.session.get_user_variable("__sys_last_insert_id") {
-                            Datum::Int(i) if i > 0 => Some(i as u64),
-                            Datum::UnsignedInt(u) if u > 0 => Some(u),
-                            _ => None,
-                        }
-                    } else {
-                        None
-                    }
-                };
+                let sql_auto_is_null_id = self.current_sql_auto_is_null_id();
 
                 let resolver = Resolver::new_with_placeholders(&catalog_guard)
                     .for_session(temp_map.as_ref(), self.session.database.clone())
@@ -7453,9 +7443,12 @@ impl QueryEngine {
                     None
                 };
                 let Some(c) = cond else {
-                    self.session
-                        .diagnostics
-                        .push_warning(1758, "Invalid condition number");
+                    self.session.diagnostics.push(
+                        crate::sql::DiagnosticLevel::Warning,
+                        1758,
+                        "35000",
+                        "Invalid condition number",
+                    );
                     return self.send_ok().await;
                 };
                 for (var_name, item) in items {
@@ -9009,13 +9002,24 @@ impl QueryEngine {
             let catalog = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog)
                 .for_session(temp_map.as_ref(), self.session.database.clone());
-            let res = resolver.resolve(view_stmt);
+            let res = resolver.resolve(view_stmt.clone());
             if let Some(temp) = resolver.first_temp_table() {
                 Err(Err(temp))
             } else {
                 match res {
                     Ok(resolved) => {
-                        if !columns.is_empty() {
+                        if check_option != crate::catalog::ViewCheckOption::None
+                            && !resolver.is_view_query_updatable(&view_stmt, &resolved)
+                        {
+                            Err(Ok(crate::sql::SqlError::mysql(
+                                1368,
+                                "HY000",
+                                format!(
+                                    "CHECK OPTION on non-updatable view '{}.{}'",
+                                    view_name.database, view_name.table
+                                ),
+                            )))
+                        } else if !columns.is_empty() {
                             let query_col_count = match &resolved {
                                 crate::planner::logical::ResolvedStatement::Select(s) => {
                                     s.columns.len()
@@ -12067,8 +12071,12 @@ fn select_privileges(
                 }
             }
             (None, Some(inner)) => query_privileges(inner, temp, catalog, session_db, required),
-            // DUAL
-            (None, None) => {}
+            // JSON_TABLE or DUAL
+            (None, None) => {
+                if let Some(jt) = &table_ref.json_table {
+                    expr_privileges(&jt.json_expr, temp, catalog, session_db, required);
+                }
+            }
         }
     }
     // What its expressions read: a subquery or stored function anywhere in them.

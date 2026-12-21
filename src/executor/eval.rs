@@ -68,17 +68,36 @@ pub(crate) fn snapshot_eval_warnings_len(vars: &UserVariables) -> usize {
     }
 }
 
-/// Truncate eval diagnostics back to a previous byte length from
-/// [`snapshot_eval_warnings_len`].
-pub(crate) fn truncate_eval_warnings(vars: &UserVariables, prev_len: usize) {
+/// Remove only `Error`-level eval diagnostics matching `target_code` that were
+/// pushed since `prev_len`, preserving any unrelated warnings/notes added during
+/// the same expression evaluation.
+pub(crate) fn remove_eval_errors_since(vars: &UserVariables, prev_len: usize, target_code: u16) {
     let mut w = vars.write();
-    if prev_len == 0 {
-        w.remove(EVAL_WARNINGS_VAR);
-    } else if let Some(Datum::String(s)) = w.get_mut(EVAL_WARNINGS_VAR) {
-        if prev_len < s.len() && s.is_char_boundary(prev_len) {
-            s.truncate(prev_len);
-        }
+    let Some(Datum::String(s)) = w.get_mut(EVAL_WARNINGS_VAR) else {
+        return;
+    };
+    if prev_len >= s.len() || !s.is_char_boundary(prev_len) {
+        return;
     }
+    let head = s[..prev_len].to_string();
+    let tail = s[prev_len..].trim_start_matches('\x1e');
+    let needle = format!("E\x1f{target_code}\x1f");
+    let kept: Vec<&str> = tail
+        .split('\x1e')
+        .filter(|rec| !rec.is_empty() && !rec.starts_with(&needle))
+        .collect();
+    if head.is_empty() && kept.is_empty() {
+        w.remove(EVAL_WARNINGS_VAR);
+        return;
+    }
+    let mut rebuilt = head;
+    for rec in kept {
+        if !rebuilt.is_empty() {
+            rebuilt.push('\x1e');
+        }
+        rebuilt.push_str(rec);
+    }
+    *s = rebuilt;
 }
 
 /// Inspect whether any `Error`-level eval diagnostic with `target_code` was

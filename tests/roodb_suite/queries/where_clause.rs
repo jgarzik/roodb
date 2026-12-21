@@ -1190,6 +1190,84 @@ async fn test_view_with_check_option_insert_update_and_cascaded() {
         other => panic!("expected server error 1369, got {other:?}"),
     }
 
+    // Finding #8: WITH CHECK OPTION on non-updatable view raises MySQL 1368.
+    for bad_view in [
+        "CREATE VIEW vco_bad_agg AS SELECT COUNT(*) c FROM vco_base WITH CHECK OPTION",
+        "CREATE VIEW vco_bad_dist AS SELECT DISTINCT x FROM vco_base WITH CHECK OPTION",
+        "CREATE VIEW vco_bad_const AS SELECT 1 AS c FROM vco_base WITH CHECK OPTION",
+        "CREATE VIEW vco_bad_union AS SELECT x FROM vco_base UNION SELECT x FROM vco_base WITH CHECK OPTION",
+    ] {
+        let err = conn.query_drop(bad_view).await.unwrap_err();
+        match err {
+            mysql_async::Error::Server(se) => {
+                assert_eq!(se.code, 1368, "expected 1368 for `{bad_view}`, got {se:?}")
+            }
+            other => panic!("expected server error 1368 for `{bad_view}`, got {other:?}"),
+        }
+    }
+
     drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_review3_json_table_privs_execute_auto_is_null_and_diag_sqlstate() {
+    let server = TestServer::start("review3_commit1").await;
+    let mut root = server.connect().await;
+
+    // Finding #1 (security): unprivileged user must not read private table via JSON_TABLE subquery.
+    root.query_drop("CREATE DATABASE private_db").await.unwrap();
+    root.query_drop("CREATE TABLE private_db.secret_t (j JSON)")
+        .await
+        .unwrap();
+    root.query_drop(r#"INSERT INTO private_db.secret_t VALUES ('{"secret": 42}')"#)
+        .await
+        .unwrap();
+    root.query_drop("CREATE USER 'jt_unpriv'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    let mut uconn = server.connect_as_no_db("jt_unpriv", "pw").await.unwrap();
+    let denied = uconn
+        .query_drop(
+            "SELECT * FROM JSON_TABLE((SELECT j FROM private_db.secret_t LIMIT 1), '$' COLUMNS (x JSON PATH '$')) jt",
+        )
+        .await
+        .unwrap_err();
+    match denied {
+        mysql_async::Error::Server(se) => {
+            assert_eq!(se.code, 1142, "expected 1142 privilege denial, got {se:?}")
+        }
+        other => panic!("expected 1142 privilege denial, got {other:?}"),
+    }
+    drop(uconn);
+
+    // Finding #2: SQL EXECUTE honors @@SESSION.sql_auto_is_null = 1.
+    root.query_drop("CREATE TABLE auto_t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    root.query_drop("SET SESSION sql_auto_is_null = 1")
+        .await
+        .unwrap();
+    root.query_drop("INSERT INTO auto_t (v) VALUES (99)")
+        .await
+        .unwrap();
+    root.query_drop("PREPARE s_auto FROM 'SELECT id, v FROM auto_t WHERE id IS NULL'")
+        .await
+        .unwrap();
+    let auto_rows: Vec<(i32, i32)> = root.query("EXECUTE s_auto").await.unwrap();
+    assert_eq!(auto_rows, vec![(1, 99)]);
+    root.query_drop("DEALLOCATE PREPARE s_auto").await.unwrap();
+
+    // Finding #7: GET DIAGNOSTICS CONDITION out-of-range pushes SQLSTATE 35000.
+    root.query_drop("GET DIAGNOSTICS CONDITION 99 @e = MESSAGE_TEXT")
+        .await
+        .unwrap();
+    root.query_drop("GET DIAGNOSTICS CONDITION 1 @s = RETURNED_SQLSTATE")
+        .await
+        .unwrap();
+    let state: String = root.query_first("SELECT @s").await.unwrap().unwrap();
+    assert_eq!(state, "35000");
+
+    drop(root);
     server.shutdown().await;
 }
