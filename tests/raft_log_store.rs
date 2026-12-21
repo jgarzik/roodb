@@ -1034,3 +1034,92 @@ async fn writer_queue_bounds_bytes_and_never_starves_votes() {
     );
     store.close().await;
 }
+
+/// Streaming recovery scans segments larger than the cache budget (including
+/// oversized segments) without exceeding `cache_bytes`, and replays evicted
+/// entries cleanly via coalesced reads.
+#[tokio::test]
+async fn streaming_recovery_bounds_cache_and_coalesces_replay_reads() {
+    let dir = tempfile::tempdir().unwrap();
+    let seg_bytes = 256 * 1024u64; // 256 KiB segments
+    let write_cfg = LogStoreConfig {
+        segment_bytes: seg_bytes,
+        cache_bytes: 256 * 1024,
+        ..config(dir.path(), Durability::Os)
+    };
+    const SMALL_COUNT: u64 = 200;
+    const SMALL_PAYLOAD: usize = 8 * 1024; // ~1.6 MiB across ~7 segments
+    const OVERSIZED_PAYLOAD: usize = 512 * 1024; // > 256 KiB segment
+
+    {
+        let mut store = LogStore::open(io(), write_cfg).await.unwrap();
+        for batch in (0..SMALL_COUNT).collect::<Vec<_>>().chunks(10) {
+            append(
+                &mut store,
+                batch
+                    .iter()
+                    .map(|&i| entry_sized(i, SMALL_PAYLOAD))
+                    .collect(),
+            )
+            .await;
+        }
+        // Oversized entry triggers a segment larger than `segment_bytes`.
+        append(
+            &mut store,
+            vec![entry_sized(SMALL_COUNT, OVERSIZED_PAYLOAD)],
+        )
+        .await;
+        append(
+            &mut store,
+            vec![entry_sized(SMALL_COUNT + 1, SMALL_PAYLOAD)],
+        )
+        .await;
+        store.close().await;
+    }
+
+    assert!(
+        segment_files(dir.path()).len() >= 5,
+        "expected multiple segments including an oversized segment"
+    );
+
+    // Reopen with a tight 64 KiB cache budget against >2 MiB of WAL.
+    let reopen_cfg = LogStoreConfig {
+        segment_bytes: seg_bytes,
+        cache_bytes: 64 * 1024,
+        ..config(dir.path(), Durability::Os)
+    };
+    let mut reopened = LogStore::open(io(), reopen_cfg).await.unwrap();
+    let tel = reopened.telemetry();
+    assert_eq!(tel.recovery_entries, SMALL_COUNT + 2);
+    assert!(
+        tel.cache_bytes <= 64 * 1024,
+        "streaming recovery exceeded cache budget: {} > 65536",
+        tel.cache_bytes
+    );
+
+    // Sequential replay via coalesced reads must return every entry intact.
+    let replay_start = std::time::Instant::now();
+    let all = read(&mut reopened, 0..SMALL_COUNT + 2).await;
+    let replay_us = replay_start.elapsed().as_micros();
+    eprintln!(
+        "[streaming_recovery] scan_us={} scan_bytes={} cache_bytes={} replay_us={} entries={}",
+        tel.recovery_us,
+        tel.recovery_bytes,
+        tel.cache_bytes,
+        replay_us,
+        all.len()
+    );
+    assert_eq!(all.len() as u64, SMALL_COUNT + 2);
+    for i in 0..SMALL_COUNT {
+        assert_eq!(all[i as usize], entry_sized(i, SMALL_PAYLOAD));
+    }
+    assert_eq!(
+        all[SMALL_COUNT as usize],
+        entry_sized(SMALL_COUNT, OVERSIZED_PAYLOAD)
+    );
+    assert_eq!(
+        all[(SMALL_COUNT + 1) as usize],
+        entry_sized(SMALL_COUNT + 1, SMALL_PAYLOAD)
+    );
+    reopened.close().await;
+}
