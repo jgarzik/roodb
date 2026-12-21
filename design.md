@@ -515,10 +515,10 @@ pub struct RowChange {
 - `is_leader()`: Check if this node can accept writes
 
 **Storage**:
-- `LogStore` (`log_store.rs`): the Raft log on disk, and the server's write-ahead log. Preallocated segment files under `raft/`, written with direct I/O. Log entries, the vote, truncations, the purge point and the commit point are checksummed records in one stream.
-  - One writer task writes everything queued with a single request and then completes the waiting appends: commits that arrive together share a write, and with `--durability fsync` the flush too.
-  - Recovery replays the segments; in the newest one the first record that fails its checksum is the end of the log.
-  - A spare segment is kept ready and purged segments are recycled.
+- `LogStore` (`log_store.rs`): the Raft log on disk, and the server's write-ahead log. Preallocated segment files under `raft/`, written with direct I/O. Log entries, the vote, truncations, the purge point and the commit point are checksummed records sealed inside page-aligned `RBLK` blocks so previously synced 4 KiB pages are never overwritten.
+  - One writer task seals everything queued into one page-aligned block with a single write and then completes the waiting appends: commits that arrive together share a write and, under the default `--durability fsync`, the flush too.
+  - Recovery replays segments block-by-block. A torn final write at the frontier of the newest segment is zeroed cleanly; interior corruption followed by later valid sealed blocks fails closed and preserves the segment untouched for operator inspection.
+  - A spare segment is kept ready and purged segments are recycled. Directory sync errors propagate in `fsync` mode on platforms supporting directory fsync.
 - `LsmRaftStorage` (`lsm_storage.rs`): the state machine. Applies committed entries to the LSM, rebuilds the catalog on apply, and keeps its own position (last applied, membership) in the LSM.
 
 - Cluster membership: every node has an ID, kept in `NODE_ID` in its data directory. The first node is 1; a node started with `--join` asks a member to admit it (`JoinRequest` on the Raft port), the leader allocates the next ID through the log (`Command::AllocNodeId`), adds the node as a learner and promotes it when it has caught up. Peer addresses are part of the replicated membership; any member restarting with a new `--advertise-host` or `--raft-port` updates its recorded address via `UpdateAddress` (or locally via `ChangeMembers::SetNodes` when leading), and `membership_addr_sync_task` updates live peer address tables so existing replication/heartbeat connections switch immediately. A node that is alone runs without timers or elections and purges its full log up to each checkpoint; once a second node joins, timers switch on at run time and checkpoints retain up to `CLUSTER_LOG_TAIL_ENTRIES` (1,000) applied entries behind the snapshot so briefly offline secondaries catch up from the log.

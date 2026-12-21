@@ -30,7 +30,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--tds-port` | `ROODB_TDS_PORT` | (off) | Also accept SQL Server protocol (TDS) clients on this port |
 | `--data-dir` | `ROODB_DATA_DIR` | ./data | Data directory path |
 | `--io-backend` | `ROODB_IO_BACKEND` | auto | File I/O backend: `auto`, `uring` or `posix` (see I/O Backend) |
-| `--durability` | `ROODB_DURABILITY` | os | When a commit is acknowledged: `os` or `fsync` (see Durability) |
+| `--durability` | `ROODB_DURABILITY` | fsync | When a commit is acknowledged: `fsync` or `os` (see Durability) |
 | `--cert-path` | `ROODB_CERT_PATH` | ./certs/server.crt | TLS certificate |
 | `--key-path` | `ROODB_KEY_PATH` | ./certs/server.key | TLS private key |
 | `--raft-ca-cert-path` | `ROODB_CA_CERT_PATH` | ./certs/ca.crt | CA certificate for Raft mTLS |
@@ -155,7 +155,7 @@ A node with a certificate signed by a different CA will be rejected by the clust
 | `ROODB_CERT_PATH`, `ROODB_KEY_PATH`, `ROODB_CA_CERT_PATH` | Same as `--cert-path`, `--key-path`, `--raft-ca-cert-path` |
 | `ROODB_TDS_PORT` | Enable the TDS listener on this port (same as `--tds-port`) |
 | `ROODB_IO_BACKEND` | File I/O backend: `auto` (default), `uring` or `posix` (same as `--io-backend`) |
-| `ROODB_DURABILITY` | When a commit is acknowledged: `os` (default) or `fsync` (same as `--durability`) |
+| `ROODB_DURABILITY` | When a commit is acknowledged: `fsync` (default) or `os` (same as `--durability`) |
 | `ROODB_CONFIG` | Config file (same as `--config`) |
 | `ROODB_NO_MIGRATE` | Refuse automatic format migration on startup (same as `--no-migrate`) |
 

@@ -628,61 +628,117 @@ async fn a_garbled_header_on_the_newest_segment_fails_open() {
     assert!(LogStore::open(io(), cfg).await.is_err());
 }
 
-/// After a torn tail is cut, records that lay beyond the tear must be gone.
-/// Otherwise a new record that happens to end exactly where an old one began
-/// would be followed, at the next restart, by that old record.
+/// Interior corruption (a damaged sealed block followed by later valid sealed
+/// blocks belonging to the same segment) must fail closed and leave the
+/// segment untouched on disk so diagnostic evidence is preserved.
 #[tokio::test]
-async fn records_beyond_a_torn_tail_never_come_back() {
-    // Find the payload size that makes a record exactly one page, so that
-    // records line up with the pages a write replaces. A record ends in a few
-    // zero bytes, so its size is measured as the difference between a log of
-    // two records and a log of one.
-    let used_by = |count: u64| async move {
-        let dir = tempfile::tempdir().unwrap();
-        let mut store = LogStore::open(io(), config(dir.path(), Durability::Os))
-            .await
-            .unwrap();
-        for index in 0..count {
-            append(&mut store, vec![entry_sized(index, 3000)]).await;
-        }
-        store.close().await;
-        let bytes = std::fs::read(dir.path().join(&segment_files(dir.path())[0])).unwrap();
-        bytes.iter().rposition(|b| *b != 0).unwrap()
-    };
-    let record = used_by(2).await - used_by(1).await;
-    let payload = 3000 + PAGE_SIZE - record;
-
+async fn interior_corruption_in_newest_segment_fails_closed_without_mutating_file() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = config(dir.path(), Durability::Os);
+    let cfg = config(dir.path(), Durability::Fsync);
     {
         let mut store = LogStore::open(io(), cfg.clone()).await.unwrap();
-        for index in 0..10 {
-            append(&mut store, vec![entry_sized(index, payload)]).await;
+        for index in 0..8 {
+            append(&mut store, vec![entry_sized(index, 200)]).await;
         }
         store.close().await;
     }
     let path = dir.path().join(&segment_files(dir.path())[0]);
     let mut bytes = std::fs::read(&path).unwrap();
-    // Damage the 4th record only; records 5..10 after it are intact, each
-    // starting on a page boundary.
-    bytes[PAGE_SIZE + 3 * PAGE_SIZE + 20] ^= 0xFF;
+    // Each separate append is sealed on its own 4 KiB page starting at PAGE_SIZE.
+    // Damage block 3 while blocks 4..7 remain valid sealed blocks of segment 1.
+    bytes[PAGE_SIZE + 3 * PAGE_SIZE + 24] ^= 0xFF;
     std::fs::write(&path, &bytes).unwrap();
 
+    let err = LogStore::open(io(), cfg)
+        .await
+        .err()
+        .expect("interior corruption must fail closed");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("interior corruption"),
+        "expected interior corruption diagnostic, got: {msg}"
+    );
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "failing closed must preserve the damaged segment untouched on disk"
+    );
+}
+
+/// Previously synced pages are never overwritten by later writes: each sealed
+/// block occupies whole 4 KiB pages, and earlier pages remain byte-identical
+/// after subsequent appends.
+#[tokio::test]
+async fn synced_pages_are_never_overwritten_by_later_writes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Durability::Fsync);
+    let mut store = LogStore::open(io(), cfg.clone()).await.unwrap();
+    let path = dir.path().join(&segment_files(dir.path())[0]);
+
+    let mut snapshots: Vec<(usize, Vec<u8>)> = Vec::new();
+    for index in 0..6u64 {
+        append(&mut store, vec![entry_sized(index, 128)]).await;
+        let used = store.disk_bytes() as usize;
+        assert_eq!(used % PAGE_SIZE, 0, "WAL frontier must stay page-aligned");
+        assert!(used >= PAGE_SIZE + (index as usize + 1) * PAGE_SIZE);
+        let raw = std::fs::read(&path).unwrap();
+        for (prev_len, prev_prefix) in &snapshots {
+            assert_eq!(
+                &raw[..*prev_len],
+                prev_prefix.as_slice(),
+                "append {index} must not overwrite any previously synced page"
+            );
+        }
+        snapshots.push((used, raw[..used].to_vec()));
+    }
+    store.close().await;
+}
+
+/// Sector-boundary tears on the final block (data or vote) recover the intact
+/// prefix cleanly, zero the torn frontier pages, and accept subsequent writes.
+#[tokio::test]
+async fn torn_final_block_at_sector_boundaries_recovers_cleanly() {
+    let base = tempfile::tempdir().unwrap();
+    let cfg = config(base.path(), Durability::Fsync);
     {
         let mut store = LogStore::open(io(), cfg.clone()).await.unwrap();
-        assert_eq!(read(&mut store, 0..100).await.len(), 3);
-        // One record of the same size goes where the damaged one was; it ends
-        // exactly where the old 5th record begins.
-        append(&mut store, vec![entry_sized(3, payload)]).await;
+        store.save_vote(&Vote::new(1, 1)).await.unwrap();
+        append(&mut store, vec![entry_sized(0, 6000)]).await;
+        // Final multi-page block: simulate crash tearing it at 512B sector boundaries.
+        append(&mut store, vec![entry_sized(1, 6000)]).await;
         store.close().await;
     }
-    let mut store = LogStore::open(io(), cfg).await.unwrap();
-    let all = read(&mut store, 0..100).await;
-    assert_eq!(all.len(), 4, "old records after the tear were replayed");
-    assert_eq!(
-        store.get_log_state().await.unwrap().last_log_id,
-        Some(id(3))
-    );
+    let seg_name = segment_files(base.path()).pop().unwrap();
+    let pristine = std::fs::read(base.path().join(&seg_name)).unwrap();
+    // Block 0 = vote (1 page), Block 1 = entry 0 (2 pages), Block 2 = entry 1 (2 pages at offset 4*PAGE_SIZE).
+    let final_block_start = PAGE_SIZE + 3 * PAGE_SIZE;
+    assert_eq!(&pristine[final_block_start..final_block_start + 4], b"RBLK");
+
+    for tear_offset in [0usize, 512, 1024, 4096, 4608] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut torn = pristine.clone();
+        let from = final_block_start + tear_offset;
+        for b in &mut torn[from..final_block_start + 2 * PAGE_SIZE] {
+            *b = 0xA5;
+        }
+        std::fs::write(dir.path().join(&seg_name), &torn).unwrap();
+
+        let cfg = config(dir.path(), Durability::Fsync);
+        let mut store = LogStore::open(io(), cfg.clone()).await.unwrap();
+        assert_eq!(store.read_vote().await.unwrap(), Some(Vote::new(1, 1)));
+        assert_eq!(read(&mut store, 0..10).await, vec![entry_sized(0, 6000)]);
+
+        // New entry at index 1 replaces the torn tail and survives reopen.
+        append(&mut store, vec![entry_sized(1, 500)]).await;
+        store.close().await;
+        drop(store);
+
+        let mut reopened = LogStore::open(io(), cfg).await.unwrap();
+        assert_eq!(
+            read(&mut reopened, 0..10).await,
+            vec![entry_sized(0, 6000), entry_sized(1, 500)]
+        );
+    }
 }
 
 /// After a truncation the same indexes are handed out again. The new entries

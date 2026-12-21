@@ -73,6 +73,10 @@ pub const LOG_FORMAT_VERSION: u32 = 1;
 const FORMAT_VERSION: u32 = LOG_FORMAT_VERSION;
 const HEADER_SIZE: usize = PAGE_SIZE;
 const HEADER_CRC_AT: usize = HEADER_SIZE - 4;
+/// Sealed page-aligned durable block header:
+/// `[BLOCK_MAGIC: 4B][payload_len: 4B][block_seq: 8B][CRC32: 4B]`.
+const BLOCK_MAGIC: &[u8; 4] = b"RBLK";
+const BLOCK_HEADER: usize = 20;
 /// Record header: payload length, CRC, kind.
 const RECORD_HEADER: usize = 9;
 const SPARE_FILE: &str = "spare.seg";
@@ -237,6 +241,50 @@ fn record_crc(seq: u64, kind: u8, payload: &[u8]) -> u32 {
     hasher.finalize()
 }
 
+fn block_crc(seg_seq: u64, block_seq: u64, payload: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(BLOCK_MAGIC);
+    hasher.update(&seg_seq.to_le_bytes());
+    hasher.update(&block_seq.to_le_bytes());
+    hasher.update(payload);
+    hasher.finalize()
+}
+
+/// Encode a sealed page-aligned block header into the first `BLOCK_HEADER`
+/// bytes of `dst` and copy `payload` immediately after it.
+fn seal_block(dst: &mut [u8], seg_seq: u64, block_seq: u64, payload: &[u8]) -> io::Result<()> {
+    let payload_len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAL block exceeds 4 GiB"))?;
+    let crc = block_crc(seg_seq, block_seq, payload);
+    dst[0..4].copy_from_slice(BLOCK_MAGIC);
+    dst[4..8].copy_from_slice(&payload_len.to_le_bytes());
+    dst[8..16].copy_from_slice(&block_seq.to_le_bytes());
+    dst[16..20].copy_from_slice(&crc.to_le_bytes());
+    dst[BLOCK_HEADER..BLOCK_HEADER + payload.len()].copy_from_slice(payload);
+    Ok(())
+}
+
+/// Validate a sealed block header and CRC at the start of `slice`. Returns
+/// `Some((block_seq, payload_slice, aligned_block_len))` if valid for `seg_seq`.
+fn decode_valid_block(seg_seq: u64, slice: &[u8]) -> Option<(u64, &[u8], usize)> {
+    if slice.len() < BLOCK_HEADER || &slice[0..4] != BLOCK_MAGIC {
+        return None;
+    }
+    let payload_len = u32::from_le_bytes(slice[4..8].try_into().expect("4")) as usize;
+    let block_seq = u64::from_le_bytes(slice[8..16].try_into().expect("8"));
+    let stored_crc = u32::from_le_bytes(slice[16..20].try_into().expect("4"));
+    let payload_end = BLOCK_HEADER.checked_add(payload_len)?;
+    let payload = slice.get(BLOCK_HEADER..payload_end)?;
+    if block_crc(seg_seq, block_seq, payload) != stored_crc {
+        return None;
+    }
+    let aligned_len = AlignedBuffer::round_up(payload_end);
+    if aligned_len > slice.len() {
+        return None;
+    }
+    Some((block_seq, payload, aligned_len))
+}
+
 /// Append one framed record to `out`, rejecting payloads that cannot fit in `u32`.
 fn frame(seq: u64, kind: u8, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
     let len = u32::try_from(payload.len())
@@ -366,6 +414,14 @@ impl Done {
     }
 }
 
+/// Entry location relative to the start of a `Cmd::Data` chunk, finalized to
+/// an absolute file offset once the writer seals its page-aligned block.
+struct PendingEntryLoc {
+    index: u64,
+    write_gen: u64,
+    rel_offset: usize,
+}
+
 /// Work for the writer task, in the order it must happen.
 enum Cmd {
     /// Bytes for the current segment, contiguous with what came before.
@@ -374,10 +430,10 @@ enum Cmd {
         done: Done,
         /// Flush to stable storage whatever the durability setting says.
         force_sync: bool,
-        /// Where these bytes end: segment and offset.
-        end: (u64, u64),
         /// Number of Raft log entries in this chunk (0 for metadata records).
         entry_count: u64,
+        /// Entry payload positions within `bytes` to record once written.
+        entry_locs: Vec<PendingEntryLoc>,
         /// When the chunk entered the writer queue.
         enqueued_at: Instant,
     },
@@ -397,8 +453,11 @@ enum Cmd {
 struct Slot {
     log_id: LogId,
     seq: u64,
-    /// Offset of the record's payload in its segment.
-    offset: u64,
+    /// Monotonic generation distinguishing reused indexes after truncation.
+    write_gen: u64,
+    /// Offset of the record's payload in its segment once sealed on disk.
+    /// `None` while still queued in the writer; unsealed entries are never evicted.
+    offset: Option<u64>,
     len: u32,
     entry: Option<Entry>,
 }
@@ -417,15 +476,20 @@ struct Mem {
     cached_bytes: usize,
     /// Index up to which entries have been dropped from the cache.
     evicted_upto: u64,
-    /// Segment being written and the offset of its next byte.
+    /// Monotonic counter for `Slot::write_gen`.
+    next_write_gen: u64,
+    /// Segment being written and conservative page-aligned upper bound on
+    /// bytes reserved in it (used to decide rollover without overflowing).
     seq: u64,
-    offset: u64,
+    reserved_offset: u64,
     /// Size of the segment being written.
     size: u64,
     /// Highest entry index each segment holds.
     segment_last_index: BTreeMap<u64, Option<u64>>,
     /// Size of each segment file.
     segment_sizes: BTreeMap<u64, u64>,
+    /// Actual page-aligned bytes written to each segment by the writer task.
+    segment_written: BTreeMap<u64, u64>,
 }
 
 impl Mem {
@@ -479,7 +543,7 @@ impl WriterShared {
 
 struct Shared {
     writer: Arc<WriterShared>,
-    mem: Mutex<Mem>,
+    mem: Arc<Mutex<Mem>>,
     tx: mpsc::UnboundedSender<Cmd>,
 }
 
@@ -490,27 +554,67 @@ pub struct LogStore {
 }
 
 /// State handed to the writer task when it starts.
+///
+/// Every write starts at a whole `PAGE_SIZE` boundary and seals a complete
+/// page-aligned block, so previously synced pages are never overwritten.
 struct WriterTail {
     file: File,
-    /// Start of the page the next byte falls in.
+    /// Segment sequence number currently being written.
+    seq: u64,
+    /// Start of the next unwritten 4 KiB page.
     page_offset: u64,
-    /// Bytes already written from `page_offset` up to the next byte.
-    partial: Vec<u8>,
+    /// Monotonic sealed-block sequence number within `seq`.
+    next_block_seq: u64,
 }
 
-async fn sync_dir(io: &IoEngine, dir: &Path) -> io::Result<()> {
+#[cfg(unix)]
+fn is_dir_sync_unsupported(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::Unsupported {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::EISDIR)
+    )
+}
+
+async fn sync_dir(io: &IoEngine, dir: &Path, durability: Durability) -> io::Result<()> {
     let options = OpenOptions {
         direct: false,
         ..OpenOptions::read_only()
     };
-    // Not every platform can open a directory; where it cannot, a rename is
-    // as durable as it is going to get.
-    if let Ok(file) = io.open(dir, options).await {
-        file.sync_all(Urgency::Critical)
-            .await
-            .map_err(io::Error::other)?;
+    #[cfg(unix)]
+    {
+        match io.open(dir, options).await {
+            Ok(file) => {
+                if let Err(e) = file.sync_all(Urgency::Critical).await {
+                    let err = io::Error::other(e);
+                    if durability == Durability::Fsync && !is_dir_sync_unsupported(&err) {
+                        return Err(err);
+                    }
+                    tracing::warn!(dir = %dir.display(), error = %err, "directory sync skipped");
+                }
+            }
+            Err(e) => {
+                let err = io::Error::other(e);
+                if durability == Durability::Fsync && !is_dir_sync_unsupported(&err) {
+                    return Err(err);
+                }
+                tracing::warn!(dir = %dir.display(), error = %err, "directory open for sync skipped");
+            }
+        }
+        Ok(())
     }
-    Ok(())
+    #[cfg(not(unix))]
+    {
+        let _ = durability;
+        if let Ok(file) = io.open(dir, options).await {
+            file.sync_all(Urgency::Critical)
+                .await
+                .map_err(io::Error::other)?;
+        }
+        Ok(())
+    }
 }
 
 async fn read_exact(file: &File, offset: u64, len: usize) -> io::Result<Vec<u8>> {
@@ -579,6 +683,7 @@ async fn prepare_spare(shared: Arc<WriterShared>) {
 /// The writer task: the only code that writes to segment files.
 async fn writer_task(
     shared: Arc<WriterShared>,
+    mem: Arc<Mutex<Mem>>,
     mut rx: mpsc::UnboundedReceiver<Cmd>,
     mut tail: WriterTail,
 ) {
@@ -595,20 +700,20 @@ async fn writer_task(
             queue.push_back(cmd);
         }
 
-        // Gather the run of data at the front of the queue into one write.
+        // Gather the run of data at the front of the queue into one sealed block.
         let mut bytes: Vec<u8> = Vec::new();
         let mut waiting: Vec<Done> = Vec::new();
         let mut sync = false;
-        let mut end: Option<(u64, u64)> = None;
         let mut batch_entries: u64 = 0;
+        let mut batch_locs: Vec<PendingEntryLoc> = Vec::new();
         let mut oldest_enqueue: Option<Instant> = None;
         while let Some(Cmd::Data { .. }) = queue.front() {
             let Some(Cmd::Data {
                 bytes: more,
                 done,
                 force_sync,
-                end: this_end,
                 entry_count,
+                entry_locs,
                 enqueued_at,
             }) = queue.pop_front()
             else {
@@ -624,9 +729,13 @@ async fn writer_task(
             sync |= force_sync;
             batch_entries += entry_count;
             oldest_enqueue.get_or_insert(enqueued_at);
+            let base = bytes.len();
+            for mut loc in entry_locs {
+                loc.rel_offset += base;
+                batch_locs.push(loc);
+            }
             bytes.extend_from_slice(&more);
             waiting.push(done);
-            end = Some(this_end);
         }
 
         if !waiting.is_empty() {
@@ -635,6 +744,7 @@ async fn writer_task(
             }
             record_max(&shared.counters.batch_entries_max, batch_entries);
             record_max(&shared.counters.batch_bytes_max, bytes.len() as u64);
+            let block_start = tail.page_offset;
             let result = match shared.check() {
                 Ok(()) => write_run(&shared, &mut tail, &bytes, sync).await,
                 Err(e) => Err(e),
@@ -642,8 +752,24 @@ async fn writer_task(
             if let Err(e) = &result {
                 tracing::error!(error = %e, "Raft log write failed");
                 shared.failed.lock().get_or_insert_with(|| e.to_string());
-            } else if let Some(end) = end {
-                *shared.written.lock() = end;
+            } else {
+                *shared.written.lock() = (tail.seq, tail.page_offset);
+                let mut guard = mem.lock();
+                guard.segment_written.insert(tail.seq, tail.page_offset);
+                if let Some(first) = guard.first_index() {
+                    for loc in batch_locs {
+                        if loc.index >= first {
+                            if let Some(slot) = guard.slots.get_mut((loc.index - first) as usize) {
+                                if slot.write_gen == loc.write_gen {
+                                    slot.offset = Some(
+                                        block_start + BLOCK_HEADER as u64 + loc.rel_offset as u64,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+                LogStore::evict(&mut guard, &shared);
             }
             for done in waiting {
                 done.complete(&result);
@@ -681,25 +807,21 @@ async fn writer_task(
     }
 }
 
-/// Write `bytes` at the tail of the current segment with one request.
+/// Write `bytes` as one sealed, page-aligned durable block at `tail.page_offset`.
+/// Never overwrites any page written by an earlier batch.
 async fn write_run(
     shared: &WriterShared,
     tail: &mut WriterTail,
     bytes: &[u8],
     sync: bool,
 ) -> io::Result<()> {
-    // Direct I/O writes whole pages, so the write starts at the beginning of
-    // the page the tail is in and repeats the bytes already there.
-    let total = tail.partial.len() + bytes.len();
-    let mut buf = AlignedBuffer::new(total.max(1))?;
-    {
-        let dst = buf.as_mut_slice();
-        dst[..tail.partial.len()].copy_from_slice(&tail.partial);
-        dst[tail.partial.len()..total].copy_from_slice(bytes);
-    }
-    buf.set_len(total);
+    let total = BLOCK_HEADER + bytes.len();
+    let padded = AlignedBuffer::round_up(total);
+    let mut buf = AlignedBuffer::new(padded)?;
+    buf.zero();
+    seal_block(buf.as_mut_slice(), tail.seq, tail.next_block_seq, bytes)?;
+    buf.set_len(padded);
 
-    let padded = AlignedBuffer::round_up(total) as u64;
     let started = Instant::now();
     if sync {
         tail.file
@@ -718,19 +840,13 @@ async fn write_run(
         shared.counters.write_latency.record(started.elapsed());
     }
     shared.counters.writes.fetch_add(1, Ordering::Relaxed);
-    shared.counters.bytes.fetch_add(padded, Ordering::Relaxed);
+    shared
+        .counters
+        .bytes
+        .fetch_add(padded as u64, Ordering::Relaxed);
 
-    // Keep what lies in the last, incomplete page for the next write.
-    let whole = total - total % PAGE_SIZE;
-    let mut partial = Vec::with_capacity(PAGE_SIZE);
-    if whole < tail.partial.len() {
-        partial.extend_from_slice(&tail.partial[whole..]);
-        partial.extend_from_slice(bytes);
-    } else {
-        partial.extend_from_slice(&bytes[whole - tail.partial.len()..]);
-    }
-    tail.partial = partial;
-    tail.page_offset += whole as u64;
+    tail.page_offset += padded as u64;
+    tail.next_block_seq += 1;
     Ok(())
 }
 
@@ -762,7 +878,7 @@ async fn roll(
     file.write_at_sync(buf, 0, Urgency::Critical)
         .await
         .map_err(io::Error::other)?;
-    sync_dir(&shared.io, dir).await?;
+    sync_dir(&shared.io, dir, shared.config.durability).await?;
 
     shared.files.lock().insert(seq, file.clone());
     shared.counters.segments.fetch_add(1, Ordering::Relaxed);
@@ -771,8 +887,9 @@ async fn roll(
     tokio::spawn(prepare_spare(shared.clone()));
     Ok(WriterTail {
         file,
+        seq,
         page_offset: HEADER_SIZE as u64,
-        partial: Vec::new(),
+        next_block_seq: 0,
     })
 }
 
@@ -798,10 +915,14 @@ async fn delete_segments(shared: &WriterShared, seqs: Vec<u64>) {
 
 /// What reading a segment's records found.
 struct Scan {
-    /// Offset just past the last good record.
+    /// Offset just past the last good sealed block (or legacy record).
     end: u64,
     /// The segment finished with an `End` record.
     ended: bool,
+    /// Next sealed block sequence number to write in this segment.
+    next_block_seq: u64,
+    /// True when the segment used legacy unblocked record framing (e.g. fixture).
+    legacy: bool,
 }
 
 impl LogStore {
@@ -894,11 +1015,13 @@ impl LogStore {
             last_log_id: None,
             cached_bytes: 0,
             evicted_upto: 0,
+            next_write_gen: 1,
             seq: 0,
-            offset: HEADER_SIZE as u64,
+            reserved_offset: HEADER_SIZE as u64,
             size: config.segment_bytes,
             segment_last_index: BTreeMap::new(),
             segment_sizes: BTreeMap::new(),
+            segment_written: BTreeMap::new(),
         };
 
         let recovery_start = Instant::now();
@@ -942,7 +1065,7 @@ impl LogStore {
 
             mem.segment_last_index.insert(seq, None);
             mem.segment_sizes.insert(seq, size);
-            let scan = Self::replay_segment(&mut mem, seq, &contents)?;
+            let scan = Self::replay_segment(&mut mem, seq, &contents, last)?;
             // Every segment but the newest was closed with an End record
             // before its successor was started. (If the successor was never
             // started it has been dropped above, and this is the newest.)
@@ -955,30 +1078,31 @@ impl LogStore {
             writer.files.lock().insert(seq, file.clone());
 
             mem.seq = seq;
-            mem.offset = scan.end;
+            mem.reserved_offset = scan.end;
             mem.size = size;
-            if last && !scan.ended {
-                let page_offset = scan.end - scan.end % PAGE_SIZE as u64;
-                let partial = contents[page_offset as usize..scan.end as usize].to_vec();
-                // Whatever lies beyond the end of the log - the rest of a
-                // torn write, or whole records that followed it - must not be
-                // there when new records are written over this spot: an old
-                // record that happened to start where a new one ends would be
-                // replayed as if it came after it.
-                if let Some(extent) = contents[scan.end as usize..].iter().rposition(|b| *b != 0) {
-                    let dirty_end = (scan.end as usize + extent + 1).next_multiple_of(PAGE_SIZE);
+            mem.segment_written.insert(seq, scan.end);
+            if last && !scan.ended && !scan.legacy {
+                let page_offset = scan.end;
+                debug_assert!(page_offset.is_multiple_of(PAGE_SIZE as u64));
+                // Zero any non-zero torn-tail pages from `page_offset` onward
+                // without ever touching previously sealed pages `< page_offset`.
+                if let Some(extent) = contents[page_offset as usize..]
+                    .iter()
+                    .rposition(|b| *b != 0)
+                {
+                    let dirty_end = (page_offset as usize + extent + 1).next_multiple_of(PAGE_SIZE);
                     let span = dirty_end - page_offset as usize;
                     let mut buf = AlignedBuffer::new(span)?;
                     buf.zero();
-                    buf.as_mut_slice()[..partial.len()].copy_from_slice(&partial);
                     buf.set_len(span);
                     file.write_at_sync(buf, page_offset, Urgency::Critical)
                         .await?;
                 }
                 tail = Some(WriterTail {
                     file,
+                    seq,
                     page_offset,
-                    partial,
+                    next_block_seq: scan.next_block_seq,
                 });
             }
         }
@@ -997,47 +1121,267 @@ impl LogStore {
             .counters
             .recovery_us
             .store(recovery_us, Ordering::Relaxed);
-        *writer.written.lock() = (mem.seq, mem.offset);
+        *writer.written.lock() = (mem.seq, mem.reserved_offset);
         Self::evict(&mut mem, &writer);
 
         let (tx, rx) = mpsc::unbounded_channel();
         let tail = match tail {
             Some(tail) => tail,
             None => {
-                // No usable segment to continue in: start one. The writer has
-                // not started yet, so do its work here.
+                // No usable sealed-block segment to continue in: start one.
                 let seq = if seqs.is_empty() { 1 } else { mem.seq + 1 };
                 let header = encode_header(seq, config.segment_bytes, &mem.base())?;
                 let tail = roll(&writer, seq, config.segment_bytes, header).await?;
                 mem.seq = seq;
-                mem.offset = HEADER_SIZE as u64;
+                mem.reserved_offset = HEADER_SIZE as u64;
                 mem.size = config.segment_bytes;
                 mem.segment_last_index.insert(seq, None);
                 mem.segment_sizes.insert(seq, config.segment_bytes);
+                mem.segment_written.insert(seq, HEADER_SIZE as u64);
                 tail
             }
         };
 
-        tokio::spawn(writer_task(writer.clone(), rx, tail));
+        let mem = Arc::new(Mutex::new(mem));
+        tokio::spawn(writer_task(writer.clone(), mem.clone(), rx, tail));
         tokio::spawn(prepare_spare(writer.clone()));
 
         Ok(Self {
-            shared: Arc::new(Shared {
-                writer,
-                mem: Mutex::new(mem),
-                tx,
-            }),
+            shared: Arc::new(Shared { writer, mem, tx }),
         })
     }
 
+    /// Apply one framed record payload to `mem`. Returns `Ok(true)` if the
+    /// record was `KIND_END`.
+    fn apply_record(
+        mem: &mut Mem,
+        seq: u64,
+        kind: u8,
+        payload_at: u64,
+        payload: &[u8],
+    ) -> io::Result<bool> {
+        match kind {
+            KIND_ENTRY => {
+                let entry: Entry = decode(payload)?;
+                let log_id = entry.log_id();
+                let expected = mem.last_log_id.map_or(0, |id| id.index() + 1);
+                if log_id.index() != expected {
+                    return Err(corrupt(format!(
+                        "Raft log segment {seq} holds entry {} where entry {expected} belongs",
+                        log_id.index()
+                    )));
+                }
+                let len =
+                    u32::try_from(payload.len()).map_err(|_| corrupt("WAL entry exceeds 4 GiB"))?;
+                let write_gen = mem.next_write_gen;
+                mem.next_write_gen += 1;
+                mem.cached_bytes += payload.len();
+                mem.slots.push_back(Slot {
+                    log_id,
+                    seq,
+                    write_gen,
+                    offset: Some(payload_at),
+                    len,
+                    entry: Some(entry),
+                });
+                mem.last_log_id = Some(log_id);
+                mem.segment_last_index.insert(seq, Some(log_id.index()));
+                Ok(false)
+            }
+            KIND_VOTE => {
+                mem.vote = Some(decode(payload)?);
+                Ok(false)
+            }
+            KIND_TRUNCATE_AFTER => {
+                Self::truncate_mem(mem, decode(payload)?);
+                Ok(false)
+            }
+            KIND_PURGE => {
+                Self::purge_mem(mem, decode(payload)?);
+                Ok(false)
+            }
+            KIND_COMMITTED => {
+                mem.committed = decode(payload)?;
+                Ok(false)
+            }
+            KIND_END => Ok(true),
+            _ => Err(corrupt(format!("unknown Raft log record kind {kind}"))),
+        }
+    }
+
     /// Apply the records of one segment to `mem`.
-    fn replay_segment(mem: &mut Mem, seq: u64, contents: &[u8]) -> io::Result<Scan> {
+    fn replay_segment(mem: &mut Mem, seq: u64, contents: &[u8], is_last: bool) -> io::Result<Scan> {
+        let Some(first_block) = contents.get(HEADER_SIZE..HEADER_SIZE + BLOCK_HEADER) else {
+            return Ok(Scan {
+                end: HEADER_SIZE as u64,
+                ended: false,
+                next_block_seq: 0,
+                legacy: false,
+            });
+        };
+        let looks_blocked =
+            &first_block[0..4] == BLOCK_MAGIC || first_block.iter().all(|b| *b == 0);
+        if looks_blocked {
+            Self::replay_blocked_segment(mem, seq, contents, is_last)
+        } else if Self::segment_has_any_valid_block(seq, contents, HEADER_SIZE) {
+            // Page 1 was damaged, yet a valid sealed block for THIS segment
+            // exists later in the file -> interior corruption, fail closed!
+            Err(corrupt(format!(
+                "interior corruption in Raft log segment {seq} at offset {HEADER_SIZE}: \
+                 valid sealed block found beyond damaged page"
+            )))
+        } else if Self::looks_like_legacy_record(seq, contents, HEADER_SIZE) {
+            Self::replay_legacy_segment(mem, seq, contents)
+        } else {
+            // Torn first block at offset HEADER_SIZE with no later valid blocks.
+            Ok(Scan {
+                end: HEADER_SIZE as u64,
+                ended: false,
+                next_block_seq: 0,
+                legacy: false,
+            })
+        }
+    }
+
+    fn looks_like_legacy_record(seq: u64, contents: &[u8], pos: usize) -> bool {
+        let Some(header) = contents.get(pos..pos + RECORD_HEADER) else {
+            return false;
+        };
+        let len = u32::from_le_bytes(header[0..4].try_into().expect("4")) as usize;
+        let crc = u32::from_le_bytes(header[4..8].try_into().expect("4"));
+        let kind = header[8];
+        let payload_at = pos + RECORD_HEADER;
+        (KIND_ENTRY..=KIND_END).contains(&kind)
+            && contents
+                .get(payload_at..payload_at + len)
+                .is_some_and(|payload| record_crc(seq, kind, payload) == crc)
+    }
+
+    /// Probe remaining page boundaries starting at `from` for any valid sealed
+    /// block belonging to `seq` (and with `block_seq >= min_block_seq`).
+    fn segment_has_valid_block_from(
+        seq: u64,
+        contents: &[u8],
+        from: usize,
+        min_block_seq: u64,
+    ) -> Option<(usize, u64)> {
+        let mut probe = from;
+        while probe + BLOCK_HEADER <= contents.len() {
+            if let Some((bseq, _, _)) = decode_valid_block(seq, &contents[probe..]) {
+                if bseq >= min_block_seq {
+                    return Some((probe, bseq));
+                }
+            }
+            probe += PAGE_SIZE;
+        }
+        None
+    }
+
+    fn segment_has_any_valid_block(seq: u64, contents: &[u8], from: usize) -> bool {
+        Self::segment_has_valid_block_from(seq, contents, from, 0).is_some()
+    }
+
+    /// Replay a sealed page-aligned block segment.
+    fn replay_blocked_segment(
+        mem: &mut Mem,
+        seq: u64,
+        contents: &[u8],
+        is_last: bool,
+    ) -> io::Result<Scan> {
+        let mut pos = HEADER_SIZE;
+        let mut expected_block_seq = 0u64;
+
+        while pos + BLOCK_HEADER <= contents.len() {
+            let valid = decode_valid_block(seq, &contents[pos..])
+                .filter(|(bseq, _, _)| *bseq == expected_block_seq);
+            let Some((_, payload, aligned_len)) = valid else {
+                if is_last {
+                    // Fail closed if a later valid sealed block for THIS segment
+                    // survived beyond `pos` — that proves interior corruption
+                    // rather than a torn final write at the frontier.
+                    if let Some((later_off, later_seq)) = Self::segment_has_valid_block_from(
+                        seq,
+                        contents,
+                        pos + PAGE_SIZE,
+                        expected_block_seq,
+                    ) {
+                        return Err(corrupt(format!(
+                            "interior corruption in Raft log segment {seq} at offset {pos}: \
+                             valid sealed block {later_seq} found later at offset {later_off}"
+                        )));
+                    }
+                }
+                return Ok(Scan {
+                    end: pos as u64,
+                    ended: false,
+                    next_block_seq: expected_block_seq,
+                    legacy: false,
+                });
+            };
+
+            let mut inner = 0usize;
+            let mut saw_end = false;
+            while inner < payload.len() {
+                let header = payload.get(inner..inner + RECORD_HEADER).ok_or_else(|| {
+                    corrupt(format!(
+                        "truncated record header inside sealed block {expected_block_seq} of segment {seq}"
+                    ))
+                })?;
+                let len = u32::from_le_bytes(header[0..4].try_into().expect("4")) as usize;
+                let crc = u32::from_le_bytes(header[4..8].try_into().expect("4"));
+                let kind = header[8];
+                let rec_payload_start = inner + RECORD_HEADER;
+                let rec_payload = payload
+                    .get(rec_payload_start..rec_payload_start + len)
+                    .ok_or_else(|| {
+                        corrupt(format!(
+                            "truncated record payload inside sealed block {expected_block_seq} of segment {seq}"
+                        ))
+                    })?;
+                if !(KIND_ENTRY..=KIND_END).contains(&kind)
+                    || record_crc(seq, kind, rec_payload) != crc
+                {
+                    return Err(corrupt(format!(
+                        "corrupt record inside sealed block {expected_block_seq} of segment {seq}"
+                    )));
+                }
+                let file_payload_at = (pos + BLOCK_HEADER + rec_payload_start) as u64;
+                if Self::apply_record(mem, seq, kind, file_payload_at, rec_payload)? {
+                    saw_end = true;
+                }
+                inner = rec_payload_start + len;
+            }
+
+            pos += aligned_len;
+            expected_block_seq += 1;
+            if saw_end {
+                return Ok(Scan {
+                    end: pos as u64,
+                    ended: true,
+                    next_block_seq: expected_block_seq,
+                    legacy: false,
+                });
+            }
+        }
+
+        Ok(Scan {
+            end: pos as u64,
+            ended: false,
+            next_block_seq: expected_block_seq,
+            legacy: false,
+        })
+    }
+
+    /// Read-only fallback replay for legacy unblocked format-v1 fixture segments.
+    fn replay_legacy_segment(mem: &mut Mem, seq: u64, contents: &[u8]) -> io::Result<Scan> {
         let mut pos = HEADER_SIZE;
         loop {
             let Some(header) = contents.get(pos..pos + RECORD_HEADER) else {
                 return Ok(Scan {
                     end: pos as u64,
                     ended: false,
+                    next_block_seq: 0,
+                    legacy: true,
                 });
             };
             let len = u32::from_le_bytes(header[0..4].try_into().expect("4")) as usize;
@@ -1052,44 +1396,19 @@ impl LogStore {
                 return Ok(Scan {
                     end: pos as u64,
                     ended: false,
+                    next_block_seq: 0,
+                    legacy: true,
                 });
             }
             let payload = &contents[payload_at..payload_at + len];
             pos = payload_at + len;
-
-            match kind {
-                KIND_ENTRY => {
-                    let entry: Entry = decode(payload)?;
-                    let log_id = entry.log_id();
-                    let expected = mem.last_log_id.map_or(0, |id| id.index() + 1);
-                    if log_id.index() != expected {
-                        return Err(corrupt(format!(
-                            "Raft log segment {seq} holds entry {} where entry {expected} belongs",
-                            log_id.index()
-                        )));
-                    }
-                    mem.cached_bytes += len;
-                    mem.slots.push_back(Slot {
-                        log_id,
-                        seq,
-                        offset: payload_at as u64,
-                        len: len as u32,
-                        entry: Some(entry),
-                    });
-                    mem.last_log_id = Some(log_id);
-                    mem.segment_last_index.insert(seq, Some(log_id.index()));
-                }
-                KIND_VOTE => mem.vote = Some(decode(payload)?),
-                KIND_TRUNCATE_AFTER => Self::truncate_mem(mem, decode(payload)?),
-                KIND_PURGE => Self::purge_mem(mem, decode(payload)?),
-                KIND_COMMITTED => mem.committed = decode(payload)?,
-                KIND_END => {
-                    return Ok(Scan {
-                        end: pos as u64,
-                        ended: true,
-                    })
-                }
-                _ => unreachable!("kind was range-checked"),
+            if Self::apply_record(mem, seq, kind, payload_at as u64, payload)? {
+                return Ok(Scan {
+                    end: pos as u64,
+                    ended: true,
+                    next_block_seq: 0,
+                    legacy: true,
+                });
             }
         }
     }
@@ -1152,12 +1471,11 @@ impl LogStore {
     }
 
     /// Drop the oldest cached entries while over budget. Only entries already
-    /// written can go: an entry not yet on disk exists nowhere else.
+    /// written into a sealed block on disk (`slot.offset.is_some()`) can go.
     fn evict(mem: &mut Mem, writer: &WriterShared) {
         if mem.cached_bytes <= writer.config.cache_bytes {
             return;
         }
-        let written = *writer.written.lock();
         let Some(first) = mem.first_index() else {
             return;
         };
@@ -1166,7 +1484,7 @@ impl LogStore {
             let Some(slot) = mem.slots.get_mut((at - first) as usize) else {
                 break;
             };
-            if (slot.seq, slot.offset + slot.len as u64) > written {
+            if slot.offset.is_none() {
                 break;
             }
             if slot.entry.take().is_some() {
@@ -1177,39 +1495,41 @@ impl LogStore {
         mem.evicted_upto = at;
     }
 
-    /// Frame a record, give it its place in the log and queue it for writing.
-    /// Returns the offset of its payload. Called with the state lock held, so
-    /// records reach the writer in the order their positions were assigned.
+    /// Frame records, reserve worst-case page-aligned space in the active
+    /// segment, and queue them for the writer task. Called with the state lock
+    /// held so records reach the writer in segment order.
     fn enqueue(
         &self,
         mem: &mut Mem,
         records: &[(u8, Vec<u8>)],
+        entry_meta: &[(u64, u64)],
         done: Done,
         force_sync: bool,
         last_index: Option<u64>,
-    ) -> io::Result<Vec<u64>> {
+    ) -> io::Result<()> {
         let writer = &self.shared.writer;
-        let needed: u64 = records
+        let needed: usize = records
             .iter()
-            .map(|(_, payload)| (RECORD_HEADER + payload.len()) as u64)
+            .map(|(_, payload)| RECORD_HEADER + payload.len())
             .sum();
-        // Room is always kept for the End record that closes the segment.
-        let end_record = RECORD_HEADER as u64;
-        if mem.offset + needed + end_record > mem.size {
+        let worst_block = AlignedBuffer::round_up(BLOCK_HEADER + needed) as u64;
+        // Always keep one page free for the closing `KIND_END` block.
+        let end_reserve = PAGE_SIZE as u64;
+        if mem.reserved_offset + worst_block + end_reserve > mem.size {
             let mut bytes = Vec::with_capacity(RECORD_HEADER);
             frame(mem.seq, KIND_END, &[], &mut bytes)?;
-            mem.offset += end_record;
+            mem.reserved_offset += end_reserve;
             self.send(Cmd::Data {
                 bytes,
                 done: Done::None,
                 force_sync: false,
-                end: (mem.seq, mem.offset),
                 entry_count: 0,
+                entry_locs: Vec::new(),
                 enqueued_at: Instant::now(),
             })?;
 
             // A batch larger than a standard segment gets one made to fit.
-            let fits = HEADER_SIZE as u64 + needed + end_record;
+            let fits = HEADER_SIZE as u64 + worst_block + end_reserve;
             let size = writer
                 .config
                 .segment_bytes
@@ -1218,35 +1538,43 @@ impl LogStore {
             let header = encode_header(seq, size, &mem.base())?;
             self.send(Cmd::Roll { seq, size, header })?;
             mem.seq = seq;
-            mem.offset = HEADER_SIZE as u64;
+            mem.reserved_offset = HEADER_SIZE as u64;
             mem.size = size;
             mem.segment_last_index.insert(seq, None);
             mem.segment_sizes.insert(seq, size);
+            mem.segment_written.insert(seq, HEADER_SIZE as u64);
         }
 
-        let mut bytes = Vec::with_capacity(needed as usize);
-        let mut offsets = Vec::with_capacity(records.len());
+        let mut bytes = Vec::with_capacity(needed);
+        let mut entry_locs = Vec::with_capacity(entry_meta.len());
+        let mut entry_iter = entry_meta.iter();
         for (kind, payload) in records {
-            offsets.push(mem.offset + bytes.len() as u64 + RECORD_HEADER as u64);
+            let rel_payload_offset = bytes.len() + RECORD_HEADER;
             frame(mem.seq, *kind, payload, &mut bytes)?;
+            if *kind == KIND_ENTRY {
+                if let Some(&(index, write_gen)) = entry_iter.next() {
+                    entry_locs.push(PendingEntryLoc {
+                        index,
+                        write_gen,
+                        rel_offset: rel_payload_offset,
+                    });
+                }
+            }
         }
-        mem.offset += needed;
+        mem.reserved_offset += worst_block;
         if let Some(index) = last_index {
             mem.segment_last_index.insert(mem.seq, Some(index));
         }
-        let entry_count = records
-            .iter()
-            .filter(|(kind, _)| *kind == KIND_ENTRY)
-            .count() as u64;
+        let entry_count = entry_locs.len() as u64;
         self.send(Cmd::Data {
             bytes,
             done,
             force_sync,
-            end: (mem.seq, mem.offset),
             entry_count,
+            entry_locs,
             enqueued_at: Instant::now(),
         })?;
-        Ok(offsets)
+        Ok(())
     }
 
     fn send(&self, cmd: Cmd) -> io::Result<()> {
@@ -1291,13 +1619,7 @@ impl LogStore {
         let c = &self.shared.writer.counters;
         let (disk_bytes, cache_bytes) = {
             let mem = self.shared.mem.lock();
-            let earlier: u64 = mem
-                .segment_sizes
-                .iter()
-                .filter(|(seq, _)| **seq != mem.seq)
-                .map(|(_, size)| *size)
-                .sum();
-            (earlier + mem.offset, mem.cached_bytes as u64)
+            (Self::disk_bytes_locked(&mem), mem.cached_bytes as u64)
         };
         let batch_wait = c.batch_wait.snapshot();
         let write_lat = c.write_latency.snapshot();
@@ -1338,17 +1660,26 @@ impl LogStore {
         (retained, uncheckpointed)
     }
 
-    /// Bytes of log on disk: every earlier segment in full, plus what has
-    /// been written of the current one.
-    pub fn disk_bytes(&self) -> u64 {
-        let mem = self.shared.mem.lock();
+    fn disk_bytes_locked(mem: &Mem) -> u64 {
         let earlier: u64 = mem
             .segment_sizes
             .iter()
             .filter(|(seq, _)| **seq != mem.seq)
             .map(|(_, size)| *size)
             .sum();
-        earlier + mem.offset
+        let active = mem
+            .segment_written
+            .get(&mem.seq)
+            .copied()
+            .unwrap_or(HEADER_SIZE as u64);
+        earlier + active
+    }
+
+    /// Bytes of log on disk: every earlier segment in full, plus what has
+    /// been written of the current one.
+    pub fn disk_bytes(&self) -> u64 {
+        let mem = self.shared.mem.lock();
+        Self::disk_bytes_locked(&mem)
     }
 
     /// Finish every write that has been queued and stop the writer.
@@ -1361,6 +1692,7 @@ impl LogStore {
                         .enqueue(
                             &mut mem,
                             &[(KIND_COMMITTED, payload)],
+                            &[],
                             Done::None,
                             false,
                             None,
@@ -1447,7 +1779,12 @@ impl RaftLogReader<TypeConfig> for LogStore {
                         index,
                         match &slot.entry {
                             Some(entry) => Ok(entry.clone()),
-                            None => Err((slot.seq, slot.offset, slot.len)),
+                            None => Err((
+                                slot.seq,
+                                slot.offset
+                                    .expect("evicted WAL slot must have a sealed disk offset"),
+                                slot.len,
+                            )),
                         },
                     ));
                 }
@@ -1513,6 +1850,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             self.enqueue(
                 &mut mem,
                 &[(KIND_VOTE, encode(vote)?)],
+                &[],
                 Done::Notify(tx),
                 true,
                 None,
@@ -1561,9 +1899,16 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             mem.committed_dirty = false;
         }
         let last_index = entries.last().map(|e| e.log_id().index());
-        let offsets = self.enqueue(
+        let mut entry_meta = Vec::with_capacity(entries.len());
+        for entry in &entries {
+            let write_gen = mem.next_write_gen;
+            mem.next_write_gen += 1;
+            entry_meta.push((entry.log_id().index(), write_gen));
+        }
+        self.enqueue(
             &mut mem,
             &records,
+            &entry_meta,
             Done::Flushed(callback),
             false,
             last_index,
@@ -1581,7 +1926,8 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             mem.slots.push_back(Slot {
                 log_id,
                 seq,
-                offset: offsets[skip + i],
+                write_gen: entry_meta[i].1,
+                offset: None,
                 len,
                 entry: Some(entry),
             });
@@ -1605,6 +1951,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         self.enqueue(
             &mut mem,
             &[(KIND_TRUNCATE_AFTER, encode(&last_log_id)?)],
+            &[],
             Done::None,
             false,
             None,
@@ -1619,6 +1966,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         self.enqueue(
             &mut mem,
             &[(KIND_PURGE, encode(&log_id)?)],
+            &[],
             Done::None,
             false,
             None,
@@ -1642,6 +1990,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             for seq in &dead {
                 mem.segment_last_index.remove(seq);
                 mem.segment_sizes.remove(seq);
+                mem.segment_written.remove(seq);
             }
             self.send(Cmd::Delete { seqs: dead })?;
         }
@@ -1716,11 +2065,13 @@ pub async fn read_committed_for_migration(
         last_log_id: None,
         cached_bytes: 0,
         evicted_upto: 0,
+        next_write_gen: 1,
         seq: 0,
-        offset: HEADER_SIZE as u64,
+        reserved_offset: HEADER_SIZE as u64,
         size: DEFAULT_SEGMENT_BYTES,
         segment_last_index: BTreeMap::new(),
         segment_sizes: BTreeMap::new(),
+        segment_written: BTreeMap::new(),
     };
 
     let count = seqs.len();
@@ -1756,7 +2107,7 @@ pub async fn read_committed_for_migration(
         }
         mem.segment_last_index.insert(seq, None);
         mem.segment_sizes.insert(seq, size);
-        let scan = LogStore::replay_segment(&mut mem, seq, &contents)?;
+        let scan = LogStore::replay_segment(&mut mem, seq, &contents, last)?;
         if !last && !scan.ended {
             return Err(corrupt(format!(
                 "Raft log segment {seq} is damaged at offset {}",
@@ -1825,7 +2176,12 @@ pub async fn write_checkpointed_log_dir(
         tail_bytes.push(KIND_ENTRY);
         tail_bytes.extend_from_slice(&payload);
     }
-    let min_size = (HEADER_SIZE as u64 + tail_bytes.len() as u64)
+    let block_span = if tail_bytes.is_empty() {
+        0
+    } else {
+        AlignedBuffer::round_up(BLOCK_HEADER + tail_bytes.len())
+    };
+    let min_size = (HEADER_SIZE as u64 + block_span as u64 + PAGE_SIZE as u64)
         .max(4 * PAGE_SIZE as u64)
         .next_multiple_of(PAGE_SIZE as u64);
     let size = snapshot
@@ -1835,16 +2191,32 @@ pub async fn write_checkpointed_log_dir(
     let header = encode_header(seq, size, &base)?;
     let path = target_dir.join(segment_name(seq));
     let file = create_segment(io, &path, size).await?;
-    let total_write = (HEADER_SIZE + tail_bytes.len()).next_multiple_of(PAGE_SIZE);
+    let total_write = HEADER_SIZE + block_span;
     let mut buf = AlignedBuffer::new(total_write)?;
     buf.zero();
     buf.as_mut_slice()[..HEADER_SIZE].copy_from_slice(&header);
-    buf.as_mut_slice()[HEADER_SIZE..HEADER_SIZE + tail_bytes.len()].copy_from_slice(&tail_bytes);
+    if !tail_bytes.is_empty() {
+        seal_block(&mut buf.as_mut_slice()[HEADER_SIZE..], seq, 0, &tail_bytes)?;
+    }
     buf.set_len(total_write);
     file.write_at_sync(buf, 0, Urgency::Critical)
         .await
         .map_err(io::Error::other)?;
     drop(file);
-    sync_dir(io, target_dir).await?;
+    sync_dir(io, target_dir, Durability::Fsync).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sync_dir_propagates_missing_directory_error_in_fsync_mode() {
+        let io = IoEngine::new(crate::io::IoBackend::Posix).unwrap();
+        let missing = Path::new("/nonexistent_roodb_wal_dir_for_sync_test");
+        assert!(sync_dir(&io, missing, Durability::Fsync).await.is_err());
+        assert!(sync_dir(&io, missing, Durability::Os).await.is_ok());
+    }
 }

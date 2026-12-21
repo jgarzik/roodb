@@ -62,9 +62,9 @@ pub struct ServerArgs {
     /// Also accept TDS (SQL Server protocol) clients on this port
     #[arg(long, env = "ROODB_TDS_PORT")]
     pub tds_port: Option<u16>,
-    /// When a commit is acknowledged: os (once written; survives a server
-    /// crash) or fsync (once flushed to stable storage; survives power
-    /// loss) [default: os]
+    /// When a commit is acknowledged: fsync (once flushed to stable storage;
+    /// survives power loss) or os (once written; survives a server crash)
+    /// [default: fsync]
     #[arg(long, env = "ROODB_DURABILITY")]
     pub durability: Option<Durability>,
     /// Join the cluster that the node at this address (host:port of its
@@ -332,7 +332,7 @@ impl ServerArgs {
             durability: self
                 .durability
                 .or(file.durability)
-                .unwrap_or(Durability::Os),
+                .unwrap_or(Durability::Fsync),
             cert_path: common.cert_path,
             key_path: common.key_path,
             raft_ca_cert_path: common.raft_ca_cert_path,
@@ -388,7 +388,7 @@ mod tests {
         assert_eq!(settings.data_dir, PathBuf::from("./data"));
         assert_eq!(settings.cert_path, PathBuf::from("./certs/server.crt"));
         assert_eq!(settings.io_backend, IoBackend::Auto);
-        assert_eq!(settings.durability, Durability::Os);
+        assert_eq!(settings.durability, Durability::Fsync);
         assert_eq!(settings.worker_threads, 0);
         assert_eq!(settings.cache_mb, 128);
         assert!(!settings.no_migrate);
