@@ -1271,3 +1271,103 @@ async fn test_review3_json_table_privs_execute_auto_is_null_and_diag_sqlstate() 
     drop(root);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_review3_json_table_types_correlated_subquery_and_json_value_3966() {
+    let server = TestServer::start("review3_commit2").await;
+    let mut conn = server.connect().await;
+
+    // Finding #3: DATE, DATETIME(3), TIME, YEAR, and INT UNSIGNED in JSON_TABLE.
+    type TypedJtRow = (String, String, Option<String>, i32, Option<u64>);
+    let typed: Vec<TypedJtRow> = conn
+        .query(
+            r#"SELECT CAST(d AS CHAR), CAST(dt AS CHAR), CAST(tm AS CHAR), y, u
+               FROM JSON_TABLE(
+                 '[{"d":"2020-01-02","dt":"2020-01-02 03:04:05.1234","tm":"garbage","y":99,"u":-5}]',
+                 '$[*]' COLUMNS (
+                   d DATE PATH '$.d',
+                   dt DATETIME(3) PATH '$.dt',
+                   tm TIME PATH '$.tm',
+                   y YEAR PATH '$.y',
+                   u INT UNSIGNED PATH '$.u'
+                 )
+               ) jt"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        typed,
+        vec![(
+            "2020-01-02".to_string(),
+            "2020-01-02 03:04:05.123".to_string(),
+            None, // 'garbage' fails TIME validation -> NULL ON ERROR
+            1999,
+            None, // -5 fails INT UNSIGNED -> NULL ON ERROR
+        )]
+    );
+
+    // Finding #4: JSON_VALUE ERROR ON EMPTY raises 3966 (ER_MISSING_JSON_VALUE).
+    let err = conn
+        .query_drop("SELECT JSON_VALUE('{}', '$.a' ERROR ON EMPTY)")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => {
+            assert_eq!(se.code, 3966, "expected 3966, got {se:?}");
+            assert!(
+                se.message.contains("No value was found by 'json_value'"),
+                "got: {}",
+                se.message
+            );
+        }
+        other => panic!("expected server error 3966, got {other:?}"),
+    }
+
+    // Finding #10 & #11: Correlated subqueries (plain and parenthesized join) and comma+join.
+    conn.query_drop("CREATE TABLE jt_o (id INT PRIMARY KEY, j JSON)")
+        .await
+        .unwrap();
+    conn.query_drop(r#"INSERT INTO jt_o VALUES (1, '[10, 20]'), (2, '[20, 30, 40]'), (3, '[]')"#)
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE jt_u (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO jt_u VALUES (20), (40)")
+        .await
+        .unwrap();
+
+    // Correlated scalar subquery over JSON_TABLE(outer.j, ...).
+    let counts: Vec<(i32, i64)> = conn
+        .query(
+            "SELECT o.id, (SELECT COUNT(*) FROM JSON_TABLE(o.j, '$[*]' COLUMNS (v INT PATH '$')) jt) \
+             FROM jt_o o ORDER BY o.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts, vec![(1, 2), (2, 3), (3, 0)]);
+
+    // Correlated scalar subquery with parenthesized join starting with JSON_TABLE(outer.j, ...).
+    let join_counts: Vec<(i32, i64)> = conn
+        .query(
+            "SELECT o.id, (SELECT COUNT(*) FROM (JSON_TABLE(o.j, '$[*]' COLUMNS (v INT PATH '$')) jt \
+             JOIN jt_u u ON u.id = jt.v)) FROM jt_o o ORDER BY o.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(join_counts, vec![(1, 1), (2, 2), (3, 0)]);
+
+    // Top-level comma join followed by parenthesized JSON_TABLE(...) JOIN u.
+    let comma_join: Vec<(i32, i32)> = conn
+        .query(
+            "SELECT o.id, u.id FROM jt_o o, \
+             (JSON_TABLE(o.j, '$[*]' COLUMNS (v INT PATH '$')) jt JOIN jt_u u ON u.id = jt.v) \
+             ORDER BY o.id, u.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(comma_join, vec![(1, 20), (2, 20), (2, 40)]);
+
+    drop(conn);
+    server.shutdown().await;
+}

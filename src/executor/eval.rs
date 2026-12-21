@@ -9192,10 +9192,16 @@ pub(crate) fn substitute_outer_refs_in_select(
         if let Some(ref mut inner) = tbl.inner_query {
             substitute_outer_refs_in_query(inner, row);
         }
+        if let Some(ref mut jt) = tbl.json_table {
+            substitute_outer_refs(&mut jt.json_expr, row);
+        }
     }
     for join in &mut select.joins {
         if let Some(ref mut inner) = join.table.inner_query {
             substitute_outer_refs_in_query(inner, row);
+        }
+        if let Some(ref mut jt) = join.table.json_table {
+            substitute_outer_refs(&mut jt.json_expr, row);
         }
         if let Some(ref mut cond) = join.condition {
             substitute_outer_refs(cond, row);

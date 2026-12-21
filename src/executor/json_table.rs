@@ -35,7 +35,7 @@ fn column_width(col: &ResolvedJsonTableColumn) -> usize {
 
 /// Enforce narrow integer bounds (`TINYINT`, `SMALLINT`, `INT`) after
 /// `convert_json_to_return_type` converts to 64-bit `Signed` / `Unsigned`.
-fn check_column_data_type_bounds(
+pub(crate) fn check_column_data_type_bounds(
     datum: Datum,
     data_type: &DataType,
     return_type: &JsonReturnType,
@@ -85,6 +85,7 @@ fn eval_leaf_column(
             exists,
             on_empty,
             on_error,
+            ..
         } => {
             let parsed_path = parse_json_path(path).ok_or_else(|| {
                 ExecutorError::mysql(
@@ -537,6 +538,7 @@ mod tests {
                 ResolvedJsonTableColumn::Named {
                     name: "a".to_string(),
                     data_type: DataType::Varchar(100),
+                    type_meta: Default::default(),
                     return_type: JsonReturnType::Char(Some(100)),
                     path: "$.a".to_string(),
                     exists: false,
@@ -546,6 +548,7 @@ mod tests {
                 ResolvedJsonTableColumn::Named {
                     name: "has_b".to_string(),
                     data_type: DataType::Int,
+                    type_meta: Default::default(),
                     return_type: JsonReturnType::Signed,
                     path: "$.b".to_string(),
                     exists: true,
@@ -557,6 +560,7 @@ mod tests {
                     columns: vec![ResolvedJsonTableColumn::Named {
                         name: "l".to_string(),
                         data_type: DataType::Int,
+                        type_meta: Default::default(),
                         return_type: JsonReturnType::Signed,
                         path: "$.l".to_string(),
                         exists: false,
@@ -600,6 +604,7 @@ mod tests {
                 ResolvedJsonTableColumn::Named {
                     name: "all_a".to_string(),
                     data_type: DataType::Json,
+                    type_meta: Default::default(),
                     return_type: JsonReturnType::Json,
                     path: "$.a[*]".to_string(),
                     exists: false,
@@ -609,6 +614,7 @@ mod tests {
                 ResolvedJsonTableColumn::Named {
                     name: "big_int".to_string(),
                     data_type: DataType::Int,
+                    type_meta: Default::default(),
                     return_type: JsonReturnType::Signed,
                     path: "$.big".to_string(),
                     exists: false,
@@ -620,6 +626,7 @@ mod tests {
                     columns: vec![ResolvedJsonTableColumn::Named {
                         name: "x".to_string(),
                         data_type: DataType::Int,
+                        type_meta: Default::default(),
                         return_type: JsonReturnType::Signed,
                         path: "$".to_string(),
                         exists: false,
@@ -632,6 +639,7 @@ mod tests {
                     columns: vec![ResolvedJsonTableColumn::Named {
                         name: "y".to_string(),
                         data_type: DataType::Int,
+                        type_meta: Default::default(),
                         return_type: JsonReturnType::Signed,
                         path: "$".to_string(),
                         exists: false,
@@ -693,6 +701,7 @@ mod tests {
             columns: vec![ResolvedJsonTableColumn::Named {
                 name: "v".to_string(),
                 data_type: DataType::Int,
+                type_meta: Default::default(),
                 return_type: JsonReturnType::Signed,
                 path: "$.v".to_string(),
                 exists: false,

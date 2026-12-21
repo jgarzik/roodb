@@ -756,6 +756,7 @@ impl LogicalPlanBuilder {
     /// Build a plan node for a single table source (physical table, derived table, or JSON_TABLE)
     fn build_table_source(table: &ResolvedTableRef) -> PlannerResult<LogicalPlan> {
         if let Some(jt) = &table.json_table {
+            let metas = jt.flat_type_metas();
             let columns: Vec<OutputColumn> = table
                 .columns
                 .iter()
@@ -766,7 +767,7 @@ impl LogicalPlanBuilder {
                     data_type: data_type.clone(),
                     nullable: *nullable,
                     collation: *collation,
-                    type_meta: Default::default(),
+                    type_meta: metas.get(i).copied().unwrap_or_default(),
                 })
                 .collect();
             Ok(LogicalPlan::JsonTable {

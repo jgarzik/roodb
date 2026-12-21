@@ -2576,10 +2576,16 @@ fn collect_sysvars_in_select(
         if let Some(ref inner) = tbl.inner_query {
             collect_sysvars_in_query(inner, out);
         }
+        if let Some(ref jt) = tbl.json_table {
+            collect_sysvars_in_resolved_expr(&jt.json_expr, out);
+        }
     }
     for join in &select.joins {
         if let Some(ref inner) = join.table.inner_query {
             collect_sysvars_in_query(inner, out);
+        }
+        if let Some(ref jt) = join.table.json_table {
+            collect_sysvars_in_resolved_expr(&jt.json_expr, out);
         }
         if let Some(ref cond) = join.condition {
             collect_sysvars_in_resolved_expr(cond, out);
@@ -2643,10 +2649,16 @@ fn collect_outer_refs_in_select(
         if let Some(ref inner) = tbl.inner_query {
             collect_outer_refs_in_query(inner, out);
         }
+        if let Some(ref jt) = tbl.json_table {
+            collect_resolved_expr_columns_inner(&jt.json_expr, true, out);
+        }
     }
     for join in &select.joins {
         if let Some(ref inner) = join.table.inner_query {
             collect_outer_refs_in_query(inner, out);
+        }
+        if let Some(ref jt) = join.table.json_table {
+            collect_resolved_expr_columns_inner(&jt.json_expr, true, out);
         }
         if let Some(ref cond) = join.condition {
             collect_resolved_expr_columns_inner(cond, true, out);
@@ -4165,11 +4177,17 @@ fn resolved_query_has_stored_function(
                 t.inner_query
                     .as_ref()
                     .is_some_and(|q| resolved_query_has_stored_function(q, is_stored_fn))
+                    || t.json_table.as_ref().is_some_and(|jt| {
+                        resolved_expr_has_stored_function(&jt.json_expr, is_stored_fn)
+                    })
             }) || sel.joins.iter().any(|j| {
                 j.table
                     .inner_query
                     .as_ref()
                     .is_some_and(|q| resolved_query_has_stored_function(q, is_stored_fn))
+                    || j.table.json_table.as_ref().is_some_and(|jt| {
+                        resolved_expr_has_stored_function(&jt.json_expr, is_stored_fn)
+                    })
                     || j.condition
                         .as_ref()
                         .is_some_and(|e| resolved_expr_has_stored_function(e, is_stored_fn))

@@ -1936,9 +1936,9 @@ pub fn eval_json_value(
             JsonOnBehavior::Null => Ok(Datum::Null),
             JsonOnBehavior::Default(d) => coerce_json_default_datum(d, &target),
             JsonOnBehavior::Error => Err(ExecutorError::mysql(
-                3665,
+                3966,
                 "22035",
-                "Missing value for JSON_TABLE column 'json_value'",
+                "No value was found by 'json_value' on the specified path.",
             )),
         },
         1 => {
@@ -2751,7 +2751,7 @@ mod tests {
             crate::executor::error::ExecutorError::Mysql { code: 3967, .. }
         ));
 
-        // Missing path: DEFAULT ON EMPTY & ERROR ON EMPTY -> 3665
+        // Missing path: DEFAULT ON EMPTY & ERROR ON EMPTY -> 3966
         let obj = Datum::String(r#"{"a": 1}"#.to_string());
         let miss = Datum::String("$.missing".to_string());
         assert_eq!(
@@ -2777,7 +2777,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             err,
-            crate::executor::error::ExecutorError::Mysql { code: 3665, .. }
+            crate::executor::error::ExecutorError::Mysql { code: 3966, .. }
         ));
 
         // Negative into UNSIGNED triggers ON ERROR

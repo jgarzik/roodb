@@ -1180,6 +1180,8 @@ impl PhysicalPlan {
             for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
                 if let Some(ref inner) = t.inner_query {
                     acc = merge(acc, query_lock_mode(inner));
+                } else if let Some(ref jt) = t.json_table {
+                    acc = merge(acc, expr_lock_mode(&jt.json_expr));
                 } else {
                     acc = merge(acc, t.scan_lock.map(|l| l.mode));
                 }
@@ -1909,6 +1911,9 @@ impl PhysicalPlan {
         fn table_ref_has_unlocked(t: &crate::planner::logical::ResolvedTableRef) -> bool {
             if let Some(ref inner) = t.inner_query {
                 return query_has_unlocked(inner);
+            }
+            if let Some(ref jt) = t.json_table {
+                return expr_has_unlocked(&jt.json_expr);
             }
             t.table.is_some() && t.scan_lock.is_none()
         }

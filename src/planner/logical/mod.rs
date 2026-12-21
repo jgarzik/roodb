@@ -682,6 +682,7 @@ pub enum ResolvedJsonTableColumn {
     Named {
         name: String,
         data_type: DataType,
+        type_meta: crate::catalog::ColumnTypeMeta,
         return_type: crate::executor::json::JsonReturnType,
         path: String,
         exists: bool,
@@ -701,6 +702,36 @@ pub struct ResolvedJsonTable {
     pub json_expr: ResolvedExpr,
     pub root_path: String,
     pub columns: Vec<ResolvedJsonTableColumn>,
+}
+
+impl ResolvedJsonTable {
+    /// Collect flattened `ColumnTypeMeta` for every output column in order.
+    pub fn flat_type_metas(&self) -> Vec<crate::catalog::ColumnTypeMeta> {
+        fn collect(
+            cols: &[ResolvedJsonTableColumn],
+            out: &mut Vec<crate::catalog::ColumnTypeMeta>,
+        ) {
+            for col in cols {
+                match col {
+                    ResolvedJsonTableColumn::ForOrdinality { .. } => {
+                        out.push(crate::catalog::ColumnTypeMeta {
+                            unsigned: true,
+                            ..Default::default()
+                        });
+                    }
+                    ResolvedJsonTableColumn::Named { type_meta, .. } => {
+                        out.push(*type_meta);
+                    }
+                    ResolvedJsonTableColumn::Nested { columns, .. } => {
+                        collect(columns, out);
+                    }
+                }
+            }
+        }
+        let mut metas = Vec::new();
+        collect(&self.columns, &mut metas);
+        metas
+    }
 }
 
 /// Resolved table reference

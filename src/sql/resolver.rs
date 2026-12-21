@@ -5309,12 +5309,26 @@ impl<'a> Resolver<'a> {
                                 table_with_joins, ..
                             } if !table_with_joins.joins.is_empty()
                         );
-                    if i > 0 && has_joins {
+                    // Flatten comma-separated `JSON_TABLE(...) [INNER|CROSS|LEFT] JOIN ...`
+                    // directly into `flat_from` so `JSON_TABLE` can laterally reference
+                    // preceding comma-joined tables without losing LEFT JOIN semantics
+                    // (only RIGHT/FULL joins inside the subtree could NULL-pad earlier tables).
+                    let mut preview_joins = Vec::new();
+                    let preview_base = unwrap_nested_join(twj, &mut preview_joins);
+                    let flatten_jt_comma =
+                        matches!(preview_base, sp::TableFactor::JsonTable { .. })
+                            && !preview_joins.iter().any(|j| {
+                                matches!(
+                                    j.join_operator,
+                                    sp::JoinOperator::Right(_)
+                                        | sp::JoinOperator::RightOuter(_)
+                                        | sp::JoinOperator::FullOuter(_)
+                                )
+                            });
+                    if i > 0 && has_joins && !flatten_jt_comma {
                         deferred_comma_subtrees.push(twj);
                     } else {
-                        let mut joins = Vec::new();
-                        let base = unwrap_nested_join(twj, &mut joins);
-                        flat_from.push((base, joins));
+                        flat_from.push((preview_base, preview_joins));
                     }
                 }
 
@@ -6268,26 +6282,45 @@ impl<'a> Resolver<'a> {
                             "Invalid JSON path expression. The error is around character position 1.",
                         ));
                     }
-                    let (data_type, _meta) =
+                    let (data_type, meta) =
                         convert_data_type_with_meta(&named.r#type, false, &name)?;
-                    let return_type = match &data_type {
-                        DataType::Json => JsonReturnType::Json,
-                        DataType::TinyInt
-                        | DataType::SmallInt
-                        | DataType::Int
-                        | DataType::BigInt => JsonReturnType::Signed,
-                        DataType::BigIntUnsigned => JsonReturnType::Unsigned,
-                        DataType::Float => JsonReturnType::Float,
-                        DataType::Double => JsonReturnType::Double,
-                        DataType::Decimal { precision, scale } => JsonReturnType::Decimal {
-                            precision: *precision,
-                            scale: *scale,
-                        },
-                        DataType::Timestamp => JsonReturnType::DateTime(0),
-                        DataType::Blob => JsonReturnType::Binary(None),
-                        DataType::Varchar(n) => JsonReturnType::Char(Some(*n as usize)),
-                        DataType::Text => JsonReturnType::Char(None),
-                        _ => JsonReturnType::Char(None),
+                    let return_type = if meta.is_year {
+                        JsonReturnType::Year
+                    } else {
+                        match &data_type {
+                            DataType::Json => JsonReturnType::Json,
+                            DataType::TinyInt
+                            | DataType::SmallInt
+                            | DataType::Int
+                            | DataType::BigInt => {
+                                if meta.unsigned {
+                                    JsonReturnType::Unsigned
+                                } else {
+                                    JsonReturnType::Signed
+                                }
+                            }
+                            DataType::BigIntUnsigned => JsonReturnType::Unsigned,
+                            DataType::Float => JsonReturnType::Float,
+                            DataType::Double => JsonReturnType::Double,
+                            DataType::Decimal { precision, scale } => JsonReturnType::Decimal {
+                                precision: *precision,
+                                scale: *scale,
+                            },
+                            DataType::Timestamp => match meta.temporal_kind {
+                                crate::catalog::TemporalKind::Date => JsonReturnType::Date,
+                                _ => JsonReturnType::DateTime(meta.fsp.unwrap_or(0)),
+                            },
+                            DataType::Blob => JsonReturnType::Binary(None),
+                            DataType::Varchar(n) => JsonReturnType::Char(Some(*n as usize)),
+                            DataType::Text => {
+                                if meta.text_kind == crate::catalog::TextKind::Time {
+                                    JsonReturnType::Time(meta.fsp.unwrap_or(0))
+                                } else {
+                                    JsonReturnType::Char(None)
+                                }
+                            }
+                            _ => JsonReturnType::Char(None),
+                        }
                     };
                     let convert_handling = |h: &Option<sp::JsonTableColumnErrorHandling>| -> SqlResult<JsonTableColErrorHandling> {
                         match h {
@@ -6313,6 +6346,13 @@ impl<'a> Resolver<'a> {
                                         )
                                     })?;
                                 convert_json_to_return_type(&parsed_def, &return_type, false)
+                                    .and_then(|d| {
+                                        crate::executor::json_table::check_column_data_type_bounds(
+                                            d,
+                                            &data_type,
+                                            &return_type,
+                                        )
+                                    })
                                     .map_err(|_| {
                                         SqlError::mysql(
                                             1067,
@@ -6334,6 +6374,7 @@ impl<'a> Resolver<'a> {
                     out.push(ResolvedJsonTableColumn::Named {
                         name,
                         data_type,
+                        type_meta: meta,
                         return_type,
                         path: path_str,
                         exists: named.exists,
@@ -8958,7 +8999,7 @@ impl<'a> Resolver<'a> {
             None => Scope::new(),
         };
 
-        let base_ref = self.resolve_table_factor_in_scope(base_factor, outer_scope)?;
+        let base_ref = self.resolve_table_factor_in_scope(base_factor, Some(&inner_scope))?;
         let base_alias = base_ref
             .alias
             .clone()
