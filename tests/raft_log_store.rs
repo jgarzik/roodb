@@ -20,10 +20,10 @@ fn io() -> IoEngine {
 fn config(dir: &Path, durability: Durability) -> LogStoreConfig {
     LogStoreConfig {
         dir: dir.to_path_buf(),
-        durability,
         // Small segments so that tests cross segment boundaries quickly.
         segment_bytes: 64 * PAGE_SIZE as u64,
         cache_bytes: 1 << 20,
+        ..LogStoreConfig::for_data_dir(dir, durability)
     }
 }
 
@@ -979,4 +979,58 @@ async fn telemetry_tracks_writes_syncs_and_recovery() {
     assert_eq!(tel.recovery_entries, 3);
     assert!(tel.recovery_bytes > 0);
     reopened.close().await;
+}
+
+/// Byte-bounded writer backpressure caps queued bytes while consensus control
+/// operations (votes) bypass the data queue budget without starving, and
+/// oversized single appends still proceed cleanly without deadlocking.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn writer_queue_bounds_bytes_and_never_starves_votes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = LogStoreConfig {
+        queue_budget_bytes: 32 * 1024,
+        max_batch_bytes: 16 * 1024,
+        ..config(dir.path(), Durability::Fsync)
+    };
+    let mut store = LogStore::open(io(), cfg.clone()).await.unwrap();
+
+    // Pipeline 24 appends of ~4 KiB each (~96 KiB total, 3x the queue budget)
+    // in log-index order while concurrently persisting a vote.
+    let mut vote_store = store.clone();
+    let vote_task = tokio::spawn(async move {
+        vote_store.save_vote(&Vote::new(3, 1)).await.unwrap();
+    });
+
+    let mut waiting = Vec::new();
+    for idx in 0..24u64 {
+        let (tx, rx) = TypeConfig::oneshot();
+        store
+            .append(vec![entry_sized(idx, 4096)], IOFlushed::signal(tx))
+            .await
+            .unwrap();
+        waiting.push(rx);
+    }
+    vote_task.await.unwrap();
+    for rx in waiting {
+        rx.await.unwrap().unwrap();
+    }
+
+    let tel = store.telemetry();
+    assert_eq!(tel.queue_bytes, 0);
+    assert_eq!(tel.stats.entries, 24);
+    assert!(
+        tel.batch_bytes_max <= 16 * 1024,
+        "group commit batch ({}) must stay within max_batch_bytes (16 KiB)",
+        tel.batch_bytes_max
+    );
+    assert_eq!(store.read_vote().await.unwrap(), Some(Vote::new(3, 1)));
+
+    // A single entry larger than both queue_budget_bytes and max_batch_bytes
+    // must still write atomically without deadlocking.
+    append(&mut store, vec![entry_sized(24, 64 * 1024)]).await;
+    assert_eq!(
+        read(&mut store, 24..25).await,
+        vec![entry_sized(24, 64 * 1024)]
+    );
+    store.close().await;
 }

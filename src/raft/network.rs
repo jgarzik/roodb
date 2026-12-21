@@ -23,7 +23,7 @@ use tokio::net::TcpStream;
 use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsConnector;
 
-use crate::raft::metrics::{ByteGaugeGuard, RaftMetrics};
+use crate::raft::metrics::RaftMetrics;
 use crate::raft::types::{
     AppendEntriesRequest, AppendEntriesResponse, LogId, Node, NodeId, Snapshot, SnapshotData,
     SnapshotMeta, SnapshotResponse, TypeConfig, Vote, VoteRequest, VoteResponse,
@@ -695,28 +695,13 @@ impl RaftNetworkConnection {
         Resp: serde::de::DeserializeOwned,
     {
         match tokio::time::timeout(limit, self.exchange(msg_type, request)).await {
-            Ok(result) => {
-                if msg_type == MessageType::AppendEntries && result.is_err() {
-                    if let Some(ref m) = self.metrics {
-                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                result
-            }
-            Err(_) => {
-                if msg_type == MessageType::AppendEntries {
-                    if let Some(ref m) = self.metrics {
-                        m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
-                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                Err(describe(
-                    self.target,
-                    self.addr.as_deref(),
-                    &format!("{msg_type:?}"),
-                    format_args!("no reply within {limit:?}"),
-                ))
-            }
+            Ok(result) => result,
+            Err(_) => Err(describe(
+                self.target,
+                self.addr.as_deref(),
+                &format!("{msg_type:?}"),
+                format_args!("no reply within {limit:?}"),
+            )),
         }
     }
 
@@ -751,18 +736,6 @@ impl RaftNetworkConnection {
         buf.put_u32(len);
         buf.put_slice(&body);
 
-        let is_repl = msg_type == MessageType::AppendEntries;
-        let _inflight = if is_repl {
-            self.metrics.as_ref().map(|m| {
-                m.repl_rpcs.fetch_add(1, Ordering::Relaxed);
-                m.repl_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
-                ByteGaugeGuard::new(&m.repl_inflight_bytes, buf.len() as u64)
-            })
-        } else {
-            None
-        };
-        let started = Instant::now();
-
         let kept = self
             .stream
             .lock()
@@ -778,11 +751,6 @@ impl RaftNetworkConnection {
         let (responder_id, status, resp_buf) = match Self::round_trip(&mut tls_stream, &buf).await {
             Ok(resp) => resp,
             Err(_) if reused => {
-                if is_repl {
-                    if let Some(ref m) = self.metrics {
-                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
                 tls_stream = self.connect(addr).await.map_err(|e| fail(&e))?;
                 Self::round_trip(&mut tls_stream, &buf)
                     .await
@@ -790,11 +758,6 @@ impl RaftNetworkConnection {
             }
             Err(e) => return Err(fail(&e)),
         };
-        if is_repl {
-            if let Some(ref m) = self.metrics {
-                m.repl_rtt.record(started.elapsed());
-            }
-        }
         self.verify_reply(responder_id, status, &resp_buf, fail)?;
         *self.stream.lock().await = Some((addr.to_string(), tls_stream));
         bincode::deserialize(&resp_buf).map_err(|e| fail(&e))
@@ -1868,8 +1831,17 @@ impl RaftRpcHandler {
                 Ok(Bytes::from(encoded))
             }
             MessageType::AppendEntries => {
-                let req: AppendEntriesRequest =
-                    bincode::deserialize(body).map_err(|e| e.to_string())?;
+                // Offload large AppendEntries deserialization to the blocking
+                // pool so async worker threads stay responsive to heartbeats.
+                let req: AppendEntriesRequest = if body.len() >= 256 * 1024 {
+                    let owned = body.to_vec();
+                    tokio::task::spawn_blocking(move || bincode::deserialize(&owned))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?
+                } else {
+                    bincode::deserialize(body).map_err(|e| e.to_string())?
+                };
                 let resp: AppendEntriesResponse = self
                     .raft
                     .append_entries(req)

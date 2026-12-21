@@ -102,6 +102,8 @@ pub struct RaftNode {
     log_budget: Arc<AtomicU64>,
     /// Maximum encoded size of a single transaction proposal.
     max_tx_bytes: Arc<AtomicU64>,
+    /// Byte-bounded admission semaphore for in-flight client data proposals.
+    proposal_budget: Arc<tokio::sync::Semaphore>,
     /// The task that requests checkpoints.
     checkpointer: tokio::task::JoinHandle<()>,
     /// Keeps `network`'s live peer address table in sync with Raft membership.
@@ -128,6 +130,12 @@ pub const NOT_PRIMARY: &str =
 
 /// Default maximum encoded size of a single Raft transaction proposal (64 MiB).
 pub const DEFAULT_MAX_TX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum aggregate encoded bytes of concurrent client data proposals allowed
+/// in flight before admission control applies backpressure (64 MiB).
+/// Consensus control traffic (`Noop`, `ReserveRowIds`, `AllocNodeId`, `AllocIds`)
+/// bypasses this budget so leadership and membership stay responsive.
+const DEFAULT_PROPOSAL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Extra framing headroom above `max_tx_bytes` accepted on incoming Raft RPCs.
 const RPC_FRAME_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
@@ -455,6 +463,7 @@ impl RaftNode {
 
         let log_budget = Arc::new(AtomicU64::new(DEFAULT_LOG_BUDGET_BYTES));
         let max_tx_bytes = Arc::new(AtomicU64::new(DEFAULT_MAX_TX_BYTES));
+        let proposal_budget = Arc::new(tokio::sync::Semaphore::new(DEFAULT_PROPOSAL_BUDGET_BYTES));
         let checkpointer = tokio::spawn(checkpoint_task(
             raft.clone(),
             log_store.clone(),
@@ -495,6 +504,7 @@ impl RaftNode {
             xa_registry,
             log_budget,
             max_tx_bytes,
+            proposal_budget,
             checkpointer,
             addr_syncer,
             row_id_reserver: parking_lot::Mutex::new(Some(row_id_reserver)),
@@ -1348,6 +1358,12 @@ impl RaftNode {
         }
         let cmd = Command::DataChange(changeset);
         let encoded_bytes = self.check_proposal_size(&cmd)?;
+        let permits = (encoded_bytes as usize).clamp(1, DEFAULT_PROPOSAL_BUDGET_BYTES) as u32;
+        let _proposal_permit = self
+            .proposal_budget
+            .acquire_many(permits)
+            .await
+            .map_err(|_| RaftNodeError::Raft("proposal admission gate closed".into()))?;
         let _pending = ByteGaugeGuard::new(&self.metrics.pending_proposal_bytes, encoded_bytes);
         self.cover_row_ids().await?;
         let start = std::time::Instant::now();

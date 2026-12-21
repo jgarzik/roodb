@@ -52,7 +52,7 @@ use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
 use openraft::OptionalSend;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, OwnedSemaphorePermit, Semaphore};
 
 use crate::io::{AlignedBuffer, File, IoEngine, OpenOptions, Urgency, PAGE_SIZE};
 use crate::raft::metrics::{record_max, LatencyMetric};
@@ -66,6 +66,13 @@ pub const DEFAULT_SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Default budget for log entries kept decoded in memory.
 pub const DEFAULT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default byte budget for in-flight WAL writes waiting in the writer queue.
+pub const DEFAULT_QUEUE_BUDGET_BYTES: usize = 32 * 1024 * 1024;
+
+/// Default maximum payload bytes coalesced into a single sealed WAL block.
+/// A single append larger than this still writes intact as one block.
+pub const DEFAULT_MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
 
 const MAGIC: &[u8; 8] = b"ROOLOG01";
 /// Single-file format version of Raft log segment files.
@@ -142,6 +149,11 @@ pub struct LogStoreConfig {
     /// Budget for entries kept decoded in memory. Older entries are read back
     /// from their segment when needed.
     pub cache_bytes: usize,
+    /// Byte budget for data appends queued ahead of the writer task.
+    /// Consensus control records (votes, truncations, purges) bypass this cap.
+    pub queue_budget_bytes: usize,
+    /// Maximum payload bytes coalesced into one group-commit block.
+    pub max_batch_bytes: usize,
 }
 
 impl LogStoreConfig {
@@ -152,6 +164,8 @@ impl LogStoreConfig {
             durability,
             segment_bytes: DEFAULT_SEGMENT_BYTES,
             cache_bytes: DEFAULT_CACHE_BYTES,
+            queue_budget_bytes: DEFAULT_QUEUE_BUDGET_BYTES,
+            max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
         }
     }
 }
@@ -434,6 +448,9 @@ enum Cmd {
         entry_count: u64,
         /// Entry payload positions within `bytes` to record once written.
         entry_locs: Vec<PendingEntryLoc>,
+        /// Backpressure permit released once this chunk is written to disk.
+        /// `None` for consensus control traffic (votes, truncations, purges).
+        _permit: Option<OwnedSemaphorePermit>,
         /// When the chunk entered the writer queue.
         enqueued_at: Instant,
     },
@@ -459,7 +476,7 @@ struct Slot {
     /// `None` while still queued in the writer; unsealed entries are never evicted.
     offset: Option<u64>,
     len: u32,
-    entry: Option<Entry>,
+    entry: Option<Arc<Entry>>,
 }
 
 /// The log as callers see it, and the position the next record goes to.
@@ -545,6 +562,8 @@ struct Shared {
     writer: Arc<WriterShared>,
     mem: Arc<Mutex<Mem>>,
     tx: mpsc::UnboundedSender<Cmd>,
+    /// Byte-bounded backpressure gate for data appends entering `tx`.
+    queue_sem: Arc<Semaphore>,
 }
 
 /// The on-disk Raft log. Cheap to clone; clones share the log.
@@ -688,6 +707,8 @@ async fn writer_task(
     mut tail: WriterTail,
 ) {
     let mut queue: VecDeque<Cmd> = VecDeque::new();
+    let max_batch_bytes = shared.config.max_batch_bytes.max(PAGE_SIZE);
+    let mut bytes: Vec<u8> = Vec::new();
     loop {
         if queue.is_empty() {
             match rx.recv().await {
@@ -695,25 +716,32 @@ async fn writer_task(
                 None => return,
             }
         }
-        // Everything that has arrived by now goes out together.
+        // Drain queued commands up to a bounded scan so group commit stays
+        // responsive without letting an unbounded burst stall early waiters.
         while let Ok(cmd) = rx.try_recv() {
             queue.push_back(cmd);
         }
 
-        // Gather the run of data at the front of the queue into one sealed block.
-        let mut bytes: Vec<u8> = Vec::new();
+        // Gather a byte-bounded run of data at the front of the queue into one
+        // sealed block (always taking at least one chunk even if oversized).
+        bytes.clear();
         let mut waiting: Vec<Done> = Vec::new();
+        let mut permits: Vec<OwnedSemaphorePermit> = Vec::new();
         let mut sync = false;
         let mut batch_entries: u64 = 0;
         let mut batch_locs: Vec<PendingEntryLoc> = Vec::new();
         let mut oldest_enqueue: Option<Instant> = None;
-        while let Some(Cmd::Data { .. }) = queue.front() {
+        while let Some(Cmd::Data { bytes: peek, .. }) = queue.front() {
+            if !waiting.is_empty() && bytes.len().saturating_add(peek.len()) > max_batch_bytes {
+                break;
+            }
             let Some(Cmd::Data {
                 bytes: more,
                 done,
                 force_sync,
                 entry_count,
                 entry_locs,
+                _permit,
                 enqueued_at,
             }) = queue.pop_front()
             else {
@@ -723,6 +751,9 @@ async fn writer_task(
                 .counters
                 .queue_bytes
                 .fetch_sub(more.len() as u64, Ordering::Relaxed);
+            if let Some(p) = _permit {
+                permits.push(p);
+            }
             if matches!(done, Done::Flushed(_)) && shared.config.durability == Durability::Fsync {
                 sync = true;
             }
@@ -770,6 +801,11 @@ async fn writer_task(
                     }
                 }
                 LogStore::evict(&mut guard, &shared);
+            }
+            // Release queue backpressure permits before waking waiters.
+            drop(permits);
+            if bytes.capacity() > max_batch_bytes.saturating_mul(2) {
+                bytes = Vec::new();
             }
             for done in waiting {
                 done.complete(&result);
@@ -1142,12 +1178,18 @@ impl LogStore {
             }
         };
 
+        let queue_budget = writer.config.queue_budget_bytes.max(1);
         let mem = Arc::new(Mutex::new(mem));
         tokio::spawn(writer_task(writer.clone(), mem.clone(), rx, tail));
         tokio::spawn(prepare_spare(writer.clone()));
 
         Ok(Self {
-            shared: Arc::new(Shared { writer, mem, tx }),
+            shared: Arc::new(Shared {
+                writer,
+                mem,
+                tx,
+                queue_sem: Arc::new(Semaphore::new(queue_budget)),
+            }),
         })
     }
 
@@ -1182,7 +1224,7 @@ impl LogStore {
                     write_gen,
                     offset: Some(payload_at),
                     len,
-                    entry: Some(entry),
+                    entry: Some(Arc::new(entry)),
                 });
                 mem.last_log_id = Some(log_id);
                 mem.segment_last_index.insert(seq, Some(log_id.index()));
@@ -1505,7 +1547,7 @@ impl LogStore {
         entry_meta: &[(u64, u64)],
         done: Done,
         force_sync: bool,
-        last_index: Option<u64>,
+        permit: Option<OwnedSemaphorePermit>,
     ) -> io::Result<()> {
         let writer = &self.shared.writer;
         let needed: usize = records
@@ -1525,6 +1567,7 @@ impl LogStore {
                 force_sync: false,
                 entry_count: 0,
                 entry_locs: Vec::new(),
+                _permit: None,
                 enqueued_at: Instant::now(),
             })?;
 
@@ -1562,7 +1605,7 @@ impl LogStore {
             }
         }
         mem.reserved_offset += worst_block;
-        if let Some(index) = last_index {
+        if let Some(&(index, _)) = entry_meta.last() {
             mem.segment_last_index.insert(mem.seq, Some(index));
         }
         let entry_count = entry_locs.len() as u64;
@@ -1572,6 +1615,7 @@ impl LogStore {
             force_sync,
             entry_count,
             entry_locs,
+            _permit: permit,
             enqueued_at: Instant::now(),
         })?;
         Ok(())
@@ -1764,8 +1808,9 @@ impl RaftLogReader<TypeConfig> for LogStore {
         let mut attempts = 0;
         loop {
             attempts += 1;
-            // Take what is cached; note where the rest is.
-            let mut found: Vec<(u64, Result<Entry, Location>)> = Vec::new();
+            // Take cheap Arc clones of cached entries under lock; defer deep
+            // Entry clones and disk reads until after the lock is released.
+            let mut found: Vec<(u64, Result<Arc<Entry>, Location>)> = Vec::new();
             {
                 let mem = self.shared.mem.lock();
                 let Some(first) = mem.first_index() else {
@@ -1778,7 +1823,7 @@ impl RaftLogReader<TypeConfig> for LogStore {
                     found.push((
                         index,
                         match &slot.entry {
-                            Some(entry) => Ok(entry.clone()),
+                            Some(entry) => Ok(Arc::clone(entry)),
                             None => Err((
                                 slot.seq,
                                 slot.offset
@@ -1794,7 +1839,7 @@ impl RaftLogReader<TypeConfig> for LogStore {
             let mut failure: Option<(u64, io::Error)> = None;
             for (index, item) in found {
                 match item {
-                    Ok(entry) => entries.push(entry),
+                    Ok(entry) => entries.push((*entry).clone()),
                     Err(location) => match self.read_back(location).await {
                         Ok(entry) => entries.push(entry),
                         Err(e) => {
@@ -1887,10 +1932,26 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         self.shared.writer.check()?;
         let entries: Vec<Entry> = entries.into_iter().collect();
         let mut records = Vec::with_capacity(entries.len() + 1);
+        let mut payload_bytes: usize = 0;
         for entry in &entries {
-            records.push((KIND_ENTRY, encode(entry)?));
+            let encoded = encode(entry)?;
+            payload_bytes = payload_bytes.saturating_add(RECORD_HEADER + encoded.len());
+            records.push((KIND_ENTRY, encoded));
         }
         let count = entries.len();
+
+        // Apply byte-bounded backpressure BEFORE acquiring `mem` or queueing
+        // into the writer. Single appends larger than the budget acquire all
+        // permits so they proceed exclusively without deadlocking.
+        let budget = self.shared.writer.config.queue_budget_bytes.max(1);
+        let permits_needed = payload_bytes.clamp(1, budget) as u32;
+        let permit = self
+            .shared
+            .queue_sem
+            .clone()
+            .acquire_many_owned(permits_needed)
+            .await
+            .map_err(|_| io::Error::other("the Raft log writer has stopped"))?;
 
         let mut mem = self.shared.mem.lock();
         let committed_first = mem.committed_dirty;
@@ -1898,7 +1959,6 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             records.insert(0, (KIND_COMMITTED, encode(&mem.committed)?));
             mem.committed_dirty = false;
         }
-        let last_index = entries.last().map(|e| e.log_id().index());
         let mut entry_meta = Vec::with_capacity(entries.len());
         for entry in &entries {
             let write_gen = mem.next_write_gen;
@@ -1911,7 +1971,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
             &entry_meta,
             Done::Flushed(callback),
             false,
-            last_index,
+            Some(permit),
         )?;
 
         // The entries are readable from here on, before they are on disk.
@@ -1929,7 +1989,7 @@ impl RaftLogStorage<TypeConfig> for LogStore {
                 write_gen: entry_meta[i].1,
                 offset: None,
                 len,
-                entry: Some(entry),
+                entry: Some(Arc::new(entry)),
             });
             mem.last_log_id = Some(log_id);
         }
@@ -2124,6 +2184,7 @@ pub async fn read_committed_for_migration(
         let Some(entry) = slot.entry else {
             continue;
         };
+        let entry = (*entry).clone();
         if let Some(upto) = committed_index {
             if idx <= upto {
                 if !after_index.is_some_and(|after| idx <= after) {
