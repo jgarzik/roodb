@@ -1951,6 +1951,7 @@ pub(crate) fn convert_datum_for_rebuild(
                         col,
                         super::coerce::CoerceContext {
                             col_name: &col.name,
+                            table_name: Some("#sql-0"),
                             row_num,
                             sql_mode: crate::sql::SqlMode::EMPTY,
                             ignore: false,
@@ -1980,6 +1981,7 @@ pub(crate) fn convert_datum_for_rebuild(
         col,
         super::coerce::CoerceContext {
             col_name: &col.name,
+            table_name: Some("#sql-0"),
             row_num,
             sql_mode,
             ignore: false,
@@ -3344,6 +3346,7 @@ impl RenameTable {
                     columns: def.columns.clone(),
                     definer: def.definer.clone(),
                     sql_security: def.sql_security,
+                    check_option: def.check_option,
                 };
                 view_drops.push(orig_view);
                 view_creates.push(def);
@@ -4115,14 +4118,20 @@ impl ShowCreateTable {
                 let cols: Vec<String> = vd.columns.iter().map(|c| format!("`{c}`")).collect();
                 format!(" ({})", cols.join(", "))
             };
+            let check_clause = match vd.check_option {
+                crate::catalog::ViewCheckOption::None => "",
+                crate::catalog::ViewCheckOption::Local => " WITH LOCAL CHECK OPTION",
+                crate::catalog::ViewCheckOption::Cascaded => " WITH CASCADED CHECK OPTION",
+            };
             let ddl = format!(
-                "CREATE ALGORITHM=UNDEFINED DEFINER=`{}`@`{}` SQL SECURITY {} VIEW `{}`{} AS {}",
+                "CREATE ALGORITHM=UNDEFINED DEFINER=`{}`@`{}` SQL SECURITY {} VIEW `{}`{} AS {}{}",
                 vd.definer.user,
                 vd.definer.host,
                 vd.sql_security.as_str(),
                 vd.name.table,
                 col_clause,
-                vd.query_sql
+                vd.query_sql,
+                check_clause,
             );
             Row::new(vec![
                 Datum::String(vd.name.table),

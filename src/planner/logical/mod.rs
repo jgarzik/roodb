@@ -665,6 +665,75 @@ pub struct ViewSecurity {
     pub sql_security: crate::sql::SqlSecurity,
 }
 
+/// Error / empty-value handling clause on a `JSON_TABLE` column.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JsonTableColErrorHandling {
+    Null,
+    Default(String),
+    Error,
+}
+
+/// Resolved column item inside a `JSON_TABLE(... COLUMNS (...))` clause.
+#[derive(Debug, Clone)]
+pub enum ResolvedJsonTableColumn {
+    ForOrdinality {
+        name: String,
+    },
+    Named {
+        name: String,
+        data_type: DataType,
+        type_meta: crate::catalog::ColumnTypeMeta,
+        return_type: crate::executor::json::JsonReturnType,
+        path: String,
+        exists: bool,
+        on_empty: JsonTableColErrorHandling,
+        on_error: JsonTableColErrorHandling,
+    },
+    Nested {
+        path: String,
+        columns: Vec<ResolvedJsonTableColumn>,
+    },
+}
+
+/// Resolved `JSON_TABLE(json_expr, root_path COLUMNS (...)) AS alias` specification.
+#[derive(Debug, Clone)]
+pub struct ResolvedJsonTable {
+    pub alias: String,
+    pub json_expr: ResolvedExpr,
+    pub root_path: String,
+    pub columns: Vec<ResolvedJsonTableColumn>,
+}
+
+impl ResolvedJsonTable {
+    /// Collect flattened `ColumnTypeMeta` for every output column in order.
+    pub fn flat_type_metas(&self) -> Vec<crate::catalog::ColumnTypeMeta> {
+        fn collect(
+            cols: &[ResolvedJsonTableColumn],
+            out: &mut Vec<crate::catalog::ColumnTypeMeta>,
+        ) {
+            for col in cols {
+                match col {
+                    ResolvedJsonTableColumn::ForOrdinality { .. } => {
+                        out.push(crate::catalog::ColumnTypeMeta {
+                            unsigned: true,
+                            ..Default::default()
+                        });
+                    }
+                    ResolvedJsonTableColumn::Named { type_meta, .. } => {
+                        out.push(*type_meta);
+                    }
+                    ResolvedJsonTableColumn::Nested { columns, .. } => {
+                        collect(columns, out);
+                    }
+                }
+            }
+        }
+        let mut metas = Vec::new();
+        collect(&self.columns, &mut metas);
+        metas
+    }
+}
+
 /// Resolved table reference
 #[derive(Debug, Clone)]
 pub struct ResolvedTableRef {
@@ -679,6 +748,8 @@ pub struct ResolvedTableRef {
     pub columns: Vec<(String, DataType, bool, crate::collation::CollationId)>, // (name, type, nullable, collation)
     /// Set for derived tables (subquery in FROM), CTEs, and view expansions
     pub inner_query: Option<Box<ResolvedQuery>>,
+    /// Set for `JSON_TABLE(...)` table-valued functions
+    pub json_table: Option<Box<ResolvedJsonTable>>,
     /// Resolved `USE`/`FORCE`/`IGNORE INDEX` hints on this table reference
     pub index_hints: Vec<ResolvedIndexHint>,
     /// Set when this table ref came from expanding a view (for DEFINER/INVOKER checks)
@@ -756,6 +827,9 @@ pub struct ResolvedMultiUpdateTarget {
     pub assignments: Vec<ResolvedAssignment>,
     /// Optional view security boundary when updating through an updatable view.
     pub view_security: Option<ViewSecurity>,
+    /// View `WITH CHECK OPTION` predicates `(view_name, predicate)` when
+    /// updating through an updatable view.
+    pub view_checks: Vec<(String, ResolvedExpr)>,
 }
 
 /// Resolved assignment for UPDATE
@@ -1348,6 +1422,8 @@ pub enum ResolvedStatement {
         on_duplicate: Vec<(usize, ResolvedExpr)>,
         /// Optional view security boundary when inserting through a simple single-table view.
         view_security: Option<ViewSecurity>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
     /// INSERT (or REPLACE) ... SELECT with resolved source query
     InsertSelect {
@@ -1363,6 +1439,8 @@ pub enum ResolvedStatement {
         on_duplicate: Vec<(usize, ResolvedExpr)>,
         /// Optional view security boundary when inserting through a simple single-table view.
         view_security: Option<ViewSecurity>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
     /// UPDATE with resolved assignments
     Update {
@@ -1376,6 +1454,8 @@ pub enum ResolvedStatement {
         ignore: bool,
         /// Optional view security boundary when updating through a simple single-table view.
         view_security: Option<ViewSecurity>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
     /// DELETE with resolved filter
     Delete {
@@ -1595,6 +1675,12 @@ pub enum LogicalPlan {
     /// Single empty row (TABLE_DEE - for expression-only queries)
     SingleRow,
 
+    /// Materialized `JSON_TABLE` table-valued function
+    JsonTable {
+        table: ResolvedJsonTable,
+        columns: Vec<OutputColumn>,
+    },
+
     /// Derived table (subquery in FROM) — materializes inner plan
     DerivedTable {
         input: Box<LogicalPlan>,
@@ -1616,6 +1702,7 @@ pub enum LogicalPlan {
         ignore: bool,
         replace: bool,
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// INSERT (or REPLACE) ... SELECT — insert rows from a source query
@@ -1629,6 +1716,7 @@ pub enum LogicalPlan {
         ignore: bool,
         replace: bool,
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// UPDATE rows in a table
@@ -1641,6 +1729,7 @@ pub enum LogicalPlan {
         limit: Option<usize>,
         index_hints: Vec<ResolvedIndexHint>,
         ignore: bool,
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// DELETE rows from a table
@@ -1924,6 +2013,7 @@ impl LogicalPlan {
             LogicalPlan::Limit { input, .. } => input.output_columns(),
             LogicalPlan::Distinct { input } => input.output_columns(),
             LogicalPlan::SingleRow => vec![],
+            LogicalPlan::JsonTable { columns, .. } => columns.clone(),
             LogicalPlan::DerivedTable { input, .. } => input.output_columns(),
 
             // DML operations don't produce output columns for query purposes

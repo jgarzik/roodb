@@ -50,6 +50,7 @@ pub enum CharsetId {
     Filename = 15,
     Utf16le = 16,
     Swe7 = 17,
+    Cp932 = 18,
 }
 
 impl CharsetId {
@@ -75,6 +76,7 @@ impl CharsetId {
         Self::Filename,
         Self::Utf16le,
         Self::Swe7,
+        Self::Cp932,
     ];
 
     /// Parse a SQL character set name (case-insensitive; `utf8` aliases `utf8mb3`).
@@ -98,6 +100,7 @@ impl CharsetId {
             "filename" => Some(Self::Filename),
             "utf16le" => Some(Self::Utf16le),
             "swe7" => Some(Self::Swe7),
+            "cp932" => Some(Self::Cp932),
             _ => None,
         }
     }
@@ -140,6 +143,7 @@ impl CharsetId {
             Self::Filename => "filename",
             Self::Utf16le => "utf16le",
             Self::Swe7 => "swe7",
+            Self::Cp932 => "cp932",
         }
     }
 
@@ -163,6 +167,7 @@ impl CharsetId {
             Self::Filename => CollationId::Filename,
             Self::Utf16le => CollationId::Utf16leGeneralCi,
             Self::Swe7 => CollationId::Swe7SwedishCi,
+            Self::Cp932 => CollationId::Cp932JapaneseCi,
         }
     }
 
@@ -186,6 +191,7 @@ impl CharsetId {
             Self::Filename => CollationId::Filename,
             Self::Utf16le => CollationId::Utf16leBin,
             Self::Swe7 => CollationId::Swe7Bin,
+            Self::Cp932 => CollationId::Cp932Bin,
         }
     }
 
@@ -195,7 +201,7 @@ impl CharsetId {
             Self::Filename => 5,
             Self::Utf8mb4 | Self::Utf16 | Self::Utf16le | Self::Utf32 => 4,
             Self::Utf8mb3 => 3,
-            Self::Ucs2 => 2,
+            Self::Ucs2 | Self::Cp932 => 2,
             Self::Latin1
             | Self::Ascii
             | Self::Binary
@@ -229,6 +235,7 @@ impl CharsetId {
             Self::Filename => "MySQL filename charset",
             Self::Utf16le => "UTF-16LE Unicode",
             Self::Swe7 => "7bit Swedish",
+            Self::Cp932 => "SJIS for Windows Japanese",
         }
     }
 
@@ -241,6 +248,9 @@ impl CharsetId {
     ///   sequences (e.g. `_latin1'...'` literals sent over a utf8mb4 connection) via
     ///   cp1252 so a non-UTF-8 SQL packet never drops the client connection.
     pub fn decode_wire_sql(self, bytes: &[u8]) -> String {
+        if self == Self::Cp932 {
+            return encoding_rs::SHIFT_JIS.decode(bytes).0.into_owned();
+        }
         if self == Self::Latin1 {
             return bytes.iter().map(|&b| decode_cp1252_byte(b)).collect();
         }
@@ -256,6 +266,44 @@ impl CharsetId {
         }
         out
     }
+
+    /// Encode a UTF-8 result string for the MySQL wire protocol according to
+    /// `character_set_results`, replacing unmappable characters with `?` (0x3F)
+    /// just like MySQL (never WHATWG HTML numeric entities).
+    pub fn encode_wire_str(self, s: &str) -> std::borrow::Cow<'_, [u8]> {
+        match self {
+            Self::Cp932 => encode_with_qmark_replacement(encoding_rs::SHIFT_JIS, s),
+            Self::Latin1 => encode_with_qmark_replacement(encoding_rs::WINDOWS_1252, s),
+            _ => std::borrow::Cow::Borrowed(s.as_bytes()),
+        }
+    }
+}
+
+/// Encode `s` with `encoding`, substituting ASCII `?` (0x3F) for any character
+/// that cannot be represented in the target character set.
+fn encode_with_qmark_replacement<'a>(
+    encoding: &'static encoding_rs::Encoding,
+    s: &'a str,
+) -> std::borrow::Cow<'a, [u8]> {
+    if s.is_ascii() {
+        return std::borrow::Cow::Borrowed(s.as_bytes());
+    }
+    let mut encoder = encoding.new_encoder();
+    let mut out = Vec::with_capacity(s.len());
+    let mut buf = [0u8; 256];
+    let mut src = s;
+    loop {
+        let (result, read, written) =
+            encoder.encode_from_utf8_without_replacement(src, &mut buf, true);
+        out.extend_from_slice(&buf[..written]);
+        src = &src[read..];
+        match result {
+            encoding_rs::EncoderResult::InputEmpty => break,
+            encoding_rs::EncoderResult::OutputFull => continue,
+            encoding_rs::EncoderResult::Unmappable(_) => out.push(b'?'),
+        }
+    }
+    std::borrow::Cow::Owned(out)
 }
 
 /// Map a single MySQL `latin1` (Windows-1252) byte to its Unicode scalar value.
@@ -419,6 +467,10 @@ pub enum CollationId {
     Swe7SwedishCi = 10,
     /// `swe7_bin` — PAD SPACE.
     Swe7Bin = 82,
+    /// `cp932_japanese_ci` — default for `cp932`, PAD SPACE.
+    Cp932JapaneseCi = 95,
+    /// `cp932_bin` — PAD SPACE.
+    Cp932Bin = 96,
 }
 
 impl CollationId {
@@ -470,6 +522,8 @@ impl CollationId {
         Self::Cp1250Bin,
         Self::Swe7SwedishCi,
         Self::Swe7Bin,
+        Self::Cp932JapaneseCi,
+        Self::Cp932Bin,
         Self::Latin5TurkishCi,
         Self::Latin5Bin,
         Self::Cp866GeneralCi,
@@ -539,6 +593,8 @@ impl CollationId {
             66 => Some(Self::Cp1250Bin),
             10 => Some(Self::Swe7SwedishCi),
             82 => Some(Self::Swe7Bin),
+            95 => Some(Self::Cp932JapaneseCi),
+            96 => Some(Self::Cp932Bin),
             30 => Some(Self::Latin5TurkishCi),
             78 => Some(Self::Latin5Bin),
             36 => Some(Self::Cp866GeneralCi),
@@ -604,6 +660,8 @@ impl CollationId {
             "cp1250_bin" => Some(Self::Cp1250Bin),
             "swe7_swedish_ci" => Some(Self::Swe7SwedishCi),
             "swe7_bin" => Some(Self::Swe7Bin),
+            "cp932_japanese_ci" => Some(Self::Cp932JapaneseCi),
+            "cp932_bin" => Some(Self::Cp932Bin),
             "latin5_turkish_ci" => Some(Self::Latin5TurkishCi),
             "latin5_bin" => Some(Self::Latin5Bin),
             "cp866_general_ci" => Some(Self::Cp866GeneralCi),
@@ -668,6 +726,8 @@ impl CollationId {
             Self::Cp1250Bin => "cp1250_bin",
             Self::Swe7SwedishCi => "swe7_swedish_ci",
             Self::Swe7Bin => "swe7_bin",
+            Self::Cp932JapaneseCi => "cp932_japanese_ci",
+            Self::Cp932Bin => "cp932_bin",
             Self::Latin5TurkishCi => "latin5_turkish_ci",
             Self::Latin5Bin => "latin5_bin",
             Self::Cp866GeneralCi => "cp866_general_ci",
@@ -732,6 +792,7 @@ impl CollationId {
             Self::Cp1251GeneralCi | Self::Cp1251Bin | Self::Cp1251GeneralCs => CharsetId::Cp1251,
             Self::Cp1250GeneralCi | Self::Cp1250CroatianCi | Self::Cp1250Bin => CharsetId::Cp1250,
             Self::Swe7SwedishCi | Self::Swe7Bin => CharsetId::Swe7,
+            Self::Cp932JapaneseCi | Self::Cp932Bin => CharsetId::Cp932,
             Self::Latin5TurkishCi | Self::Latin5Bin => CharsetId::Latin5,
             Self::Cp866GeneralCi | Self::Cp866Bin => CharsetId::Cp866,
             Self::Filename => CharsetId::Filename,
@@ -788,6 +849,7 @@ impl CollationId {
                 | Self::Cp1251Bin
                 | Self::Cp1250Bin
                 | Self::Swe7Bin
+                | Self::Cp932Bin
                 | Self::Latin5Bin
                 | Self::Cp866Bin
                 | Self::Filename
@@ -889,6 +951,7 @@ impl CollationId {
             | Self::Cp1250GeneralCi
             | Self::Cp1250CroatianCi
             | Self::Swe7SwedishCi
+            | Self::Cp932JapaneseCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => general_ci_sort_key(text, out),
             Self::Utf8mb4Bin
@@ -906,6 +969,7 @@ impl CollationId {
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
             | Self::Swe7Bin
+            | Self::Cp932Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => pad_bin_sort_key(text, out),
             Self::Latin1SwedishCi => single_byte_pad_sort_key(text, latin1_swedish_ci_weight, out),
@@ -953,6 +1017,7 @@ impl CollationId {
             | Self::Cp1250GeneralCi
             | Self::Cp1250CroatianCi
             | Self::Swe7SwedishCi
+            | Self::Cp932JapaneseCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => general_ci_weight_string(text),
             Self::Utf8mb4Bin
@@ -970,6 +1035,7 @@ impl CollationId {
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
             | Self::Swe7Bin
+            | Self::Cp932Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => text.trim_end_matches(' ').as_bytes().to_vec(),
             Self::Latin1SwedishCi => single_byte_weight_string(text, latin1_swedish_ci_weight),
@@ -1016,6 +1082,7 @@ impl CollationId {
             | Self::Cp1250GeneralCi
             | Self::Cp1250CroatianCi
             | Self::Swe7SwedishCi
+            | Self::Cp932JapaneseCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => general_ci_cmp_str(a, b),
             Self::Utf8mb4Bin
@@ -1033,6 +1100,7 @@ impl CollationId {
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
             | Self::Swe7Bin
+            | Self::Cp932Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => pad_bin_cmp(a, b),
             Self::Latin1SwedishCi => single_byte_pad_cmp(a, b, latin1_swedish_ci_weight),
@@ -1088,6 +1156,7 @@ impl CollationId {
             | Self::Cp1250GeneralCi
             | Self::Cp1250CroatianCi
             | Self::Swe7SwedishCi
+            | Self::Cp932JapaneseCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => general_ci_weight(a) == general_ci_weight(b),
             Self::Latin1SwedishCi => latin1_swedish_ci_weight(a) == latin1_swedish_ci_weight(b),
@@ -1120,6 +1189,7 @@ impl CollationId {
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
             | Self::Swe7Bin
+            | Self::Cp932Bin
             | Self::Latin5Bin
             | Self::Cp866Bin
             | Self::Filename => false,
@@ -1248,6 +1318,7 @@ impl CollationId {
             | Self::Cp1250GeneralCi
             | Self::Cp1250CroatianCi
             | Self::Swe7SwedishCi
+            | Self::Cp932JapaneseCi
             | Self::Latin5TurkishCi
             | Self::Cp866GeneralCi => {
                 let ok = general_ci_like_prefix(prefix, &mut lower);
@@ -1268,6 +1339,7 @@ impl CollationId {
             | Self::Cp1251GeneralCs
             | Self::Cp1250Bin
             | Self::Swe7Bin
+            | Self::Cp932Bin
             | Self::Latin5Bin
             | Self::Cp866Bin => {
                 let ok = pad_bin_like_prefix(prefix, &mut lower);
@@ -1534,7 +1606,8 @@ pub fn derive_collation(
             | CharsetId::Cp1250
             | CharsetId::Latin5
             | CharsetId::Cp866
-            | CharsetId::Swe7 => 2,
+            | CharsetId::Swe7
+            | CharsetId::Cp932 => 2,
             CharsetId::Utf8mb3 | CharsetId::Ucs2 => 3,
             CharsetId::Utf8mb4
             | CharsetId::Utf16
@@ -1923,6 +1996,8 @@ mod tests {
             CollationId::Cp1250Bin,
             CollationId::Swe7SwedishCi,
             CollationId::Swe7Bin,
+            CollationId::Cp932JapaneseCi,
+            CollationId::Cp932Bin,
             CollationId::Latin5TurkishCi,
             CollationId::Latin5Bin,
             CollationId::Cp866GeneralCi,
@@ -1959,6 +2034,19 @@ mod tests {
         assert_ne!(
             CollationId::Filename.cmp_str("abc", "abc "),
             Ordering::Equal
+        );
+        // CP932 Japanese wire roundtrip (Shift-JIS / Windows-31J).
+        let jp_bytes = CharsetId::Cp932.encode_wire_str("あいうえお アイウエオ");
+        assert_eq!(
+            CharsetId::Cp932.decode_wire_sql(&jp_bytes),
+            "あいうえお アイウエオ"
+        );
+        // Unmappable characters must be replaced with `?`, never HTML entities.
+        assert_eq!(CharsetId::Latin1.encode_wire_str("日本語").as_ref(), b"???");
+        assert_eq!(CharsetId::Cp932.encode_wire_str("a😀b").as_ref(), b"a?b");
+        assert_eq!(
+            CharsetId::Latin1.encode_wire_str("€Å").as_ref(),
+            &[0x80, 0xC5]
         );
     }
 }

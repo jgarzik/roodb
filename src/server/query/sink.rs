@@ -118,6 +118,10 @@ pub trait ResponseSink: Send + Sync + 'static {
     /// send warnings another way ignore it.
     fn set_warnings(&mut self, _count: u16) {}
 
+    /// Update the wire result character set (`@@SESSION.character_set_results`)
+    /// used to transcode outbound text result cells.
+    fn set_result_charset(&mut self, _charset: Option<crate::collation::CharsetId>) {}
+
     /// Bytes encoded but not yet written to the client.
     fn buffered_bytes(&self) -> usize;
 

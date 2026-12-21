@@ -18,6 +18,16 @@ use super::packet::encode_length_encoded_int;
 ///   [null_bitmap]  (num_columns + 7 + 2) / 8 bytes, offset=2
 ///   [values]  binary-encoded column values (non-null only)
 pub fn encode_binary_row(row: &Row, columns: &[OutputColumn]) -> Vec<u8> {
+    encode_binary_row_with_charset(row, columns, None)
+}
+
+/// Encode a single row in binary result set format with optional
+/// `character_set_results` transcoding for non-binary string columns.
+pub fn encode_binary_row_with_charset(
+    row: &Row,
+    columns: &[OutputColumn],
+    result_charset: Option<crate::collation::CharsetId>,
+) -> Vec<u8> {
     let num_cols = columns.len();
     let null_bitmap_len = (num_cols + 7 + 2) / 8;
 
@@ -39,12 +49,44 @@ pub fn encode_binary_row(row: &Row, columns: &[OutputColumn]) -> Vec<u8> {
             let bit_idx = bit_pos % 8;
             buf[bitmap_start + byte_idx] |= 1 << bit_idx;
         } else {
-            let dt = if i < columns.len() {
-                &columns[i].data_type
-            } else {
-                // Fallback: infer from datum
-                &DataType::Varchar(255)
-            };
+            let col = columns.get(i);
+            match datum {
+                Datum::String(s) => {
+                    let is_binary_col =
+                        col.is_some_and(|c| c.collation == crate::collation::CollationId::Binary);
+                    if !is_binary_col {
+                        let effective_cs = match result_charset {
+                            Some(cs) => Some(cs),
+                            None => col.map(|c| c.collation.charset()),
+                        };
+                        if let Some(
+                            cs @ (crate::collation::CharsetId::Cp932
+                            | crate::collation::CharsetId::Latin1),
+                        ) = effective_cs
+                        {
+                            let encoded = cs.encode_wire_str(s);
+                            buf.extend_from_slice(&encode_length_encoded_int(encoded.len() as u64));
+                            buf.extend_from_slice(&encoded);
+                            continue;
+                        }
+                    }
+                }
+                Datum::Json(v) => {
+                    if let Some(
+                        cs @ (crate::collation::CharsetId::Cp932
+                        | crate::collation::CharsetId::Latin1),
+                    ) = result_charset
+                    {
+                        let json_text = crate::executor::json::format_mysql_json(v);
+                        let encoded = cs.encode_wire_str(&json_text);
+                        buf.extend_from_slice(&encode_length_encoded_int(encoded.len() as u64));
+                        buf.extend_from_slice(&encoded);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            let dt = col.map(|c| &c.data_type).unwrap_or(&DataType::Varchar(255));
             buf.extend_from_slice(&datum_to_binary(datum, dt));
         }
     }

@@ -411,6 +411,7 @@ impl Update {
                     col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
+                        table_name: Some(self.table.table.as_str()),
                         row_num: 1,
                         sql_mode,
                         ignore: self.ignore,
@@ -515,6 +516,7 @@ impl Update {
                     col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
+                        table_name: Some(self.table.table.as_str()),
                         row_num: matched_row_num,
                         sql_mode,
                         ignore: self.ignore,
@@ -942,6 +944,7 @@ impl Update {
                     col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
+                        table_name: Some(self.table.table.as_str()),
                         row_num: warn_row_num,
                         sql_mode,
                         ignore: self.ignore,

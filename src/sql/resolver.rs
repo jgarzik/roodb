@@ -1809,8 +1809,15 @@ impl<'a> Resolver<'a> {
         };
         reject_info_schema_write(&raw_table)?;
 
-        let (table, table_def, view_security, _view_filter, view_col_map, view_col_order) =
-            self.resolve_updatable_target_ordered(&raw_table, "INSERT")?;
+        let (
+            table,
+            table_def,
+            view_security,
+            _view_filter,
+            view_col_map,
+            view_col_order,
+            view_checks,
+        ) = self.resolve_updatable_target_ordered(&raw_table, "INSERT")?;
         reject_info_schema_write(&table)?;
         self.record_temp_open(&table, &table.table)?;
 
@@ -1869,6 +1876,7 @@ impl<'a> Resolver<'a> {
                 table_def,
                 view_security,
                 view_col_map.as_ref(),
+                view_checks,
             );
         }
 
@@ -1979,6 +1987,7 @@ impl<'a> Resolver<'a> {
                     replace: insert.replace_into,
                     on_duplicate,
                     view_security,
+                    view_checks,
                 });
             }
             None => return Err(SqlError::Unsupported("INSERT without VALUES".to_string())),
@@ -2191,6 +2200,7 @@ impl<'a> Resolver<'a> {
             replace: insert.replace_into,
             on_duplicate,
             view_security,
+            view_checks,
         })
     }
 
@@ -2365,6 +2375,7 @@ impl<'a> Resolver<'a> {
 
     /// Resolve INSERT/REPLACE ... SET syntax (MySQL-specific)
     /// Converts SET a=1, b=2 to equivalent VALUES form
+    #[allow(clippy::too_many_arguments)]
     fn resolve_insert_set(
         &self,
         insert: &sp::Insert,
@@ -2373,6 +2384,7 @@ impl<'a> Resolver<'a> {
         table_def: &crate::catalog::TableDef,
         view_security: Option<crate::planner::logical::ViewSecurity>,
         view_col_map: Option<&HashMap<String, ViewColTarget>>,
+        view_checks: Vec<(String, ResolvedExpr)>,
     ) -> SqlResult<ResolvedStatement> {
         let mut scope = Scope::new();
         if let Some(map) = view_col_map {
@@ -2514,6 +2526,7 @@ impl<'a> Resolver<'a> {
             replace: insert.replace_into,
             on_duplicate,
             view_security,
+            view_checks,
         })
     }
 
@@ -2571,6 +2584,67 @@ impl<'a> Resolver<'a> {
     /// Resolve a DML target name to its underlying base table, unwrapping simple
     /// single-table updatable views and refusing non-updatable views with MySQL
     /// error 1288 (UPDATE/DELETE) or 1471 (INSERT).
+    /// Return whether a view's `SELECT` definition is updatable according to
+    /// MySQL 8.0 rules (used to reject `WITH CHECK OPTION` on non-updatable
+    /// views with MySQL error 1368).
+    pub fn is_view_query_updatable(
+        &self,
+        stmt: &sp::Statement,
+        resolved: &ResolvedStatement,
+    ) -> bool {
+        let sp::Statement::Query(query) = stmt else {
+            return false;
+        };
+        if query.limit_clause.is_some() || query.with.is_some() {
+            return false;
+        }
+        let sp::SetExpr::Select(select) = query.body.as_ref() else {
+            return false;
+        };
+        if select.distinct.is_some()
+            || select.having.is_some()
+            || !matches!(&select.group_by, sp::GroupByExpr::Expressions(v, _) if v.is_empty())
+            || select.from.len() != 1
+            || !select.from[0].joins.is_empty()
+        {
+            return false;
+        }
+        let sp::TableFactor::Table { name, .. } = &select.from[0].relation else {
+            return false;
+        };
+        let ResolvedStatement::Select(resolved_sel) = resolved else {
+            return false;
+        };
+        let has_agg_or_win = resolved_sel.columns.iter().any(|item| match item {
+            ResolvedSelectItem::Expr { expr, .. } => expr_has_aggregate_or_window(expr),
+            ResolvedSelectItem::Columns(_) => false,
+        });
+        if has_agg_or_win {
+            return false;
+        }
+        // Require at least one direct base-table column in the projection
+        // (rejecting constant-only or derived-expression-only views).
+        let has_updatable_col = resolved_sel.columns.iter().any(|item| match item {
+            ResolvedSelectItem::Columns(_) => true,
+            ResolvedSelectItem::Expr { expr, .. } => matches!(expr, ResolvedExpr::Column(_)),
+        });
+        if !has_updatable_col {
+            return false;
+        }
+        // Verify the referenced table/view is itself an updatable base table or view.
+        let Ok(target_name) = self.canonical(name) else {
+            return false;
+        };
+        if crate::catalog::info_schema::is_virtual_table(&target_name) {
+            return false;
+        }
+        if self.table(&target_name).is_some() {
+            return true;
+        }
+        self.resolve_updatable_target(&target_name, "UPDATE")
+            .is_ok()
+    }
+
     #[allow(clippy::type_complexity)]
     fn resolve_updatable_target(
         &self,
@@ -2583,7 +2657,7 @@ impl<'a> Resolver<'a> {
         Option<ResolvedExpr>,
         Option<HashMap<String, ViewColTarget>>,
     )> {
-        let (base, def, sec, filter, map, _order) =
+        let (base, def, sec, filter, map, _order, _checks) =
             self.resolve_updatable_target_ordered(target_name, verb)?;
         Ok((base, def, sec, filter, map))
     }
@@ -2600,9 +2674,10 @@ impl<'a> Resolver<'a> {
         Option<ResolvedExpr>,
         Option<HashMap<String, ViewColTarget>>,
         Option<Vec<(String, ViewColTarget)>>,
+        Vec<(String, ResolvedExpr)>,
     )> {
         if let Some(def) = self.table(target_name) {
-            return Ok((target_name.clone(), def, None, None, None, None));
+            return Ok((target_name.clone(), def, None, None, None, None, Vec::new()));
         }
 
         if let Some(view_def) = self.catalog.get_view(target_name) {
@@ -2689,8 +2764,15 @@ impl<'a> Resolver<'a> {
                 warnings: RefCell::new(Vec::new()),
             };
             let canonical_inner = view_resolver.canonical(inner_name)?;
-            let (base_name, base_def, _inner_sec, inner_filter, inner_map, inner_order) =
-                view_resolver.resolve_updatable_target_ordered(&canonical_inner, verb)?;
+            let (
+                base_name,
+                base_def,
+                _inner_sec,
+                inner_filter,
+                inner_map,
+                inner_order,
+                mut view_checks,
+            ) = view_resolver.resolve_updatable_target_ordered(&canonical_inner, verb)?;
             for u in view_resolver.used.borrow().iter() {
                 self.used.borrow_mut().push(u.clone());
             }
@@ -2779,7 +2861,7 @@ impl<'a> Resolver<'a> {
                 .as_ref()
                 .map(|e| view_resolver.resolve_expr(e, &scope))
                 .transpose()?;
-            let combined_filter = match (inner_filter, this_filter) {
+            let combined_filter = match (inner_filter.clone(), this_filter.clone()) {
                 (Some(a), Some(b)) => Some(ResolvedExpr::BinaryOp {
                     op: BinaryOp::And,
                     left: Box::new(a),
@@ -2790,6 +2872,21 @@ impl<'a> Resolver<'a> {
                 (None, None) => None,
             };
 
+            let qualified_view = format!("{}.{}", view_def.name.database, view_def.name.table);
+            match view_def.check_option {
+                crate::catalog::ViewCheckOption::None => {}
+                crate::catalog::ViewCheckOption::Local => {
+                    if let Some(f) = this_filter {
+                        view_checks.push((qualified_view, f));
+                    }
+                }
+                crate::catalog::ViewCheckOption::Cascaded => {
+                    if let Some(f) = combined_filter.clone() {
+                        view_checks.push((qualified_view, f));
+                    }
+                }
+            }
+
             return Ok((
                 base_name,
                 base_def,
@@ -2797,6 +2894,7 @@ impl<'a> Resolver<'a> {
                 combined_filter,
                 Some(col_map),
                 Some(col_order),
+                view_checks,
             ));
         }
 
@@ -2850,8 +2948,15 @@ impl<'a> Resolver<'a> {
         };
         reject_info_schema_write(&raw_table_name)?;
 
-        let (table_name, table_def, view_security, view_filter, view_col_map) =
-            self.resolve_updatable_target(&raw_table_name, "UPDATE")?;
+        let (
+            table_name,
+            table_def,
+            view_security,
+            view_filter,
+            view_col_map,
+            _view_order,
+            view_checks,
+        ) = self.resolve_updatable_target_ordered(&raw_table_name, "UPDATE")?;
         let update_display = target_alias.as_deref().unwrap_or(&table_name.table);
         self.record_temp_open(&table_name, update_display)?;
         reject_info_schema_write(&table_name)?;
@@ -3011,6 +3116,7 @@ impl<'a> Resolver<'a> {
             index_hints: resolved_hints,
             ignore,
             view_security,
+            view_checks,
         })
     }
 
@@ -3224,6 +3330,7 @@ impl<'a> Resolver<'a> {
                 Option<HashMap<String, ViewColTarget>>,
             ),
         > = HashMap::new();
+        let mut target_view_checks: HashMap<usize, Vec<(String, ResolvedExpr)>> = HashMap::new();
         for &f_idx in &target_factor_indices {
             let meta = &metas[f_idx];
             if meta.is_derived {
@@ -3247,9 +3354,13 @@ impl<'a> Resolver<'a> {
                 )
             })?;
             reject_info_schema_write(raw_name)?;
-            let res = self.resolve_updatable_target(raw_name, "UPDATE")?;
-            reject_info_schema_write(&res.0)?;
-            unwrapped.insert(f_idx, res);
+            let (base, def, sec, filter, map, _order, checks) =
+                self.resolve_updatable_target_ordered(raw_name, "UPDATE")?;
+            reject_info_schema_write(&base)?;
+            unwrapped.insert(f_idx, (base, def, sec, filter, map));
+            if !checks.is_empty() {
+                target_view_checks.insert(f_idx, checks);
+            }
         }
 
         // Enforce MySQL 1706 (ER_MULTI_UPDATE_KEY_CONFLICT):
@@ -3377,6 +3488,7 @@ impl<'a> Resolver<'a> {
                         .or_else(|| Some(meta.effective_alias.clone())),
                     columns: cols,
                     inner_query: None,
+                    json_table: None,
                     index_hints: hints,
                     view_security: vs.clone(),
                     include_storage_key: true,
@@ -3546,6 +3658,7 @@ impl<'a> Resolver<'a> {
                 key_col_index,
                 assignments: per_target_assigns.remove(&f_idx).unwrap_or_default(),
                 view_security: vs.clone(),
+                view_checks: target_view_checks.remove(&f_idx).unwrap_or_default(),
             });
         }
 
@@ -3988,6 +4101,7 @@ impl<'a> Resolver<'a> {
                         .or_else(|| Some(meta.effective_alias.clone())),
                     columns: cols,
                     inner_query: None,
+                    json_table: None,
                     index_hints: hints,
                     view_security: vs.clone(),
                     include_storage_key: true,
@@ -4276,6 +4390,7 @@ impl<'a> Resolver<'a> {
                                     alias: Some(cte_name.clone()),
                                     columns,
                                     inner_query: Some(Box::new(rec_cte)),
+                                    json_table: None,
                                     index_hints: Vec::new(),
                                     view_security: None,
                                     include_storage_key: false,
@@ -4369,6 +4484,7 @@ impl<'a> Resolver<'a> {
                 alias: Some("__paren_subquery".to_string()),
                 columns: cols_meta,
                 inner_query: Some(Box::new(rq)),
+                json_table: None,
                 index_hints: Vec::new(),
                 view_security: None,
                 include_storage_key: false,
@@ -5193,18 +5309,32 @@ impl<'a> Resolver<'a> {
                                 table_with_joins, ..
                             } if !table_with_joins.joins.is_empty()
                         );
-                    if i > 0 && has_joins {
+                    // Flatten comma-separated `JSON_TABLE(...) [INNER|CROSS|LEFT] JOIN ...`
+                    // directly into `flat_from` so `JSON_TABLE` can laterally reference
+                    // preceding comma-joined tables without losing LEFT JOIN semantics
+                    // (only RIGHT/FULL joins inside the subtree could NULL-pad earlier tables).
+                    let mut preview_joins = Vec::new();
+                    let preview_base = unwrap_nested_join(twj, &mut preview_joins);
+                    let flatten_jt_comma =
+                        matches!(preview_base, sp::TableFactor::JsonTable { .. })
+                            && !preview_joins.iter().any(|j| {
+                                matches!(
+                                    j.join_operator,
+                                    sp::JoinOperator::Right(_)
+                                        | sp::JoinOperator::RightOuter(_)
+                                        | sp::JoinOperator::FullOuter(_)
+                                )
+                            });
+                    if i > 0 && has_joins && !flatten_jt_comma {
                         deferred_comma_subtrees.push(twj);
                     } else {
-                        let mut joins = Vec::new();
-                        let base = unwrap_nested_join(twj, &mut joins);
-                        flat_from.push((base, joins));
+                        flat_from.push((preview_base, preview_joins));
                     }
                 }
 
                 let mut resolved_from = Vec::with_capacity(flat_from.len());
                 for (relation, _) in &flat_from {
-                    let table_ref = self.resolve_table_factor(relation)?;
+                    let table_ref = self.resolve_table_factor_in_scope(relation, Some(&scope))?;
                     let alias = table_ref
                         .alias
                         .clone()
@@ -5213,17 +5343,19 @@ impl<'a> Resolver<'a> {
                     // MySQL DUAL pseudo-table: SELECT expr FROM DUAL is same as SELECT expr
                     if table_ref.name.eq_ignore_ascii_case("dual")
                         && table_ref.inner_query.is_none()
+                        && table_ref.json_table.is_none()
                     {
                         continue;
                     }
 
                     if table_ref.inner_query.is_some()
+                        || table_ref.json_table.is_some()
                         || table_ref
                             .table
                             .as_ref()
                             .is_some_and(crate::catalog::info_schema::is_virtual_table)
                     {
-                        // Derived table, view, or virtual information_schema table
+                        // Derived table, JSON_TABLE, view, or virtual information_schema table
                         let db = table_ref
                             .table
                             .as_ref()
@@ -5302,15 +5434,22 @@ impl<'a> Resolver<'a> {
                             } => &table_with_joins.relation,
                             other => other,
                         };
-                        let table_ref = self.resolve_table_factor(join_relation)?;
+                        let lateral = if matches!(join_type, JoinType::Right | JoinType::Full) {
+                            None
+                        } else {
+                            Some(&scope)
+                        };
+                        let table_ref =
+                            self.resolve_table_factor_in_scope(join_relation, lateral)?;
 
                         let alias = table_ref
                             .alias
                             .clone()
                             .unwrap_or_else(|| table_ref.name.clone());
 
-                        // For views (inner_query set) or virtual information_schema tables, use columns directly
+                        // For views (inner_query set), JSON_TABLE, or virtual information_schema tables, use columns directly
                         if table_ref.inner_query.is_some()
+                            || table_ref.json_table.is_some()
                             || table_ref
                                 .table
                                 .as_ref()
@@ -5692,8 +5831,16 @@ impl<'a> Resolver<'a> {
         Ok(())
     }
 
-    /// Resolve a TableFactor (physical table, view, or derived table)
+    /// Resolve a TableFactor (physical table, view, derived table, or JSON_TABLE)
     fn resolve_table_factor(&self, table: &sp::TableFactor) -> SqlResult<ResolvedTableRef> {
+        self.resolve_table_factor_in_scope(table, None)
+    }
+
+    fn resolve_table_factor_in_scope(
+        &self,
+        table: &sp::TableFactor,
+        lateral_scope: Option<&Scope>,
+    ) -> SqlResult<ResolvedTableRef> {
         match table {
             sp::TableFactor::Table {
                 name,
@@ -5724,6 +5871,7 @@ impl<'a> Resolver<'a> {
                         alias: alias_name,
                         columns: vec![],
                         inner_query: None,
+                        json_table: None,
                         index_hints: Vec::new(),
                         view_security: None,
                         include_storage_key: false,
@@ -5747,6 +5895,7 @@ impl<'a> Resolver<'a> {
                             alias: alias_name,
                             columns,
                             inner_query: Some(Box::new(cte_query.clone())),
+                            json_table: None,
                             index_hints: Vec::new(),
                             view_security: None,
                             include_storage_key: false,
@@ -5787,6 +5936,7 @@ impl<'a> Resolver<'a> {
                             })
                             .collect(),
                         inner_query: None,
+                        json_table: None,
                         index_hints: Vec::new(),
                         view_security: None,
                         include_storage_key: false,
@@ -5858,6 +6008,7 @@ impl<'a> Resolver<'a> {
                             })
                             .collect(),
                         inner_query: None,
+                        json_table: None,
                         index_hints: resolved_hints,
                         view_security: None,
                         include_storage_key: false,
@@ -5967,6 +6118,7 @@ impl<'a> Resolver<'a> {
                             alias: Some(effective_alias),
                             columns,
                             inner_query: Some(Box::new(inner_query)),
+                            json_table: None,
                             index_hints: Vec::new(),
                             view_security: Some(view_security),
                             include_storage_key: false,
@@ -5996,6 +6148,68 @@ impl<'a> Resolver<'a> {
                     alias: Some(alias_name),
                     columns,
                     inner_query: Some(Box::new(inner_query)),
+                    json_table: None,
+                    index_hints: Vec::new(),
+                    view_security: None,
+                    include_storage_key: false,
+                    unique_not_null_keys: Vec::new(),
+                    scan_lock: None,
+                })
+            }
+            // JSON_TABLE(expr, path COLUMNS (...)) [AS] alias
+            sp::TableFactor::JsonTable {
+                json_expr,
+                json_path,
+                columns,
+                alias,
+            } => {
+                let alias_name = alias
+                    .as_ref()
+                    .map(|a| a.name.value.clone())
+                    .ok_or_else(|| {
+                        SqlError::mysql(3667, "42000", "Every table function must have an alias.")
+                    })?;
+                let root_path = match json_path {
+                    sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s) => {
+                        s.clone()
+                    }
+                    _ => {
+                        return Err(SqlError::mysql(
+                            3143,
+                            "42000",
+                            "Invalid JSON path expression. The error is around character position 1.",
+                        ));
+                    }
+                };
+                if crate::executor::json::parse_json_path(&root_path).is_none() {
+                    return Err(SqlError::mysql(
+                        3143,
+                        "42000",
+                        "Invalid JSON path expression. The error is around character position 1.",
+                    ));
+                }
+                let empty_scope = Scope::new();
+                let expr_scope = lateral_scope.unwrap_or(&empty_scope);
+                let resolved_json_expr = self.resolve_expr(json_expr, expr_scope)?;
+
+                let mut seen_names = std::collections::HashSet::new();
+                let mut flat_cols = Vec::new();
+                let resolved_cols =
+                    self.resolve_json_table_columns(columns, &mut seen_names, &mut flat_cols)?;
+
+                let jt = crate::planner::logical::ResolvedJsonTable {
+                    alias: alias_name.clone(),
+                    json_expr: resolved_json_expr,
+                    root_path,
+                    columns: resolved_cols,
+                };
+                Ok(ResolvedTableRef {
+                    name: alias_name.clone(),
+                    table: None,
+                    alias: Some(alias_name),
+                    columns: flat_cols,
+                    inner_query: None,
+                    json_table: Some(Box::new(jt)),
                     index_hints: Vec::new(),
                     view_security: None,
                     include_storage_key: false,
@@ -6005,6 +6219,199 @@ impl<'a> Resolver<'a> {
             }
             _ => Err(SqlError::Unsupported("Complex table reference".to_string())),
         }
+    }
+
+    fn resolve_json_table_columns(
+        &self,
+        cols: &[sp::JsonTableColumn],
+        seen_names: &mut std::collections::HashSet<String>,
+        flat_cols: &mut Vec<(String, DataType, bool, crate::collation::CollationId)>,
+    ) -> SqlResult<Vec<crate::planner::logical::ResolvedJsonTableColumn>> {
+        use crate::executor::json::{
+            convert_json_to_return_type, parse_json_path, parse_json_str_strict, JsonReturnType,
+        };
+        use crate::planner::logical::{JsonTableColErrorHandling, ResolvedJsonTableColumn};
+
+        let mut out = Vec::with_capacity(cols.len());
+        for col in cols {
+            match col {
+                sp::JsonTableColumn::ForOrdinality(ident) => {
+                    let name = ident.value.clone();
+                    let lower = name.to_ascii_lowercase();
+                    if !seen_names.insert(lower) {
+                        return Err(SqlError::mysql(
+                            1060,
+                            "42S21",
+                            format!("Duplicate column name '{name}'"),
+                        ));
+                    }
+                    flat_cols.push((
+                        name.clone(),
+                        DataType::BigIntUnsigned,
+                        false,
+                        crate::collation::CollationId::Binary,
+                    ));
+                    out.push(ResolvedJsonTableColumn::ForOrdinality { name });
+                }
+                sp::JsonTableColumn::Named(named) => {
+                    let name = named.name.value.clone();
+                    let lower = name.to_ascii_lowercase();
+                    if !seen_names.insert(lower) {
+                        return Err(SqlError::mysql(
+                            1060,
+                            "42S21",
+                            format!("Duplicate column name '{name}'"),
+                        ));
+                    }
+                    let path_str = match &named.path {
+                        sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s) => {
+                            s.clone()
+                        }
+                        _ => {
+                            return Err(SqlError::mysql(
+                                3143,
+                                "42000",
+                                "Invalid JSON path expression. The error is around character position 1.",
+                            ));
+                        }
+                    };
+                    if parse_json_path(&path_str).is_none() {
+                        return Err(SqlError::mysql(
+                            3143,
+                            "42000",
+                            "Invalid JSON path expression. The error is around character position 1.",
+                        ));
+                    }
+                    let (data_type, meta) =
+                        convert_data_type_with_meta(&named.r#type, false, &name)?;
+                    let return_type = if meta.is_year {
+                        JsonReturnType::Year
+                    } else {
+                        match &data_type {
+                            DataType::Json => JsonReturnType::Json,
+                            DataType::TinyInt
+                            | DataType::SmallInt
+                            | DataType::Int
+                            | DataType::BigInt => {
+                                if meta.unsigned {
+                                    JsonReturnType::Unsigned
+                                } else {
+                                    JsonReturnType::Signed
+                                }
+                            }
+                            DataType::BigIntUnsigned => JsonReturnType::Unsigned,
+                            DataType::Float => JsonReturnType::Float,
+                            DataType::Double => JsonReturnType::Double,
+                            DataType::Decimal { precision, scale } => JsonReturnType::Decimal {
+                                precision: *precision,
+                                scale: *scale,
+                            },
+                            DataType::Timestamp => match meta.temporal_kind {
+                                crate::catalog::TemporalKind::Date => JsonReturnType::Date,
+                                _ => JsonReturnType::DateTime(meta.fsp.unwrap_or(0)),
+                            },
+                            DataType::Blob => JsonReturnType::Binary(None),
+                            DataType::Varchar(n) => JsonReturnType::Char(Some(*n as usize)),
+                            DataType::Text => {
+                                if meta.text_kind == crate::catalog::TextKind::Time {
+                                    JsonReturnType::Time(meta.fsp.unwrap_or(0))
+                                } else {
+                                    JsonReturnType::Char(None)
+                                }
+                            }
+                            _ => JsonReturnType::Char(None),
+                        }
+                    };
+                    let convert_handling = |h: &Option<sp::JsonTableColumnErrorHandling>| -> SqlResult<JsonTableColErrorHandling> {
+                        match h {
+                            None | Some(sp::JsonTableColumnErrorHandling::Null) => {
+                                Ok(JsonTableColErrorHandling::Null)
+                            }
+                            Some(sp::JsonTableColumnErrorHandling::Error) => {
+                                Ok(JsonTableColErrorHandling::Error)
+                            }
+                            Some(sp::JsonTableColumnErrorHandling::Default(val)) => {
+                                let def_str = match val {
+                                    sp::Value::SingleQuotedString(s)
+                                    | sp::Value::DoubleQuotedString(s) => s.clone(),
+                                    other => other.to_string(),
+                                };
+                                // MySQL 8.0 validates DEFAULT '<json>' at resolve time (ER_INVALID_DEFAULT 1067).
+                                let parsed_def = parse_json_str_strict(&def_str, 1, "json_table")
+                                    .map_err(|_| {
+                                        SqlError::mysql(
+                                            1067,
+                                            "42000",
+                                            format!("Invalid default value for '{name}'"),
+                                        )
+                                    })?;
+                                convert_json_to_return_type(&parsed_def, &return_type, false)
+                                    .and_then(|d| {
+                                        crate::executor::json_table::check_column_data_type_bounds(
+                                            d,
+                                            &data_type,
+                                            &return_type,
+                                        )
+                                    })
+                                    .map_err(|_| {
+                                        SqlError::mysql(
+                                            1067,
+                                            "42000",
+                                            format!("Invalid default value for '{name}'"),
+                                        )
+                                    })?;
+                                Ok(JsonTableColErrorHandling::Default(def_str))
+                            }
+                        }
+                    };
+                    let on_empty = convert_handling(&named.on_empty)?;
+                    let on_error = convert_handling(&named.on_error)?;
+                    let col_collation = match data_type {
+                        DataType::Varchar(_) | DataType::Text => self.connection_collation,
+                        _ => crate::collation::CollationId::Binary,
+                    };
+                    flat_cols.push((name.clone(), data_type.clone(), true, col_collation));
+                    out.push(ResolvedJsonTableColumn::Named {
+                        name,
+                        data_type,
+                        type_meta: meta,
+                        return_type,
+                        path: path_str,
+                        exists: named.exists,
+                        on_empty,
+                        on_error,
+                    });
+                }
+                sp::JsonTableColumn::Nested(nested) => {
+                    let path_str = match &nested.path {
+                        sp::Value::SingleQuotedString(s) | sp::Value::DoubleQuotedString(s) => {
+                            s.clone()
+                        }
+                        _ => {
+                            return Err(SqlError::mysql(
+                                3143,
+                                "42000",
+                                "Invalid JSON path expression. The error is around character position 1.",
+                            ));
+                        }
+                    };
+                    if parse_json_path(&path_str).is_none() {
+                        return Err(SqlError::mysql(
+                            3143,
+                            "42000",
+                            "Invalid JSON path expression. The error is around character position 1.",
+                        ));
+                    }
+                    let child_cols =
+                        self.resolve_json_table_columns(&nested.columns, seen_names, flat_cols)?;
+                    out.push(ResolvedJsonTableColumn::Nested {
+                        path: path_str,
+                        columns: child_cols,
+                    });
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Resolve SELECT item
@@ -6052,7 +6459,19 @@ impl<'a> Resolver<'a> {
                     _ => {
                         if let Some(raw) = raw_text {
                             if !raw.is_empty() {
-                                Some(raw.to_string())
+                                // MySQL 8.0 truncates auto-generated unnamed expression
+                                // column headers at 255 bytes (`MAX_ALIAS_NAME - 1`).
+                                const MAX_UNNAMED_ALIAS_BYTES: usize = 255;
+                                let truncated = if raw.len() <= MAX_UNNAMED_ALIAS_BYTES {
+                                    raw.to_string()
+                                } else {
+                                    let mut end = MAX_UNNAMED_ALIAS_BYTES;
+                                    while end > 0 && !raw.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    raw[..end].to_string()
+                                };
+                                Some(truncated)
                             } else {
                                 None
                             }
@@ -7034,7 +7453,7 @@ impl<'a> Resolver<'a> {
 
                 // MySQL 8.0 grammar requires the path argument of JSON_VALUE to be
                 // a string literal (e.g. `JSON_VALUE('{}', NULL)` is error 1064).
-                if name == "JSON_VALUE"
+                if (name == "JSON_VALUE" || name == "_ROODB_JSON_VALUE")
                     && args
                         .get(1)
                         .is_some_and(|a| !matches!(a, ResolvedExpr::Literal(Literal::String(_))))
@@ -7043,6 +7462,16 @@ impl<'a> Resolver<'a> {
                         "You have an error in your SQL syntax; JSON_VALUE path must be a string literal"
                             .to_string(),
                     ));
+                }
+                if name == "_ROODB_JSON_VALUE" {
+                    if let Some(ResolvedExpr::Literal(Literal::String(spec))) = args.get(2) {
+                        if let Err(crate::executor::ExecutorError::Mysql {
+                            code, message, ..
+                        }) = crate::executor::json::parse_json_return_type(spec)
+                        {
+                            return Err(SqlError::mysql(code, "42000", message));
+                        }
+                    }
                 }
 
                 // Validate collation compatibility across string-combining/comparing functions
@@ -7484,8 +7913,77 @@ impl<'a> Resolver<'a> {
                     })?;
                 self.warn_deprecated_charset_collation(Some(cs_name), None);
                 let inner = self.resolve_expr(value, scope)?;
+                let decoded = if matches!(
+                    cs,
+                    crate::collation::CharsetId::Ucs2
+                        | crate::collation::CharsetId::Utf16
+                        | crate::collation::CharsetId::Utf16le
+                        | crate::collation::CharsetId::Utf32
+                        | crate::collation::CharsetId::Cp932
+                ) {
+                    if let ResolvedExpr::Literal(Literal::Blob(ref b)) = inner {
+                        let s = match cs {
+                            crate::collation::CharsetId::Ucs2
+                            | crate::collation::CharsetId::Utf16 => {
+                                let padded: std::borrow::Cow<'_, [u8]> = if b.len() % 2 == 1 {
+                                    let mut v = Vec::with_capacity(b.len() + 1);
+                                    v.push(0);
+                                    v.extend_from_slice(b);
+                                    std::borrow::Cow::Owned(v)
+                                } else {
+                                    std::borrow::Cow::Borrowed(b)
+                                };
+                                encoding_rs::UTF_16BE
+                                    .decode_without_bom_handling(&padded)
+                                    .0
+                                    .into_owned()
+                            }
+                            crate::collation::CharsetId::Utf16le => {
+                                let padded: std::borrow::Cow<'_, [u8]> = if b.len() % 2 == 1 {
+                                    let mut v = Vec::with_capacity(b.len() + 1);
+                                    v.push(0);
+                                    v.extend_from_slice(b);
+                                    std::borrow::Cow::Owned(v)
+                                } else {
+                                    std::borrow::Cow::Borrowed(b)
+                                };
+                                encoding_rs::UTF_16LE
+                                    .decode_without_bom_handling(&padded)
+                                    .0
+                                    .into_owned()
+                            }
+                            crate::collation::CharsetId::Utf32 => {
+                                let pad = (4 - (b.len() % 4)) % 4;
+                                let padded: std::borrow::Cow<'_, [u8]> = if pad > 0 {
+                                    let mut v = Vec::with_capacity(b.len() + pad);
+                                    v.resize(pad, 0);
+                                    v.extend_from_slice(b);
+                                    std::borrow::Cow::Owned(v)
+                                } else {
+                                    std::borrow::Cow::Borrowed(b)
+                                };
+                                let mut out = String::new();
+                                for &chunk in padded.as_chunks::<4>().0 {
+                                    let cp = u32::from_be_bytes(chunk);
+                                    out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                                }
+                                out
+                            }
+                            crate::collation::CharsetId::Cp932 => encoding_rs::SHIFT_JIS
+                                .decode_without_bom_handling(b)
+                                .0
+                                .into_owned(),
+                            _ => unreachable!(),
+                        };
+                        ResolvedExpr::Literal(Literal::String(s))
+                    } else {
+                        inner
+                    }
+                } else {
+                    inner
+                };
                 Ok(ResolvedExpr::Collate {
-                    expr: Box::new(inner),
+                    expr: Box::new(decoded),
                     collation: cs.default_collation(),
                     coercibility: crate::collation::Coercibility::Coercible,
                 })
@@ -7829,8 +8327,26 @@ impl<'a> Resolver<'a> {
                             "'utf8' is currently an alias for the character set UTF8MB3, but will be an alias for UTF8MB4 in a future release. Please consider using UTF8MB4 in order to be unambiguous.",
                         );
                     }
+                    let converted = if cs == crate::collation::CharsetId::Binary {
+                        ResolvedExpr::Cast {
+                            expr: Box::new(resolved_expr),
+                            target_type: DataType::Blob,
+                        }
+                    } else {
+                        ResolvedExpr::Function {
+                            name: "_ROODB_CONVERT_USING".to_string(),
+                            args: vec![
+                                resolved_expr,
+                                ResolvedExpr::Literal(Literal::String(cs_name)),
+                            ],
+                            distinct: false,
+                            result_type: DataType::Text,
+                            separator: None,
+                            order_by: Vec::new(),
+                        }
+                    };
                     Ok(ResolvedExpr::Collate {
-                        expr: Box::new(resolved_expr),
+                        expr: Box::new(converted),
                         collation: cs.default_collation(),
                         coercibility: crate::collation::Coercibility::Implicit,
                     })
@@ -8488,12 +9004,13 @@ impl<'a> Resolver<'a> {
             None => Scope::new(),
         };
 
-        let base_ref = self.resolve_table_factor(base_factor)?;
+        let base_ref = self.resolve_table_factor_in_scope(base_factor, Some(&inner_scope))?;
         let base_alias = base_ref
             .alias
             .clone()
             .unwrap_or_else(|| base_ref.name.clone());
         if base_ref.inner_query.is_some()
+            || base_ref.json_table.is_some()
             || base_ref
                 .table
                 .as_ref()
@@ -8552,9 +9069,15 @@ impl<'a> Resolver<'a> {
                     } => &table_with_joins.relation,
                     other => other,
                 };
-                let tr = self.resolve_table_factor(rel)?;
+                let lateral = if matches!(join_type, JoinType::Right | JoinType::Full) {
+                    None
+                } else {
+                    Some(&inner_scope)
+                };
+                let tr = self.resolve_table_factor_in_scope(rel, lateral)?;
                 let alias = tr.alias.clone().unwrap_or_else(|| tr.name.clone());
                 if tr.inner_query.is_some()
+                    || tr.json_table.is_some()
                     || tr
                         .table
                         .as_ref()
@@ -8632,6 +9155,7 @@ impl<'a> Resolver<'a> {
             alias: None,
             columns: cols_meta,
             inner_query: Some(Box::new(ResolvedQuery::Select(Box::new(inner_select)))),
+            json_table: None,
             index_hints: Vec::new(),
             view_security: None,
             include_storage_key: false,
@@ -12968,6 +13492,7 @@ fn native_arity(upper: &str) -> Option<(usize, usize)> {
 
         // 2..=4 arguments
         "JSON_VALUE" => (2, 4),
+        "_ROODB_JSON_VALUE" => (7, 7),
 
         // 2..=5 / 2..=6 arguments
         "REGEXP_SUBSTR" => (2, 5),
@@ -13119,6 +13644,29 @@ fn infer_function_result_type(name: &str, args: &[ResolvedExpr]) -> SqlResult<Da
         | "JSON_SEARCH"
         | "JSON_PRETTY" => Ok(DataType::Json),
         "JSON_QUOTE" | "JSON_UNQUOTE" | "JSON_TYPE" | "JSON_VALUE" => Ok(DataType::Text),
+        "_ROODB_JSON_VALUE" => {
+            let spec = match args.get(2) {
+                Some(ResolvedExpr::Literal(Literal::String(s))) => s.as_str(),
+                _ => "",
+            };
+            use crate::executor::json::{parse_json_return_type, JsonReturnType};
+            match parse_json_return_type(spec) {
+                Ok(JsonReturnType::Json) => Ok(DataType::Json),
+                Ok(JsonReturnType::Signed) => Ok(DataType::BigInt),
+                Ok(JsonReturnType::Unsigned) => Ok(DataType::BigIntUnsigned),
+                Ok(JsonReturnType::Float) => Ok(DataType::Float),
+                Ok(JsonReturnType::Double) => Ok(DataType::Double),
+                Ok(JsonReturnType::Decimal { precision, scale }) => {
+                    Ok(DataType::Decimal { precision, scale })
+                }
+                Ok(JsonReturnType::Date) => Ok(DataType::Text),
+                Ok(JsonReturnType::DateTime(_)) => Ok(DataType::Timestamp),
+                Ok(JsonReturnType::Year) => Ok(DataType::SmallInt),
+                Ok(JsonReturnType::Binary(_)) => Ok(DataType::Blob),
+                Ok(JsonReturnType::Char(Some(n))) => Ok(DataType::Varchar(n as u32)),
+                _ => Ok(DataType::Text),
+            }
+        }
         "JSON_VALID" | "JSON_CONTAINS" | "JSON_CONTAINS_PATH" | "JSON_OVERLAPS" | "JSON_LENGTH"
         | "JSON_DEPTH" | "JSON_STORAGE_SIZE" | "JSON_STORAGE_FREE" => Ok(DataType::BigInt),
         "JSON_SCHEMA_VALID" | "JSON_SCHEMA_VALIDATION_REPORT" => {

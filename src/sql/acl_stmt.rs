@@ -1208,6 +1208,197 @@ fn parse_show_privileges(cur: &mut Cursor<'_>) -> Result<AclStatement, String> {
     Ok(AclStatement::ShowPrivileges)
 }
 
+/// Return `true` if `sql` begins (after optional leading comments/whitespace)
+/// with `CREATE [OR REPLACE] [ALGORITHM=...] [DEFINER=...] [SQL SECURITY ...] VIEW`.
+pub fn starts_with_create_view(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    let mut saw_create = false;
+    while i < bytes.len() {
+        if let Some(next) = skip_comment_at(bytes, i) {
+            i = next;
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        if matches!(bytes[i], b'\'' | b'"' | b'`') {
+            let q = bytes[i];
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && q != b'`' {
+                    i += 2;
+                } else if bytes[i] == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                    } else {
+                        i += 1;
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let word = &sql[start..i];
+            if !saw_create {
+                if word.eq_ignore_ascii_case("CREATE") {
+                    saw_create = true;
+                    continue;
+                }
+                return false;
+            }
+            if word.eq_ignore_ascii_case("VIEW") {
+                return true;
+            }
+            if word.eq_ignore_ascii_case("TABLE")
+                || word.eq_ignore_ascii_case("INDEX")
+                || word.eq_ignore_ascii_case("DATABASE")
+                || word.eq_ignore_ascii_case("SCHEMA")
+                || word.eq_ignore_ascii_case("TRIGGER")
+                || word.eq_ignore_ascii_case("PROCEDURE")
+                || word.eq_ignore_ascii_case("FUNCTION")
+                || word.eq_ignore_ascii_case("USER")
+                || word.eq_ignore_ascii_case("ROLE")
+                || word.eq_ignore_ascii_case("AS")
+                || word.eq_ignore_ascii_case("SELECT")
+            {
+                return false;
+            }
+            continue;
+        }
+        if bytes[i] == b'(' {
+            return false;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Verify that `bytes[from..to]` contains only whitespace and SQL comments.
+fn is_only_ws_or_comments(bytes: &[u8], from: usize, to: usize) -> bool {
+    let mut i = from;
+    while i < to {
+        if let Some(next) = skip_comment_at(bytes, i) {
+            i = next.min(to);
+            continue;
+        }
+        if bytes[i].is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        return false;
+    }
+    true
+}
+
+/// Extract optional trailing `WITH [CASCADED | LOCAL] CHECK OPTION` clause from
+/// a `CREATE VIEW` or `ALTER VIEW` statement, returning `(check_option, stripped_sql)`.
+///
+/// Only strips when the clause appears at the end of the statement outside
+/// quotes and comments with only whitespace/comments between its keywords.
+pub fn extract_view_check_option(sql: &str) -> (crate::catalog::ViewCheckOption, String) {
+    use crate::catalog::ViewCheckOption;
+    let trimmed = sql.trim_end().trim_end_matches(';').trim_end();
+    // Quick bailout when "OPTION" does not appear at all (ASCII case-insensitive).
+    if trimmed.len() < 12
+        || !trimmed
+            .as_bytes()
+            .windows(6)
+            .any(|w| w.eq_ignore_ascii_case(b"OPTION"))
+    {
+        return (ViewCheckOption::None, sql.to_string());
+    }
+    // Tokenize words outside quotes and comments by scanning forward from start.
+    let bytes = trimmed.as_bytes();
+    let mut words: Vec<(usize, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(next) = skip_comment_at(bytes, i) {
+            i = next;
+            continue;
+        }
+        match bytes[i] {
+            b'\'' | b'"' | b'`' => {
+                let q = bytes[i];
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && q != b'`' {
+                        i += 2;
+                    } else if bytes[i] == q {
+                        if bytes.get(i + 1) == Some(&q) {
+                            i += 2;
+                        } else {
+                            i += 1;
+                            break;
+                        }
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let start = i;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                words.push((start, i));
+            }
+            _ => i += 1,
+        }
+    }
+    let n = words.len();
+    if n < 3 {
+        return (ViewCheckOption::None, sql.to_string());
+    }
+    let w = |idx: usize| &trimmed[words[idx].0..words[idx].1];
+    // Allow trailing whitespace/comments after OPTION, but no trailing punctuation/tokens.
+    if !is_only_ws_or_comments(bytes, words[n - 1].1, trimmed.len())
+        || !w(n - 1).eq_ignore_ascii_case("OPTION")
+        || !w(n - 2).eq_ignore_ascii_case("CHECK")
+        || !is_only_ws_or_comments(bytes, words[n - 2].1, words[n - 1].0)
+    {
+        return (ViewCheckOption::None, sql.to_string());
+    }
+    if w(n - 3).eq_ignore_ascii_case("WITH")
+        && is_only_ws_or_comments(bytes, words[n - 3].1, words[n - 2].0)
+    {
+        let cut = words[n - 3].0;
+        return (
+            ViewCheckOption::Cascaded,
+            trimmed[..cut].trim_end().to_string(),
+        );
+    }
+    if n >= 4
+        && w(n - 4).eq_ignore_ascii_case("WITH")
+        && is_only_ws_or_comments(bytes, words[n - 4].1, words[n - 3].0)
+        && is_only_ws_or_comments(bytes, words[n - 3].1, words[n - 2].0)
+    {
+        if w(n - 3).eq_ignore_ascii_case("CASCADED") {
+            let cut = words[n - 4].0;
+            return (
+                ViewCheckOption::Cascaded,
+                trimmed[..cut].trim_end().to_string(),
+            );
+        }
+        if w(n - 3).eq_ignore_ascii_case("LOCAL") {
+            let cut = words[n - 4].0;
+            return (
+                ViewCheckOption::Local,
+                trimmed[..cut].trim_end().to_string(),
+            );
+        }
+    }
+    (ViewCheckOption::None, sql.to_string())
+}
+
 /// Extract optional `DEFINER = <account | CURRENT_USER>` and
 /// `SQL SECURITY {DEFINER | INVOKER}` clauses from a `CREATE VIEW` /
 /// `CREATE PROCEDURE` / `CREATE FUNCTION` / `CREATE TRIGGER` header string,
@@ -1711,5 +1902,36 @@ mod tests {
         assert!(stripped.contains("VIEW v1 AS SELECT 1"));
         assert!(!stripped.to_ascii_uppercase().contains("DEFINER"));
         assert!(!stripped.to_ascii_uppercase().contains("INVOKER"));
+    }
+
+    #[test]
+    fn test_extract_view_check_option_multibyte_utf8() {
+        // Must not panic when `trimmed.len() - 6` lands inside a multi-byte UTF-8 char.
+        let sql = "CREATE TABLE t1 ( gc VARCHAR( 20 ) charset latin1 GENERATED ALWAYS AS ( 'Å' ) )";
+        let (opt, out) = extract_view_check_option(sql);
+        assert_eq!(opt, crate::catalog::ViewCheckOption::None);
+        assert_eq!(out, sql);
+
+        let (opt, stripped) =
+            extract_view_check_option("CREATE VIEW v AS SELECT 'Å' WITH LOCAL CHECK OPTION;");
+        assert_eq!(opt, crate::catalog::ViewCheckOption::Local);
+        assert_eq!(stripped, "CREATE VIEW v AS SELECT 'Å'");
+
+        // Trailing comment after OPTION is accepted; punctuation between keywords is rejected.
+        let (opt, stripped) =
+            extract_view_check_option("CREATE VIEW v AS SELECT 1 WITH CHECK OPTION /* tail */");
+        assert_eq!(opt, crate::catalog::ViewCheckOption::Cascaded);
+        assert_eq!(stripped, "CREATE VIEW v AS SELECT 1");
+
+        let (opt, _) = extract_view_check_option("CREATE VIEW v AS SELECT 1, WITH, CHECK, OPTION");
+        assert_eq!(opt, crate::catalog::ViewCheckOption::None);
+
+        assert!(starts_with_create_view("CREATE\nVIEW v AS SELECT 1"));
+        assert!(starts_with_create_view(
+            "/* c */ CREATE OR REPLACE ALGORITHM=MERGE VIEW v AS SELECT 1"
+        ));
+        assert!(!starts_with_create_view(
+            "CREATE TABLE t AS SELECT 1 WITH CHECK OPTION"
+        ));
     }
 }

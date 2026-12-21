@@ -20,9 +20,11 @@ const MAX_STRING_ALLOC_BYTES: usize = 67_108_864;
 /// touching the hot path when no warning fires.
 const EVAL_WARNINGS_VAR: &str = "__sys_eval_warnings";
 
-/// Record a runtime warning produced during scalar expression evaluation.
-pub(crate) fn push_eval_warning(
+/// Record a runtime diagnostic (Warning, Note, or Error) produced during
+/// scalar expression evaluation.
+pub(crate) fn push_eval_diagnostic(
     vars: Option<&UserVariables>,
+    level: crate::sql::DiagnosticLevel,
     code: u16,
     sqlstate: &str,
     message: &str,
@@ -30,8 +32,21 @@ pub(crate) fn push_eval_warning(
     let Some(v) = vars else {
         return;
     };
+    let level_tag = match level {
+        crate::sql::DiagnosticLevel::Error => 'E',
+        crate::sql::DiagnosticLevel::Warning => 'W',
+        crate::sql::DiagnosticLevel::Note => 'N',
+    };
+    // Sanitize internal record/field delimiters so untrusted JSON keys or
+    // messages can never forge extra diagnostic records.
+    let safe_msg: std::borrow::Cow<'_, str> =
+        if message.contains('\x1e') || message.contains('\x1f') {
+            std::borrow::Cow::Owned(message.replace(['\x1e', '\x1f'], " "))
+        } else {
+            std::borrow::Cow::Borrowed(message)
+        };
     let mut w = v.write();
-    let entry = format!("{code}\x1f{sqlstate}\x1f{message}");
+    let entry = format!("{level_tag}\x1f{code}\x1f{sqlstate}\x1f{safe_msg}");
     match w.get_mut(EVAL_WARNINGS_VAR) {
         Some(Datum::String(existing)) => {
             existing.push('\x1e');
@@ -43,7 +58,120 @@ pub(crate) fn push_eval_warning(
     }
 }
 
-/// Drain any runtime warnings accumulated during scalar expression evaluation.
+/// Snapshot the current serialized eval diagnostics length so callers like
+/// `CHECK` constraint evaluation can inspect, discard, or downgrade diagnostics
+/// pushed during a single expression evaluation.
+pub(crate) fn snapshot_eval_warnings_len(vars: &UserVariables) -> usize {
+    match vars.read().get(EVAL_WARNINGS_VAR) {
+        Some(Datum::String(s)) => s.len(),
+        _ => 0,
+    }
+}
+
+/// Remove only `Error`-level eval diagnostics matching `target_code` that were
+/// pushed since `prev_len`, preserving any unrelated warnings/notes added during
+/// the same expression evaluation.
+pub(crate) fn remove_eval_errors_since(vars: &UserVariables, prev_len: usize, target_code: u16) {
+    let mut w = vars.write();
+    let Some(Datum::String(s)) = w.get_mut(EVAL_WARNINGS_VAR) else {
+        return;
+    };
+    if prev_len >= s.len() || !s.is_char_boundary(prev_len) {
+        return;
+    }
+    let head = s[..prev_len].to_string();
+    let tail = s[prev_len..].trim_start_matches('\x1e');
+    let needle = format!("E\x1f{target_code}\x1f");
+    let kept: Vec<&str> = tail
+        .split('\x1e')
+        .filter(|rec| !rec.is_empty() && !rec.starts_with(&needle))
+        .collect();
+    if head.is_empty() && kept.is_empty() {
+        w.remove(EVAL_WARNINGS_VAR);
+        return;
+    }
+    let mut rebuilt = head;
+    for rec in kept {
+        if !rebuilt.is_empty() {
+            rebuilt.push('\x1e');
+        }
+        rebuilt.push_str(rec);
+    }
+    *s = rebuilt;
+}
+
+/// Inspect whether any `Error`-level eval diagnostic with `target_code` was
+/// pushed since `prev_len`.
+pub(crate) fn has_eval_error_since(
+    vars: &UserVariables,
+    prev_len: usize,
+    target_code: u16,
+) -> bool {
+    let r = vars.read();
+    let Some(Datum::String(s)) = r.get(EVAL_WARNINGS_VAR) else {
+        return false;
+    };
+    let tail = if prev_len == 0 {
+        s.as_str()
+    } else if prev_len < s.len() && s.is_char_boundary(prev_len) {
+        s[prev_len..].trim_start_matches('\x1e')
+    } else {
+        return false;
+    };
+    let needle = format!("E\x1f{target_code}\x1f");
+    tail.split('\x1e').any(|rec| rec.starts_with(&needle))
+}
+
+/// Downgrade any `Error`-level eval diagnostics pushed since `prev_len` to
+/// `Warning` level (used when `INSERT IGNORE` / `UPDATE IGNORE` downgrades a
+/// failed `CHECK` constraint).
+pub(crate) fn downgrade_eval_errors_since(vars: &UserVariables, prev_len: usize) {
+    let mut w = vars.write();
+    let Some(Datum::String(s)) = w.get_mut(EVAL_WARNINGS_VAR) else {
+        return;
+    };
+    if prev_len >= s.len() || !s.is_char_boundary(prev_len) {
+        return;
+    }
+    let head = s[..prev_len].to_string();
+    let tail = &s[prev_len..];
+    let has_leading_sep = tail.starts_with('\x1e');
+    let body = tail.trim_start_matches('\x1e');
+    let mut rebuilt = head;
+    if has_leading_sep {
+        rebuilt.push('\x1e');
+    }
+    for (idx, rec) in body.split('\x1e').enumerate() {
+        if idx > 0 {
+            rebuilt.push('\x1e');
+        }
+        if let Some(rest) = rec.strip_prefix("E\x1f") {
+            rebuilt.push_str("W\x1f");
+            rebuilt.push_str(rest);
+        } else {
+            rebuilt.push_str(rec);
+        }
+    }
+    *s = rebuilt;
+}
+
+/// Record a runtime warning produced during scalar expression evaluation.
+pub(crate) fn push_eval_warning(
+    vars: Option<&UserVariables>,
+    code: u16,
+    sqlstate: &str,
+    message: &str,
+) {
+    push_eval_diagnostic(
+        vars,
+        crate::sql::DiagnosticLevel::Warning,
+        code,
+        sqlstate,
+        message,
+    );
+}
+
+/// Drain any runtime diagnostics accumulated during scalar expression evaluation.
 pub fn take_eval_warnings(vars: &UserVariables) -> Vec<crate::sql::DiagnosticCondition> {
     if !vars.read().contains_key(EVAL_WARNINGS_VAR) {
         return Vec::new();
@@ -53,11 +181,18 @@ pub fn take_eval_warnings(vars: &UserVariables) -> Vec<crate::sql::DiagnosticCon
     };
     let mut out = Vec::new();
     for rec in raw.split('\x1e') {
-        let mut parts = rec.splitn(3, '\x1f');
-        if let (Some(code_s), Some(state), Some(msg)) = (parts.next(), parts.next(), parts.next()) {
+        let mut parts = rec.splitn(4, '\x1f');
+        if let (Some(lvl), Some(code_s), Some(state), Some(msg)) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        {
             if let Ok(code) = code_s.parse::<u16>() {
+                let level = match lvl {
+                    "E" => crate::sql::DiagnosticLevel::Error,
+                    "N" => crate::sql::DiagnosticLevel::Note,
+                    _ => crate::sql::DiagnosticLevel::Warning,
+                };
                 out.push(crate::sql::DiagnosticCondition {
-                    level: crate::sql::DiagnosticLevel::Warning,
+                    level,
                     code,
                     sqlstate: state.to_string(),
                     message: msg.to_string(),
@@ -2096,9 +2231,9 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
                     crate::executor::json::validate_json_key_lengths(v)?;
                     Ok(val.clone())
                 }
-                Datum::Timestamp(_) => {
-                    Ok(Datum::Json(serde_json::Value::String(val.to_display_string())))
-                }
+                Datum::Timestamp(_) => Ok(Datum::Json(serde_json::Value::String(
+                    val.to_display_string(),
+                ))),
                 Datum::Bytes(b) => {
                     use base64::Engine as _;
                     let encoded = base64::engine::general_purpose::STANDARD.encode(b);
@@ -2106,17 +2241,10 @@ pub(crate) fn eval_cast(val: &Datum, target: &crate::catalog::DataType) -> Execu
                         "base64:type15:{encoded}"
                     ))))
                 }
-                Datum::String(s) => match serde_json::from_str::<serde_json::Value>(s) {
-                    Ok(v) => {
-                        crate::executor::json::validate_json_key_lengths(&v)?;
-                        Ok(Datum::Json(v))
-                    }
-                    Err(_) => Err(ExecutorError::mysql(
-                        3141,
-                        "22032",
-                        "Invalid JSON text in argument 1 to function cast_as_json: \"Invalid value.\" at position 0.",
-                    )),
-                },
+                Datum::String(s) => {
+                    let v = crate::executor::json::parse_json_str_strict(s, 1, "cast_as_json")?;
+                    Ok(Datum::Json(v))
+                }
                 _ => {
                     let s = val.to_display_string();
                     match serde_json::from_str(&s) {
@@ -2263,6 +2391,7 @@ pub fn eval_function(
         args,
         vars,
         crate::collation::CollationId::DEFAULT,
+        false,
     )
 }
 
@@ -2274,6 +2403,7 @@ pub(crate) fn eval_function_upper(
     args: &[Datum],
     vars: Option<&UserVariables>,
     collation: crate::collation::CollationId,
+    in_check_constraint: bool,
 ) -> ExecutorResult<Datum> {
     match name_upper {
         // String functions
@@ -3819,10 +3949,16 @@ pub(crate) fn eval_function_upper(
             if args[0].is_null() {
                 return Ok(Datum::Null);
             }
-            Ok(Datum::String(format!(
-                "{:b}",
-                args[0].as_int().unwrap_or(0)
-            )))
+            let n: i64 = match &args[0] {
+                Datum::String(s) => s.trim().parse::<i64>().unwrap_or_else(|_| {
+                    s.trim()
+                        .parse::<u64>()
+                        .map(|u| u as i64)
+                        .unwrap_or_else(|_| args[0].as_int().unwrap_or(0))
+                }),
+                other => other.as_int().unwrap_or(0),
+            };
+            Ok(Datum::String(format!("{:b}", n)))
         }
 
         "OCT" => {
@@ -6462,52 +6598,36 @@ pub(crate) fn eval_function_upper(
                     "JSON_VALUE requires 2 arguments".to_string(),
                 ));
             }
-            if args[0].is_null() || args[1].is_null() {
-                return Ok(Datum::Null);
+            crate::executor::json::eval_json_value(
+                &args[0],
+                &args[1],
+                "",
+                &crate::executor::json::JsonOnBehavior::Null,
+                &crate::executor::json::JsonOnBehavior::Null,
+                vars,
+            )
+        }
+
+        "_ROODB_JSON_VALUE" => {
+            if args.len() != 7 {
+                return Err(ExecutorError::InvalidOperation(
+                    "_ROODB_JSON_VALUE requires 7 arguments".to_string(),
+                ));
             }
-            let typed_scalar = args.len() == 3;
-            let Some(doc) =
-                crate::executor::json::parse_json_arg_strict(&args[0], 1, "json_value")?
-            else {
-                return Ok(Datum::Null);
+            let type_spec = args[2].to_display_string();
+            let parse_behavior = |mode_datum: &Datum, def_datum: &Datum| match mode_datum
+                .to_display_string()
+                .as_str()
+            {
+                "ERROR" => crate::executor::json::JsonOnBehavior::Error,
+                "DEFAULT" => crate::executor::json::JsonOnBehavior::Default(def_datum.clone()),
+                _ => crate::executor::json::JsonOnBehavior::Null,
             };
-            let Some(path) = crate::executor::json::parse_json_path_arg(&args[1])? else {
-                return Ok(Datum::Null);
-            };
-            match crate::executor::json::json_extract(&doc, &path) {
-                Some(serde_json::Value::String(s)) => Ok(Datum::String(s.clone())),
-                Some(serde_json::Value::Number(n)) => {
-                    if typed_scalar {
-                        if let Some(i) = n.as_i64() {
-                            Ok(Datum::Int(i))
-                        } else if let Some(u) = n.as_u64() {
-                            Ok(Datum::UnsignedInt(u))
-                        } else if let Some(f) = n.as_f64() {
-                            Ok(Datum::Float(f))
-                        } else {
-                            Ok(Datum::String(n.to_string()))
-                        }
-                    } else {
-                        Ok(Datum::String(n.to_string()))
-                    }
-                }
-                Some(serde_json::Value::Bool(b)) => {
-                    if typed_scalar {
-                        Ok(Datum::Bool(*b))
-                    } else {
-                        Ok(Datum::String(if *b {
-                            "true".to_string()
-                        } else {
-                            "false".to_string()
-                        }))
-                    }
-                }
-                Some(serde_json::Value::Null) => Ok(Datum::Null),
-                // MySQL JSON_VALUE extracts scalars only; objects/arrays default to NULL (NULL ON ERROR)
-                Some(serde_json::Value::Array(_) | serde_json::Value::Object(_)) | None => {
-                    Ok(Datum::Null)
-                }
-            }
+            let on_empty = parse_behavior(&args[3], &args[4]);
+            let on_error = parse_behavior(&args[5], &args[6]);
+            crate::executor::json::eval_json_value(
+                &args[0], &args[1], &type_spec, &on_empty, &on_error, vars,
+            )
         }
 
         "JSON_KEYS" => {
@@ -6673,6 +6793,13 @@ pub(crate) fn eval_function_upper(
                 let Some(path) = crate::executor::json::parse_json_path_arg(&pair[0])? else {
                     return Ok(Datum::Null);
                 };
+                if crate::executor::json::path_has_wildcard(&path) {
+                    return Err(ExecutorError::mysql(
+                        3149,
+                        "42000",
+                        "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+                    ));
+                }
                 let value = crate::executor::json::datum_to_json(&pair[1]);
                 match name_upper {
                     "JSON_SET" => crate::executor::json::json_set(&mut doc, &path, value),
@@ -6699,6 +6826,20 @@ pub(crate) fn eval_function_upper(
                 let Some(path) = crate::executor::json::parse_json_path_arg(arg)? else {
                     return Ok(Datum::Null);
                 };
+                if path.is_empty() {
+                    return Err(ExecutorError::mysql(
+                        3153,
+                        "42000",
+                        "The path expression '$' is not allowed in this context.",
+                    ));
+                }
+                if crate::executor::json::path_has_wildcard(&path) {
+                    return Err(ExecutorError::mysql(
+                        3149,
+                        "42000",
+                        "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+                    ));
+                }
                 crate::executor::json::json_remove(&mut doc, &path);
             }
             Ok(Datum::Json(doc))
@@ -6719,6 +6860,13 @@ pub(crate) fn eval_function_upper(
                 let Some(path) = crate::executor::json::parse_json_path_arg(&pair[0])? else {
                     return Ok(Datum::Null);
                 };
+                if crate::executor::json::path_has_wildcard(&path) {
+                    return Err(ExecutorError::mysql(
+                        3149,
+                        "42000",
+                        "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+                    ));
+                }
                 let value = crate::executor::json::datum_to_json(&pair[1]);
                 crate::executor::json::json_array_append(&mut doc, &path, value);
             }
@@ -6740,6 +6888,13 @@ pub(crate) fn eval_function_upper(
                 let Some(path) = crate::executor::json::parse_json_path_arg(&pair[0])? else {
                     return Ok(Datum::Null);
                 };
+                if crate::executor::json::path_has_wildcard(&path) {
+                    return Err(ExecutorError::mysql(
+                        3149,
+                        "42000",
+                        "In this situation, path expressions may not contain the * and ** tokens or an array range.",
+                    ));
+                }
                 let value = crate::executor::json::datum_to_json(&pair[1]);
                 // The last leg must be an array index
                 if path.is_empty() {
@@ -6950,24 +7105,91 @@ pub(crate) fn eval_function_upper(
             Ok(Datum::Int(if overlaps { 1 } else { 0 }))
         }
 
-        "JSON_SCHEMA_VALID" | "JSON_SCHEMA_VALIDATION_REPORT" => {
-            // JSON Schema validation: parse the schema, validate the document
+        "_ROODB_CONVERT_USING" => {
             if args.len() != 2 {
-                return Err(ExecutorError::InvalidOperation(format!(
-                    "{} requires 2 arguments",
-                    name_upper
-                )));
+                return Err(ExecutorError::InvalidOperation(
+                    "_ROODB_CONVERT_USING requires 2 arguments".to_string(),
+                ));
             }
-            if args[0].is_null() || args[1].is_null() {
-                return Ok(Datum::Null);
+            let target_cs = args[1].to_display_string();
+            let cs = crate::collation::CharsetId::from_compat_name(&target_cs)
+                .unwrap_or(crate::collation::CharsetId::Utf8mb4);
+            match &args[0] {
+                Datum::Null => Ok(Datum::Null),
+                Datum::Bytes(b) => {
+                    if cs == crate::collation::CharsetId::Binary {
+                        return Ok(Datum::Bytes(b.clone()));
+                    }
+                    let decoded = match cs {
+                        crate::collation::CharsetId::Ucs2 | crate::collation::CharsetId::Utf16 => {
+                            encoding_rs::UTF_16BE
+                                .decode_without_bom_handling(b)
+                                .0
+                                .into_owned()
+                        }
+                        crate::collation::CharsetId::Utf16le => encoding_rs::UTF_16LE
+                            .decode_without_bom_handling(b)
+                            .0
+                            .into_owned(),
+                        crate::collation::CharsetId::Utf32 => {
+                            let (chunks, rem) = b.as_chunks::<4>();
+                            let mut s = String::new();
+                            for &chunk in chunks {
+                                let cp = u32::from_be_bytes(chunk);
+                                s.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                            }
+                            if !rem.is_empty() {
+                                s.push('\u{FFFD}');
+                            }
+                            s
+                        }
+                        crate::collation::CharsetId::Cp932 => encoding_rs::SHIFT_JIS
+                            .decode_without_bom_handling(b)
+                            .0
+                            .into_owned(),
+                        crate::collation::CharsetId::Latin1 => encoding_rs::WINDOWS_1252
+                            .decode_without_bom_handling(b)
+                            .0
+                            .into_owned(),
+                        _ => String::from_utf8_lossy(b).into_owned(),
+                    };
+                    Ok(Datum::String(decoded))
+                }
+                Datum::String(s) => {
+                    if cs == crate::collation::CharsetId::Binary {
+                        Ok(Datum::Bytes(s.as_bytes().to_vec()))
+                    } else {
+                        Ok(Datum::String(s.clone()))
+                    }
+                }
+                other => {
+                    let s = other.to_display_string();
+                    if cs == crate::collation::CharsetId::Binary {
+                        Ok(Datum::Bytes(s.into_bytes()))
+                    } else {
+                        Ok(Datum::String(s))
+                    }
+                }
             }
+        }
+
+        "JSON_SCHEMA_VALID" | "JSON_SCHEMA_VALIDATION_REPORT" => {
+            if args.len() != 2 {
+                return Err(ExecutorError::mysql(
+                    1582,
+                    "42000",
+                    format!(
+                        "Incorrect parameter count in the call to native function '{name_upper}'"
+                    ),
+                ));
+            }
+            let fn_lower = name_upper.to_ascii_lowercase();
             if matches!(args[0], Datum::Geometry(_)) {
                 return Err(ExecutorError::mysql(
                     3146,
                     "22032",
                     format!(
-                        "Invalid data type for JSON data in argument 1 to function {}; a JSON string or JSON type is required.",
-                        name_upper.to_ascii_lowercase()
+                        "Invalid data type for JSON data in argument 1 to function {fn_lower}; a JSON string or JSON type is required."
                     ),
                 ));
             }
@@ -6976,12 +7198,15 @@ pub(crate) fn eval_function_upper(
                     3146,
                     "22032",
                     format!(
-                        "Invalid data type for JSON data in argument 2 to function {}; a JSON string or JSON type is required.",
-                        name_upper.to_ascii_lowercase()
+                        "Invalid data type for JSON data in argument 2 to function {fn_lower}; a JSON string or JSON type is required."
                     ),
                 ));
             }
-            let fn_lower = name_upper.to_ascii_lowercase();
+            if args[0].is_null() {
+                // Still validate argument 2's type if non-null? MySQL returns NULL
+                // immediately when either argument is NULL after resolve-time type checks.
+                return Ok(Datum::Null);
+            }
             let Some(schema) =
                 crate::executor::json::parse_json_arg_strict(&args[0], 1, &fn_lower)?
             else {
@@ -6996,27 +7221,48 @@ pub(crate) fn eval_function_upper(
                     ),
                 ));
             }
-            if json_schema_contains_ref(&schema) {
-                return Err(ExecutorError::mysql(
-                    1235,
-                    "42000",
-                    "This version of MySQL doesn't yet support 'references in JSON Schema'"
-                        .to_string(),
-                ));
+            if args[1].is_null() {
+                return Ok(Datum::Null);
             }
             let Some(doc) = crate::executor::json::parse_json_arg_strict(&args[1], 2, &fn_lower)?
             else {
                 return Ok(Datum::Null);
             };
-            // Basic schema validation: check "type" constraint
-            let valid = validate_json_schema(&schema, &doc);
+            if crate::executor::json::json_schema_contains_ref(&schema) {
+                let msg = "This version of MySQL doesn't yet support 'references in JSON Schema'";
+                if in_check_constraint && name_upper == "JSON_SCHEMA_VALID" {
+                    push_eval_diagnostic(
+                        vars,
+                        crate::sql::DiagnosticLevel::Error,
+                        1235,
+                        "42000",
+                        msg,
+                    );
+                    return Ok(Datum::Int(0));
+                }
+                return Err(ExecutorError::mysql(1235, "42000", msg));
+            }
+            let result = crate::executor::json::validate_json_schema_detailed(&schema, &doc);
             if name_upper == "JSON_SCHEMA_VALID" {
-                Ok(Datum::Int(if valid { 1 } else { 0 }))
+                match result {
+                    Ok(()) => Ok(Datum::Int(1)),
+                    Err(failure) => {
+                        if in_check_constraint {
+                            push_eval_diagnostic(
+                                vars,
+                                crate::sql::DiagnosticLevel::Error,
+                                3934,
+                                "HY000",
+                                &format!("{}.", failure.reason()),
+                            );
+                        }
+                        Ok(Datum::Int(0))
+                    }
+                }
             } else {
-                let report = if valid {
-                    serde_json::json!({"valid": true})
-                } else {
-                    serde_json::json!({"valid": false, "reason": "Schema validation failed"})
+                let report = match result {
+                    Ok(()) => serde_json::json!({"valid": true}),
+                    Err(failure) => failure.to_report_json(),
                 };
                 Ok(Datum::Json(report))
             }
@@ -7323,7 +7569,9 @@ const BUILTIN_FUNCTIONS: &[&str] = &[
     "WEIGHT_STRING",
     "YEAR",
     "YEARWEEK",
+    "_ROODB_CONVERT_USING",
     "_ROODB_INSERT",
+    "_ROODB_JSON_VALUE",
     "_ROODB_MOD",
     "__BINARY_EXPR",
     "__EXTRACT",
@@ -8944,10 +9192,16 @@ pub(crate) fn substitute_outer_refs_in_select(
         if let Some(ref mut inner) = tbl.inner_query {
             substitute_outer_refs_in_query(inner, row);
         }
+        if let Some(ref mut jt) = tbl.json_table {
+            substitute_outer_refs(&mut jt.json_expr, row);
+        }
     }
     for join in &mut select.joins {
         if let Some(ref mut inner) = join.table.inner_query {
             substitute_outer_refs_in_query(inner, row);
+        }
+        if let Some(ref mut jt) = join.table.json_table {
+            substitute_outer_refs(&mut jt.json_expr, row);
         }
         if let Some(ref mut cond) = join.condition {
             substitute_outer_refs(cond, row);
@@ -9537,103 +9791,6 @@ fn mysql_soundex(s: &str) -> String {
         out.push('0');
     }
     out
-}
-
-fn json_schema_contains_ref(val: &serde_json::Value) -> bool {
-    match val {
-        serde_json::Value::Object(map) => {
-            if map.contains_key("$ref") {
-                return true;
-            }
-            map.values().any(json_schema_contains_ref)
-        }
-        serde_json::Value::Array(arr) => arr.iter().any(json_schema_contains_ref),
-        _ => false,
-    }
-}
-
-fn validate_json_schema(schema: &serde_json::Value, doc: &serde_json::Value) -> bool {
-    if let Some(type_str) = schema.get("type").and_then(|t| t.as_str()) {
-        let type_matches = match type_str {
-            "object" => doc.is_object(),
-            "array" => doc.is_array(),
-            "string" => doc.is_string(),
-            "number" | "integer" => doc.is_number(),
-            "boolean" => doc.is_boolean(),
-            "null" => doc.is_null(),
-            _ => true,
-        };
-        if !type_matches {
-            return false;
-        }
-    }
-    // Check required properties
-    if let (Some(required), Some(obj)) = (
-        schema.get("required").and_then(|r| r.as_array()),
-        doc.as_object(),
-    ) {
-        for req in required {
-            if let Some(key) = req.as_str() {
-                if !obj.contains_key(key) {
-                    return false;
-                }
-            }
-        }
-    }
-    // Check property schemas
-    if let (Some(props), Some(obj)) = (
-        schema.get("properties").and_then(|p| p.as_object()),
-        doc.as_object(),
-    ) {
-        for (key, prop_schema) in props {
-            if let Some(val) = obj.get(key) {
-                if !validate_json_schema(prop_schema, val) {
-                    return false;
-                }
-            }
-        }
-    }
-    // Check items schema (array)
-    if let (Some(items_schema), Some(arr)) = (schema.get("items"), doc.as_array()) {
-        for item in arr {
-            if !validate_json_schema(items_schema, item) {
-                return false;
-            }
-        }
-    }
-    // Check enum
-    if let Some(enum_values) = schema.get("enum").and_then(|e| e.as_array()) {
-        if !enum_values.contains(doc) {
-            return false;
-        }
-    }
-    // Check numeric bounds
-    if let Some(n) = doc.as_f64() {
-        if let Some(min) = schema.get("minimum").and_then(|m| m.as_f64()) {
-            if n < min {
-                return false;
-            }
-        }
-        if let Some(max) = schema.get("maximum").and_then(|m| m.as_f64()) {
-            if n > max {
-                return false;
-            }
-        }
-    }
-    // Check string length
-    if let Some(s) = doc.as_str() {
-        if let Some(min) = schema.get("minLength").and_then(|m| m.as_u64()) {
-            if (s.len() as u64) < min {
-                return false;
-            }
-        }
-        if let Some(max) = schema.get("maxLength").and_then(|m| m.as_u64()) {
-            if (s.len() as u64) > max {
-                return false;
-            }
-        }
-    }
-    true
 }
 
 fn tz_offset_seconds(tz: &str) -> Option<i64> {

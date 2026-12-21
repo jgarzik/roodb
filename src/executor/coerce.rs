@@ -60,6 +60,7 @@ pub fn sql_mode_from_vars(vars: &UserVariables) -> SqlMode {
 #[derive(Debug, Clone, Copy)]
 pub struct CoerceContext<'a> {
     pub col_name: &'a str,
+    pub table_name: Option<&'a str>,
     pub row_num: u64,
     pub sql_mode: SqlMode,
     pub ignore: bool,
@@ -71,6 +72,14 @@ impl<'a> CoerceContext<'a> {
     #[inline]
     pub const fn is_strict(&self) -> bool {
         self.sql_mode.is_strict() && !self.ignore
+    }
+
+    /// Return `"{table}.{col}"` when `table_name` is set, otherwise `col_name`.
+    pub fn qualified_col_name(&self) -> std::borrow::Cow<'a, str> {
+        match self.table_name {
+            Some(t) if !t.is_empty() => std::borrow::Cow::Owned(format!("{t}.{}", self.col_name)),
+            _ => std::borrow::Cow::Borrowed(self.col_name),
+        }
     }
 }
 
@@ -1620,6 +1629,12 @@ fn coerce_string(
         Datum::Bytes(b) if is_single_byte_charset(collation.charset()) => {
             b.into_iter().map(char::from).collect()
         }
+        Datum::Bytes(b) if collation.charset() == crate::collation::CharsetId::Cp932 => {
+            encoding_rs::SHIFT_JIS
+                .decode_without_bom_handling(&b)
+                .0
+                .into_owned()
+        }
         Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
         Datum::Bool(b) => if b { "1" } else { "0" }.to_string(),
         other => other.to_display_string(),
@@ -1844,25 +1859,16 @@ fn coerce_boolean(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<Coerci
 }
 
 fn coerce_json(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionOutcome> {
+    let col_display = ctx.qualified_col_name();
     match datum {
         Datum::Json(v) => {
             super::json::validate_json_key_lengths(&v)?;
             Ok(CoercionOutcome::clean(Datum::Json(v)))
         }
-        Datum::String(s) => match serde_json::from_str::<serde_json::Value>(&s) {
-            Ok(v) => {
-                super::json::validate_json_key_lengths(&v)?;
-                Ok(CoercionOutcome::clean(Datum::Json(v)))
-            }
-            Err(_) => Err(ExecutorError::mysql(
-                3140,
-                "22032",
-                format!(
-                    "Invalid JSON text: \"Invalid value.\" at position 0 in value for column '{}'.",
-                    ctx.col_name
-                ),
-            )),
-        },
+        Datum::String(s) => {
+            let v = super::json::parse_json_for_column(&s, &col_display)?;
+            Ok(CoercionOutcome::clean(Datum::Json(v)))
+        }
         Datum::Bytes(_) | Datum::Geometry(_) => Err(ExecutorError::mysql(
             3144,
             "22032",
@@ -1872,8 +1878,7 @@ fn coerce_json(datum: Datum, ctx: CoerceContext<'_>) -> ExecutorResult<CoercionO
             3140,
             "22032",
             format!(
-                "Invalid JSON text: \"not a JSON text, may need CAST\" at position 0 in value for column '{}'.",
-                ctx.col_name
+                "Invalid JSON text: \"not a JSON text, may need CAST\" at position 0 in value for column '{col_display}'."
             ),
         )),
     }
@@ -2429,37 +2434,49 @@ fn coerce_timestamp(
             }
         }
         Datum::Int(n) => {
-            let raw = n.to_string();
+            // MySQL 8.0 accepts 5-digit positive integers like `30304` as `030304` (2003-03-04),
+            // while still reporting the original unpadded value in error messages.
+            let orig = n.to_string();
+            let raw = if (10_000..100_000).contains(&n) {
+                format!("{n:06}")
+            } else {
+                orig.clone()
+            };
             let fsp = meta.fsp.unwrap_or(0).min(6);
             match parse_mysql_temporal_meta_fsp(&raw, ctx.sql_mode, meta.temporal_kind, fsp) {
                 Ok(parsed) => {
                     let mut diags = Vec::new();
                     if matches!(meta.temporal_kind, TemporalKind::Date) && parsed.had_time {
-                        push_date_truncation_note(&mut diags, &raw);
+                        push_date_truncation_note(&mut diags, &orig);
                     }
                     Ok(CoercionOutcome {
                         value: Datum::String(parsed.formatted),
                         diagnostics: diags,
                     })
                 }
-                Err(err) => temporal_err(&raw, err),
+                Err(err) => temporal_err(&orig, err),
             }
         }
         Datum::UnsignedInt(n) => {
-            let raw = n.to_string();
+            let orig = n.to_string();
+            let raw = if (10_000..100_000).contains(&n) {
+                format!("{n:06}")
+            } else {
+                orig.clone()
+            };
             let fsp = meta.fsp.unwrap_or(0).min(6);
             match parse_mysql_temporal_meta_fsp(&raw, ctx.sql_mode, meta.temporal_kind, fsp) {
                 Ok(parsed) => {
                     let mut diags = Vec::new();
                     if matches!(meta.temporal_kind, TemporalKind::Date) && parsed.had_time {
-                        push_date_truncation_note(&mut diags, &raw);
+                        push_date_truncation_note(&mut diags, &orig);
                     }
                     Ok(CoercionOutcome {
                         value: Datum::String(parsed.formatted),
                         diagnostics: diags,
                     })
                 }
-                Err(err) => temporal_err(&raw, err),
+                Err(err) => temporal_err(&orig, err),
             }
         }
         Datum::String(ref s) => {
@@ -3010,6 +3027,7 @@ mod tests {
     fn strict_ctx() -> CoerceContext<'static> {
         CoerceContext {
             col_name: "c",
+            table_name: None,
             row_num: 1,
             sql_mode: SqlMode::DEFAULT,
             ignore: false,
@@ -3019,6 +3037,7 @@ mod tests {
     fn non_strict_ctx() -> CoerceContext<'static> {
         CoerceContext {
             col_name: "c",
+            table_name: None,
             row_num: 1,
             sql_mode: SqlMode::EMPTY,
             ignore: false,
@@ -3357,5 +3376,13 @@ mod tests {
         let res_byte =
             coerce_for_column_def(Datum::Bytes(vec![0x80]), &char_col, strict_ctx()).unwrap();
         assert_eq!(res_byte.value, Datum::String("\u{0080}".into()));
+
+        // CP932 hex/binary bytes (0x82A0 = 'あ') decode via Shift-JIS instead of U+FFFD.
+        let cp932_col =
+            ColumnDef::new("c_jp", DataType::Varchar(10)).collation(CollationId::Cp932JapaneseCi);
+        let res_jp =
+            coerce_for_column_def(Datum::Bytes(vec![0x82, 0xA0]), &cp932_col, strict_ctx())
+                .unwrap();
+        assert_eq!(res_jp.value, Datum::String("あ".into()));
     }
 }

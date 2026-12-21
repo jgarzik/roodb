@@ -30,6 +30,7 @@ pub mod insert;
 pub mod insert_select;
 pub mod join;
 pub mod json;
+pub mod json_table;
 pub mod key;
 pub mod limit;
 pub mod load_data;

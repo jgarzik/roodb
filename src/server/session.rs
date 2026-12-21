@@ -141,6 +141,14 @@ pub struct SessionXaState {
     pub rollback_only: bool,
 }
 
+/// A SQL-level `PREPARE stmt FROM 'sql'` entry, remembering inferred parameter
+/// types from the first non-NULL `EXECUTE` (matching MySQL 8.0 `Item_param`).
+#[derive(Debug, Clone)]
+pub struct SqlPreparedStmt {
+    pub sql: String,
+    pub param_types: Vec<Option<crate::catalog::DataType>>,
+}
+
 /// Per-connection session state
 #[derive(Debug, Clone)]
 pub struct Session {
@@ -239,7 +247,7 @@ pub struct Session {
     user_variables: UserVariables,
 
     /// SQL-level prepared statements (PREPARE stmt FROM 'sql')
-    pub sql_prepared_stmts: std::collections::HashMap<String, String>,
+    pub sql_prepared_stmts: std::collections::HashMap<String, SqlPreparedStmt>,
 
     /// Active SQL modes (MySQL 8.0 bitmask)
     sql_mode: SqlMode,

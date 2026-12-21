@@ -739,14 +739,20 @@ impl QueryEngine {
                 "Expected query after AS in ALTER VIEW",
             ));
         }
-        let query_sql = sql[toks[pos].1..]
-            .trim()
-            .trim_end_matches(';')
-            .trim()
-            .to_string();
+        let raw_query_sql = sql[toks[pos].1..].trim().trim_end_matches(';').trim();
+        let (check_option, query_sql) =
+            crate::sql::acl_stmt::extract_view_check_option(raw_query_sql);
         // Validate the new view query parses cleanly
         let view_stmt =
             crate::sql::Parser::parse_one(&query_sql).map_err(|e| super::sql_query_error(&e))?;
+
+        let parts = match db_opt {
+            Some(d) => vec![d, vname],
+            None => vec![vname],
+        };
+        let view_name = self
+            .table_name_parts(&parts)
+            .map_err(|e| super::protocol_error_to_query_error(&e))?;
 
         if !columns.is_empty() {
             let mut seen = std::collections::HashSet::new();
@@ -759,36 +765,46 @@ impl QueryEngine {
                     ));
                 }
             }
+        }
+        if !columns.is_empty() || check_option != crate::catalog::ViewCheckOption::None {
             let catalog = self.catalog.read();
             let resolver = crate::sql::Resolver::new(&catalog)
                 .for_session(None, self.session.database.clone());
-            if let Ok(resolved) = resolver.resolve(view_stmt) {
-                let query_col_count = match &resolved {
-                    crate::planner::logical::ResolvedStatement::Select(s) => Some(s.columns.len()),
-                    crate::planner::logical::ResolvedStatement::Union(u) => {
-                        Some(u.left.leftmost_select().columns.len())
-                    }
-                    _ => None,
-                };
-                if let Some(n) = query_col_count {
-                    if n != columns.len() {
-                        return Err(QueryError::new(
-                            1353,
-                            states::GENERAL_ERROR,
-                            "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
-                        ));
+            if let Ok(resolved) = resolver.resolve(view_stmt.clone()) {
+                if check_option != crate::catalog::ViewCheckOption::None
+                    && !resolver.is_view_query_updatable(&view_stmt, &resolved)
+                {
+                    return Err(QueryError::new(
+                        1368,
+                        states::GENERAL_ERROR,
+                        format!(
+                            "CHECK OPTION on non-updatable view '{}.{}'",
+                            view_name.database, view_name.table
+                        ),
+                    ));
+                }
+                if !columns.is_empty() {
+                    let query_col_count = match &resolved {
+                        crate::planner::logical::ResolvedStatement::Select(s) => {
+                            Some(s.columns.len())
+                        }
+                        crate::planner::logical::ResolvedStatement::Union(u) => {
+                            Some(u.left.leftmost_select().columns.len())
+                        }
+                        _ => None,
+                    };
+                    if let Some(n) = query_col_count {
+                        if n != columns.len() {
+                            return Err(QueryError::new(
+                                1353,
+                                states::GENERAL_ERROR,
+                                "In definition of view, derived table or common table expression, SELECT list and column names list have different column counts",
+                            ));
+                        }
                     }
                 }
             }
         }
-
-        let parts = match db_opt {
-            Some(d) => vec![d, vname],
-            None => vec![vname],
-        };
-        let view_name = self
-            .table_name_parts(&parts)
-            .map_err(|e| super::protocol_error_to_query_error(&e))?;
 
         let definer = self
             .resolve_and_check_definer(opt_definer)
@@ -834,6 +850,7 @@ impl QueryEngine {
             columns,
             definer,
             sql_security: opt_security.unwrap_or(prev.sql_security),
+            check_option,
         };
         let change = crate::catalog::store::put_row(SYSTEM_VIEWS, &view_def_to_row(&new_def));
         self.raft_node

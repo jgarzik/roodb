@@ -279,6 +279,279 @@ pub fn parse_show_diagnostics_limit(tail: &str) -> Result<(usize, Option<usize>)
     }
 }
 
+/// Condition number expression in `GET DIAGNOSTICS CONDITION <n>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DiagnosticsCondNumber {
+    Literal(i64),
+    UserVar(String),
+}
+
+/// Target of a `GET [CURRENT | STACKED] DIAGNOSTICS` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GetDiagnosticsKind {
+    /// Statement-level items (`NUMBER`, `ROW_COUNT`).
+    Statement(Vec<(String, String)>),
+    /// Condition-level items (`MYSQL_ERRNO`, `MESSAGE_TEXT`, `RETURNED_SQLSTATE`, ...).
+    Condition {
+        number: DiagnosticsCondNumber,
+        items: Vec<(String, String)>,
+    },
+}
+
+/// Parsed `GET [CURRENT | STACKED] DIAGNOSTICS ...` statement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GetDiagnosticsStmt {
+    pub stacked: bool,
+    pub kind: GetDiagnosticsKind,
+}
+
+/// Strip leading whitespace and SQL comments (`/* ... */`, `-- ...`, `# ...`)
+/// so top-level keyword checks (`GET DIAGNOSTICS`, `SHOW WARNINGS`, etc.) work
+/// even when queries carry comment headers.
+pub(crate) fn strip_leading_sql_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        let b = s.as_bytes();
+        if b.starts_with(b"/*") {
+            if let Some(end) = s[2..].find("*/") {
+                s = &s[2 + end + 2..];
+                continue;
+            }
+            return "";
+        }
+        if b.starts_with(b"#")
+            || (b.len() >= 2
+                && b[0] == b'-'
+                && b[1] == b'-'
+                && (b.len() == 2 || b[2].is_ascii_whitespace()))
+        {
+            if let Some(nl) = s.find('\n') {
+                s = &s[nl + 1..];
+                continue;
+            }
+            return "";
+        }
+        return s;
+    }
+}
+
+/// Strip a leading SQL keyword (case-insensitive, word-boundary terminated).
+fn strip_kw<'a>(text: &'a str, kw: &str) -> Option<&'a str> {
+    let head = text.get(..kw.len())?;
+    let after = &text[kw.len()..];
+    let boundary = !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    (head.eq_ignore_ascii_case(kw) && boundary).then(|| after.trim_start())
+}
+
+/// Parse a user-variable reference (`@foo`, ``@`a b` ``, `@'a b'`, `@"a b"`)
+/// from the start of `s`, returning `(normalized_var_name, remaining_slice)`.
+fn parse_user_var_prefix(s: &str) -> Option<(String, &str)> {
+    let after_at = s.strip_prefix('@')?;
+    let bytes = after_at.as_bytes();
+    let first = *bytes.first()?;
+    if matches!(first, b'`' | b'\'' | b'"') {
+        let q = first;
+        let mut i = 1usize;
+        let mut raw = String::new();
+        while i < bytes.len() {
+            if bytes[i] == q {
+                if bytes.get(i + 1) == Some(&q) {
+                    raw.push(q as char);
+                    i += 2;
+                    continue;
+                }
+                if raw.is_empty() {
+                    return None;
+                }
+                return Some((raw.to_lowercase(), &after_at[i + 1..]));
+            }
+            let ch = after_at[i..].chars().next()?;
+            raw.push(ch);
+            i += ch.len_utf8();
+        }
+        None
+    } else {
+        let mut i = 0usize;
+        while i < bytes.len()
+            && (bytes[i].is_ascii_alphanumeric() || matches!(bytes[i], b'_' | b'$' | b'.'))
+        {
+            i += 1;
+        }
+        if i == 0 {
+            return None;
+        }
+        Some((after_at[..i].to_ascii_lowercase(), &after_at[i..]))
+    }
+}
+
+/// Split `s` on top-level commas outside quotes (`` ` ``, `'`, `"`).
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    let bytes = s.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == q {
+                if bytes.get(i + 1) == Some(&q) {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(b, b'`' | b'\'' | b'"') {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            parts.push(&s[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    parts.push(&s[start..]);
+    parts
+}
+
+/// Parse a comma-separated list of `@var = ITEM_NAME` assignments and validate
+/// every item name against `is_condition` so syntax errors never cause partial
+/// variable mutations.
+fn parse_diag_assignments(rest: &str, is_condition: bool) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for raw_part in split_top_level_commas(rest) {
+        let part = raw_part.trim();
+        if part.is_empty() {
+            return Err("You have an error in your SQL syntax near 'DIAGNOSTICS'".to_string());
+        }
+        let Some((var_name, after_var)) = parse_user_var_prefix(part) else {
+            return Err(format!(
+                "You have an error in your SQL syntax near '{part}'"
+            ));
+        };
+        let Some(rhs) = after_var.trim_start().strip_prefix('=') else {
+            return Err(format!(
+                "You have an error in your SQL syntax near '{part}'"
+            ));
+        };
+        let item = rhs.trim().to_ascii_uppercase();
+        if item.is_empty() {
+            return Err(format!(
+                "You have an error in your SQL syntax near '{part}'"
+            ));
+        }
+        let valid = if is_condition {
+            matches!(
+                item.as_str(),
+                "MYSQL_ERRNO"
+                    | "MESSAGE_TEXT"
+                    | "RETURNED_SQLSTATE"
+                    | "CLASS_ORIGIN"
+                    | "SUBCLASS_ORIGIN"
+                    | "CONSTRAINT_CATALOG"
+                    | "CONSTRAINT_SCHEMA"
+                    | "CONSTRAINT_NAME"
+                    | "CATALOG_NAME"
+                    | "SCHEMA_NAME"
+                    | "TABLE_NAME"
+                    | "COLUMN_NAME"
+                    | "CURSOR_NAME"
+            )
+        } else {
+            matches!(item.as_str(), "NUMBER" | "ROW_COUNT")
+        };
+        if !valid {
+            return Err(format!(
+                "You have an error in your SQL syntax near '{item}'"
+            ));
+        }
+        out.push((var_name, item));
+    }
+    if out.is_empty() {
+        return Err("You have an error in your SQL syntax near 'DIAGNOSTICS'".to_string());
+    }
+    Ok(out)
+}
+
+/// Parse a top-level `GET [CURRENT | STACKED] DIAGNOSTICS ...` statement.
+///
+/// Returns `None` if `sql` does not begin with `GET [CURRENT|STACKED] DIAGNOSTICS`.
+pub fn parse_get_diagnostics(sql: &str) -> Option<Result<GetDiagnosticsStmt, String>> {
+    let trimmed = strip_leading_sql_comments(sql)
+        .trim_end()
+        .trim_end_matches(';')
+        .trim();
+    let rest = strip_kw(trimmed, "GET")?;
+    let (stacked, rest) = if let Some(after) = strip_kw(rest, "CURRENT") {
+        (false, after)
+    } else if let Some(after) = strip_kw(rest, "STACKED") {
+        (true, after)
+    } else {
+        (false, rest)
+    };
+    let rest = strip_kw(rest, "DIAGNOSTICS")?;
+    if let Some(after_cond) = strip_kw(rest, "CONDITION") {
+        let (number, assign_str) = if after_cond.starts_with('@') {
+            let Some((name, tail)) = parse_user_var_prefix(after_cond) else {
+                return Some(Err(format!(
+                    "You have an error in your SQL syntax near '{after_cond}'"
+                )));
+            };
+            if !tail.starts_with(char::is_whitespace) {
+                return Some(Err(format!(
+                    "You have an error in your SQL syntax near '{after_cond}'"
+                )));
+            }
+            (DiagnosticsCondNumber::UserVar(name), tail.trim())
+        } else {
+            let mut split_idx = 0usize;
+            for (i, ch) in after_cond.char_indices() {
+                if ch.is_whitespace() {
+                    split_idx = i;
+                    break;
+                }
+            }
+            if split_idx == 0 {
+                return Some(Err(
+                    "You have an error in your SQL syntax near 'CONDITION'".to_string()
+                ));
+            }
+            let cond_tok = after_cond[..split_idx].trim();
+            let assign = after_cond[split_idx..].trim();
+            match cond_tok.parse::<i64>() {
+                Ok(n) => (DiagnosticsCondNumber::Literal(n), assign),
+                Err(_) => {
+                    return Some(Err(format!(
+                        "You have an error in your SQL syntax near '{cond_tok}'"
+                    )));
+                }
+            }
+        };
+        let items = match parse_diag_assignments(assign_str, true) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(GetDiagnosticsStmt {
+            stacked,
+            kind: GetDiagnosticsKind::Condition { number, items },
+        }))
+    } else {
+        let items = match parse_diag_assignments(rest, false) {
+            Ok(v) => v,
+            Err(e) => return Some(Err(e)),
+        };
+        Some(Ok(GetDiagnosticsStmt {
+            stacked,
+            kind: GetDiagnosticsKind::Statement(items),
+        }))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,5 +596,76 @@ mod tests {
         assert!(parse_show_diagnostics_limit("LIMIT").is_err());
         assert!(parse_show_diagnostics_limit("LIMIT -1").is_err());
         assert!(parse_show_diagnostics_limit("FOO 1").is_err());
+    }
+
+    #[test]
+    fn parse_get_diagnostics_variants() {
+        let stmt = parse_get_diagnostics(
+            "GET DIAGNOSTICS CONDITION 1 @p1 = MYSQL_ERRNO, @p2 = MESSAGE_TEXT;",
+        )
+        .unwrap()
+        .unwrap();
+        assert!(!stmt.stacked);
+        assert_eq!(
+            stmt.kind,
+            GetDiagnosticsKind::Condition {
+                number: DiagnosticsCondNumber::Literal(1),
+                items: vec![
+                    ("p1".to_string(), "MYSQL_ERRNO".to_string()),
+                    ("p2".to_string(), "MESSAGE_TEXT".to_string()),
+                ],
+            }
+        );
+
+        let stmt_cur = parse_get_diagnostics("GET CURRENT DIAGNOSTICS @n = NUMBER, @r = ROW_COUNT")
+            .unwrap()
+            .unwrap();
+        assert!(!stmt_cur.stacked);
+        assert_eq!(
+            stmt_cur.kind,
+            GetDiagnosticsKind::Statement(vec![
+                ("n".to_string(), "NUMBER".to_string()),
+                ("r".to_string(), "ROW_COUNT".to_string()),
+            ])
+        );
+
+        let stmt_var =
+            parse_get_diagnostics("GET STACKED DIAGNOSTICS CONDITION @idx @s = RETURNED_SQLSTATE")
+                .unwrap()
+                .unwrap();
+        assert!(stmt_var.stacked);
+        assert_eq!(
+            stmt_var.kind,
+            GetDiagnosticsKind::Condition {
+                number: DiagnosticsCondNumber::UserVar("idx".to_string()),
+                items: vec![("s".to_string(), "RETURNED_SQLSTATE".to_string())],
+            }
+        );
+
+        // Leading SQL comments, quoted user variables with spaces/commas, and invalid items.
+        let stmt_comment = parse_get_diagnostics(
+            "/* hdr */ -- line\nGET DIAGNOSTICS CONDITION @`my idx` @`a,b` = MESSAGE_TEXT",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            stmt_comment.kind,
+            GetDiagnosticsKind::Condition {
+                number: DiagnosticsCondNumber::UserVar("my idx".to_string()),
+                items: vec![("a,b".to_string(), "MESSAGE_TEXT".to_string())],
+            }
+        );
+        assert!(
+            parse_get_diagnostics("GET DIAGNOSTICS @a = NUMBER, @b = BOGUS")
+                .unwrap()
+                .is_err()
+        );
+        assert!(
+            parse_get_diagnostics("GET DIAGNOSTICS CONDITION 1 @a = BOGUS")
+                .unwrap()
+                .is_err()
+        );
+
+        assert!(parse_get_diagnostics("SELECT 1").is_none());
     }
 }

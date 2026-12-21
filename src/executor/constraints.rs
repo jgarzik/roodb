@@ -1246,6 +1246,11 @@ pub struct TableConstraints {
     /// Compiled generated columns (`GENERATED ALWAYS AS (...) [VIRTUAL | STORED]`),
     /// evaluated in column order after `BEFORE` triggers and before `CHECK`/indexes.
     pub generated_cols: Vec<CompiledGeneratedCol>,
+    /// Table name for qualifying generated-column coercion error messages.
+    pub table_name: Option<String>,
+    /// Compiled `WITH [CASCADED|LOCAL] CHECK OPTION` predicates for DML through
+    /// updatable views: `(qualified_view_name, compiled_predicate)`.
+    pub view_check_options: Vec<(String, Arc<ExecExpr>)>,
 }
 
 /// A compiled generated column evaluator ready for per-row execution inside
@@ -1272,7 +1277,20 @@ impl TableConstraints {
             cascade_depth: 0,
             on_update_ts_cols: Vec::new(),
             generated_cols: Vec::new(),
+            table_name: None,
+            view_check_options: Vec::new(),
         }
+    }
+
+    /// Attach compiled view `WITH CHECK OPTION` predicates for DML targeting an
+    /// updatable view.
+    #[must_use]
+    pub fn with_view_check_options(
+        mut self,
+        view_check_options: Vec<(String, Arc<ExecExpr>)>,
+    ) -> Self {
+        self.view_check_options = view_check_options;
+        self
     }
 
     /// Build compiled `CHECK` and `FOREIGN KEY` enforcement state for `table_def`.
@@ -1310,6 +1328,8 @@ impl TableConstraints {
             cascade_depth,
             on_update_ts_cols,
             generated_cols,
+            table_name: Some(table_def.name.table.clone()),
+            view_check_options: Vec::new(),
         })
     }
 
@@ -1335,6 +1355,7 @@ impl TableConstraints {
             &self.generated_cols,
             row,
             &self.user_variables,
+            self.table_name.as_deref(),
             sql_mode,
             ignore,
             row_num,
@@ -2638,6 +2659,7 @@ pub fn eval_compiled_generated_columns(
     generated_cols: &[CompiledGeneratedCol],
     row: &mut Row,
     vars: &UserVariables,
+    table_name: Option<&str>,
     sql_mode: crate::sql::SqlMode,
     ignore: bool,
     row_num: u64,
@@ -2674,6 +2696,7 @@ pub fn eval_compiled_generated_columns(
             &g.col_def,
             super::coerce::CoerceContext {
                 col_name: &g.col_def.name,
+                table_name,
                 row_num,
                 sql_mode,
                 ignore,
@@ -2725,9 +2748,24 @@ pub fn eval_check_constraint(
     row: &Row,
     user_variables: &UserVariables,
 ) -> ExecutorResult<()> {
-    let ctx = EvalCtx::new(row, &[], user_variables);
+    let snap = super::eval::snapshot_eval_warnings_len(user_variables);
+    let ctx = EvalCtx::for_check_constraint(row, &[], user_variables);
     let val = evaluate(&check.expr, &ctx)?;
+    // If JSON_SCHEMA_VALID encountered an unsupported `$ref` (Error 1235),
+    // fail the CHECK constraint even if wrapped in `NOT (...)`.
+    if super::eval::has_eval_error_since(user_variables, snap, 1235) {
+        return Err(ExecutorError::mysql(
+            3819,
+            "HY000",
+            format!("Check constraint '{}' is violated.", check.name),
+        ));
+    }
     if matches!(val, Datum::Null) || val.as_bool().unwrap_or(true) {
+        // Discard only per-call Error 3934 diagnostics when the overall CHECK
+        // predicate passed, keeping any unrelated warnings (e.g. 1292) intact.
+        if super::eval::has_eval_error_since(user_variables, snap, 3934) {
+            super::eval::remove_eval_errors_since(user_variables, snap, 3934);
+        }
         Ok(())
     } else {
         Err(ExecutorError::mysql(

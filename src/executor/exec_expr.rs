@@ -55,6 +55,7 @@ pub struct EvalCtx<'a> {
     pub params: &'a [Datum],
     pub vars: &'a UserVariables,
     pub strict: StrictFlags,
+    pub in_check_constraint: bool,
 }
 
 impl<'a> EvalCtx<'a> {
@@ -65,6 +66,7 @@ impl<'a> EvalCtx<'a> {
             params,
             vars,
             strict: StrictFlags::from_vars(vars),
+            in_check_constraint: false,
         }
     }
 
@@ -80,6 +82,22 @@ impl<'a> EvalCtx<'a> {
             params,
             vars,
             strict,
+            in_check_constraint: false,
+        }
+    }
+
+    #[inline]
+    pub fn for_check_constraint(
+        row: &'a Row,
+        params: &'a [Datum],
+        vars: &'a UserVariables,
+    ) -> Self {
+        Self {
+            row,
+            params,
+            vars,
+            strict: StrictFlags::from_vars(vars),
+            in_check_constraint: true,
         }
     }
 }
@@ -2558,10 +2576,16 @@ fn collect_sysvars_in_select(
         if let Some(ref inner) = tbl.inner_query {
             collect_sysvars_in_query(inner, out);
         }
+        if let Some(ref jt) = tbl.json_table {
+            collect_sysvars_in_resolved_expr(&jt.json_expr, out);
+        }
     }
     for join in &select.joins {
         if let Some(ref inner) = join.table.inner_query {
             collect_sysvars_in_query(inner, out);
+        }
+        if let Some(ref jt) = join.table.json_table {
+            collect_sysvars_in_resolved_expr(&jt.json_expr, out);
         }
         if let Some(ref cond) = join.condition {
             collect_sysvars_in_resolved_expr(cond, out);
@@ -2625,10 +2649,16 @@ fn collect_outer_refs_in_select(
         if let Some(ref inner) = tbl.inner_query {
             collect_outer_refs_in_query(inner, out);
         }
+        if let Some(ref jt) = tbl.json_table {
+            collect_resolved_expr_columns_inner(&jt.json_expr, true, out);
+        }
     }
     for join in &select.joins {
         if let Some(ref inner) = join.table.inner_query {
             collect_outer_refs_in_query(inner, out);
+        }
+        if let Some(ref jt) = join.table.json_table {
+            collect_resolved_expr_columns_inner(&jt.json_expr, true, out);
         }
         if let Some(ref cond) = join.condition {
             collect_resolved_expr_columns_inner(cond, true, out);
@@ -3018,7 +3048,14 @@ pub fn evaluate(expr: &ExecExpr, ctx: &EvalCtx<'_>) -> ExecutorResult<Datum> {
             for a in args {
                 arg_vals.push(evaluate(a, ctx)?);
             }
-            eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars), *collation)
+            eval_function_upper(
+                name,
+                name_upper,
+                &arg_vals,
+                Some(ctx.vars),
+                *collation,
+                ctx.in_check_constraint,
+            )
         }
 
         ExecExpr::Coalesce(args) => {
@@ -3212,7 +3249,14 @@ pub fn evaluate_awaiting<'a>(expr: &'a ExecExpr, ctx: &'a EvalCtx<'_>) -> EvalFu
                 if name_upper == "GET_LOCK" {
                     return super::user_lock::get_lock(&arg_vals).await;
                 }
-                eval_function_upper(name, name_upper, &arg_vals, Some(ctx.vars), *collation)
+                eval_function_upper(
+                    name,
+                    name_upper,
+                    &arg_vals,
+                    Some(ctx.vars),
+                    *collation,
+                    ctx.in_check_constraint,
+                )
             }
 
             ExecExpr::Assign { name, expr } => {
@@ -3829,6 +3873,7 @@ fn compile_plan_exprs(
         PhysicalPlan::Insert {
             values,
             on_duplicate,
+            view_checks,
             ..
         } => {
             for row in values {
@@ -3839,14 +3884,21 @@ fn compile_plan_exprs(
             for (_, expr) in on_duplicate {
                 push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
+            for (_, expr) in view_checks {
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+            }
         }
         PhysicalPlan::InsertSelect {
             source,
             on_duplicate,
+            view_checks,
             ..
         } => {
             compile_plan_exprs(source, conn_col, out, has_subqueries, has_param_in);
             for (_, expr) in on_duplicate {
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+            }
+            for (_, expr) in view_checks {
                 push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
         }
@@ -3860,6 +3912,7 @@ fn compile_plan_exprs(
             multi_keys,
             index_scan,
             order_by,
+            view_checks,
             ..
         } => {
             for (_, expr) in assignments {
@@ -3897,6 +3950,9 @@ fn compile_plan_exprs(
                 } else {
                     push_compiled(o, conn_col, out, has_subqueries, has_param_in);
                 }
+            }
+            for (_, expr) in view_checks {
+                push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::Delete {
@@ -3952,6 +4008,36 @@ fn compile_plan_exprs(
                 for (_, expr) in &target.assignments {
                     push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
                 }
+                for (_, expr) in &target.view_checks {
+                    push_compiled(expr, conn_col, out, has_subqueries, has_param_in);
+                }
+            }
+        }
+        PhysicalPlan::JsonTable { table, .. } => {
+            push_compiled(
+                &table.json_expr,
+                conn_col,
+                out,
+                has_subqueries,
+                has_param_in,
+            );
+        }
+        PhysicalPlan::JsonTableJoin {
+            left,
+            table,
+            condition,
+            ..
+        } => {
+            compile_plan_exprs(left, conn_col, out, has_subqueries, has_param_in);
+            push_compiled(
+                &table.json_expr,
+                conn_col,
+                out,
+                has_subqueries,
+                has_param_in,
+            );
+            if let Some(cond) = condition {
+                push_compiled(cond, conn_col, out, has_subqueries, has_param_in);
             }
         }
         PhysicalPlan::SingleRow
@@ -4091,11 +4177,17 @@ fn resolved_query_has_stored_function(
                 t.inner_query
                     .as_ref()
                     .is_some_and(|q| resolved_query_has_stored_function(q, is_stored_fn))
+                    || t.json_table.as_ref().is_some_and(|jt| {
+                        resolved_expr_has_stored_function(&jt.json_expr, is_stored_fn)
+                    })
             }) || sel.joins.iter().any(|j| {
                 j.table
                     .inner_query
                     .as_ref()
                     .is_some_and(|q| resolved_query_has_stored_function(q, is_stored_fn))
+                    || j.table.json_table.as_ref().is_some_and(|jt| {
+                        resolved_expr_has_stored_function(&jt.json_expr, is_stored_fn)
+                    })
                     || j.condition
                         .as_ref()
                         .is_some_and(|e| resolved_expr_has_stored_function(e, is_stored_fn))

@@ -80,6 +80,7 @@ pub struct PhysicalMultiUpdateTarget {
     pub key_col_index: usize,
     pub pk_column_indices: Vec<usize>,
     pub assignments: Vec<(ResolvedColumn, ResolvedExpr)>,
+    pub view_checks: Vec<(String, ResolvedExpr)>,
 }
 
 /// Physical plan node
@@ -302,6 +303,21 @@ pub enum PhysicalPlan {
     /// Single empty row (TABLE_DEE)
     SingleRow,
 
+    /// Standalone `JSON_TABLE(...)` table-valued function
+    JsonTable {
+        table: crate::planner::logical::ResolvedJsonTable,
+        columns: Vec<OutputColumn>,
+    },
+
+    /// Correlated / lateral join with a `JSON_TABLE(...)` on the right side
+    JsonTableJoin {
+        left: Box<PhysicalPlan>,
+        table: crate::planner::logical::ResolvedJsonTable,
+        right_columns: Vec<OutputColumn>,
+        join_type: JoinType,
+        condition: Option<ResolvedExpr>,
+    },
+
     /// Window function computation
     Window {
         input: Box<PhysicalPlan>,
@@ -324,6 +340,8 @@ pub enum PhysicalPlan {
         replace: bool,
         /// ON DUPLICATE KEY UPDATE: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// INSERT (or REPLACE) ... SELECT — insert rows from a source query
@@ -344,6 +362,8 @@ pub enum PhysicalPlan {
         replace: bool,
         /// ON DUPLICATE KEY UPDATE: (column_index, new_value_expr)
         on_duplicate: Vec<(usize, ResolvedExpr)>,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// UPDATE rows in a table
@@ -367,6 +387,8 @@ pub enum PhysicalPlan {
         /// Primary key column indices (positions in the full table row)
         pk_column_indices: Vec<usize>,
         ignore: bool,
+        /// View `WITH CHECK OPTION` predicates `(qualified_view_name, predicate)`.
+        view_checks: Vec<(String, ResolvedExpr)>,
     },
 
     /// DELETE rows from a table
@@ -605,6 +627,22 @@ impl PhysicalPlan {
                 tables.extend(right.output_table_names());
                 tables
             }
+            PhysicalPlan::JsonTable { table, columns } => {
+                vec![table.alias.clone(); columns.len()]
+            }
+            PhysicalPlan::JsonTableJoin {
+                left,
+                table,
+                right_columns,
+                ..
+            } => {
+                let mut tables = left.output_table_names();
+                tables.extend(std::iter::repeat_n(
+                    table.alias.clone(),
+                    right_columns.len(),
+                ));
+                tables
+            }
             _ => Vec::new(),
         }
     }
@@ -763,6 +801,27 @@ impl PhysicalPlan {
             | PhysicalPlan::CteWorkTable { columns, .. } => columns.clone(),
             PhysicalPlan::Window { input, .. } => input.output_columns_with_collation(conn_col),
             PhysicalPlan::SingleRow => vec![],
+            PhysicalPlan::JsonTable { columns, .. } => columns.clone(),
+            PhysicalPlan::JsonTableJoin {
+                left,
+                right_columns,
+                join_type,
+                ..
+            } => {
+                let mut cols = left.output_columns_with_collation(conn_col);
+                let mut right_cols = right_columns.clone();
+                if matches!(join_type, JoinType::Left | JoinType::Full) {
+                    for c in &mut right_cols {
+                        c.nullable = true;
+                    }
+                }
+                let base = cols.len();
+                for (i, c) in right_cols.iter_mut().enumerate() {
+                    c.id = base + i;
+                }
+                cols.extend(right_cols);
+                cols
+            }
 
             // DML/DDL operations don't produce query output
             PhysicalPlan::Insert { .. }
@@ -1121,6 +1180,8 @@ impl PhysicalPlan {
             for t in sel.from.iter().chain(sel.joins.iter().map(|j| &j.table)) {
                 if let Some(ref inner) = t.inner_query {
                     acc = merge(acc, query_lock_mode(inner));
+                } else if let Some(ref jt) = t.json_table {
+                    acc = merge(acc, expr_lock_mode(&jt.json_expr));
                 } else {
                     acc = merge(acc, t.scan_lock.map(|l| l.mode));
                 }
@@ -1382,6 +1443,16 @@ impl PhysicalPlan {
                 acc
             }
             PhysicalPlan::Delete { filter, .. } => filter.as_ref().and_then(expr_lock_mode),
+            PhysicalPlan::JsonTable { table, .. } => expr_lock_mode(&table.json_expr),
+            PhysicalPlan::JsonTableJoin {
+                left,
+                table,
+                condition,
+                ..
+            } => {
+                let acc = merge(left.max_scan_lock_mode(), expr_lock_mode(&table.json_expr));
+                merge(acc, condition.as_ref().and_then(expr_lock_mode))
+            }
             _ => None,
         }
     }
@@ -1488,6 +1559,10 @@ impl PhysicalPlan {
         ) {
             if let Some(ref inner) = t.inner_query {
                 collect_query(inner, out);
+                return;
+            }
+            if let Some(ref jt) = t.json_table {
+                collect_expr(&jt.json_expr, out);
                 return;
             }
             if t.scan_lock.is_some_and(|l| l.mode == LockMode::Exclusive) {
@@ -1727,6 +1802,21 @@ impl PhysicalPlan {
                         }
                     }
                 }
+                PhysicalPlan::JsonTable { table, .. } => {
+                    collect_expr(&table.json_expr, out);
+                }
+                PhysicalPlan::JsonTableJoin {
+                    left,
+                    table,
+                    condition,
+                    ..
+                } => {
+                    collect_plan(left, out);
+                    collect_expr(&table.json_expr, out);
+                    if let Some(cond) = condition {
+                        collect_expr(cond, out);
+                    }
+                }
                 PhysicalPlan::Insert { values, .. } => {
                     for row in values {
                         for e in row {
@@ -1821,6 +1911,9 @@ impl PhysicalPlan {
         fn table_ref_has_unlocked(t: &crate::planner::logical::ResolvedTableRef) -> bool {
             if let Some(ref inner) = t.inner_query {
                 return query_has_unlocked(inner);
+            }
+            if let Some(ref jt) = t.json_table {
+                return expr_has_unlocked(&jt.json_expr);
             }
             t.table.is_some() && t.scan_lock.is_none()
         }
@@ -1955,6 +2048,17 @@ impl PhysicalPlan {
             PhysicalPlan::RecursiveCte {
                 seed, recursive, ..
             } => seed.has_unlocked_scan() || recursive.has_unlocked_scan(),
+            PhysicalPlan::JsonTable { table, .. } => expr_has_unlocked(&table.json_expr),
+            PhysicalPlan::JsonTableJoin {
+                left,
+                table,
+                condition,
+                ..
+            } => {
+                left.has_unlocked_scan()
+                    || expr_has_unlocked(&table.json_expr)
+                    || condition.as_ref().is_some_and(expr_has_unlocked)
+            }
             _ => false,
         }
     }
@@ -3595,6 +3699,46 @@ impl PhysicalPlanner {
                 join_type,
                 condition,
             } => {
+                if matches!(
+                    join_type,
+                    JoinType::Cross | JoinType::Inner | JoinType::Left
+                ) {
+                    if let LogicalPlan::JsonTable {
+                        table: jt,
+                        columns: right_columns,
+                    } = *right
+                    {
+                        let left_width = left.output_columns().len();
+                        let left_needed = needed.map(|set| {
+                            let mut ln = BTreeSet::new();
+                            for idx in set {
+                                if idx < left_width {
+                                    ln.insert(idx);
+                                }
+                            }
+                            let mut expr_cols = BTreeSet::new();
+                            collect_resolved_expr_columns(&jt.json_expr, &mut expr_cols);
+                            if let Some(ref cond) = condition {
+                                collect_resolved_expr_columns(cond, &mut expr_cols);
+                            }
+                            for idx in expr_cols {
+                                if idx < left_width {
+                                    ln.insert(idx);
+                                }
+                            }
+                            ln
+                        });
+                        let left_plan =
+                            Box::new(Self::plan_node(*left, catalog, left_needed, None)?);
+                        return Ok(PhysicalPlan::JsonTableJoin {
+                            left: left_plan,
+                            table: jt,
+                            right_columns,
+                            join_type,
+                            condition,
+                        });
+                    }
+                }
                 let left_width = left.output_columns().len();
                 let (left_needed, right_needed) = match needed {
                     Some(set) => {
@@ -3892,6 +4036,10 @@ impl PhysicalPlanner {
 
             LogicalPlan::SingleRow => Ok(PhysicalPlan::SingleRow),
 
+            LogicalPlan::JsonTable { table, columns } => {
+                Ok(PhysicalPlan::JsonTable { table, columns })
+            }
+
             // DML passthrough
             LogicalPlan::Insert {
                 table,
@@ -3900,6 +4048,7 @@ impl PhysicalPlanner {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => {
                 let (auto_increment_indices, pk_column_indices) =
                     Self::lookup_insert_metadata(&table, &columns, catalog);
@@ -3912,6 +4061,7 @@ impl PhysicalPlanner {
                     ignore,
                     replace,
                     on_duplicate,
+                    view_checks,
                 })
             }
 
@@ -3923,6 +4073,7 @@ impl PhysicalPlanner {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => {
                 let source_plan = Self::plan_node(*source, catalog, None, None)?;
                 let (auto_increment_indices, pk_column_indices) =
@@ -3937,6 +4088,7 @@ impl PhysicalPlanner {
                     ignore,
                     replace,
                     on_duplicate,
+                    view_checks,
                 })
             }
 
@@ -3948,6 +4100,7 @@ impl PhysicalPlanner {
                 limit,
                 index_hints,
                 ignore,
+                view_checks,
             } => {
                 let access = Self::extract_dml_access(
                     &table,
@@ -3993,6 +4146,7 @@ impl PhysicalPlanner {
                     limit,
                     pk_column_indices,
                     ignore,
+                    view_checks,
                 })
             }
 
@@ -4095,6 +4249,7 @@ impl PhysicalPlanner {
                             key_col_index: t.key_col_index,
                             pk_column_indices,
                             assignments,
+                            view_checks: t.view_checks,
                         }
                     })
                     .collect();

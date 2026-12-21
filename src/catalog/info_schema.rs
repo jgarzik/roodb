@@ -2626,7 +2626,7 @@ fn materialize_views(catalog: &Catalog) -> Vec<Row> {
                 s(&v.name.database),
                 s(&v.name.table),
                 s(&v.query_sql),
-                s("NONE"),
+                s(v.check_option.as_str()),
                 s("NO"),
                 s(v.definer.to_string()),
                 s(v.sql_security.as_str()),

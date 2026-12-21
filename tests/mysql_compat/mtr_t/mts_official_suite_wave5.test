@@ -167,8 +167,9 @@ SELECT JSON_SCHEMA_VALIDATION_REPORT('123', '{}');
 SELECT JSON_SCHEMA_VALID('{"type": "object"}', '{"a": 1}');
 
 --echo # === 10. JSON_VALUE 3141/3143, scalar extraction, and RETURNING ===
---error 3141
 SELECT JSON_VALUE('not json', '$');
+--error 3141
+SELECT JSON_VALUE('not json', '$' ERROR ON ERROR);
 --error 3143
 SELECT JSON_VALUE('{"a": 1}', 'bad_path');
 SELECT JSON_VALUE('{"obj": {"x": 1}, "arr": [1,2], "b": true, "n": 42}', '$.obj') AS obj_val,

@@ -292,6 +292,21 @@ impl<'a> RowMutator<'a> {
         for chk in &self.constraints.checks {
             eval_check_constraint(chk, new_row, &self.constraints.user_variables)?;
         }
+        for (view_name, expr) in &self.constraints.view_check_options {
+            let eval_ctx = crate::executor::exec_expr::EvalCtx::new(
+                new_row,
+                &[],
+                &self.constraints.user_variables,
+            );
+            let val = eval!(expr, &eval_ctx)?;
+            if !val.as_bool().unwrap_or(false) {
+                return Err(ExecutorError::mysql(
+                    1369,
+                    "HY000",
+                    format!("CHECK OPTION failed '{view_name}'"),
+                ));
+            }
+        }
         if self.constraints.has_child_fks {
             if let Some(ref host) = self.constraints.fk_host {
                 host.check_child_fks(self.table, old_row, new_row, prefetched, ctx)
@@ -538,6 +553,7 @@ impl<'a> RowMutator<'a> {
         }
 
         // 6. Enforce CHECK and child-side FOREIGN KEY constraints
+        let eval_snap = super::eval::snapshot_eval_warnings_len(&self.constraints.user_variables);
         if let Err(e) = self
             .check_write_constraints(None, &row, opts.prefetched_parents, ctx)
             .await
@@ -547,11 +563,15 @@ impl<'a> RowMutator<'a> {
             }
             if opts.ignore {
                 if let ExecutorError::Mysql {
-                    code: code @ (3819 | 1452),
+                    code: code @ (3819 | 1452 | 1369),
                     message,
                     ..
                 } = e
                 {
+                    super::eval::downgrade_eval_errors_since(
+                        &self.constraints.user_variables,
+                        eval_snap,
+                    );
                     if opts.collect_warnings {
                         warnings.push(crate::sql::DiagnosticCondition {
                             level: crate::sql::DiagnosticLevel::Warning,
@@ -667,6 +687,7 @@ impl<'a> RowMutator<'a> {
                     col,
                     super::coerce::CoerceContext {
                         col_name: &col.name,
+                        table_name: Some(self.table.table.as_str()),
                         row_num: 1,
                         sql_mode,
                         ignore: opts.ignore,
@@ -1022,6 +1043,8 @@ impl<'a> RowMutator<'a> {
             }
 
             // 4. Enforce CHECK and child-side FOREIGN KEY constraints
+            let eval_snap =
+                super::eval::snapshot_eval_warnings_len(&self.constraints.user_variables);
             if let Err(e) = self
                 .check_write_constraints(Some(old_row), &new_row, None, ctx)
                 .await
@@ -1031,11 +1054,15 @@ impl<'a> RowMutator<'a> {
                 }
                 if ignore {
                     if let ExecutorError::Mysql {
-                        code: code @ (3819 | 1452),
+                        code: code @ (3819 | 1452 | 1369),
                         message,
                         ..
                     } = e
                     {
+                        super::eval::downgrade_eval_errors_since(
+                            &self.constraints.user_variables,
+                            eval_snap,
+                        );
                         warnings.push(crate::sql::DiagnosticCondition {
                             level: crate::sql::DiagnosticLevel::Warning,
                             code,
@@ -1146,17 +1173,23 @@ impl<'a> RowMutator<'a> {
             }
 
             // 4. Enforce CHECK and child-side FOREIGN KEY constraints
+            let eval_snap =
+                super::eval::snapshot_eval_warnings_len(&self.constraints.user_variables);
             if let Err(e) = self
                 .check_write_constraints(Some(old_row), &new_row, None, ctx)
                 .await
             {
                 if ignore {
                     if let ExecutorError::Mysql {
-                        code: code @ (3819 | 1452),
+                        code: code @ (3819 | 1452 | 1369),
                         message,
                         ..
                     } = e
                     {
+                        super::eval::downgrade_eval_errors_since(
+                            &self.constraints.user_variables,
+                            eval_snap,
+                        );
                         warnings.push(crate::sql::DiagnosticCondition {
                             level: crate::sql::DiagnosticLevel::Warning,
                             code,

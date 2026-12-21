@@ -95,7 +95,7 @@ impl PredicatePushdown {
                         right,
                         join_type: join_type @ (JoinType::Cross | JoinType::Inner),
                         condition,
-                    } => {
+                    } if !matches!(*right, LogicalPlan::JsonTable { .. }) => {
                         let left_width = left.output_columns().len();
                         let right_width = right.output_columns().len();
                         let total_width = left_width + right_width;
@@ -271,6 +271,7 @@ impl PredicatePushdown {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
@@ -279,6 +280,7 @@ impl PredicatePushdown {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             },
 
             LogicalPlan::CreateTableAs {
@@ -669,6 +671,7 @@ impl FilterMerge {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
@@ -677,6 +680,7 @@ impl FilterMerge {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             },
 
             LogicalPlan::CreateTableAs {
@@ -910,6 +914,7 @@ impl PredicateNormalize {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => LogicalPlan::InsertSelect {
                 table,
                 columns,
@@ -918,6 +923,7 @@ impl PredicateNormalize {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             },
 
             LogicalPlan::CreateTableAs {
@@ -954,6 +960,7 @@ impl PredicateNormalize {
                 limit,
                 index_hints,
                 ignore,
+                view_checks,
             } => LogicalPlan::Update {
                 table,
                 assignments,
@@ -962,6 +969,7 @@ impl PredicateNormalize {
                 limit,
                 index_hints,
                 ignore,
+                view_checks,
             },
 
             LogicalPlan::Delete {

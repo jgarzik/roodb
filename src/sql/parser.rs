@@ -288,9 +288,221 @@ fn replace_0b_literals_outside_quotes(sql: &str) -> Cow<'_, str> {
     }
 }
 
-/// Rewrite MySQL `JSON_VALUE(doc, path RETURNING <type> [CHARSET cs] [ON EMPTY|ERROR])`
-/// into `CAST(JSON_VALUE(doc, path) AS <type>)` (or `CONVERT(CAST(...) USING cs)` when
-/// `CHARSET cs` is present) so `sqlparser` 0.61 parses it cleanly.
+/// If `bytes[i..]` starts a SQL comment (`/* ... */`, `-- <ws>...`, `#...`),
+/// return the index immediately after the comment.
+fn skip_sql_comment(bytes: &[u8], i: usize) -> Option<usize> {
+    let len = bytes.len();
+    if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+        let mut p = i + 2;
+        while p + 1 < len && !(bytes[p] == b'*' && bytes[p + 1] == b'/') {
+            p += 1;
+        }
+        return Some((p + 2).min(len));
+    }
+    if bytes[i] == b'#'
+        || (i + 1 < len
+            && bytes[i] == b'-'
+            && bytes[i + 1] == b'-'
+            && (i + 2 == len || bytes[i + 2].is_ascii_whitespace()))
+    {
+        let mut p = i;
+        while p < len && bytes[p] != b'\n' {
+            p += 1;
+        }
+        return Some(p);
+    }
+    None
+}
+
+/// Scan top-level (depth 0, outside quotes and comments) keyword tokens
+/// `(start, end, word)` inside `s`.
+fn scan_top_level_words(s: &str) -> Vec<(usize, usize, &str)> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut out = Vec::new();
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' {
+                i = (i + 2).min(len);
+                continue;
+            }
+            if b == q {
+                if i + 1 < len && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(next) = skip_sql_comment(bytes, i) {
+            i = next;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            depth = depth.saturating_sub(1);
+            i += 1;
+            continue;
+        }
+        if depth == 0 && (b.is_ascii_alphabetic() || b == b'_') {
+            let ws = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            out.push((ws, i, &s[ws..i]));
+            continue;
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Find the byte offset of the first top-level comma (depth 0, outside quotes).
+fn find_first_top_level_comma(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    while i < len {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q != b'`' {
+                i = (i + 2).min(len);
+                continue;
+            }
+            if b == q {
+                if i + 1 < len && bytes[i + 1] == q {
+                    i += 2;
+                    continue;
+                }
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if let Some(next) = skip_sql_comment(bytes, i) {
+            i = next;
+            continue;
+        }
+        if b == b'\'' || b == b'"' || b == b'`' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        } else if b == b',' && depth == 0 {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+struct ParsedJsonOnClauses<'a> {
+    empty_mode: &'static str,
+    empty_def: &'a str,
+    error_mode: &'static str,
+    error_def: &'a str,
+}
+
+/// Parse optional `[NULL | ERROR | DEFAULT <expr>] ON EMPTY` and
+/// `[NULL | ERROR | DEFAULT <expr>] ON ERROR` clauses from `tail`.
+///
+/// Returns `None` if a malformed clause (e.g. `DEFAULT NULL ON EMPTY`) is seen
+/// so the caller leaves the raw SQL intact for `sqlparser` to emit syntax error 1064.
+fn parse_json_on_clauses<'a>(tail: &'a str) -> Option<ParsedJsonOnClauses<'a>> {
+    let mut empty_mode = "NULL";
+    let mut empty_def = "NULL";
+    let mut error_mode = "NULL";
+    let mut error_def = "NULL";
+    let mut cur = tail.trim();
+    while !cur.is_empty() {
+        let words = scan_top_level_words(cur);
+        if words.len() < 3 {
+            return None;
+        }
+        let first = words[0].2;
+        if first.eq_ignore_ascii_case("NULL") || first.eq_ignore_ascii_case("ERROR") {
+            if !words[1].2.eq_ignore_ascii_case("ON") {
+                return None;
+            }
+            let mode = if first.eq_ignore_ascii_case("ERROR") {
+                "ERROR"
+            } else {
+                "NULL"
+            };
+            let target = words[2].2;
+            if target.eq_ignore_ascii_case("EMPTY") {
+                empty_mode = mode;
+                empty_def = "NULL";
+            } else if target.eq_ignore_ascii_case("ERROR") {
+                error_mode = mode;
+                error_def = "NULL";
+            } else {
+                return None;
+            }
+            cur = cur[words[2].1..].trim();
+        } else if first.eq_ignore_ascii_case("DEFAULT") {
+            // Find the next top-level `ON EMPTY` or `ON ERROR`
+            let mut found = None;
+            for idx in 1..words.len().saturating_sub(1) {
+                if words[idx].2.eq_ignore_ascii_case("ON")
+                    && (words[idx + 1].2.eq_ignore_ascii_case("EMPTY")
+                        || words[idx + 1].2.eq_ignore_ascii_case("ERROR"))
+                {
+                    found = Some((words[idx].0, words[idx + 1].1, words[idx + 1].2));
+                    break;
+                }
+            }
+            let (on_start, clause_end, target) = found?;
+            let expr_str = cur[words[0].1..on_start].trim();
+            // MySQL 8.0 grammar forbids `DEFAULT NULL ON EMPTY/ERROR`.
+            if expr_str.is_empty() || expr_str.eq_ignore_ascii_case("NULL") {
+                return None;
+            }
+            if target.eq_ignore_ascii_case("EMPTY") {
+                empty_mode = "DEFAULT";
+                empty_def = expr_str;
+            } else {
+                error_mode = "DEFAULT";
+                error_def = expr_str;
+            }
+            cur = cur[clause_end..].trim();
+        } else {
+            return None;
+        }
+    }
+    Some(ParsedJsonOnClauses {
+        empty_mode,
+        empty_def,
+        error_mode,
+        error_def,
+    })
+}
+
+/// Rewrite MySQL `JSON_VALUE(doc, path [RETURNING <type> [CHARSET cs]]
+/// [NULL|ERROR|DEFAULT expr ON EMPTY] [NULL|ERROR|DEFAULT expr ON ERROR])`
+/// into `_ROODB_JSON_VALUE(...)` so `sqlparser` 0.61 parses it cleanly while
+/// preserving full MySQL 8.0 `RETURNING` / `ON EMPTY` / `ON ERROR` semantics.
 fn rewrite_json_value_returning(sql: &str) -> Cow<'_, str> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
@@ -316,6 +528,10 @@ fn rewrite_json_value_returning(sql: &str) -> Cow<'_, str> {
             i += 1;
             continue;
         }
+        if let Some(next) = skip_sql_comment(bytes, i) {
+            i = next;
+            continue;
+        }
         if b == b'\'' || b == b'"' || b == b'`' {
             quote = Some(b);
             i += 1;
@@ -337,12 +553,11 @@ fn rewrite_json_value_returning(sql: &str) -> Cow<'_, str> {
             if p >= len || bytes[p] != b'(' {
                 continue;
             }
-            // Scan to matching ')' while finding top-level `RETURNING` inside `JSON_VALUE(...)`.
+            // Scan to matching ')'.
             let open_paren = p;
             p += 1;
             let mut depth = 1usize;
             let mut iq: Option<u8> = None;
-            let mut returning_pos: Option<(usize, usize)> = None;
             while p < len && depth > 0 {
                 let c = bytes[p];
                 if let Some(q) = iq {
@@ -360,6 +575,10 @@ fn rewrite_json_value_returning(sql: &str) -> Cow<'_, str> {
                     p += 1;
                     continue;
                 }
+                if let Some(next) = skip_sql_comment(bytes, p) {
+                    p = next;
+                    continue;
+                }
                 if c == b'\'' || c == b'"' || c == b'`' {
                     iq = Some(c);
                     p += 1;
@@ -367,26 +586,11 @@ fn rewrite_json_value_returning(sql: &str) -> Cow<'_, str> {
                 }
                 if c == b'(' {
                     depth += 1;
-                    p += 1;
-                    continue;
-                }
-                if c == b')' {
+                } else if c == b')' {
                     depth -= 1;
                     if depth == 0 {
                         break;
                     }
-                    p += 1;
-                    continue;
-                }
-                if depth == 1 && returning_pos.is_none() && (c.is_ascii_alphabetic() || c == b'_') {
-                    let ws = p;
-                    while p < len && (bytes[p].is_ascii_alphanumeric() || bytes[p] == b'_') {
-                        p += 1;
-                    }
-                    if sql[ws..p].eq_ignore_ascii_case("RETURNING") {
-                        returning_pos = Some((ws, p));
-                    }
-                    continue;
                 }
                 p += 1;
             }
@@ -394,71 +598,134 @@ fn rewrite_json_value_returning(sql: &str) -> Cow<'_, str> {
                 continue;
             }
             let close_paren = p;
-            let Some((ret_start, ret_end)) = returning_pos else {
+            let inner = &sql[open_paren + 1..close_paren];
+            let Some(comma_idx) = find_first_top_level_comma(inner) else {
                 continue;
             };
-            let args_part = sql[open_paren + 1..ret_start].trim();
-            let normalized_tail = sql[ret_end..close_paren]
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            // Strip optional `ON EMPTY` / `ON ERROR` suffixes and optional `CHARSET`/`CHARACTER SET`
-            let mut type_str = normalized_tail.as_str();
-            // Truncate before `NULL ON`, `ERROR ON`, `DEFAULT ... ON`
-            for marker in [" NULL ON ", " ERROR ON ", " DEFAULT "] {
-                if let Some(idx) = type_str.to_ascii_uppercase().find(marker) {
-                    type_str = type_str[..idx].trim();
+            let doc_part = inner[..comma_idx].trim();
+            let after_comma = &inner[comma_idx + 1..];
+            let words = scan_top_level_words(after_comma);
+
+            // Locate the earliest clause keyword (`RETURNING`, `NULL ON`, `ERROR ON`, `DEFAULT ... ON`).
+            let mut clause_start: Option<usize> = None;
+            let mut returning_word: Option<(usize, usize)> = None;
+            for idx in 0..words.len() {
+                let w = words[idx].2;
+                if w.eq_ignore_ascii_case("RETURNING") {
+                    clause_start = Some(words[idx].0);
+                    returning_word = Some((words[idx].0, words[idx].1));
+                    break;
+                }
+                if (w.eq_ignore_ascii_case("NULL") || w.eq_ignore_ascii_case("ERROR"))
+                    && words
+                        .get(idx + 1)
+                        .is_some_and(|n| n.2.eq_ignore_ascii_case("ON"))
+                {
+                    clause_start = Some(words[idx].0);
+                    break;
+                }
+                if w.eq_ignore_ascii_case("DEFAULT") {
+                    clause_start = Some(words[idx].0);
+                    break;
                 }
             }
-            let mut charset_opt: Option<&str> = None;
-            let upper_t = type_str.to_ascii_uppercase();
-            if let Some(idx) = upper_t.find(" CHARACTER SET ") {
-                charset_opt = Some(type_str[idx + " CHARACTER SET ".len()..].trim());
-                type_str = type_str[..idx].trim();
-            } else if let Some(idx) = upper_t.find(" CHARSET ") {
-                charset_opt = Some(type_str[idx + " CHARSET ".len()..].trim());
-                type_str = type_str[..idx].trim();
-            }
-            if type_str.is_empty() {
+            let Some(c_start) = clause_start else {
+                continue;
+            };
+            let path_part = after_comma[..c_start].trim();
+            if path_part.is_empty() {
                 continue;
             }
-            // Map MySQL `RETURNING YEAR` -> `SIGNED` for CAST compatibility
-            let cast_type = if type_str.eq_ignore_ascii_case("YEAR") {
-                "SIGNED"
+            let mut type_str = String::new();
+            let mut charset_opt: Option<String> = None;
+            let on_tail: &str;
+            if let Some((_, ret_end)) = returning_word {
+                let after_ret = &after_comma[ret_end..];
+                let ret_words = scan_top_level_words(after_ret);
+                let mut on_start = after_ret.len();
+                for idx in 0..ret_words.len() {
+                    let w = ret_words[idx].2;
+                    if ((w.eq_ignore_ascii_case("NULL") || w.eq_ignore_ascii_case("ERROR"))
+                        && ret_words
+                            .get(idx + 1)
+                            .is_some_and(|n| n.2.eq_ignore_ascii_case("ON")))
+                        || w.eq_ignore_ascii_case("DEFAULT")
+                    {
+                        on_start = ret_words[idx].0;
+                        break;
+                    }
+                }
+                let raw_type = after_ret[..on_start]
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut t_slice = raw_type.as_str();
+                let upper_t = t_slice.to_ascii_uppercase();
+                if let Some(idx) = upper_t.find(" CHARACTER SET ") {
+                    charset_opt = Some(
+                        t_slice[idx + " CHARACTER SET ".len()..]
+                            .trim()
+                            .trim_matches('\'')
+                            .to_string(),
+                    );
+                    t_slice = t_slice[..idx].trim();
+                } else if let Some(idx) = upper_t.find(" CHARSET ") {
+                    charset_opt = Some(
+                        t_slice[idx + " CHARSET ".len()..]
+                            .trim()
+                            .trim_matches('\'')
+                            .to_string(),
+                    );
+                    t_slice = t_slice[..idx].trim();
+                }
+                if t_slice.is_empty() {
+                    continue;
+                }
+                type_str = t_slice.to_string();
+                on_tail = after_ret[on_start..].trim();
             } else {
-                type_str
+                on_tail = after_comma[c_start..].trim();
+            }
+
+            let Some(ParsedJsonOnClauses {
+                empty_mode,
+                empty_def,
+                error_mode,
+                error_def,
+            }) = parse_json_on_clauses(on_tail)
+            else {
+                continue;
             };
-            let upper_cast = cast_type.to_ascii_uppercase();
-            let buf = out.get_or_insert_with(|| String::with_capacity(sql.len() + 32));
+
+            let doc_rewritten = rewrite_json_value_returning(doc_part);
+            let path_rewritten = rewrite_json_value_returning(path_part);
+            let empty_def_rewritten = rewrite_json_value_returning(empty_def);
+            let error_def_rewritten = rewrite_json_value_returning(error_def);
+
+            let escaped_type = type_str.replace('\'', "''");
+            let buf = out.get_or_insert_with(|| String::with_capacity(sql.len() + 64));
             buf.push_str(&sql[last..start]);
-            if upper_cast == "JSON" {
-                buf.push_str("JSON_EXTRACT(");
-                buf.push_str(args_part);
-                buf.push(')');
-            } else if let Some(cs) = charset_opt {
-                buf.push_str("CONVERT(CAST(JSON_VALUE(");
-                buf.push_str(args_part);
-                buf.push_str(") AS ");
-                buf.push_str(cast_type);
-                buf.push_str(") USING ");
-                buf.push_str(cs.trim_matches('\''));
-                buf.push(')');
-            } else if upper_cast.starts_with("SIGNED")
-                || upper_cast.starts_with("UNSIGNED")
-                || upper_cast.starts_with("DECIMAL")
-                || upper_cast.starts_with("FLOAT")
-                || upper_cast.starts_with("DOUBLE")
-            {
-                buf.push_str("CAST(JSON_VALUE(");
-                buf.push_str(args_part);
-                buf.push_str(", 1) AS ");
-                buf.push_str(cast_type);
-                buf.push(')');
-            } else {
-                buf.push_str("CAST(JSON_VALUE(");
-                buf.push_str(args_part);
-                buf.push_str(") AS ");
-                buf.push_str(cast_type);
+            if charset_opt.is_some() {
+                buf.push_str("CONVERT(");
+            }
+            buf.push_str("_ROODB_JSON_VALUE(");
+            buf.push_str(&doc_rewritten);
+            buf.push_str(", ");
+            buf.push_str(&path_rewritten);
+            buf.push_str(", '");
+            buf.push_str(&escaped_type);
+            buf.push_str("', '");
+            buf.push_str(empty_mode);
+            buf.push_str("', ");
+            buf.push_str(&empty_def_rewritten);
+            buf.push_str(", '");
+            buf.push_str(error_mode);
+            buf.push_str("', ");
+            buf.push_str(&error_def_rewritten);
+            buf.push(')');
+            if let Some(cs) = charset_opt {
+                buf.push_str(" USING ");
+                buf.push_str(&cs);
                 buf.push(')');
             }
             last = close_paren + 1;
@@ -1542,6 +1809,189 @@ pub fn user_variable_ref(text: &str) -> Option<String> {
     }
 }
 
+/// Strip a trailing `[,] {WITH | WITHOUT} VALIDATION` clause from an
+/// `ALTER [IGNORE] TABLE` statement using token-level scanning (multiline-,
+/// comment-, and quote-safe).
+///
+/// MySQL 8.0 only permits `WITH/WITHOUT VALIDATION` alongside `ADD [COLUMN]`,
+/// `CHANGE`, or `MODIFY` column operations; otherwise it returns error 1221
+/// (`ER_WRONG_USAGE`).
+fn strip_alter_table_validation(sql: &str) -> SqlResult<Option<String>> {
+    let trimmed = sql.trim_end().trim_end_matches(';').trim_end();
+    let words = scan_top_level_words(trimmed);
+    let n = words.len();
+    if n < 5 {
+        return Ok(None);
+    }
+    // Check leading `ALTER [IGNORE] TABLE`.
+    if !words[0].2.eq_ignore_ascii_case("ALTER") {
+        return Ok(None);
+    }
+    let after_table_idx = if words[1].2.eq_ignore_ascii_case("TABLE") {
+        2
+    } else if words[1].2.eq_ignore_ascii_case("IGNORE") && words[2].2.eq_ignore_ascii_case("TABLE")
+    {
+        3
+    } else {
+        return Ok(None);
+    };
+    if n < after_table_idx + 3 {
+        return Ok(None);
+    }
+    // Check trailing `{WITH | WITHOUT} VALIDATION` with only whitespace/comments after it.
+    let last_w = words[n - 1];
+    let prev_w = words[n - 2];
+    if !last_w.2.eq_ignore_ascii_case("VALIDATION") {
+        return Ok(None);
+    }
+    let clause_name = if prev_w.2.eq_ignore_ascii_case("WITHOUT") {
+        "WITHOUT VALIDATION"
+    } else if prev_w.2.eq_ignore_ascii_case("WITH") {
+        "WITH VALIDATION"
+    } else {
+        return Ok(None);
+    };
+    // Ensure nothing non-comment follows `VALIDATION` and nothing non-comment sits between WITH(OUT) and VALIDATION.
+    let is_ws_or_comment = |from: usize, to: usize| -> bool {
+        let bytes = trimmed.as_bytes();
+        let mut p = from;
+        while p < to {
+            if let Some(next) = skip_sql_comment(bytes, p) {
+                p = next.min(to);
+                continue;
+            }
+            if bytes[p].is_ascii_whitespace() {
+                p += 1;
+                continue;
+            }
+            return false;
+        }
+        true
+    };
+    if !is_ws_or_comment(last_w.1, trimmed.len()) || !is_ws_or_comment(prev_w.1, last_w.0) {
+        return Ok(None);
+    }
+    let before_clean = trimmed[..prev_w.0]
+        .trim_end()
+        .trim_end_matches(',')
+        .trim_end();
+
+    // Scan top-level comma-separated clauses after the table name (`ALTER TABLE tbl <ops>`).
+    // Find the start of operations after table name (skip `tbl` or `db.tbl`).
+    let ops_words = scan_top_level_words(before_clean);
+    let mut has_col_op = false;
+    // Check each top-level comma-separated segment of `before_clean`.
+    let bytes = before_clean.as_bytes();
+    let mut seg_starts = vec![0usize];
+    {
+        let mut i = 0usize;
+        let mut depth = 0usize;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = quote {
+                if b == b'\\' && q != b'`' {
+                    i = (i + 2).min(bytes.len());
+                    continue;
+                }
+                if b == q {
+                    if i + 1 < bytes.len() && bytes[i + 1] == q {
+                        i += 2;
+                        continue;
+                    }
+                    quote = None;
+                }
+                i += 1;
+                continue;
+            }
+            if let Some(next) = skip_sql_comment(bytes, i) {
+                i = next;
+                continue;
+            }
+            if matches!(b, b'\'' | b'"' | b'`') {
+                quote = Some(b);
+            } else if b == b'(' {
+                depth += 1;
+            } else if b == b')' {
+                depth = depth.saturating_sub(1);
+            } else if b == b',' && depth == 0 {
+                seg_starts.push(i + 1);
+            }
+            i += 1;
+        }
+    }
+    // Skip `ALTER [IGNORE] TABLE <name>` on the first segment by finding the first verb token.
+    let first_op_byte = ops_words
+        .iter()
+        .skip(after_table_idx)
+        .find(|(_, _, w)| {
+            w.eq_ignore_ascii_case("ADD")
+                || w.eq_ignore_ascii_case("CHANGE")
+                || w.eq_ignore_ascii_case("MODIFY")
+                || w.eq_ignore_ascii_case("DROP")
+                || w.eq_ignore_ascii_case("ALTER")
+                || w.eq_ignore_ascii_case("RENAME")
+                || w.eq_ignore_ascii_case("FORCE")
+                || w.eq_ignore_ascii_case("ENGINE")
+                || w.eq_ignore_ascii_case("COMMENT")
+                || w.eq_ignore_ascii_case("CONVERT")
+                || w.eq_ignore_ascii_case("ALGORITHM")
+                || w.eq_ignore_ascii_case("LOCK")
+                || w.eq_ignore_ascii_case("ORDER")
+                || w.eq_ignore_ascii_case("ENABLE")
+                || w.eq_ignore_ascii_case("DISABLE")
+        })
+        .map(|(s, _, _)| *s)
+        .unwrap_or(before_clean.len());
+
+    for (seg_idx, &seg_start) in seg_starts.iter().enumerate() {
+        let seg_end = seg_starts
+            .get(seg_idx + 1)
+            .map(|&s| s.saturating_sub(1))
+            .unwrap_or(before_clean.len());
+        let start = if seg_idx == 0 {
+            first_op_byte.min(seg_end)
+        } else {
+            seg_start
+        };
+        let seg_words = scan_top_level_words(&before_clean[start..seg_end]);
+        let Some(first) = seg_words.first() else {
+            continue;
+        };
+        if first.2.eq_ignore_ascii_case("CHANGE") || first.2.eq_ignore_ascii_case("MODIFY") {
+            has_col_op = true;
+            break;
+        }
+        if first.2.eq_ignore_ascii_case("ADD") {
+            let next_is_non_col = seg_words.get(1).is_some_and(|w| {
+                w.2.eq_ignore_ascii_case("INDEX")
+                    || w.2.eq_ignore_ascii_case("KEY")
+                    || w.2.eq_ignore_ascii_case("UNIQUE")
+                    || w.2.eq_ignore_ascii_case("PRIMARY")
+                    || w.2.eq_ignore_ascii_case("CONSTRAINT")
+                    || w.2.eq_ignore_ascii_case("FOREIGN")
+                    || w.2.eq_ignore_ascii_case("CHECK")
+                    || w.2.eq_ignore_ascii_case("FULLTEXT")
+                    || w.2.eq_ignore_ascii_case("SPATIAL")
+                    || w.2.eq_ignore_ascii_case("PARTITION")
+            });
+            if !next_is_non_col {
+                has_col_op = true;
+                break;
+            }
+        }
+    }
+
+    if !has_col_op {
+        return Err(SqlError::mysql(
+            1221,
+            "HY000",
+            format!("Incorrect usage of ALTER TABLE and {clause_name}"),
+        ));
+    }
+    Ok(Some(before_clean.to_string()))
+}
+
 /// SQL parser
 pub struct Parser;
 
@@ -1549,7 +1999,15 @@ impl Parser {
     /// Parse a single SQL statement
     pub fn parse_one(sql: &str) -> SqlResult<Statement> {
         // Normalize MySQL-specific syntax that sqlparser doesn't handle
-        let normalized = Self::normalize_mysql_syntax(sql);
+        let mut normalized = Self::normalize_mysql_syntax(sql);
+        // Handle MySQL `ALTER TABLE ... [,] {WITH | WITHOUT} VALIDATION`.
+        // MySQL 8.0 only permits WITH/WITHOUT VALIDATION alongside ADD/CHANGE/MODIFY
+        // column operations; otherwise it raises ER_WRONG_USAGE (1221).
+        if contains_ascii_ci(&normalized, "ALTER") && contains_ascii_ci(&normalized, "VALIDATION") {
+            if let Some(stripped) = strip_alter_table_validation(&normalized)? {
+                normalized = Cow::Owned(stripped);
+            }
+        }
         // Reject CREATE FULLTEXT/SPATIAL INDEX explicitly with MySQL error 1235.
         {
             let mut words = normalized.split_whitespace();
@@ -1928,8 +2386,12 @@ impl Parser {
             }
         }
 
-        // MySQL `JSON_VALUE(doc, path RETURNING type [CHARSET cs])` -> `CAST(JSON_VALUE(doc, path) AS type)`
-        if contains_ascii_ci(&cur, "JSON_VALUE") && contains_ascii_ci(&cur, "RETURNING") {
+        // MySQL `JSON_VALUE(doc, path [RETURNING type [CHARSET cs]] [ON EMPTY] [ON ERROR])`
+        if contains_ascii_ci(&cur, "JSON_VALUE")
+            && (contains_ascii_ci(&cur, "RETURNING")
+                || (contains_ascii_ci(&cur, "ON")
+                    && (contains_ascii_ci(&cur, "EMPTY") || contains_ascii_ci(&cur, "ERROR"))))
+        {
             if let Cow::Owned(s) = rewrite_json_value_returning(&cur) {
                 cur = Cow::Owned(s);
             }
@@ -4991,5 +5453,33 @@ mod tests {
     #[test]
     fn enum_double_quote_backslash_before_non_ascii_does_not_panic() {
         assert!(Parser::parse_one(r#"CREATE TABLE t (a ENUM("\é"), b ENUM('\é'))"#).is_ok());
+    }
+
+    #[test]
+    fn json_value_nested_and_multiline_on_clauses() {
+        let sql =
+            "SELECT JSON_VALUE(JSON_VALUE(doc, '$.a' RETURNING JSON), '$.b' DEFAULT 0 ON\nEMPTY)";
+        assert!(Parser::parse_one(sql).is_ok());
+    }
+
+    #[test]
+    fn alter_table_validation_clauses() {
+        // Valid multiline & combined column + index ops succeed.
+        assert!(Parser::parse_one(
+            "ALTER TABLE t1\n  ADD COLUMN c INT,\n  ADD INDEX (c),\n  WITHOUT VALIDATION"
+        )
+        .is_ok());
+        // Non-column ops (CHECK, COMMENT containing 'change', ADD INDEX) fail with 1221.
+        for bad in [
+            "ALTER TABLE t1 ADD INDEX (a) WITHOUT VALIDATION",
+            "ALTER TABLE t1 ADD CHECK (a > 0) WITHOUT VALIDATION",
+            "ALTER TABLE t1 COMMENT 'no change' WITH VALIDATION",
+        ] {
+            let err = Parser::parse_one(bad).unwrap_err();
+            assert!(
+                matches!(err, SqlError::Mysql { code: 1221, .. }),
+                "expected 1221 for `{bad}`, got {err:?}"
+            );
+        }
     }
 }

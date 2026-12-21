@@ -1088,3 +1088,286 @@ async fn test_review2_commit4_outfile_implicit_defaults_multi_update() {
     drop(conn);
     server.shutdown().await;
 }
+
+#[tokio::test]
+async fn test_view_with_check_option_insert_update_and_cascaded() {
+    let server = TestServer::start("view_check_option").await;
+    let mut conn = server.connect().await;
+
+    conn.query_drop(
+        "CREATE TABLE vco_t (a INT, b INT GENERATED ALWAYS AS (-a) VIRTUAL, \
+         c INT GENERATED ALWAYS AS (-a) STORED)",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "CREATE VIEW vco_v AS SELECT * FROM vco_t WHERE b > -2 AND c > -2 WITH CHECK OPTION",
+    )
+    .await
+    .unwrap();
+
+    // Valid insert succeeds.
+    conn.query_drop("INSERT INTO vco_v (a) VALUES (1)")
+        .await
+        .unwrap();
+
+    // Violating CHECK OPTION fails with MySQL error 1369.
+    let err = conn
+        .query_drop("INSERT INTO vco_v (a) VALUES (3)")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1369, "expected 1369, got {se:?}"),
+        other => panic!("expected server error 1369, got {other:?}"),
+    }
+
+    // NULL predicate result also fails CHECK OPTION (unlike table CHECK).
+    let err_null = conn
+        .query_drop("INSERT INTO vco_v (a) VALUES (NULL)")
+        .await
+        .unwrap_err();
+    match err_null {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1369, "expected 1369, got {se:?}"),
+        other => panic!("expected server error 1369, got {other:?}"),
+    }
+
+    // INSERT IGNORE converts 1369 into a warning and skips violating rows.
+    conn.query_drop("INSERT IGNORE INTO vco_v (a) VALUES (2), (3), (0)")
+        .await
+        .unwrap();
+    let rows: Vec<(i32, i32, i32)> = conn
+        .query("SELECT a, b, c FROM vco_t ORDER BY a")
+        .await
+        .unwrap();
+    assert_eq!(rows, vec![(0, 0, 0), (1, -1, -1)]);
+
+    // UPDATE violating CHECK OPTION fails with 1369.
+    let upd_err = conn
+        .query_drop("UPDATE vco_v SET a = 5 WHERE a = 1")
+        .await
+        .unwrap_err();
+    match upd_err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1369, "expected 1369, got {se:?}"),
+        other => panic!("expected server error 1369, got {other:?}"),
+    }
+
+    // INFORMATION_SCHEMA.VIEWS & SHOW CREATE VIEW report CASCADED.
+    let co: String = conn
+        .query_first("SELECT CHECK_OPTION FROM INFORMATION_SCHEMA.VIEWS WHERE TABLE_NAME = 'vco_v'")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(co, "CASCADED");
+
+    // Nested LOCAL vs CASCADED check options.
+    conn.query_drop("CREATE TABLE vco_base (x INT)")
+        .await
+        .unwrap();
+    conn.query_drop("CREATE VIEW vco_inner AS SELECT x FROM vco_base WHERE x > 0")
+        .await
+        .unwrap();
+    conn.query_drop(
+        "CREATE VIEW vco_local AS SELECT x FROM vco_inner WHERE x < 10 WITH LOCAL CHECK OPTION",
+    )
+    .await
+    .unwrap();
+    conn.query_drop(
+        "CREATE VIEW vco_cascaded AS SELECT x FROM vco_inner WHERE x < 10 WITH CASCADED CHECK OPTION",
+    )
+    .await
+    .unwrap();
+    // LOCAL allows x = -5 (passes outer x < 10; inner has no CHECK OPTION).
+    conn.query_drop("INSERT INTO vco_local VALUES (-5)")
+        .await
+        .unwrap();
+    // CASCADED rejects x = -5 (checks inner x > 0 too).
+    let casc_err = conn
+        .query_drop("INSERT INTO vco_cascaded VALUES (-5)")
+        .await
+        .unwrap_err();
+    match casc_err {
+        mysql_async::Error::Server(se) => assert_eq!(se.code, 1369, "expected 1369, got {se:?}"),
+        other => panic!("expected server error 1369, got {other:?}"),
+    }
+
+    // Finding #8: WITH CHECK OPTION on non-updatable view raises MySQL 1368.
+    for bad_view in [
+        "CREATE VIEW vco_bad_agg AS SELECT COUNT(*) c FROM vco_base WITH CHECK OPTION",
+        "CREATE VIEW vco_bad_dist AS SELECT DISTINCT x FROM vco_base WITH CHECK OPTION",
+        "CREATE VIEW vco_bad_const AS SELECT 1 AS c FROM vco_base WITH CHECK OPTION",
+        "CREATE VIEW vco_bad_union AS SELECT x FROM vco_base UNION SELECT x FROM vco_base WITH CHECK OPTION",
+    ] {
+        let err = conn.query_drop(bad_view).await.unwrap_err();
+        match err {
+            mysql_async::Error::Server(se) => {
+                assert_eq!(se.code, 1368, "expected 1368 for `{bad_view}`, got {se:?}")
+            }
+            other => panic!("expected server error 1368 for `{bad_view}`, got {other:?}"),
+        }
+    }
+
+    drop(conn);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_review3_json_table_privs_execute_auto_is_null_and_diag_sqlstate() {
+    let server = TestServer::start("review3_commit1").await;
+    let mut root = server.connect().await;
+
+    // Finding #1 (security): unprivileged user must not read private table via JSON_TABLE subquery.
+    root.query_drop("CREATE DATABASE private_db").await.unwrap();
+    root.query_drop("CREATE TABLE private_db.secret_t (j JSON)")
+        .await
+        .unwrap();
+    root.query_drop(r#"INSERT INTO private_db.secret_t VALUES ('{"secret": 42}')"#)
+        .await
+        .unwrap();
+    root.query_drop("CREATE USER 'jt_unpriv'@'%' IDENTIFIED BY 'pw'")
+        .await
+        .unwrap();
+    let mut uconn = server.connect_as_no_db("jt_unpriv", "pw").await.unwrap();
+    let denied = uconn
+        .query_drop(
+            "SELECT * FROM JSON_TABLE((SELECT j FROM private_db.secret_t LIMIT 1), '$' COLUMNS (x JSON PATH '$')) jt",
+        )
+        .await
+        .unwrap_err();
+    match denied {
+        mysql_async::Error::Server(se) => {
+            assert_eq!(se.code, 1142, "expected 1142 privilege denial, got {se:?}")
+        }
+        other => panic!("expected 1142 privilege denial, got {other:?}"),
+    }
+    drop(uconn);
+
+    // Finding #2: SQL EXECUTE honors @@SESSION.sql_auto_is_null = 1.
+    root.query_drop("CREATE TABLE auto_t (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    root.query_drop("SET SESSION sql_auto_is_null = 1")
+        .await
+        .unwrap();
+    root.query_drop("INSERT INTO auto_t (v) VALUES (99)")
+        .await
+        .unwrap();
+    root.query_drop("PREPARE s_auto FROM 'SELECT id, v FROM auto_t WHERE id IS NULL'")
+        .await
+        .unwrap();
+    let auto_rows: Vec<(i32, i32)> = root.query("EXECUTE s_auto").await.unwrap();
+    assert_eq!(auto_rows, vec![(1, 99)]);
+    root.query_drop("DEALLOCATE PREPARE s_auto").await.unwrap();
+
+    // Finding #7: GET DIAGNOSTICS CONDITION out-of-range pushes SQLSTATE 35000.
+    root.query_drop("GET DIAGNOSTICS CONDITION 99 @e = MESSAGE_TEXT")
+        .await
+        .unwrap();
+    root.query_drop("GET DIAGNOSTICS CONDITION 1 @s = RETURNED_SQLSTATE")
+        .await
+        .unwrap();
+    let state: String = root.query_first("SELECT @s").await.unwrap().unwrap();
+    assert_eq!(state, "35000");
+
+    drop(root);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn test_review3_json_table_types_correlated_subquery_and_json_value_3966() {
+    let server = TestServer::start("review3_commit2").await;
+    let mut conn = server.connect().await;
+
+    // Finding #3: DATE, DATETIME(3), TIME, YEAR, and INT UNSIGNED in JSON_TABLE.
+    type TypedJtRow = (String, String, Option<String>, i32, Option<u64>);
+    let typed: Vec<TypedJtRow> = conn
+        .query(
+            r#"SELECT CAST(d AS CHAR), CAST(dt AS CHAR), CAST(tm AS CHAR), y, u
+               FROM JSON_TABLE(
+                 '[{"d":"2020-01-02","dt":"2020-01-02 03:04:05.1234","tm":"garbage","y":99,"u":-5}]',
+                 '$[*]' COLUMNS (
+                   d DATE PATH '$.d',
+                   dt DATETIME(3) PATH '$.dt',
+                   tm TIME PATH '$.tm',
+                   y YEAR PATH '$.y',
+                   u INT UNSIGNED PATH '$.u'
+                 )
+               ) jt"#,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        typed,
+        vec![(
+            "2020-01-02".to_string(),
+            "2020-01-02 03:04:05.123".to_string(),
+            None, // 'garbage' fails TIME validation -> NULL ON ERROR
+            1999,
+            None, // -5 fails INT UNSIGNED -> NULL ON ERROR
+        )]
+    );
+
+    // Finding #4: JSON_VALUE ERROR ON EMPTY raises 3966 (ER_MISSING_JSON_VALUE).
+    let err = conn
+        .query_drop("SELECT JSON_VALUE('{}', '$.a' ERROR ON EMPTY)")
+        .await
+        .unwrap_err();
+    match err {
+        mysql_async::Error::Server(se) => {
+            assert_eq!(se.code, 3966, "expected 3966, got {se:?}");
+            assert!(
+                se.message.contains("No value was found by 'json_value'"),
+                "got: {}",
+                se.message
+            );
+        }
+        other => panic!("expected server error 3966, got {other:?}"),
+    }
+
+    // Finding #10 & #11: Correlated subqueries (plain and parenthesized join) and comma+join.
+    conn.query_drop("CREATE TABLE jt_o (id INT PRIMARY KEY, j JSON)")
+        .await
+        .unwrap();
+    conn.query_drop(r#"INSERT INTO jt_o VALUES (1, '[10, 20]'), (2, '[20, 30, 40]'), (3, '[]')"#)
+        .await
+        .unwrap();
+    conn.query_drop("CREATE TABLE jt_u (id INT PRIMARY KEY)")
+        .await
+        .unwrap();
+    conn.query_drop("INSERT INTO jt_u VALUES (20), (40)")
+        .await
+        .unwrap();
+
+    // Correlated scalar subquery over JSON_TABLE(outer.j, ...).
+    let counts: Vec<(i32, i64)> = conn
+        .query(
+            "SELECT o.id, (SELECT COUNT(*) FROM JSON_TABLE(o.j, '$[*]' COLUMNS (v INT PATH '$')) jt) \
+             FROM jt_o o ORDER BY o.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(counts, vec![(1, 2), (2, 3), (3, 0)]);
+
+    // Correlated scalar subquery with parenthesized join starting with JSON_TABLE(outer.j, ...).
+    let join_counts: Vec<(i32, i64)> = conn
+        .query(
+            "SELECT o.id, (SELECT COUNT(*) FROM (JSON_TABLE(o.j, '$[*]' COLUMNS (v INT PATH '$')) jt \
+             JOIN jt_u u ON u.id = jt.v)) FROM jt_o o ORDER BY o.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(join_counts, vec![(1, 1), (2, 2), (3, 0)]);
+
+    // Top-level comma join followed by parenthesized JSON_TABLE(...) JOIN u.
+    let comma_join: Vec<(i32, i32)> = conn
+        .query(
+            "SELECT o.id, u.id FROM jt_o o, \
+             (JSON_TABLE(o.j, '$[*]' COLUMNS (v INT PATH '$')) jt JOIN jt_u u ON u.id = jt.v) \
+             ORDER BY o.id, u.id",
+        )
+        .await
+        .unwrap();
+    assert_eq!(comma_join, vec![(1, 20), (2, 20), (2, 40)]);
+
+    drop(conn);
+    server.shutdown().await;
+}

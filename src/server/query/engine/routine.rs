@@ -259,6 +259,7 @@ pub(super) fn coerce_routine_datum(
     };
     let ctx = crate::executor::coerce::CoerceContext {
         col_name: name,
+        table_name: None,
         row_num: 1,
         sql_mode,
         ignore: false,

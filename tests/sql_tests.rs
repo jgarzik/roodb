@@ -346,6 +346,7 @@ fn test_view_order_by_limit_preserved() {
             columns: Vec::new(),
             definer: roodb::sql::AccountId::root(),
             sql_security: roodb::sql::SqlSecurity::Definer,
+            check_option: roodb::catalog::ViewCheckOption::None,
         })
         .unwrap();
 

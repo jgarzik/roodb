@@ -1214,6 +1214,38 @@ impl ExecutorEngine {
         match plan {
             PhysicalPlan::SingleRow => Ok(Box::new(SingleRow::new())),
 
+            PhysicalPlan::JsonTable { table, .. } => {
+                let compiled_json = Self::take_expr(exprs, cursor);
+                Ok(Box::new(super::json_table::JsonTableExecutor::new(
+                    table.clone(),
+                    compiled_json,
+                    Arc::clone(params),
+                    self.user_variables.clone(),
+                )))
+            }
+
+            PhysicalPlan::JsonTableJoin {
+                left,
+                table,
+                right_columns,
+                join_type,
+                condition,
+            } => {
+                let left_exec = self.build_compiled_node(left, exprs, cursor, params)?;
+                let compiled_json = Self::take_expr(exprs, cursor);
+                let compiled_cond = condition.as_ref().map(|_| Self::take_expr(exprs, cursor));
+                Ok(Box::new(super::json_table::JsonTableJoinExecutor::new(
+                    left_exec,
+                    table.clone(),
+                    compiled_json,
+                    right_columns.len(),
+                    *join_type,
+                    compiled_cond,
+                    Arc::clone(params),
+                    self.user_variables.clone(),
+                )))
+            }
+
             PhysicalPlan::Empty { .. } => Ok(Box::new(Empty::new())),
 
             PhysicalPlan::TableScan {
@@ -1836,6 +1868,7 @@ impl ExecutorEngine {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => {
                 let mut compiled_values = Vec::with_capacity(values.len());
                 for row in values {
@@ -1848,6 +1881,10 @@ impl ExecutorEngine {
                 let mut compiled_on_dup = Vec::with_capacity(on_duplicate.len());
                 for (col_idx, _) in on_duplicate {
                     compiled_on_dup.push((*col_idx, Self::take_expr(exprs, cursor)));
+                }
+                let mut compiled_view_checks = Vec::with_capacity(view_checks.len());
+                for (vname, _) in view_checks {
+                    compiled_view_checks.push((vname.clone(), Self::take_expr(exprs, cursor)));
                 }
                 Ok(Box::new(
                     Insert::from_compiled(
@@ -1867,7 +1904,10 @@ impl ExecutorEngine {
                     .with_replace(*replace)
                     .with_indexes(self.table_indexes(table)?)
                     .with_trigger_host(self.trigger_host.clone())
-                    .with_constraints(self.table_constraints(table)?),
+                    .with_constraints(
+                        self.table_constraints(table)?
+                            .with_view_check_options(compiled_view_checks),
+                    ),
                 ))
             }
 
@@ -1881,11 +1921,16 @@ impl ExecutorEngine {
                 ignore,
                 replace,
                 on_duplicate,
+                view_checks,
             } => {
                 let source_exec = self.build_compiled_node(source, exprs, cursor, params)?;
                 let mut compiled_on_dup = Vec::with_capacity(on_duplicate.len());
                 for (col_idx, _) in on_duplicate {
                     compiled_on_dup.push((*col_idx, Self::take_expr(exprs, cursor)));
+                }
+                let mut compiled_view_checks = Vec::with_capacity(view_checks.len());
+                for (vname, _) in view_checks {
+                    compiled_view_checks.push((vname.clone(), Self::take_expr(exprs, cursor)));
                 }
                 Ok(Box::new(
                     InsertSelect::new(
@@ -1908,7 +1953,10 @@ impl ExecutorEngine {
                     )
                     .with_indexes(self.table_indexes(table)?)
                     .with_trigger_host(self.trigger_host.clone())
-                    .with_constraints(self.table_constraints(table)?),
+                    .with_constraints(
+                        self.table_constraints(table)?
+                            .with_view_check_options(compiled_view_checks),
+                    ),
                 ))
             }
 
@@ -1925,6 +1973,7 @@ impl ExecutorEngine {
                 limit,
                 pk_column_indices,
                 ignore,
+                view_checks,
             } => {
                 let mut compiled_assigns = Vec::with_capacity(assignments.len());
                 for (col, _) in assignments {
@@ -1958,6 +2007,10 @@ impl ExecutorEngine {
                         o.expr_collation(self.connection_collation),
                     ));
                 }
+                let mut compiled_view_checks = Vec::with_capacity(view_checks.len());
+                for (vname, _) in view_checks {
+                    compiled_view_checks.push((vname.clone(), Self::take_expr(exprs, cursor)));
+                }
                 Ok(Box::new(
                     Update::from_compiled(CompiledUpdateParams {
                         layout: self.table_layout(table)?,
@@ -1981,7 +2034,10 @@ impl ExecutorEngine {
                     .with_columns(self.table_resolved_columns(table)?)
                     .with_ignore(*ignore)
                     .with_trigger_host(self.trigger_host.clone())
-                    .with_constraints(self.table_constraints(table)?),
+                    .with_constraints(
+                        self.table_constraints(table)?
+                            .with_view_check_options(compiled_view_checks),
+                    ),
                 ))
             }
 
@@ -2117,13 +2173,20 @@ impl ExecutorEngine {
                     for (col, _) in &t.assignments {
                         compiled_assigns.push((col.clone(), Self::take_expr(exprs, cursor)));
                     }
+                    let mut compiled_view_checks = Vec::with_capacity(t.view_checks.len());
+                    for (vname, _) in &t.view_checks {
+                        compiled_view_checks.push((vname.clone(), Self::take_expr(exprs, cursor)));
+                    }
+                    let constraints = self
+                        .table_constraints(&t.table)?
+                        .with_view_check_options(compiled_view_checks);
                     exec_targets.push(MultiUpdateTargetExec {
                         table: t.table.clone(),
                         layout: self.table_layout(&t.table)?,
                         columns: self.table_resolved_columns(&t.table)?,
                         pk_column_indices: t.pk_column_indices.clone(),
                         indexes: self.table_indexes(&t.table)?,
-                        constraints: self.table_constraints(&t.table)?,
+                        constraints,
                         col_offset: t.col_offset,
                         key_col_index: t.key_col_index,
                         assignments: compiled_assigns,

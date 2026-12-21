@@ -1202,6 +1202,9 @@ pub fn encode_outfile_string_for_charset(s: &str, cs: crate::collation::CharsetI
         Charset::Latin2 => encode_single_byte_table(s, &LATIN2_HIGH),
         Charset::Latin5 => encode_single_byte_table(s, &LATIN5_HIGH),
         Charset::Cp1250 => encode_single_byte_table(s, &CP1250_HIGH),
+        Charset::Cp932 => crate::collation::CharsetId::Cp932
+            .encode_wire_str(s)
+            .into_owned(),
         Charset::Swe7 => s
             .chars()
             .map(|c| match c {

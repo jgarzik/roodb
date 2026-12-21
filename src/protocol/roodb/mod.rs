@@ -340,7 +340,9 @@ where
                 ParsedCommand::StmtExecute { .. } => RowFormat::Binary,
                 _ => RowFormat::Text,
             };
+            let result_charset = self.engine.session.character_set_results;
             self.out().start_command(format);
+            self.out().set_result_charset(result_charset);
             self.out().set_sequence(next_seq);
 
             let handled = match cmd {

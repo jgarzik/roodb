@@ -1813,6 +1813,37 @@ pub struct ProcedureDef {
     pub sql_security: crate::sql::SqlSecurity,
 }
 
+/// View `WITH [CASCADED | LOCAL] CHECK OPTION` mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ViewCheckOption {
+    #[default]
+    None,
+    Local,
+    Cascaded,
+}
+
+impl ViewCheckOption {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "NONE",
+            Self::Local => "LOCAL",
+            Self::Cascaded => "CASCADED",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("LOCAL") {
+            Some(Self::Local)
+        } else if s.eq_ignore_ascii_case("CASCADED") {
+            Some(Self::Cascaded)
+        } else if s.eq_ignore_ascii_case("NONE") || s.is_empty() {
+            Some(Self::None)
+        } else {
+            None
+        }
+    }
+}
+
 /// View definition
 #[derive(Debug, Clone)]
 pub struct ViewDef {
@@ -1824,6 +1855,8 @@ pub struct ViewDef {
     pub definer: crate::sql::AccountId,
     /// Whether the view checks underlying tables as `DEFINER` or `INVOKER`.
     pub sql_security: crate::sql::SqlSecurity,
+    /// Optional `WITH [CASCADED | LOCAL] CHECK OPTION` enforcement mode.
+    pub check_option: ViewCheckOption,
 }
 
 /// Trigger timing (BEFORE or AFTER)
