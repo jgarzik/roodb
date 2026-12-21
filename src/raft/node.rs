@@ -100,6 +100,8 @@ pub struct RaftNode {
     xa_registry: Arc<crate::txn::XaRegistry>,
     /// Log size, in bytes, above which a checkpoint is requested.
     log_budget: Arc<AtomicU64>,
+    /// Maximum encoded size of a single transaction proposal.
+    max_tx_bytes: Arc<AtomicU64>,
     /// The task that requests checkpoints.
     checkpointer: tokio::task::JoinHandle<()>,
     /// Keeps `network`'s live peer address table in sync with Raft membership.
@@ -123,6 +125,12 @@ pub struct RaftNode {
 /// cluster: MySQL's message for a read-only server (error 1290).
 pub const NOT_PRIMARY: &str =
     "The MySQL server is running with the --super-read-only option so it cannot execute this statement";
+
+/// Default maximum encoded size of a single Raft transaction proposal (64 MiB).
+pub const DEFAULT_MAX_TX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Extra framing headroom above `max_tx_bytes` accepted on incoming Raft RPCs.
+const RPC_FRAME_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How much log may accumulate before the state machine is checkpointed so
 /// that the log can be purged. It bounds both the disk the log uses and the
@@ -446,6 +454,7 @@ impl RaftNode {
         let alone = Arc::new(AtomicBool::new(alone));
 
         let log_budget = Arc::new(AtomicU64::new(DEFAULT_LOG_BUDGET_BYTES));
+        let max_tx_bytes = Arc::new(AtomicU64::new(DEFAULT_MAX_TX_BYTES));
         let checkpointer = tokio::spawn(checkpoint_task(
             raft.clone(),
             log_store.clone(),
@@ -485,6 +494,7 @@ impl RaftNode {
             acl_store,
             xa_registry,
             log_budget,
+            max_tx_bytes,
             checkpointer,
             addr_syncer,
             row_id_reserver: parking_lot::Mutex::new(Some(row_id_reserver)),
@@ -515,6 +525,17 @@ impl RaftNode {
     /// Change how much log may accumulate before a checkpoint is requested.
     pub fn set_log_budget(&self, bytes: u64) {
         self.log_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Change the maximum encoded size accepted for a single transaction.
+    pub fn set_max_tx_bytes(&self, bytes: u64) {
+        self.max_tx_bytes
+            .store(bytes.max(1024 * 1024), Ordering::Relaxed);
+    }
+
+    /// Maximum encoded size accepted for a single transaction.
+    pub fn max_tx_bytes(&self) -> u64 {
+        self.max_tx_bytes.load(Ordering::Relaxed)
     }
 
     /// Snapshot of Raft and WAL operational telemetry.
@@ -1258,6 +1279,7 @@ impl RaftNode {
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         *self.shutdown_tx.lock() = Some(shutdown_tx);
+        let max_tx_bytes = self.max_tx_bytes.clone();
 
         tracing::info!(addr = %self.addr, "Raft RPC server listening");
 
@@ -1273,8 +1295,9 @@ impl RaftNode {
                                 let acceptor = acceptor.clone();
                                 let handler = handler.clone();
                                 let conn_shutdown = shutdown_rx.clone();
+                                let max_tx = max_tx_bytes.clone();
                                 conns.spawn(async move {
-                                    if let Err(e) = handle_rpc_connection(stream, acceptor, handler, conn_shutdown).await {
+                                    if let Err(e) = handle_rpc_connection(stream, acceptor, handler, max_tx, conn_shutdown).await {
                                         tracing::warn!(%peer_addr, error = %e, "RPC connection error");
                                     }
                                 });
@@ -1312,12 +1335,10 @@ impl RaftNode {
         }
         // Refuse what storage cannot hold before it is committed to the log.
         // (The state machine rejects it too; this saves the round trip.)
-        let mut est_bytes: u64 = 0;
         for change in &changeset.changes {
             let value_len = change.value.as_ref().map_or(0, Vec::len);
             crate::storage::lsm::block::check_entry_size(change.key.len(), value_len)
                 .map_err(|e| RaftNodeError::Raft(e.to_string()))?;
-            est_bytes = est_bytes.saturating_add((change.key.len() + value_len) as u64);
         }
 
         // Only the leader writes. Said here, before anything is tried, in
@@ -1325,9 +1346,10 @@ impl RaftNode {
         if !self.raft.is_leader() {
             return Err(RaftNodeError::Raft(NOT_PRIMARY.to_string()));
         }
-        let _pending = ByteGaugeGuard::new(&self.metrics.pending_proposal_bytes, est_bytes);
-        self.cover_row_ids().await?;
         let cmd = Command::DataChange(changeset);
+        let encoded_bytes = self.check_proposal_size(&cmd)?;
+        let _pending = ByteGaugeGuard::new(&self.metrics.pending_proposal_bytes, encoded_bytes);
+        self.cover_row_ids().await?;
         let start = std::time::Instant::now();
         let resp = self
             .raft
@@ -1342,6 +1364,26 @@ impl RaftNode {
             CommandResponse::Ok(_) => Ok(()),
             CommandResponse::Error(msg) => Err(RaftNodeError::Raft(msg)),
         }
+    }
+
+    /// Enforce representable WAL framing and configured max transaction size
+    /// before entering consensus.
+    fn check_proposal_size(&self, cmd: &Command) -> Result<u64, RaftNodeError> {
+        let encoded = bincode::serialized_size(cmd)
+            .map_err(|e| RaftNodeError::Raft(format!("cannot measure proposal size: {e}")))?;
+        let limit = self
+            .max_tx_bytes
+            .load(Ordering::Relaxed)
+            .min(u32::MAX as u64);
+        if encoded > limit {
+            self.metrics
+                .proposals_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(RaftNodeError::Raft(format!(
+                "transaction encoded size ({encoded} bytes) exceeds maximum ({limit} bytes)"
+            )));
+        }
+        Ok(encoded)
     }
 
     /// Make sure every row ID handed out so far is covered by a recorded
@@ -1365,6 +1407,8 @@ impl RaftNode {
         if !self.raft.is_leader() {
             return Err(RaftNodeError::Raft(NOT_PRIMARY.to_string()));
         }
+        let encoded_bytes = self.check_proposal_size(&cmd)?;
+        let _pending = ByteGaugeGuard::new(&self.metrics.pending_proposal_bytes, encoded_bytes);
         self.cover_row_ids().await?;
         let start = std::time::Instant::now();
         let resp = self
@@ -1442,6 +1486,7 @@ async fn handle_rpc_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     handler: Arc<RaftRpcHandler>,
+    max_tx_bytes: Arc<AtomicU64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Requests and answers are small and each is waited for: they must go
@@ -1467,6 +1512,21 @@ async fn handle_rpc_connection(
         };
         let expected_target = tls_stream.read_u64().await?;
         let len = tls_stream.read_u32().await? as usize;
+        let max_frame = max_tx_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(RPC_FRAME_HEADROOM_BYTES)
+            .min(u32::MAX as u64) as usize;
+        if len > max_frame {
+            let err = format!("RPC frame size ({len} bytes) exceeds limit ({max_frame} bytes)");
+            let _ = write_rpc_reply(
+                &mut tls_stream,
+                node_id,
+                crate::raft::network::RPC_STATUS_ERR,
+                err.as_bytes(),
+            )
+            .await;
+            return Err(err.into());
+        }
 
         let mut body = vec![0u8; len];
         tls_stream.read_exact(&mut body).await?;

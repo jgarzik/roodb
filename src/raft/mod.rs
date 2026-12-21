@@ -17,5 +17,5 @@ pub use lsm_storage::TABLE_CHANGED;
 pub use metrics::{LatencySnapshot, RaftMetrics, RaftTelemetry};
 pub use network::is_unspecified as is_unspecified_address;
 pub use network::{RaftNetworkFactoryImpl, RaftRpcHandler};
-pub use node::{LeadershipState, RaftNode, NOT_PRIMARY};
+pub use node::{LeadershipState, RaftNode, DEFAULT_MAX_TX_BYTES, NOT_PRIMARY};
 pub use types::*;

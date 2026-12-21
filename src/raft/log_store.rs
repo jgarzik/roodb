@@ -237,12 +237,15 @@ fn record_crc(seq: u64, kind: u8, payload: &[u8]) -> u32 {
     hasher.finalize()
 }
 
-/// Append one framed record to `out`.
-fn frame(seq: u64, kind: u8, payload: &[u8], out: &mut Vec<u8>) {
-    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+/// Append one framed record to `out`, rejecting payloads that cannot fit in `u32`.
+fn frame(seq: u64, kind: u8, payload: &[u8], out: &mut Vec<u8>) -> io::Result<()> {
+    let len = u32::try_from(payload.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "WAL record exceeds 4 GiB"))?;
+    out.extend_from_slice(&len.to_le_bytes());
     out.extend_from_slice(&record_crc(seq, kind, payload).to_le_bytes());
     out.push(kind);
     out.extend_from_slice(payload);
+    Ok(())
 }
 
 fn segment_name(seq: u64) -> String {
@@ -1194,7 +1197,7 @@ impl LogStore {
         let end_record = RECORD_HEADER as u64;
         if mem.offset + needed + end_record > mem.size {
             let mut bytes = Vec::with_capacity(RECORD_HEADER);
-            frame(mem.seq, KIND_END, &[], &mut bytes);
+            frame(mem.seq, KIND_END, &[], &mut bytes)?;
             mem.offset += end_record;
             self.send(Cmd::Data {
                 bytes,
@@ -1225,7 +1228,7 @@ impl LogStore {
         let mut offsets = Vec::with_capacity(records.len());
         for (kind, payload) in records {
             offsets.push(mem.offset + bytes.len() as u64 + RECORD_HEADER as u64);
-            frame(mem.seq, *kind, payload, &mut bytes);
+            frame(mem.seq, *kind, payload, &mut bytes)?;
         }
         mem.offset += needed;
         if let Some(index) = last_index {
@@ -1570,7 +1573,9 @@ impl RaftLogStorage<TypeConfig> for LogStore {
         let seq = mem.seq;
         let skip = usize::from(committed_first);
         for (i, entry) in entries.into_iter().enumerate() {
-            let len = records[skip + i].1.len() as u32;
+            let len = u32::try_from(records[skip + i].1.len()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "WAL entry exceeds 4 GiB")
+            })?;
             let log_id = entry.log_id();
             mem.cached_bytes += len as usize;
             mem.slots.push_back(Slot {

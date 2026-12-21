@@ -47,6 +47,8 @@ pub struct ServerSettings {
     pub log_budget_mb: u64,
     /// Size in MiB of the files the log is kept in.
     pub log_segment_mb: u64,
+    /// Maximum encoded size in MiB accepted for a single transaction.
+    pub max_tx_mb: u64,
     /// Threads that serve client connections; 0 means one per core.
     pub connection_threads: usize,
     /// Async runtime worker threads; 0 means one per core.
@@ -466,6 +468,7 @@ async fn run_node(
     .map_err(fail(RunErrorKind::Cluster, "cannot start the Raft node"))?;
     raft_node.set_advertised_addr(advertised_raft_addr);
     raft_node.set_log_budget(settings.log_budget_mb.max(1) << 20);
+    raft_node.set_max_tx_bytes(settings.max_tx_mb.max(1) << 20);
     let listening = raft_node.start_rpc_server().await.map_err(fail(
         RunErrorKind::Network,
         "cannot listen on the Raft port",
@@ -609,6 +612,7 @@ mod tests {
             advertise_host: None,
             log_budget_mb: 16,
             log_segment_mb: 1,
+            max_tx_mb: 64,
             connection_threads: 1,
             worker_threads: 1,
             cache_mb: 16,

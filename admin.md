@@ -41,6 +41,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--worker-threads` | `ROODB_WORKER_THREADS` | 0 | Async runtime worker threads; 0 means one per core |
 | `--cache-mb` | `ROODB_CACHE_MB` | 128 | Unified LSM memory budget in MiB shared between the block cache and memtables (minimum 8 MiB) |
 | `--log-segment-mb` | `ROODB_LOG_SEGMENT_MB` | 64 | Size of the files the log is kept in; the log is shortened a whole file at a time. Applies to files created from then on |
+| `--max-tx-mb` | `ROODB_MAX_TX_MB` | 64 | Maximum encoded size (in MiB) accepted for a single transaction proposal (1–1024 MiB) |
 | `--join` | `ROODB_JOIN` | (none) | `host:raft-port` of a member of the cluster to join (several, comma-separated). For a node starting on an empty data directory |
 | `--config` | `ROODB_CONFIG` | (none) | Config file (see Config File) |
 | `--service` | | off | Windows only: run under the service control manager, as the installed `RooDB` service does. Needs `--config`; not for a console |

@@ -1969,3 +1969,150 @@ async fn test_central_leadership_coordinator_initializes_once_per_term() {
     node2.shutdown().await.unwrap();
     node3.shutdown().await.unwrap();
 }
+
+async fn test_storage_fsync(name: &str) -> (Arc<dyn StorageEngine>, LogStore) {
+    let path = crate::test_utils::cleanup::scratch_dir(name);
+    let factory = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+    let log = LogStore::open(
+        factory.clone(),
+        LogStoreConfig {
+            segment_bytes: 32 * 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(&path, Durability::Fsync)
+        },
+    )
+    .await
+    .unwrap();
+    let config = LsmConfig {
+        dir: path,
+        total_cache_bytes: 32 * 1024 * 1024,
+        ..Default::default()
+    };
+    let storage: Arc<dyn StorageEngine> = Arc::new(LsmEngine::open(factory, config).await.unwrap());
+    (storage, log)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_large_transaction_replication_without_timeouts() {
+    let tls = test_raft_tls_config();
+    let (storage1, log1) = test_storage_fsync("large_tx_repl_n1").await;
+    let (storage2, log2) = test_storage_fsync("large_tx_repl_n2").await;
+    let (storage3, log3) = test_storage_fsync("large_tx_repl_n3").await;
+
+    let addr1: SocketAddr = format!("127.0.0.1:{}", test_port(29111)).parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", test_port(29112)).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", test_port(29113)).parse().unwrap();
+
+    let mut node1 = RaftNode::new(
+        1,
+        addr1,
+        tls.clone(),
+        storage1.clone(),
+        test_catalog(),
+        log1,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut node2 = RaftNode::new(
+        2,
+        addr2,
+        tls.clone(),
+        storage2.clone(),
+        test_catalog(),
+        log2,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut node3 = RaftNode::new(3, addr3, tls, storage3.clone(), test_catalog(), log3, false)
+        .await
+        .unwrap();
+
+    node1.start_rpc_server().await.unwrap();
+    node2.start_rpc_server().await.unwrap();
+    node3.start_rpc_server().await.unwrap();
+
+    node1
+        .bootstrap_cluster(vec![(1, addr1), (2, addr2), (3, addr3)])
+        .await
+        .unwrap();
+
+    let nodes = [&node1, &node2, &node3];
+    let leader = wait_for_leader(&nodes, 15_000)
+        .await
+        .expect("cluster must elect a leader");
+    let leader_id = leader.id();
+    let term_before = leader.telemetry().0.term;
+
+    for (label, size) in [
+        ("1MiB", 1024 * 1024usize),
+        ("4MiB", 4 * 1024 * 1024usize),
+        ("8MiB", 8 * 1024 * 1024usize),
+        ("16MiB", 16 * 1024 * 1024usize),
+    ] {
+        let key = format!("large_{label}").into_bytes();
+        let val = vec![b'X'; size];
+        let started = std::time::Instant::now();
+        leader
+            .propose_changes(insert_change(&key, &val))
+            .await
+            .unwrap_or_else(|e| panic!("{label} proposal failed: {e}"));
+        let elapsed_ms = started.elapsed().as_millis();
+        let (r, _w) = leader.telemetry();
+        eprintln!(
+            "[large_tx_repl] {label}: elapsed={elapsed_ms}ms timeouts={} retries={} rtt_max_us={}",
+            r.repl_timeouts, r.repl_retries, r.repl_rtt.max_us
+        );
+    }
+
+    // Verify all 3 replicas applied the 16 MiB entry and leadership stayed stable.
+    let expected_key = b"large_16MiB";
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    for (nid, storage) in [(1, &storage1), (2, &storage2), (3, &storage3)] {
+        loop {
+            if let Ok(Some(v)) = storage.get(expected_key).await {
+                assert_eq!(
+                    v.len(),
+                    16 * 1024 * 1024,
+                    "node {nid} value length mismatch"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node {nid} did not apply 16MiB entry"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let (r, _w) = leader.telemetry();
+    assert_eq!(leader.id(), leader_id);
+    assert_eq!(
+        r.term, term_before,
+        "large transactions must not trigger elections (term {} -> {})",
+        term_before, r.term
+    );
+    assert_eq!(
+        r.repl_timeouts, 0,
+        "large transactions must replicate with zero timeouts (got {}, retries={})",
+        r.repl_timeouts, r.repl_retries
+    );
+
+    // Admission control must cleanly reject an oversized proposal.
+    leader.set_max_tx_bytes(2 * 1024 * 1024);
+    let oversized_err = leader
+        .propose_changes(insert_change(b"too_big", &vec![b'Z'; 3 * 1024 * 1024]))
+        .await
+        .expect_err("oversized proposal must be rejected");
+    assert!(
+        oversized_err.to_string().contains("exceeds maximum"),
+        "unexpected error: {oversized_err}"
+    );
+    assert!(leader.telemetry().0.proposals_rejected >= 1);
+
+    node1.shutdown().await.unwrap();
+    node2.shutdown().await.unwrap();
+    node3.shutdown().await.unwrap();
+}

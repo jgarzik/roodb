@@ -89,6 +89,10 @@ pub struct ServerArgs {
     /// a whole file at a time. [default: 64]
     #[arg(long, env = "ROODB_LOG_SEGMENT_MB")]
     pub log_segment_mb: Option<u64>,
+    /// Maximum encoded size (in MiB) accepted for a single transaction
+    /// proposal; clamped to 1..=1024 MiB. [default: 64]
+    #[arg(long, env = "ROODB_MAX_TX_MB")]
+    pub max_tx_mb: Option<u64>,
     /// Threads that serve client connections; 0 means one per core. Each
     /// connection is served on one of them. [default: 0]
     #[arg(long, env = "ROODB_CONNECTION_THREADS")]
@@ -165,6 +169,7 @@ pub struct ConfigFile {
     pub advertise_host: Option<String>,
     pub log_budget_mb: Option<u64>,
     pub log_segment_mb: Option<u64>,
+    pub max_tx_mb: Option<u64>,
     pub connection_threads: Option<usize>,
     pub worker_threads: Option<usize>,
     pub cache_mb: Option<usize>,
@@ -336,6 +341,11 @@ impl ServerArgs {
             advertise_host: self.advertise_host.or_else(|| file.advertise_host.clone()),
             log_budget_mb: self.log_budget_mb.or(file.log_budget_mb).unwrap_or(256),
             log_segment_mb: self.log_segment_mb.or(file.log_segment_mb).unwrap_or(64),
+            max_tx_mb: self
+                .max_tx_mb
+                .or(file.max_tx_mb)
+                .unwrap_or(crate::raft::DEFAULT_MAX_TX_BYTES >> 20)
+                .clamp(1, 1024),
             connection_threads: self
                 .connection_threads
                 .or(file.connection_threads)

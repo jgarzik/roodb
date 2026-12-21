@@ -34,6 +34,7 @@ fn settings(data_dir: &Path, certs: &RaftCertFiles, port: u16) -> ServerSettings
         advertise_host: None,
         log_budget_mb: 8,
         log_segment_mb: 1,
+        max_tx_mb: 64,
         connection_threads: 2,
         worker_threads: 2,
         cache_mb: 16,
