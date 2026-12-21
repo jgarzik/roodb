@@ -644,15 +644,51 @@ impl LsmRaftStorage {
         Ok(())
     }
 
-    /// The table record stored under `key` now, if there is a live one.
-    /// What the log has stored is the same on every node; the catalog in
-    /// memory is not (it also holds each node's sessions' temporary
-    /// tables), so decisions about a change are made from what is stored.
-    async fn stored_table(&self, key: &[u8]) -> Result<Option<TableRecord>, StorageError> {
-        let Some(value) = self.storage.get(key).await.map_err(read_err)? else {
-            return Ok(None);
-        };
-        Ok(decode_table_for_format(&value, self.expected_format))
+    /// Batch-fetch current values and write-sequence versions for every
+    /// point-lookup key needed by `changeset` in a single `multi_get_versioned`
+    /// call, avoiding per-key async lookups across expectations, OCC,
+    /// duplicate checks, table-record updates, stats deltas, and auto-inc.
+    async fn prefetch_working_set(
+        &self,
+        changeset: &ChangeSet,
+    ) -> Result<std::collections::HashMap<Vec<u8>, Option<(Vec<u8>, u64)>>, StorageError> {
+        let mut keys: Vec<Vec<u8>> =
+            Vec::with_capacity(changeset.expect.len() + changeset.changes.len() + 4);
+        for exp in &changeset.expect {
+            match exp {
+                crate::raft::KeyExpectation::LiveVersion { key, .. }
+                | crate::raft::KeyExpectation::Absent { key } => keys.push(key.clone()),
+            }
+        }
+        for change in &changeset.changes {
+            keys.push(change.key.clone());
+            if change.auto_inc.is_some() && change.table() != Some(system_table_id(SYSTEM_TABLES)) {
+                if let Some(table) = table_of_row_key(&change.key) {
+                    keys.push(crate::txn::auto_inc::storage_key(table));
+                }
+            }
+        }
+        if keys.is_empty() {
+            return Ok(std::collections::HashMap::new());
+        }
+        keys.sort();
+        keys.dedup();
+        let values = self
+            .storage
+            .multi_get_versioned(&keys)
+            .await
+            .map_err(read_err)?;
+        Ok(keys.into_iter().zip(values).collect())
+    }
+
+    /// Decode a stored table record from the prefetched working set.
+    fn prefetched_table(
+        &self,
+        prefetched: &std::collections::HashMap<Vec<u8>, Option<(Vec<u8>, u64)>>,
+        key: &[u8],
+    ) -> Option<TableRecord> {
+        let (value, _) = prefetched.get(key)?.as_ref()?;
+        decode_table_for_format(value, self.expected_format)
     }
 
     /// What to call a change's table in a message: its name, if the
@@ -690,18 +726,22 @@ impl LsmRaftStorage {
             }
         }
 
+        // Batch-read every point key needed for expectations, OCC, duplicate
+        // checks, table records, stats deltas, and auto-increment counters.
+        let prefetched = self.prefetch_working_set(changeset).await?;
+
         // Conditional key expectations (used by online DDL backfill chunks to
         // ensure concurrent DML has not moved or deleted a backfilled row).
         for exp in &changeset.expect {
             match exp {
                 crate::raft::KeyExpectation::LiveVersion { key, version } => {
-                    match self.storage.get_versioned(key).await.map_err(read_err)? {
-                        Some((_, seq)) if seq == *version => {}
+                    match prefetched.get(key).and_then(Option::as_ref) {
+                        Some((_, seq)) if *seq == *version => {}
                         _ => return Ok(Err(EXPECT_FAILED.to_string())),
                     }
                 }
                 crate::raft::KeyExpectation::Absent { key } => {
-                    if self.storage.get(key).await.map_err(read_err)?.is_some() {
+                    if prefetched.get(key).and_then(Option::as_ref).is_some() {
                         return Ok(Err(EXPECT_FAILED.to_string()));
                     }
                 }
@@ -715,14 +755,9 @@ impl LsmRaftStorage {
                 continue;
             };
             // A row's version is the sequence it was written at.
-            match self
-                .storage
-                .get_versioned(&change.key)
-                .await
-                .map_err(read_err)?
-            {
+            match prefetched.get(&change.key).and_then(Option::as_ref) {
                 Some((_, current_version)) => {
-                    if current_version != expected_version {
+                    if *current_version != expected_version {
                         tracing::warn!(
                             table = %self.table_label(change),
                             expected = expected_version,
@@ -853,11 +888,9 @@ impl LsmRaftStorage {
 
                                     let key_exists = match live.get(change.key.as_slice()) {
                                         Some(l) => *l,
-                                        None => self
-                                            .storage
+                                        None => prefetched
                                             .get(&change.key)
-                                            .await
-                                            .map_err(read_err)?
+                                            .and_then(Option::as_ref)
                                             .is_some(),
                                     };
                                     if key_exists && changeset.idempotent_index_puts {
@@ -943,11 +976,9 @@ impl LsmRaftStorage {
 
                         let exists = match live.get(change.key.as_slice()) {
                             Some(live) => *live,
-                            None => self
-                                .storage
+                            None => prefetched
                                 .get(&change.key)
-                                .await
-                                .map_err(read_err)?
+                                .and_then(Option::as_ref)
                                 .is_some(),
                         };
                         if exists {
@@ -999,7 +1030,7 @@ impl LsmRaftStorage {
                         // one another, the later one silently.
                         if change.op == ChangeOp::Update {
                             let meant = decode_table_for_format(value, self.expected_format);
-                            let there = self.stored_table(&change.key).await?;
+                            let there = self.prefetched_table(&prefetched, &change.key);
                             let follows = match (&meant, &there) {
                                 (Some(meant), Some(there)) => {
                                     meant.def.id == there.def.id
@@ -1065,7 +1096,7 @@ impl LsmRaftStorage {
                         ));
                     }
                     let meant = decode_table_for_format(value, self.expected_format);
-                    let there = self.stored_table(&change.key).await?;
+                    let there = self.prefetched_table(&prefetched, &change.key);
                     let valid = match (&meant, &there) {
                         (Some(meant), Some(there)) => {
                             !meant.def.is_temporary
@@ -1102,11 +1133,9 @@ impl LsmRaftStorage {
                         // commit-after-rollback: the prepared marker MUST still exist!
                         let exists = match live.get(change.key.as_slice()) {
                             Some(&is_live) => is_live,
-                            None => self
-                                .storage
+                            None => prefetched
                                 .get(&change.key)
-                                .await
-                                .map_err(read_err)?
+                                .and_then(Option::as_ref)
                                 .is_some(),
                         };
                         if !exists {
@@ -1125,8 +1154,7 @@ impl LsmRaftStorage {
                             .as_deref()
                             .and_then(crate::catalog::store::dropped_table_id);
                         let there = self
-                            .stored_table(&change.key)
-                            .await?
+                            .prefetched_table(&prefetched, &change.key)
                             .map(|record| record.def.id);
                         let Some(name) = table_of_key(&change.key) else {
                             return Ok(Err("a table record's key cannot be read".to_string()));
@@ -1388,6 +1416,10 @@ impl LsmRaftStorage {
                     prev
                 } else if known_absent.contains(key.as_slice()) {
                     None
+                } else if let Some(entry_opt) = prefetched.get(key) {
+                    entry_opt
+                        .as_ref()
+                        .map(|(raw, _)| (key.len() + raw.len()) as u64)
                 } else {
                     self.storage
                         .get(key)
@@ -1493,11 +1525,10 @@ impl LsmRaftStorage {
             let stored = if plan.dropped_tables.contains(&table) {
                 None
             } else {
-                self.storage
+                prefetched
                     .get(&key)
-                    .await
-                    .map_err(read_err)?
-                    .and_then(|stored| crate::txn::auto_inc::decode(&stored))
+                    .and_then(Option::as_ref)
+                    .and_then(|(stored, _)| crate::txn::auto_inc::decode(stored))
             };
             if stored.is_none_or(|stored| next > stored) {
                 plan.writes
@@ -1639,21 +1670,15 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             + Unpin
             + OptionalSend,
     {
-        // Take everything openraft has ready; each entry comes with the
-        // channel its client is waiting on (none on followers).
-        let mut entries = Vec::new();
-        let mut responders = Vec::new();
-        while let Some((entry, responder)) = stream.try_next().await? {
-            entries.push(entry);
-            responders.push(responder);
-        }
-
         let start = std::time::Instant::now();
-        let mut results = Vec::new();
+        let mut applied_entries: u64 = 0;
         let mut validate_us_batch: u64 = 0;
         let mut storage_us_batch: u64 = 0;
 
-        for entry in entries {
+        // Stream entries directly and complete each responder as soon as its
+        // own entry is durably applied and published so small early commits
+        // never wait behind expensive later entries in the same stream.
+        while let Some((entry, responder)) = stream.try_next().await? {
             let log_id = entry.log_id();
             let validate_start = std::time::Instant::now();
 
@@ -1897,15 +1922,18 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             for change in tracked {
                 self.track_system_table_change(change.table, &change.value, change.is_delete);
             }
-            results.push(response);
+            if let Some(responder) = responder {
+                responder.send(response);
+            }
+            applied_entries += 1;
         }
 
         let elapsed = start.elapsed();
-        if !results.is_empty() {
+        if applied_entries > 0 {
             use std::sync::atomic::Ordering;
             self.metrics
                 .apply_entries
-                .fetch_add(results.len() as u64, Ordering::Relaxed);
+                .fetch_add(applied_entries, Ordering::Relaxed);
             self.metrics.apply_batches.fetch_add(1, Ordering::Relaxed);
             self.metrics
                 .apply_validate_us
@@ -1915,13 +1943,7 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 .fetch_add(storage_us_batch, Ordering::Relaxed);
             self.metrics.apply_total.record(elapsed);
         }
-        tracing::debug!(target: "roodb::perf", elapsed_us = elapsed.as_micros() as u64, entries = results.len(), "raft_apply");
-
-        for (response, responder) in results.into_iter().zip(responders) {
-            if let Some(responder) = responder {
-                responder.send(response);
-            }
-        }
+        tracing::debug!(target: "roodb::perf", elapsed_us = elapsed.as_micros() as u64, entries = applied_entries, "raft_apply");
         Ok(())
     }
 
@@ -2469,6 +2491,127 @@ mod tests {
             w,
             WriteOp::ForgetRange { start, end } if *start == exp_start && *end == exp_end
         )));
+        sm.storage.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn plan_changeset_batched_validation_and_streaming_responders() {
+        use crate::executor::encoding::encode_pk_key;
+        use crate::executor::Datum;
+        use crate::raft::KeyExpectation;
+
+        let (sm, _dir) = test_state_machine().await;
+        let tid = TableId(5300);
+        let rec = sample_record("t_batch", tid);
+        let create_cs = ChangeSet::new_with_changes(vec![create_table(&rec)]);
+        let plan = sm.plan_changeset(&create_cs).await.unwrap().unwrap();
+        sm.storage.write_batch_at(1, plan.writes).await.unwrap();
+        sm.rebuild_catalog_from_system_tables().await.unwrap();
+
+        // Populate 500 rows at sequence 2 and flush to SSTable so lookups hit disk/block cache.
+        const N: i64 = 500;
+        let mut ins = ChangeSet::new();
+        for i in 0..N {
+            let k = encode_pk_key(tid, &[Datum::Int(i)]);
+            ins.push(RowChange::insert(k, vec![b'a'; 128]));
+        }
+        let plan = sm.plan_changeset(&ins).await.unwrap().unwrap();
+        sm.storage.write_batch_at(2, plan.writes).await.unwrap();
+        sm.storage.flush().await.unwrap();
+
+        // Build a 500-row OCC UPDATE + LiveVersion expectation changeset.
+        let mut upd = ChangeSet::new();
+        let mut expects = Vec::with_capacity(N as usize);
+        for i in 0..N {
+            let k = encode_pk_key(tid, &[Datum::Int(i)]);
+            expects.push(KeyExpectation::LiveVersion {
+                key: k.clone(),
+                version: 2,
+            });
+            let mut rc = RowChange::update(k, vec![b'b'; 160]);
+            rc.expected_version = Some(2);
+            upd.push(rc);
+        }
+        upd = upd.with_expect(expects);
+
+        let started = std::time::Instant::now();
+        let plan = sm.plan_changeset(&upd).await.unwrap().unwrap();
+        let elapsed_us = started.elapsed().as_micros();
+        eprintln!("[apply_batch_bench] 500-row OCC+expect+stats plan_changeset={elapsed_us}us");
+        assert!(plan.writes.len() >= N as usize);
+        assert!(
+            plan.stats_ops
+                .iter()
+                .any(|op| matches!(op, StatsOp::Set(t, s) if *t == tid && s.data_bytes > 0)),
+            "stats delta must be computed from batched working set"
+        );
+
+        // Verify intra-changeset repeated writes to the same key (DELETE -> INSERT -> UPDATE)
+        // preserve ordering and compute exact stats delta from the prefetched working set.
+        let k0 = encode_pk_key(tid, &[Datum::Int(0)]);
+        let mut repeat = ChangeSet::new();
+        repeat.push(RowChange::delete(k0.clone()));
+        repeat.push(RowChange::insert(k0.clone(), vec![b'c'; 200]));
+        repeat.push(RowChange::update(k0.clone(), vec![b'd'; 250]));
+        let rep_plan = sm.plan_changeset(&repeat).await.unwrap().unwrap();
+        assert_eq!(rep_plan.writes.len(), 4); // 3 ops + 1 stats put
+
+        // Verify streaming apply publishes entry 3 immediately before entry 4
+        // even yields from the input stream (zero head-of-line delay).
+        use crate::raft::Entry;
+        let (gate_tx, gate_rx) = tokio::sync::oneshot::channel::<()>();
+        let item1: EntryResponder<TypeConfig> = (
+            Entry::new_normal(
+                openraft::testing::log_id::<TypeConfig>(1, 1, 3),
+                Command::Noop,
+            ),
+            None,
+        );
+        let item2: EntryResponder<TypeConfig> = (
+            Entry::new_normal(
+                openraft::testing::log_id::<TypeConfig>(1, 1, 4),
+                Command::Noop,
+            ),
+            None,
+        );
+        let entry_stream = futures_util::stream::unfold(
+            (Some(item1), Some((gate_rx, item2))),
+            |(first, second)| async move {
+                if let Some(item) = first {
+                    return Some((Ok::<_, std::io::Error>(item), (None, second)));
+                }
+                let (gate_rx, item) = second?;
+                let _ = gate_rx.await;
+                Some((Ok(item), (None, None)))
+            },
+        );
+        let mut sm_apply = sm.clone();
+        let apply_task = tokio::spawn(async move {
+            sm_apply
+                .apply(Box::pin(entry_stream))
+                .await
+                .expect("streaming apply must succeed");
+        });
+        // Entry 3 MUST be applied and published while entry 4 is still gated!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if sm
+                .cached_last_applied
+                .read()
+                .is_some_and(|id| id.index == 3)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "entry 3 must be published before entry 4 arrives"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let _ = gate_tx.send(());
+        apply_task.await.unwrap();
+        assert_eq!(sm.cached_last_applied.read().map(|id| id.index), Some(4));
+
         sm.storage.close().await.unwrap();
     }
 }
