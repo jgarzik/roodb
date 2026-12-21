@@ -130,6 +130,11 @@ async fn a_statement_reads_as_of_its_start() {
     assert!(counter("Roodb_history_length") >= 3, "{status:?}");
     counter("Roodb_tombstones");
     counter("Roodb_tombstone_compactions");
+    assert!(counter("Roodb_raft_applied_index") >= 3, "{status:?}");
+    assert!(counter("Roodb_raft_apply_entries") >= 3, "{status:?}");
+    assert!(counter("Roodb_wal_entries") >= 3, "{status:?}");
+    assert!(counter("Roodb_wal_writes") >= 1, "{status:?}");
+    assert!(counter("Roodb_wal_disk_bytes") > 0, "{status:?}");
     let _: Option<i64> = writer
         .query_first("SELECT RELEASE_LOCK('snap_stmt_gate')")
         .await

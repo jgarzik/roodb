@@ -62,9 +62,9 @@ pub struct ServerArgs {
     /// Also accept TDS (SQL Server protocol) clients on this port
     #[arg(long, env = "ROODB_TDS_PORT")]
     pub tds_port: Option<u16>,
-    /// When a commit is acknowledged: os (once written; survives a server
-    /// crash) or fsync (once flushed to stable storage; survives power
-    /// loss) [default: os]
+    /// When a commit is acknowledged: fsync (once flushed to stable storage;
+    /// survives power loss) or os (once written; survives a server crash)
+    /// [default: fsync]
     #[arg(long, env = "ROODB_DURABILITY")]
     pub durability: Option<Durability>,
     /// Join the cluster that the node at this address (host:port of its
@@ -89,6 +89,10 @@ pub struct ServerArgs {
     /// a whole file at a time. [default: 64]
     #[arg(long, env = "ROODB_LOG_SEGMENT_MB")]
     pub log_segment_mb: Option<u64>,
+    /// Maximum encoded size (in MiB) accepted for a single transaction
+    /// proposal; clamped to 1..=1024 MiB. [default: 64]
+    #[arg(long, env = "ROODB_MAX_TX_MB")]
+    pub max_tx_mb: Option<u64>,
     /// Threads that serve client connections; 0 means one per core. Each
     /// connection is served on one of them. [default: 0]
     #[arg(long, env = "ROODB_CONNECTION_THREADS")]
@@ -165,6 +169,7 @@ pub struct ConfigFile {
     pub advertise_host: Option<String>,
     pub log_budget_mb: Option<u64>,
     pub log_segment_mb: Option<u64>,
+    pub max_tx_mb: Option<u64>,
     pub connection_threads: Option<usize>,
     pub worker_threads: Option<usize>,
     pub cache_mb: Option<usize>,
@@ -327,7 +332,7 @@ impl ServerArgs {
             durability: self
                 .durability
                 .or(file.durability)
-                .unwrap_or(Durability::Os),
+                .unwrap_or(Durability::Fsync),
             cert_path: common.cert_path,
             key_path: common.key_path,
             raft_ca_cert_path: common.raft_ca_cert_path,
@@ -336,6 +341,11 @@ impl ServerArgs {
             advertise_host: self.advertise_host.or_else(|| file.advertise_host.clone()),
             log_budget_mb: self.log_budget_mb.or(file.log_budget_mb).unwrap_or(256),
             log_segment_mb: self.log_segment_mb.or(file.log_segment_mb).unwrap_or(64),
+            max_tx_mb: self
+                .max_tx_mb
+                .or(file.max_tx_mb)
+                .unwrap_or(crate::raft::DEFAULT_MAX_TX_BYTES >> 20)
+                .clamp(1, 1024),
             connection_threads: self
                 .connection_threads
                 .or(file.connection_threads)
@@ -378,7 +388,7 @@ mod tests {
         assert_eq!(settings.data_dir, PathBuf::from("./data"));
         assert_eq!(settings.cert_path, PathBuf::from("./certs/server.crt"));
         assert_eq!(settings.io_backend, IoBackend::Auto);
-        assert_eq!(settings.durability, Durability::Os);
+        assert_eq!(settings.durability, Durability::Fsync);
         assert_eq!(settings.worker_threads, 0);
         assert_eq!(settings.cache_mb, 128);
         assert!(!settings.no_migrate);

@@ -7657,7 +7657,7 @@ impl QueryEngine {
 
     /// Live server/session status counters shared by `SHOW STATUS` and
     /// `performance_schema.{global,session}_status`.
-    fn collect_status_metrics(&self) -> [(&'static str, u64); 16] {
+    fn collect_status_metrics(&self) -> Vec<(&'static str, u64)> {
         let (record_locks, gap_locks, waiting) = self.txn_manager.locks().counts();
         let (metadata_locks, metadata_waiting) = self.txn_manager.metadata_locks().counts();
         let storage = self.mvcc.inner().status();
@@ -7675,7 +7675,7 @@ impl QueryEngine {
                 get_u64("__sys_sort_merge_passes"),
             )
         };
-        [
+        let mut rows = vec![
             ("Innodb_page_size", 16384),
             ("Innodb_row_lock_current_waits", waiting as u64),
             ("Questions", self.session.questions),
@@ -7692,7 +7692,10 @@ impl QueryEngine {
             ("Sort_rows", sort_rows),
             ("Sort_scan", sort_scan),
             ("Threads_connected", self.connections.count() as u64),
-        ]
+        ];
+        rows.extend(self.raft_node.status_metrics());
+        rows.sort_unstable_by_key(|(name, _)| *name);
+        rows
     }
 
     /// Send a result set of `rows` under columns of the given names and types.

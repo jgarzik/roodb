@@ -3,22 +3,29 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
+use futures_util::{Stream, StreamExt};
+use openraft::base::{BoxFuture, BoxStream};
+use openraft::entry::RaftEntry;
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{RPCOption, RaftNetworkFactory};
 use openraft::raft::AppendResult;
 use openraft::OptionalSend;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
+use tokio::sync::{mpsc, OwnedSemaphorePermit, Semaphore};
 use tokio_rustls::TlsConnector;
 
+use crate::raft::metrics::RaftMetrics;
 use crate::raft::types::{
-    AppendEntriesRequest, AppendEntriesResponse, Node, NodeId, Snapshot, SnapshotData,
+    AppendEntriesRequest, AppendEntriesResponse, LogId, Node, NodeId, Snapshot, SnapshotData,
     SnapshotMeta, SnapshotResponse, TypeConfig, Vote, VoteRequest, VoteResponse,
 };
 use crate::raft::types::{Command, CommandResponse};
@@ -44,7 +51,240 @@ const SNAPSHOT_FRAME_LIMIT: usize = crate::storage::lsm::block::MAX_VALUE_SIZE
     + 2 * SNAPSHOT_CHUNK_BYTES;
 
 /// How long a snapshot transfer may make no progress before it is given up.
-const SNAPSHOT_STALL: std::time::Duration = std::time::Duration::from_secs(60);
+const SNAPSHOT_STALL: Duration = Duration::from_secs(60);
+
+/// Maximum serialized payload bytes grouped into one normal AppendEntries batch.
+/// A single transaction larger than this still travels intact as one atomic batch.
+pub(crate) const MAX_REPL_BATCH_BYTES: usize = 2 * 1024 * 1024;
+
+/// Maximum aggregate in-flight replication bytes pipelined to a single peer.
+const MAX_REPL_INFLIGHT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of pipelined AppendEntries requests queued per peer stream.
+const MAX_REPL_INFLIGHT_REQUESTS: usize = 64;
+
+/// Chunk size for progress-checked socket writes so large transfers detect
+/// stalled peers without imposing a fixed wall-clock ceiling on total size.
+const WRITE_CHUNK_BYTES: usize = 64 * 1024;
+
+/// Maximum reply payload size accepted from a peer on a control/append reply.
+const MAX_RPC_REPLY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Lower and upper bounds on adaptive reply deadlines for data AppendEntries.
+const DATA_REPLY_MIN_TIMEOUT: Duration = Duration::from_secs(2);
+const DATA_REPLY_MAX_TIMEOUT: Duration = Duration::from_secs(30);
+const WRITE_CHUNK_MIN_STALL: Duration = Duration::from_secs(2);
+
+/// Conservative throughput floor (1 MiB/s) used when sizing reply budgets for
+/// large batches so slow disks or WAN links do not suffer spurious timeouts.
+const MIN_THROUGHPUT_BYTES_PER_SEC: f64 = 1024.0 * 1024.0;
+
+/// Adaptive per-peer round-trip time and throughput estimator (RFC 6298
+/// Jacobson/Karels SRTT + 4*RTTVAR, combined with a byte-transfer budget).
+#[derive(Debug, Clone)]
+struct PeerRto {
+    srtt_us: Option<f64>,
+    rttvar_us: f64,
+    rate_bytes_per_sec: f64,
+}
+
+impl Default for PeerRto {
+    fn default() -> Self {
+        Self {
+            srtt_us: None,
+            rttvar_us: 0.0,
+            rate_bytes_per_sec: 8.0 * 1024.0 * 1024.0,
+        }
+    }
+}
+
+impl PeerRto {
+    fn observe(&mut self, payload_bytes: usize, elapsed: Duration) {
+        let rtt_us = elapsed.as_secs_f64() * 1_000_000.0;
+        match self.srtt_us {
+            None => {
+                self.srtt_us = Some(rtt_us);
+                self.rttvar_us = rtt_us / 2.0;
+            }
+            Some(srtt) => {
+                let err = (srtt - rtt_us).abs();
+                self.rttvar_us = 0.75 * self.rttvar_us + 0.25 * err;
+                self.srtt_us = Some(0.875 * srtt + 0.125 * rtt_us);
+            }
+        }
+        if payload_bytes >= 64 * 1024 {
+            let secs = elapsed.as_secs_f64().max(1e-6);
+            let sample_rate = payload_bytes as f64 / secs;
+            self.rate_bytes_per_sec = 0.75 * self.rate_bytes_per_sec + 0.25 * sample_rate;
+        }
+    }
+
+    fn reply_deadline(&self, frame_bytes: usize, soft_ttl: Duration) -> Duration {
+        let rto_secs = match self.srtt_us {
+            Some(srtt) => (srtt + 4.0 * self.rttvar_us) / 1_000_000.0,
+            None => (soft_ttl.as_secs_f64() * 4.0).max(0.2),
+        };
+        let conservative_rate = (self.rate_bytes_per_sec * 0.25).max(MIN_THROUGHPUT_BYTES_PER_SEC);
+        let transfer_secs = frame_bytes as f64 / conservative_rate;
+        let min_floor = (soft_ttl * 8).clamp(DATA_REPLY_MIN_TIMEOUT, DATA_REPLY_MAX_TIMEOUT);
+        Duration::from_secs_f64(rto_secs + transfer_secs).clamp(min_floor, DATA_REPLY_MAX_TIMEOUT)
+    }
+
+    fn write_chunk_stall(&self, soft_ttl: Duration) -> Duration {
+        let rto = match self.srtt_us {
+            Some(srtt) => Duration::from_secs_f64((srtt + 4.0 * self.rttvar_us) / 1_000_000.0),
+            None => Duration::ZERO,
+        };
+        (soft_ttl * 4)
+            .max(rto)
+            .clamp(WRITE_CHUNK_MIN_STALL, DATA_REPLY_MAX_TIMEOUT)
+    }
+}
+
+/// Split a multi-entry `AppendEntriesRequest` into byte-bounded sub-requests
+/// while preserving `vote`, `leader_commit`, and log order. A single entry
+/// larger than `max_batch_bytes` is never split so transaction atomicity holds.
+fn split_append_request(
+    req: AppendEntriesRequest,
+    max_batch_bytes: usize,
+) -> Vec<AppendEntriesRequest> {
+    if req.entries.len() <= 1 {
+        return vec![req];
+    }
+    let mut batches = Vec::new();
+    let mut current = Vec::new();
+    let mut current_bytes: usize = 0;
+    let mut prev_log_id = req.prev_log_id;
+    let vote = req.vote;
+    let leader_commit = req.leader_commit;
+
+    for entry in req.entries {
+        let entry_bytes = bincode::serialized_size(&entry)
+            .map(|n| n as usize)
+            .unwrap_or(max_batch_bytes);
+        if !current.is_empty() && current_bytes.saturating_add(entry_bytes) > max_batch_bytes {
+            let next_prev = current.last().map(RaftEntry::log_id);
+            batches.push(AppendEntriesRequest {
+                vote,
+                prev_log_id,
+                entries: std::mem::take(&mut current),
+                leader_commit,
+            });
+            prev_log_id = next_prev;
+            current_bytes = 0;
+        }
+        current_bytes = current_bytes.saturating_add(entry_bytes);
+        current.push(entry);
+    }
+    if !current.is_empty() {
+        batches.push(AppendEntriesRequest {
+            vote,
+            prev_log_id,
+            entries: current,
+            leader_commit,
+        });
+    }
+    batches
+}
+
+fn encode_rpc_frame<Req: Serialize>(
+    msg_type: MessageType,
+    target: NodeId,
+    request: &Req,
+) -> Result<BytesMut, String> {
+    let body = bincode::serialize(request).map_err(|e| e.to_string())?;
+    let len = u32::try_from(body.len()).map_err(|_| "request larger than 4 GiB".to_string())?;
+    let mut buf = BytesMut::with_capacity(13 + body.len());
+    buf.put_u8(msg_type as u8);
+    buf.put_u64(target);
+    buf.put_u32(len);
+    buf.put_slice(&body);
+    Ok(buf)
+}
+
+/// Write a framed request in bounded chunks with a per-chunk progress deadline
+/// so actively flowing large batches never time out while stalled peers fail.
+async fn write_frame_chunked<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    buf: &[u8],
+    chunk_stall: Duration,
+) -> Result<(), String> {
+    let mut offset = 0;
+    while offset < buf.len() {
+        let end = (offset + WRITE_CHUNK_BYTES).min(buf.len());
+        tokio::time::timeout(chunk_stall, writer.write_all(&buf[offset..end]))
+            .await
+            .map_err(|_| format!("stalled while writing request after {offset} bytes"))?
+            .map_err(|e| e.to_string())?;
+        offset = end;
+    }
+    tokio::time::timeout(chunk_stall, writer.flush())
+        .await
+        .map_err(|_| "stalled while flushing request".to_string())?
+        .map_err(|e| e.to_string())
+}
+
+struct OwnedByteGauge {
+    metrics: Option<Arc<RaftMetrics>>,
+    bytes: u64,
+}
+
+impl OwnedByteGauge {
+    fn new(metrics: Option<Arc<RaftMetrics>>, bytes: u64) -> Self {
+        if let Some(ref m) = metrics {
+            m.repl_rpcs.fetch_add(1, Ordering::Relaxed);
+            m.repl_bytes.fetch_add(bytes, Ordering::Relaxed);
+            m.repl_inflight_bytes.fetch_add(bytes, Ordering::Relaxed);
+        }
+        Self { metrics, bytes }
+    }
+}
+
+impl Drop for OwnedByteGauge {
+    fn drop(&mut self) {
+        if let Some(ref m) = self.metrics {
+            m.repl_inflight_bytes
+                .fetch_sub(self.bytes, Ordering::Relaxed);
+        }
+    }
+}
+
+struct InflightMeta {
+    prev_log_id: Option<LogId>,
+    last_log_id: Option<LogId>,
+    frame_bytes: usize,
+    sent_at: Instant,
+    _permit: OwnedSemaphorePermit,
+    _gauge: OwnedByteGauge,
+}
+
+struct AbortOnDrop<T> {
+    handle: Option<tokio::task::JoinHandle<T>>,
+}
+
+impl<T> AbortOnDrop<T> {
+    fn new(handle: tokio::task::JoinHandle<T>) -> Self {
+        Self {
+            handle: Some(handle),
+        }
+    }
+
+    fn take(&mut self) -> Option<tokio::task::JoinHandle<T>> {
+        self.handle.take()
+    }
+
+    fn abort(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.abort();
+    }
+}
 
 /// Describe a failed RPC: what was being done, to whom, and why it failed.
 fn describe(
@@ -265,14 +505,20 @@ pub struct RaftNetworkFactoryImpl {
     /// membership so already-running replication and heartbeat streams pick up
     /// address changes (`ChangeMembers::SetNodes`) without rebuilding streams.
     live_addrs: Arc<RwLock<HashMap<NodeId, String>>>,
+    metrics: Arc<RaftMetrics>,
 }
 
 impl RaftNetworkFactoryImpl {
     pub fn new(tls_config: RaftTlsConfig) -> Self {
+        Self::with_metrics(tls_config, Arc::new(RaftMetrics::default()))
+    }
+
+    pub fn with_metrics(tls_config: RaftTlsConfig, metrics: Arc<RaftMetrics>) -> Self {
         Self {
             tls_config,
             nodes: Arc::new(RwLock::new(HashMap::new())),
             live_addrs: Arc::new(RwLock::new(HashMap::new())),
+            metrics,
         }
     }
 
@@ -322,6 +568,8 @@ impl RaftNetworkFactory<TypeConfig> for RaftNetworkFactoryImpl {
             live_addrs: Some(self.live_addrs.clone()),
             tls_config: self.tls_config.clone(),
             stream: tokio::sync::Mutex::new(None),
+            rto: Arc::new(Mutex::new(PeerRto::default())),
+            metrics: Some(self.metrics.clone()),
         }
     }
 }
@@ -340,6 +588,9 @@ pub struct RaftNetworkConnection {
     /// if a request fails / is abandoned half way.
     stream: tokio::sync::Mutex<Option<(String, PeerStream)>>,
     tls_config: RaftTlsConfig,
+    /// Adaptive per-peer RTT/throughput estimator for data replication deadlines.
+    rto: Arc<Mutex<PeerRto>>,
+    metrics: Option<Arc<RaftMetrics>>,
 }
 
 impl RaftNetworkConnection {
@@ -350,6 +601,8 @@ impl RaftNetworkConnection {
             live_addrs: None,
             stream: tokio::sync::Mutex::new(None),
             tls_config: tls_config.clone(),
+            rto: Arc::new(Mutex::new(PeerRto::default())),
+            metrics: None,
         }
     }
 
@@ -379,10 +632,18 @@ impl RaftNetworkConnection {
     }
 
     /// Read one framed reply: `[responder_id: u64][status: u8][len: u32][body]`.
-    async fn read_reply(stream: &mut PeerStream) -> std::io::Result<(NodeId, u8, Vec<u8>)> {
+    async fn read_reply<R: AsyncRead + Unpin>(
+        stream: &mut R,
+    ) -> std::io::Result<(NodeId, u8, Vec<u8>)> {
         let responder_id = stream.read_u64().await?;
         let status = stream.read_u8().await?;
         let len = stream.read_u32().await? as usize;
+        if len > MAX_RPC_REPLY_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("RPC reply length {len} exceeds limit {MAX_RPC_REPLY_BYTES}"),
+            ));
+        }
         let mut response = vec![0u8; len];
         stream.read_exact(&mut response).await?;
         Ok((responder_id, status, response))
@@ -519,11 +780,67 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
         // the log positions it refers to are the ones we sent.
         let prev_log_id = req.prev_log_id;
         let last_log_id = req.last_log_id();
-        let response: AppendEntriesResponse = self
-            .send_request(MessageType::AppendEntries, &req, option.soft_ttl())
-            .await
-            .map_err(|e| RPCError::Unreachable(unreachable(e)))?;
+        let response: AppendEntriesResponse = if req.entries.is_empty() {
+            self.send_request(MessageType::AppendEntries, &req, option.soft_ttl())
+                .await
+                .map_err(|e| RPCError::Unreachable(unreachable(e)))?
+        } else {
+            self.send_data_append(&req, option.soft_ttl())
+                .await
+                .map_err(|e| RPCError::Unreachable(unreachable(e)))?
+        };
         Ok(response.into_append_result(prev_log_id, last_log_id))
+    }
+
+    fn stream_append<'s, S>(
+        &'s mut self,
+        mut input: S,
+        option: RPCOption,
+    ) -> BoxFuture<
+        's,
+        Result<
+            BoxStream<'s, Result<AppendResult<TypeConfig>, RPCError<TypeConfig>>>,
+            RPCError<TypeConfig>,
+        >,
+    >
+    where
+        S: Stream<Item = AppendEntriesRequest> + OptionalSend + Unpin + 'static,
+    {
+        Box::pin(async move {
+            let Some(first_req) = input.next().await else {
+                let empty: BoxStream<'s, _> = Box::pin(futures_util::stream::empty());
+                return Ok(empty);
+            };
+
+            // Fast path for heartbeats and empty commit-index probes: run on
+            // the tight heartbeat deadline with no background writer task.
+            if first_req.entries.is_empty() {
+                let strm = futures_util::stream::unfold(
+                    (Some(first_req), input, self, option, false),
+                    |(first, mut input, conn, option, stopped)| async move {
+                        if stopped {
+                            return None;
+                        }
+                        let req = match first {
+                            Some(req) => req,
+                            None => input.next().await?,
+                        };
+                        let prev = req.prev_log_id;
+                        let last = req.last_log_id();
+                        let res = conn.append_entries(req, option.clone()).await;
+                        let done = !matches!(&res, Ok(Ok(matching)) if *matching == last);
+                        let _ = prev;
+                        Some((res, (None, input, conn, option, done)))
+                    },
+                );
+                return Ok(Box::pin(strm) as BoxStream<'s, _>);
+            }
+
+            // Data replication path: split large multi-entry batches by bytes
+            // and pipeline frames over a full-duplex TLS stream with adaptive
+            // progress-aware deadlines and per-peer in-flight byte backpressure.
+            self.stream_data_append(first_req, input, option).await
+        })
     }
 
     async fn vote(
@@ -580,6 +897,441 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
 }
 
 impl RaftNetworkConnection {
+    /// Open a connection to the peer, enforcing `limit` across TCP connect and
+    /// TLS handshake so blackholed or stalled peers fail promptly.
+    async fn connect_timeout(
+        &self,
+        addr: &str,
+        limit: Duration,
+    ) -> Result<PeerStream, (String, bool)> {
+        match tokio::time::timeout(limit, self.connect(addr)).await {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(e)) => Err((e, false)),
+            Err(_) => Err((format!("connect timed out after {limit:?}"), true)),
+        }
+    }
+
+    /// Send a single data `AppendEntries` request using chunked progress-aware
+    /// writes and an adaptive RFC 6298 reply deadline.
+    async fn send_data_append(
+        &self,
+        req: &AppendEntriesRequest,
+        soft_ttl: Duration,
+    ) -> Result<AppendEntriesResponse, String> {
+        let resolved_addr = self.resolve_addr();
+        let fail = |err: &dyn std::fmt::Display| {
+            describe(self.target, resolved_addr.as_deref(), "AppendEntries", err)
+        };
+        let addr = resolved_addr
+            .as_deref()
+            .ok_or_else(|| fail(&"address not configured"))?;
+        let frame =
+            encode_rpc_frame(MessageType::AppendEntries, self.target, req).map_err(|e| fail(&e))?;
+        let frame_bytes = frame.len();
+        let _gauge = OwnedByteGauge::new(self.metrics.clone(), frame_bytes as u64);
+
+        let chunk_stall = self.rto.lock().write_chunk_stall(soft_ttl);
+        let reply_limit = self.rto.lock().reply_deadline(frame_bytes, soft_ttl);
+        let started = Instant::now();
+
+        let kept = self
+            .stream
+            .lock()
+            .await
+            .take()
+            .filter(|(connected_addr, _)| connected_addr == addr)
+            .map(|(_, s)| s);
+        let reused = kept.is_some();
+        let mut tls_stream = match kept {
+            Some(stream) => stream,
+            None => match self.connect_timeout(addr, chunk_stall).await {
+                Ok(stream) => stream,
+                Err((e, timed_out)) => {
+                    if let Some(ref m) = self.metrics {
+                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                        if timed_out {
+                            m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    return Err(fail(&e));
+                }
+            },
+        };
+
+        let (responder_id, status, resp_buf) =
+            match Self::data_round_trip(&mut tls_stream, &frame, chunk_stall, reply_limit).await {
+                Ok(resp) => resp,
+                Err((_, false)) if reused => {
+                    if let Some(ref m) = self.metrics {
+                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                    }
+                    tls_stream = match self.connect_timeout(addr, chunk_stall).await {
+                        Ok(stream) => stream,
+                        Err((e, timed_out)) => {
+                            if let Some(ref m) = self.metrics {
+                                if timed_out {
+                                    m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            return Err(fail(&e));
+                        }
+                    };
+                    match Self::data_round_trip(&mut tls_stream, &frame, chunk_stall, reply_limit)
+                        .await
+                    {
+                        Ok(resp) => resp,
+                        Err((e, timed_out)) => {
+                            if let Some(ref m) = self.metrics {
+                                m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                                if timed_out {
+                                    m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            return Err(fail(&e));
+                        }
+                    }
+                }
+                Err((e, timed_out)) => {
+                    if let Some(ref m) = self.metrics {
+                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                        if timed_out {
+                            m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    return Err(fail(&e));
+                }
+            };
+
+        let elapsed = started.elapsed();
+        self.rto.lock().observe(frame_bytes, elapsed);
+        if let Some(ref m) = self.metrics {
+            m.repl_rtt.record(elapsed);
+        }
+        self.verify_reply(responder_id, status, &resp_buf, fail)?;
+        *self.stream.lock().await = Some((addr.to_string(), tls_stream));
+        bincode::deserialize(&resp_buf).map_err(|e| fail(&e))
+    }
+
+    async fn data_round_trip(
+        stream: &mut PeerStream,
+        frame: &[u8],
+        chunk_stall: Duration,
+        reply_limit: Duration,
+    ) -> Result<(NodeId, u8, Vec<u8>), (String, bool)> {
+        write_frame_chunked(stream, frame, chunk_stall)
+            .await
+            .map_err(|e| (e, false))?;
+        match tokio::time::timeout(reply_limit, Self::read_reply(stream)).await {
+            Ok(Ok(reply)) => Ok(reply),
+            Ok(Err(e)) => Err((e.to_string(), false)),
+            Err(_) => Err((format!("no reply within {reply_limit:?}"), true)),
+        }
+    }
+
+    /// Pipelined, byte-bounded `stream_append` for data replication.
+    async fn stream_data_append<'s, S>(
+        &'s mut self,
+        first_req: AppendEntriesRequest,
+        input: S,
+        option: RPCOption,
+    ) -> Result<
+        BoxStream<'s, Result<AppendResult<TypeConfig>, RPCError<TypeConfig>>>,
+        RPCError<TypeConfig>,
+    >
+    where
+        S: Stream<Item = AppendEntriesRequest> + OptionalSend + Unpin + 'static,
+    {
+        let resolved_addr = self.resolve_addr();
+        let fail = |err: &dyn std::fmt::Display| {
+            RPCError::Unreachable(unreachable(describe(
+                self.target,
+                resolved_addr.as_deref(),
+                "AppendEntries",
+                err,
+            )))
+        };
+        let addr = resolved_addr
+            .clone()
+            .ok_or_else(|| fail(&"address not configured"))?;
+
+        let mut first_batches = split_append_request(first_req, MAX_REPL_BATCH_BYTES).into_iter();
+        let head = first_batches
+            .next()
+            .expect("split_append_request returns at least one batch");
+        let head_prev = head.prev_log_id;
+        let head_last = head.last_log_id();
+        let head_frame = encode_rpc_frame(MessageType::AppendEntries, self.target, &head)
+            .map_err(|e| fail(&e))?;
+        let head_bytes = head_frame.len();
+
+        let soft_ttl = option.soft_ttl();
+        let chunk_stall = self.rto.lock().write_chunk_stall(soft_ttl);
+
+        // Acquire or open TLS stream and send the first frame before splitting,
+        // giving a clean one-shot reconnect if a kept idle connection closed.
+        let kept = self
+            .stream
+            .lock()
+            .await
+            .take()
+            .filter(|(connected_addr, _)| connected_addr == &addr)
+            .map(|(_, s)| s);
+        let reused = kept.is_some();
+        let mut tls_stream = match kept {
+            Some(stream) => stream,
+            None => match self.connect_timeout(&addr, chunk_stall).await {
+                Ok(stream) => stream,
+                Err((e, timed_out)) => {
+                    if let Some(ref m) = self.metrics {
+                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                        if timed_out {
+                            m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    return Err(fail(&e));
+                }
+            },
+        };
+
+        let sem = Arc::new(Semaphore::new(MAX_REPL_INFLIGHT_BYTES));
+        let head_permits = head_bytes.clamp(1, MAX_REPL_INFLIGHT_BYTES) as u32;
+        let head_permit = sem
+            .clone()
+            .acquire_many_owned(head_permits)
+            .await
+            .map_err(|e| fail(&e))?;
+        let head_gauge = OwnedByteGauge::new(self.metrics.clone(), head_bytes as u64);
+        let head_sent_at = Instant::now();
+
+        if let Err(first_err) = write_frame_chunked(&mut tls_stream, &head_frame, chunk_stall).await
+        {
+            if reused {
+                if let Some(ref m) = self.metrics {
+                    m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                }
+                tls_stream = match self.connect_timeout(&addr, chunk_stall).await {
+                    Ok(stream) => stream,
+                    Err((e, timed_out)) => {
+                        if let Some(ref m) = self.metrics {
+                            if timed_out {
+                                m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        return Err(fail(&e));
+                    }
+                };
+                write_frame_chunked(&mut tls_stream, &head_frame, chunk_stall)
+                    .await
+                    .map_err(|e| fail(&e))?;
+            } else {
+                return Err(fail(&first_err));
+            }
+        }
+
+        let (tls_read, mut tls_write) = tokio::io::split(tls_stream);
+        let (meta_tx, meta_rx) = mpsc::channel::<InflightMeta>(MAX_REPL_INFLIGHT_REQUESTS);
+        let _ = meta_tx
+            .send(InflightMeta {
+                prev_log_id: head_prev,
+                last_log_id: head_last,
+                frame_bytes: head_bytes,
+                sent_at: head_sent_at,
+                _permit: head_permit,
+                _gauge: head_gauge,
+            })
+            .await;
+
+        let target = self.target;
+        let metrics = self.metrics.clone();
+        let rto = self.rto.clone();
+        let remaining_head: Vec<AppendEntriesRequest> = first_batches.collect();
+
+        let writer_handle = tokio::spawn(async move {
+            let mut input = input;
+            let mut pending: std::collections::VecDeque<AppendEntriesRequest> =
+                remaining_head.into();
+            loop {
+                let req = match pending.pop_front() {
+                    Some(req) => req,
+                    None => match input.next().await {
+                        Some(next_req) => {
+                            let mut split =
+                                split_append_request(next_req, MAX_REPL_BATCH_BYTES).into_iter();
+                            let first = match split.next() {
+                                Some(f) => f,
+                                None => continue,
+                            };
+                            pending.extend(split);
+                            first
+                        }
+                        None => return Ok(tls_write),
+                    },
+                };
+
+                let prev_log_id = req.prev_log_id;
+                let last_log_id = req.last_log_id();
+                let frame = encode_rpc_frame(MessageType::AppendEntries, target, &req)?;
+                let frame_bytes = frame.len();
+                let permits = frame_bytes.clamp(1, MAX_REPL_INFLIGHT_BYTES) as u32;
+                let Ok(permit) = sem.clone().acquire_many_owned(permits).await else {
+                    return Err("replication pipeline closed".to_string());
+                };
+                let gauge = OwnedByteGauge::new(metrics.clone(), frame_bytes as u64);
+                let sent_at = Instant::now();
+                let stall = rto.lock().write_chunk_stall(soft_ttl);
+                write_frame_chunked(&mut tls_write, &frame, stall).await?;
+
+                if meta_tx
+                    .send(InflightMeta {
+                        prev_log_id,
+                        last_log_id,
+                        frame_bytes,
+                        sent_at,
+                        _permit: permit,
+                        _gauge: gauge,
+                    })
+                    .await
+                    .is_err()
+                {
+                    return Err("replication reader stopped".to_string());
+                }
+            }
+        });
+
+        struct StreamState<'a> {
+            conn: &'a RaftNetworkConnection,
+            addr: String,
+            tls_read: Option<tokio::io::ReadHalf<PeerStream>>,
+            meta_rx: mpsc::Receiver<InflightMeta>,
+            writer: AbortOnDrop<Result<tokio::io::WriteHalf<PeerStream>, String>>,
+            soft_ttl: Duration,
+            finished: bool,
+        }
+
+        let state = StreamState {
+            conn: self,
+            addr,
+            tls_read: Some(tls_read),
+            meta_rx,
+            writer: AbortOnDrop::new(writer_handle),
+            soft_ttl,
+            finished: false,
+        };
+
+        let strm = futures_util::stream::unfold(state, |mut st| async move {
+            if st.finished {
+                return None;
+            }
+            let fail = |err: &dyn std::fmt::Display| {
+                RPCError::Unreachable(unreachable(describe(
+                    st.conn.target,
+                    Some(&st.addr),
+                    "AppendEntries",
+                    err,
+                )))
+            };
+
+            match st.meta_rx.recv().await {
+                Some(meta) => {
+                    let reply_limit = st
+                        .conn
+                        .rto
+                        .lock()
+                        .reply_deadline(meta.frame_bytes, st.soft_ttl);
+                    let reader = st.tls_read.as_mut().expect("reader present while active");
+                    let reply = tokio::time::timeout(reply_limit, Self::read_reply(reader)).await;
+                    let (responder_id, status, resp_buf) = match reply {
+                        Ok(Ok(r)) => r,
+                        Ok(Err(e)) => {
+                            if let Some(ref m) = st.conn.metrics {
+                                m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                            }
+                            st.writer.abort();
+                            st.tls_read = None;
+                            st.finished = true;
+                            return Some((Err(fail(&e)), st));
+                        }
+                        Err(_) => {
+                            if let Some(ref m) = st.conn.metrics {
+                                m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                                m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                            }
+                            st.writer.abort();
+                            st.tls_read = None;
+                            st.finished = true;
+                            return Some((
+                                Err(fail(&format_args!("no reply within {reply_limit:?}"))),
+                                st,
+                            ));
+                        }
+                    };
+
+                    let elapsed = meta.sent_at.elapsed();
+                    st.conn.rto.lock().observe(meta.frame_bytes, elapsed);
+                    if let Some(ref m) = st.conn.metrics {
+                        m.repl_rtt.record(elapsed);
+                    }
+                    let prev_log_id = meta.prev_log_id;
+                    let last_log_id = meta.last_log_id;
+                    // Drop meta now to release semaphore permits and inflight bytes.
+                    drop(meta);
+
+                    if let Err(e) = st.conn.verify_reply(responder_id, status, &resp_buf, |d| {
+                        describe(st.conn.target, Some(&st.addr), "AppendEntries", d)
+                    }) {
+                        st.writer.abort();
+                        st.tls_read = None;
+                        st.finished = true;
+                        return Some((Err(RPCError::Unreachable(unreachable(e))), st));
+                    }
+
+                    let parsed: AppendEntriesResponse = match bincode::deserialize(&resp_buf) {
+                        Ok(r) => r,
+                        Err(e) => {
+                            st.writer.abort();
+                            st.tls_read = None;
+                            st.finished = true;
+                            return Some((Err(fail(&e)), st));
+                        }
+                    };
+                    let append_res = parsed.into_append_result(prev_log_id, last_log_id);
+                    let full_match =
+                        matches!(&append_res, Ok(matching) if *matching == last_log_id);
+                    if !full_match {
+                        // Drop the connection on conflict, higher vote, or partial
+                        // match so pipelined trailing frames never pollute reuse.
+                        st.writer.abort();
+                        st.tls_read = None;
+                        st.finished = true;
+                    }
+                    Some((Ok(append_res), st))
+                }
+                None => {
+                    st.finished = true;
+                    let handle = st.writer.take()?;
+                    match handle.await {
+                        Ok(Ok(tls_write)) => {
+                            if let Some(tls_read) = st.tls_read.take() {
+                                let reunited = tls_read.unsplit(tls_write);
+                                *st.conn.stream.lock().await = Some((st.addr.clone(), reunited));
+                            }
+                            None
+                        }
+                        Ok(Err(write_err)) => {
+                            if let Some(ref m) = st.conn.metrics {
+                                m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Some((Err(fail(&write_err)), st))
+                        }
+                        Err(join_err) => Some((Err(fail(&join_err)), st)),
+                    }
+                }
+            }
+        });
+
+        Ok(Box::pin(strm) as BoxStream<'s, _>)
+    }
+
     /// Send a snapshot: its header, then its contents read from `view` a
     /// piece at a time, then wait for the receiver's answer.
     async fn send_snapshot(
@@ -603,12 +1355,18 @@ impl RaftNetworkConnection {
                 )
             }
         };
+        let started = Instant::now();
         let addr = resolved_addr
             .as_deref()
             .ok_or_else(|| fail(&"address not configured"))?;
         let stream = tokio::time::timeout(SNAPSHOT_STALL, TcpStream::connect(addr))
             .await
-            .map_err(step("connecting"))?
+            .map_err(|elapsed| {
+                if let Some(ref m) = self.metrics {
+                    m.snapshot_stalls.fetch_add(1, Ordering::Relaxed);
+                }
+                step("connecting")(elapsed)
+            })?
             .map_err(|e| fail(&e))?;
         let connector = TlsConnector::from(self.tls_config.client_config());
         let server_name =
@@ -626,6 +1384,7 @@ impl RaftNetworkConnection {
         frame.put_slice(&body);
         stream.write_all(&frame).await.map_err(|e| fail(&e))?;
 
+        let mut sent_bytes = frame.len() as u64;
         let mut after: Option<Vec<u8>> = None;
         let mut write_failed: Option<String> = None;
         loop {
@@ -645,12 +1404,19 @@ impl RaftNetworkConnection {
                     stream.write_all(&body).await
                 };
                 match tokio::time::timeout(SNAPSHOT_STALL, write).await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        sent_bytes += 4 + body.len() as u64;
+                    }
                     Ok(Err(e)) => {
                         write_failed = Some(fail(&e));
                         break;
                     }
-                    Err(elapsed) => return Err(step("sending")(elapsed)),
+                    Err(elapsed) => {
+                        if let Some(ref m) = self.metrics {
+                            m.snapshot_stalls.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Err(step("sending")(elapsed));
+                    }
                 }
             }
             if done {
@@ -679,10 +1445,22 @@ impl RaftNetworkConnection {
                 if let Some(err) = write_failed {
                     return Err(err);
                 }
+                if let Some(ref m) = self.metrics {
+                    m.snapshot_sent_bytes
+                        .fetch_add(sent_bytes, Ordering::Relaxed);
+                    m.snapshot_sent_count.fetch_add(1, Ordering::Relaxed);
+                    let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    m.snapshot_us_total.fetch_add(us, Ordering::Relaxed);
+                }
                 bincode::deserialize(&body).map_err(|e| fail(&e))
             }
             Ok(Err(e)) => Err(write_failed.unwrap_or_else(|| fail(&e))),
             Err(elapsed) => {
+                if write_failed.is_none() {
+                    if let Some(ref m) = self.metrics {
+                        m.snapshot_stalls.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 Err(write_failed.unwrap_or_else(|| step("waiting for the answer")(elapsed)))
             }
         }
@@ -715,6 +1493,7 @@ pub struct RaftRpcHandler {
     /// Nodes admitted by this process: address, the instance that asked,
     /// and the ID it was given.
     admitted: parking_lot::Mutex<Vec<(String, u64, NodeId)>>,
+    metrics: Arc<RaftMetrics>,
 }
 
 impl RaftRpcHandler {
@@ -727,6 +1506,29 @@ impl RaftRpcHandler {
         network: RaftNetworkFactoryImpl,
         storage: Arc<dyn crate::storage::StorageEngine>,
     ) -> Self {
+        Self::with_metrics(
+            node_id,
+            raft,
+            alone,
+            removed,
+            tls_config,
+            network,
+            storage,
+            Arc::new(RaftMetrics::default()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_metrics(
+        node_id: NodeId,
+        raft: crate::raft::types::Raft,
+        alone: Arc<std::sync::atomic::AtomicBool>,
+        removed: Arc<tokio::sync::Notify>,
+        tls_config: RaftTlsConfig,
+        network: RaftNetworkFactoryImpl,
+        storage: Arc<dyn crate::storage::StorageEngine>,
+        metrics: Arc<RaftMetrics>,
+    ) -> Self {
         Self {
             node_id,
             raft,
@@ -738,6 +1540,7 @@ impl RaftRpcHandler {
             receiving_snapshot: tokio::sync::Mutex::new(()),
             admitting: Arc::new(tokio::sync::Mutex::new(())),
             admitted: parking_lot::Mutex::new(Vec::new()),
+            metrics,
         }
     }
 
@@ -762,6 +1565,7 @@ impl RaftRpcHandler {
     {
         use openraft::async_runtime::WatchReceiver;
         use tokio::io::AsyncReadExt;
+        let header_len = header.len() as u64;
         let header: SnapshotHeader = bincode::deserialize(header).map_err(|e| e.to_string())?;
         // A snapshot from a leader this node has already moved on from
         // would be refused in the end; refuse it before any of it is
@@ -781,6 +1585,8 @@ impl RaftRpcHandler {
             .last_log_id
             .as_ref()
             .map_or(self.storage.visible_seq() + 1, |log_id| log_id.index);
+        let started = Instant::now();
+        let mut recv_bytes = header_len;
         let mut ingest = self
             .storage
             .clone()
@@ -801,11 +1607,15 @@ impl RaftRpcHandler {
             };
             let body = tokio::time::timeout(SNAPSHOT_STALL, frame)
                 .await
-                .map_err(|_| "the snapshot stopped arriving".to_string())?
+                .map_err(|_| {
+                    self.metrics.snapshot_stalls.fetch_add(1, Ordering::Relaxed);
+                    "the snapshot stopped arriving".to_string()
+                })?
                 .map_err(|e| e.to_string())?;
             if body.is_empty() {
                 break;
             }
+            recv_bytes += 4 + body.len() as u64;
             let entries: Vec<crate::storage::traits::SeqKeyValue> =
                 bincode::deserialize(&body).map_err(|e| e.to_string())?;
             ingest.add(entries).await.map_err(|e| e.to_string())?;
@@ -819,6 +1629,16 @@ impl RaftRpcHandler {
             .install_full_snapshot(header.vote, snapshot)
             .await
             .map_err(|e| e.to_string())?;
+        self.metrics
+            .snapshot_recv_bytes
+            .fetch_add(recv_bytes, Ordering::Relaxed);
+        self.metrics
+            .snapshot_recv_count
+            .fetch_add(1, Ordering::Relaxed);
+        let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.metrics
+            .snapshot_us_total
+            .fetch_add(us, Ordering::Relaxed);
         let encoded = bincode::serialize(&response).map_err(|e| e.to_string())?;
         Ok(Bytes::from(encoded))
     }
@@ -1067,8 +1887,17 @@ impl RaftRpcHandler {
                 Ok(Bytes::from(encoded))
             }
             MessageType::AppendEntries => {
-                let req: AppendEntriesRequest =
-                    bincode::deserialize(body).map_err(|e| e.to_string())?;
+                // Offload large AppendEntries deserialization to the blocking
+                // pool so async worker threads stay responsive to heartbeats.
+                let req: AppendEntriesRequest = if body.len() >= 256 * 1024 {
+                    let owned = body.to_vec();
+                    tokio::task::spawn_blocking(move || bincode::deserialize(&owned))
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .map_err(|e| e.to_string())?
+                } else {
+                    bincode::deserialize(body).map_err(|e| e.to_string())?
+                };
                 let resp: AppendEntriesResponse = self
                     .raft
                     .append_entries(req)
@@ -1138,5 +1967,84 @@ impl RaftRpcHandler {
             }
             _ => Err(format!("Unexpected message type: {:?}", msg_type)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::raft::changes::{ChangeSet, RowChange};
+    use crate::raft::types::Entry;
+    use openraft::alias::CommittedLeaderIdOf;
+    use openraft::vote::RaftLeaderId;
+    use openraft::EntryPayload;
+
+    fn log_id(term: u64, node: u64, index: u64) -> LogId {
+        LogId::new(CommittedLeaderIdOf::<TypeConfig>::new(term, node), index)
+    }
+
+    fn sized_entry(index: u64, payload_len: usize) -> Entry {
+        let mut cs = ChangeSet::new();
+        cs.push(RowChange::insert(
+            format!("k{index}").into_bytes(),
+            vec![b'a'; payload_len],
+        ));
+        Entry {
+            log_id: log_id(1, 1, index),
+            payload: EntryPayload::Normal(Command::DataChange(cs)),
+        }
+    }
+
+    #[test]
+    fn split_append_request_bounds_batches_and_preserves_atomicity() {
+        let prev = Some(log_id(1, 1, 10));
+        let commit = Some(log_id(1, 1, 10));
+        let req = AppendEntriesRequest {
+            vote: Vote::new(1, 1),
+            prev_log_id: prev,
+            entries: vec![
+                sized_entry(11, 600),
+                sized_entry(12, 600),
+                sized_entry(13, 3000), // oversized single entry must remain atomic
+                sized_entry(14, 500),
+            ],
+            leader_commit: commit,
+        };
+        let parts = split_append_request(req, 1500);
+        assert_eq!(parts.len(), 3);
+        assert_eq!(parts[0].prev_log_id, prev);
+        assert_eq!(parts[0].entries.len(), 2);
+        assert_eq!(parts[1].prev_log_id, Some(parts[0].entries[1].log_id));
+        assert_eq!(parts[1].entries.len(), 1);
+        assert_eq!(parts[1].entries[0].log_id.index, 13);
+        assert_eq!(parts[2].prev_log_id, Some(parts[1].entries[0].log_id));
+        assert_eq!(parts[2].entries.len(), 1);
+        assert_eq!(parts[2].entries[0].log_id.index, 14);
+        for p in &parts {
+            assert_eq!(p.leader_commit, commit);
+        }
+    }
+
+    #[test]
+    fn peer_rto_scales_deadline_with_payload_and_rtt_variance() {
+        let mut rto = PeerRto::default();
+        let soft = Duration::from_millis(37);
+        let small = rto.reply_deadline(4096, soft);
+        let large = rto.reply_deadline(16 * 1024 * 1024, soft);
+        assert!(
+            large > small,
+            "large={large:?} should exceed small={small:?}"
+        );
+        assert!(large <= DATA_REPLY_MAX_TIMEOUT);
+
+        // Observing slow, jittery replies must expand the adaptive deadline.
+        rto.observe(1024 * 1024, Duration::from_millis(200));
+        rto.observe(1024 * 1024, Duration::from_millis(800));
+        let adapted = rto.reply_deadline(16 * 1024 * 1024, soft);
+        assert!(adapted >= DATA_REPLY_MIN_TIMEOUT);
+        assert!(adapted <= DATA_REPLY_MAX_TIMEOUT);
+        // Large soft_ttl (> 3.75s) must never panic in clamp.
+        let huge = rto.reply_deadline(4096, Duration::from_secs(10));
+        assert_eq!(huge, DATA_REPLY_MAX_TIMEOUT);
     }
 }

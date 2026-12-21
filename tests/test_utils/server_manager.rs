@@ -171,6 +171,7 @@ impl ServerManager {
             .arg(&cert_files.ca_cert_path)
             .env("ROODB_WORKER_THREADS", "4")
             .env("ROODB_CONNECTION_THREADS", "4")
+            .env("ROODB_DURABILITY", "os")
             .env("ROODB_CACHE_MB", "32")
             .env("ROODB_LOG_SEGMENT_MB", "2")
             .env("ROODB_LOG_BUDGET_MB", "16")

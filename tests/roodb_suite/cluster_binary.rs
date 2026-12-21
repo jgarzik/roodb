@@ -511,6 +511,22 @@ async fn generated_row_keys_stay_unique_across_a_failover() {
     assert_eq!(stored, expected, "rows are not in insertion order");
 }
 
+/// Follow the primary across elections. Retry only a refused write, never
+/// a connection failure where the outcome of the INSERT is unknown.
+async fn insert_on_primary(primary: &mut Conn, nodes: &[&ServerProcess], sql: &str) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        match primary.query_drop(sql).await {
+            Ok(()) => return,
+            Err(mysql_async::Error::Server(e)) if e.code == 1290 => {
+                assert!(Instant::now() < deadline, "primary still read-only: {e}");
+                *primary = connect(nodes[find_primary(nodes).await]).await;
+            }
+            Err(e) => panic!("INSERT failed: {e}"),
+        }
+    }
+}
+
 /// A node that needs more than the log still holds is brought up to date
 /// by a copy of the data: a secondary that was down while the primary
 /// wrote more than a log segment and shortened its log, and a node that
@@ -549,33 +565,41 @@ async fn a_node_behind_the_log_is_caught_up_by_snapshot() {
     }
     second.kill();
 
-    // Several log files' worth of changes.
+    // Fill several segments, then commit enough small entries to push
+    // them past the 1,000 entries Raft retains behind each checkpoint.
     let pad = "p".repeat(100_000);
-    let rows = 60;
+    let padded_rows = 60;
+    let rows = padded_rows + 1_000;
     for id in 0..rows {
-        primary
-            .query_drop(format!("INSERT INTO bulk VALUES ({id}, '{pad}')"))
-            .await
-            .unwrap();
+        let value = if id < padded_rows { pad.as_str() } else { "x" };
+        insert_on_primary(
+            &mut primary,
+            &[&first, &third],
+            &format!("INSERT INTO bulk VALUES ({id}, '{value}')"),
+        )
+        .await;
     }
-    // Wait for the log to have been shortened: its first segment is gone.
+
+    // Either survivor can lead when the missing node returns. Both must
+    // have purged the first segment to force catch-up by snapshot.
     let deadline = Instant::now() + Duration::from_secs(120);
-    while first
-        .log_segments()
-        .iter()
-        .any(|name| name.ends_with("0000000000000001.seg"))
-    {
-        assert!(
-            Instant::now() < deadline,
-            "the log was never shortened: {:?}",
-            first.log_segments()
-        );
-        // One more commit gives the checkpoint task something to see.
-        primary
-            .query_drop("UPDATE bulk SET pad = 'x' WHERE id = 0")
-            .await
-            .unwrap();
-        tokio::time::sleep(Duration::from_millis(50)).await;
+    for node in [&first, &third] {
+        loop {
+            let segments = node.log_segments();
+            if !segments.is_empty()
+                && !segments
+                    .iter()
+                    .any(|name| name == "log-0000000000000001.seg")
+            {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the log was never shortened on {}: {segments:?}",
+                node.raft_addr()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     // The secondary that was away needs entries that no longer exist.
@@ -606,10 +630,12 @@ async fn a_node_behind_the_log_is_caught_up_by_snapshot() {
     )
     .await;
     // And both follow the log from there.
-    primary
-        .query_drop("INSERT INTO bulk VALUES (100000, 'after')")
-        .await
-        .unwrap();
+    insert_on_primary(
+        &mut primary,
+        &[&first, &second, &third, &fourth],
+        "INSERT INTO bulk VALUES (100000, 'after')",
+    )
+    .await;
     for (conn, node) in [(&mut on_second, &second), (&mut on_fourth, &fourth)] {
         until_rows(conn, node, "SELECT COUNT(*) FROM bulk", &[rows + 1]).await;
     }

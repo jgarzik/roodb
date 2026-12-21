@@ -1065,12 +1065,10 @@ mod tests {
 
         // 2. Append committed Raft log entries that were NOT yet applied to
         // SSTables (simulating a crash right before upgrade).
-        let raft_dir = dir.join(LOG_DIR);
         let cfg = LogStoreConfig {
-            dir: raft_dir,
-            durability: Durability::Os,
             segment_bytes: 64 * 1024,
             cache_bytes: 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(dir, Durability::Os)
         };
         let mut log = LogStore::open(io.clone(), cfg).await.unwrap();
         let vote = Vote::new_committed(1, 1);
@@ -1154,10 +1152,9 @@ mod tests {
         let mut log = LogStore::open(
             io,
             LogStoreConfig {
-                dir: dir.join(LOG_DIR),
-                durability: Durability::Os,
                 segment_bytes: 64 * 1024,
                 cache_bytes: 1024 * 1024,
+                ..LogStoreConfig::for_data_dir(dir, Durability::Os)
             },
         )
         .await
@@ -1480,12 +1477,10 @@ mod tests {
         persist(&io, dir.path(), &manifest).await.unwrap();
 
         // Append committed but unapplied v1 bincode CREATE TABLE to Raft log.
-        let raft_dir = dir.path().join(LOG_DIR);
         let cfg = LogStoreConfig {
-            dir: raft_dir,
-            durability: Durability::Os,
             segment_bytes: 64 * 1024,
             cache_bytes: 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(dir.path(), Durability::Os)
         };
         let mut log = LogStore::open(io.clone(), cfg).await.unwrap();
         log.save_vote(&Vote::new_committed(1, 1)).await.unwrap();

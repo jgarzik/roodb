@@ -340,13 +340,6 @@ impl DdlJobRunner {
                 });
             }
         });
-        // Also run an immediate recovery pass if already primary at startup.
-        let runner = Arc::clone(self);
-        tokio::spawn(async move {
-            if runner.raft_node.is_leader().await {
-                runner.recover_orphaned_jobs().await;
-            }
-        });
     }
 
     /// Scan `mysql.schema_jobs` and resume or roll back any jobs not currently

@@ -20,8 +20,9 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use crate::catalog::Catalog;
-use crate::raft::log_store::LogStore;
+use crate::raft::log_store::{LogStore, LogTelemetry};
 use crate::raft::lsm_storage::LsmRaftStorage;
+use crate::raft::metrics::{ByteGaugeGuard, RaftMetrics, RaftTelemetry};
 use crate::raft::network::{RaftNetworkFactoryImpl, RaftRpcHandler};
 use crate::raft::types::{Command, CommandResponse, Node, NodeId, Raft};
 use crate::raft::ChangeSet;
@@ -36,6 +37,35 @@ pub enum RaftNodeError {
     Io(#[from] std::io::Error),
     #[error("Not leader")]
     NotLeader,
+}
+
+/// Published leadership lifecycle state driven by a single coordinator task
+/// per [`RaftNode`]. Subscribers consume this state instead of running
+/// independent promotion barriers or row-ID reservations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeadershipState {
+    Secondary,
+    BecomingPrimary { term: u64 },
+    Primary { term: u64 },
+    SteppingDown { term: u64 },
+}
+
+impl LeadershipState {
+    /// Whether this node has completed promotion initialization and is ready
+    /// to serve primary writes.
+    pub fn is_primary(self) -> bool {
+        matches!(self, Self::Primary { .. })
+    }
+
+    /// The Raft term associated with a primary/transitioning state, if any.
+    pub fn term(self) -> Option<u64> {
+        match self {
+            Self::Secondary => None,
+            Self::BecomingPrimary { term }
+            | Self::Primary { term }
+            | Self::SteppingDown { term } => Some(term),
+        }
+    }
 }
 
 /// A Raft node in the cluster
@@ -70,6 +100,16 @@ pub struct RaftNode {
     xa_registry: Arc<crate::txn::XaRegistry>,
     /// Log size, in bytes, above which a checkpoint is requested.
     log_budget: Arc<AtomicU64>,
+    /// Optional explicit byte budget for clustered replication history behind
+    /// the checkpoint (`0` derives `log_budget.max(2 * segment_bytes)`).
+    retention_budget: Arc<AtomicU64>,
+    /// Optional explicit hard WAL disk-capacity cap (`0` derives
+    /// `4 * max(log_budget, segment_bytes)`).
+    hard_log_limit: Arc<AtomicU64>,
+    /// Maximum encoded size of a single transaction proposal.
+    max_tx_bytes: Arc<AtomicU64>,
+    /// Byte-bounded admission semaphore for in-flight client data proposals.
+    proposal_budget: Arc<tokio::sync::Semaphore>,
     /// The task that requests checkpoints.
     checkpointer: tokio::task::JoinHandle<()>,
     /// Keeps `network`'s live peer address table in sync with Raft membership.
@@ -79,12 +119,32 @@ pub struct RaftNode {
     /// Held while a commit makes a reservation of its own, so that a burst
     /// of commits makes one reservation rather than one each.
     row_id_gate: tokio::sync::Mutex<()>,
+    /// Published leadership state from the single leadership coordinator.
+    leadership_rx: watch::Receiver<LeadershipState>,
+    /// Single task driving promotion barriers and demotion transitions.
+    leadership_coordinator: tokio::task::JoinHandle<()>,
+    /// Number of terms for which primary initialization completed.
+    leadership_init_count: Arc<AtomicU64>,
+    /// Shared operational metrics for consensus, replication, apply, and snapshots.
+    metrics: Arc<RaftMetrics>,
 }
 
 /// What a write is refused with on a node that is not the leader of its
 /// cluster: MySQL's message for a read-only server (error 1290).
 pub const NOT_PRIMARY: &str =
     "The MySQL server is running with the --super-read-only option so it cannot execute this statement";
+
+/// Default maximum encoded size of a single Raft transaction proposal (64 MiB).
+pub const DEFAULT_MAX_TX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Maximum aggregate encoded bytes of concurrent client data proposals allowed
+/// in flight before admission control applies backpressure (64 MiB).
+/// Consensus control traffic (`Noop`, `ReserveRowIds`, `AllocNodeId`, `AllocIds`)
+/// bypasses this budget so leadership and membership stay responsive.
+const DEFAULT_PROPOSAL_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+
+/// Extra framing headroom above `max_tx_bytes` accepted on incoming Raft RPCs.
+const RPC_FRAME_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
 
 /// How much log may accumulate before the state machine is checkpointed so
 /// that the log can be purged. It bounds both the disk the log uses and the
@@ -135,17 +195,23 @@ fn client_write_error(
     RaftNodeError::Raft(error.to_string())
 }
 
-/// How often the log size is looked at.
+/// How often the checkpoint/retention controller evaluates WAL pressure.
 const CHECKPOINT_POLL: Duration = Duration::from_millis(250);
 
-/// How long to wait for a requested checkpoint to shrink the log before
-/// asking again.
+/// How long to wait for a requested checkpoint to advance before retrying.
 const CHECKPOINT_RETRY: Duration = Duration::from_secs(5);
 
-/// How many applied log entries to retain behind a snapshot once other
-/// nodes have joined the cluster, so a secondary that is briefly offline
-/// catches up via incremental log replication instead of a full snapshot.
-const CLUSTER_LOG_TAIL_ENTRIES: u64 = 1000;
+/// Maximum time between periodic checkpoints when uncheckpointed WAL exceeds
+/// `CHECKPOINT_MIN_TIME_BYTES`, bounding restart replay duration even under
+/// slow write rates.
+const CHECKPOINT_MAX_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Minimum uncheckpointed WAL bytes before time-based checkpointing fires.
+const CHECKPOINT_MIN_TIME_BYTES: u64 = 1024 * 1024;
+
+/// How long `propose_changes` waits for emergency WAL reclamation when disk
+/// usage exceeds the hard operational limit before rejecting data writes.
+const DISK_ADMISSION_WAIT: Duration = Duration::from_secs(2);
 
 /// Smallest range of row IDs reserved at a time.
 const ROW_ID_MIN_BLOCK: u64 = 1 << 16;
@@ -204,28 +270,65 @@ async fn row_id_task(raft: Raft) {
     }
 }
 
-/// Ask for a checkpoint whenever the log outgrows its budget.
+fn effective_retention_budget(log_budget: u64, retention_override: u64, segment_bytes: u64) -> u64 {
+    if retention_override > 0 {
+        retention_override
+    } else {
+        log_budget.max(segment_bytes.saturating_mul(2))
+    }
+}
+
+fn effective_hard_log_limit(log_budget: u64, hard_override: u64, segment_bytes: u64) -> u64 {
+    if hard_override > 0 {
+        hard_override
+    } else {
+        log_budget.max(segment_bytes).saturating_mul(4)
+    }
+}
+
+/// Separate checkpoint, replication-retention, and disk-protection controller.
 ///
-/// A checkpoint flushes the state machine and tells openraft the position
-/// that is now on disk; openraft then purges the log according to
-/// `CLUSTER_LOG_TAIL_ENTRIES`. While this node is alone (`alone == true`)
-/// there are no followers to catch up, so the task also purges all the way
-/// to the snapshot to keep single-node disk usage within the budget. Once
-/// other nodes join (`alone == false`), only the snapshot is triggered so
-/// openraft retains up to `CLUSTER_LOG_TAIL_ENTRIES` behind it.
+/// 1. **Checkpoint policy:** triggers an LSM flush / OpenRaft snapshot when
+///    uncheckpointed WAL bytes exceed `log_budget`, when elapsed time exceeds
+///    `CHECKPOINT_MAX_INTERVAL` with at least `CHECKPOINT_MIN_TIME_BYTES`
+///    uncheckpointed, or when total WAL disk bytes exceed the hard limit.
+///    Retained replication history behind the checkpoint never triggers
+///    redundant checkpoints.
+/// 2. **Retention policy:** while `alone`, purges all the way to the durable
+///    checkpoint. In a cluster, retains up to `retention_budget` bytes behind
+///    the checkpoint (permitting incremental catch-up for briefly offline
+///    followers regardless of entry size) and purges older history so large
+///    entries cannot blow past the disk budget.
+/// 3. **Disk protection:** if total WAL disk bytes exceed `hard_log_limit`,
+///    purges up to the durable checkpoint so lagging followers catch up via
+///    snapshot transfer instead of exhausting disk space.
 async fn checkpoint_task(
     raft: Raft,
     log: LogStore,
     budget: Arc<AtomicU64>,
+    retention_budget: Arc<AtomicU64>,
+    hard_log_limit: Arc<AtomicU64>,
     alone: Arc<AtomicBool>,
+    metrics: Arc<RaftMetrics>,
 ) {
     use openraft::async_runtime::WatchReceiver;
 
+    let mut last_checkpoint = tokio::time::Instant::now();
     loop {
         tokio::time::sleep(CHECKPOINT_POLL).await;
-        if log.disk_bytes() <= budget.load(Ordering::Relaxed) {
-            continue;
-        }
+        let log_budget = budget.load(Ordering::Relaxed);
+        let segment_bytes = log.segment_bytes();
+        let ret_budget = effective_retention_budget(
+            log_budget,
+            retention_budget.load(Ordering::Relaxed),
+            segment_bytes,
+        );
+        let hard_limit = effective_hard_log_limit(
+            log_budget,
+            hard_log_limit.load(Ordering::Relaxed),
+            segment_bytes,
+        );
+
         let (applied_idx, snap_idx, purged_idx) = {
             let m = raft.metrics();
             let m = m.borrow_watched();
@@ -235,16 +338,21 @@ async fn checkpoint_task(
                 m.purged.map_or(0, |id| id.index),
             )
         };
+        let disk_bytes = log.disk_bytes();
+        let uncheckpointed_bytes = log.uncheckpointed_disk_bytes(snap_idx);
+        let over_hard_limit = disk_bytes > hard_limit;
         let is_alone = alone.load(Ordering::SeqCst);
-        let need_snapshot = applied_idx > snap_idx;
-        let need_solo_purge = is_alone && applied_idx.max(snap_idx) > purged_idx;
-        if !need_snapshot && !need_solo_purge {
-            continue;
-        }
+
+        // Policy 1: Checkpoint trigger (uncheckpointed disk footprint, time, or hard cap).
+        let uncheckpointed_exceeds =
+            uncheckpointed_bytes > log_budget || (is_alone && disk_bytes > log_budget);
+        let time_due = last_checkpoint.elapsed() >= CHECKPOINT_MAX_INTERVAL
+            && uncheckpointed_bytes >= CHECKPOINT_MIN_TIME_BYTES;
+        let need_snapshot =
+            applied_idx > snap_idx && (uncheckpointed_exceeds || time_due || over_hard_limit);
 
         if need_snapshot {
             if raft.trigger().snapshot().await.is_err() {
-                // Raft has shut down.
                 return;
             }
             let deadline = tokio::time::Instant::now() + CHECKPOINT_RETRY;
@@ -255,33 +363,43 @@ async fn checkpoint_task(
                     .snapshot
                     .map_or(0, |id| id.index);
                 if cur_snap >= applied_idx {
+                    metrics
+                        .checkpoints_completed
+                        .fetch_add(1, Ordering::Relaxed);
+                    last_checkpoint = tokio::time::Instant::now();
                     break;
                 }
                 tokio::time::sleep(CHECKPOINT_POLL).await;
             }
         }
 
-        if alone.load(Ordering::SeqCst) {
-            let (cur_snap, cur_purged) = {
-                let m = raft.metrics();
-                let m = m.borrow_watched();
-                (
-                    m.snapshot.map_or(0, |id| id.index),
-                    m.purged.map_or(0, |id| id.index),
-                )
-            };
-            if cur_snap > cur_purged && raft.trigger().purge_log(cur_snap).await.is_err() {
-                return;
+        // Policy 2 & 3: Byte-aware replication retention & hard disk cap.
+        let (cur_snap, cur_purged) = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            (
+                m.snapshot.map_or(0, |id| id.index),
+                m.purged.map_or(0, |id| id.index),
+            )
+        };
+        let purge_target = if cur_snap == 0 {
+            None
+        } else if alone.load(Ordering::SeqCst) || log.disk_bytes() > hard_limit {
+            Some(cur_snap)
+        } else {
+            log.purge_index_for_byte_budget(cur_snap, ret_budget)
+        };
+
+        if let Some(target) = purge_target {
+            if target > cur_purged {
+                if raft.trigger().purge_log(target).await.is_err() {
+                    return;
+                }
+                metrics.purges_completed.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        // Give the checkpoint and the purge that follows time to take effect.
-        let deadline = tokio::time::Instant::now() + CHECKPOINT_RETRY;
-        while log.disk_bytes() > budget.load(Ordering::Relaxed)
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(CHECKPOINT_POLL).await;
-        }
+        let _ = purged_idx;
     }
 }
 
@@ -316,13 +434,11 @@ impl RaftNode {
                 // leave the log over its budget whenever entries are large:
                 // few of them fill the budget, and too few to purge.
                 purge_batch_size: 1,
-                // Checkpoints are requested by log size (see `checkpoint_task`),
-                // not by entry count. Retain `CLUSTER_LOG_TAIL_ENTRIES` by
-                // default so that once secondaries join, node 1 does not keep
-                // purging its entire log on every checkpoint; while alone,
-                // `checkpoint_task` explicitly purges up to the snapshot.
+                // Checkpoints and retention are driven by byte budgets in
+                // `checkpoint_task` via `trigger().snapshot()` and
+                // `trigger().purge_log(index)`, not by OpenRaft's entry count.
                 snapshot_policy: SnapshotPolicy::Never,
-                max_in_snapshot_log_to_keep: CLUSTER_LOG_TAIL_ENTRIES,
+                max_in_snapshot_log_to_keep: u64::MAX,
                 ..Default::default()
             }
         } else {
@@ -333,15 +449,17 @@ impl RaftNode {
                 heartbeat_interval: 50,
                 purge_batch_size: 1,
                 snapshot_policy: SnapshotPolicy::Never,
-                max_in_snapshot_log_to_keep: CLUSTER_LOG_TAIL_ENTRIES,
+                max_in_snapshot_log_to_keep: u64::MAX,
                 ..Default::default()
             }
         };
         let config = Arc::new(config);
 
+        let metrics = Arc::new(RaftMetrics::default());
+
         // The state machine applies committed entries to the LSM; the log
         // store holds the entries themselves.
-        let state_machine = LsmRaftStorage::new(storage.clone(), catalog)
+        let state_machine = LsmRaftStorage::with_metrics(storage.clone(), catalog, metrics.clone())
             .await
             .map_err(|e| RaftNodeError::Raft(e.to_string()))?;
         let stored_members = state_machine.member_count();
@@ -349,7 +467,7 @@ impl RaftNode {
         let acl_store = state_machine.acl_store();
         let xa_registry = state_machine.xa_registry();
 
-        let network = RaftNetworkFactoryImpl::new(tls_config.clone());
+        let network = RaftNetworkFactoryImpl::with_metrics(tls_config.clone(), metrics.clone());
 
         let raft = Raft::new(
             id,
@@ -399,17 +517,33 @@ impl RaftNode {
         let alone = Arc::new(AtomicBool::new(alone));
 
         let log_budget = Arc::new(AtomicU64::new(DEFAULT_LOG_BUDGET_BYTES));
+        let retention_budget = Arc::new(AtomicU64::new(0));
+        let hard_log_limit = Arc::new(AtomicU64::new(0));
+        let max_tx_bytes = Arc::new(AtomicU64::new(DEFAULT_MAX_TX_BYTES));
+        let proposal_budget = Arc::new(tokio::sync::Semaphore::new(DEFAULT_PROPOSAL_BUDGET_BYTES));
         let checkpointer = tokio::spawn(checkpoint_task(
             raft.clone(),
             log_store.clone(),
             log_budget.clone(),
+            retention_budget.clone(),
+            hard_log_limit.clone(),
             alone.clone(),
+            metrics.clone(),
         ));
         let addr_syncer = tokio::spawn(membership_addr_sync_task(raft.clone(), network.clone()));
 
         // Runs on every node: only a leader's reservations succeed, and a
         // follower that becomes leader needs them at once.
         let row_id_reserver = tokio::spawn(row_id_task(raft.clone()));
+
+        let (leadership_tx, leadership_rx) = watch::channel(LeadershipState::Secondary);
+        let leadership_init_count = Arc::new(AtomicU64::new(0));
+        let leadership_coordinator = tokio::spawn(leadership_coordinator_task(
+            raft.clone(),
+            leadership_tx,
+            leadership_init_count.clone(),
+            metrics.clone(),
+        ));
 
         Ok(Self {
             id,
@@ -428,10 +562,18 @@ impl RaftNode {
             acl_store,
             xa_registry,
             log_budget,
+            retention_budget,
+            hard_log_limit,
+            max_tx_bytes,
+            proposal_budget,
             checkpointer,
             addr_syncer,
             row_id_reserver: parking_lot::Mutex::new(Some(row_id_reserver)),
             row_id_gate: tokio::sync::Mutex::new(()),
+            leadership_rx,
+            leadership_coordinator,
+            leadership_init_count,
+            metrics,
         })
     }
 
@@ -451,9 +593,114 @@ impl RaftNode {
         self.xa_registry.clone()
     }
 
-    /// Change how much log may accumulate before a checkpoint is requested.
+    /// Change how much uncheckpointed log may accumulate before a checkpoint
+    /// is requested.
     pub fn set_log_budget(&self, bytes: u64) {
         self.log_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Override the clustered replication-history retention byte budget
+    /// (`0` restores automatic derivation from `log_budget` and segment size).
+    pub fn set_retention_budget(&self, bytes: u64) {
+        self.retention_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Override the hard WAL disk-capacity cap (`0` restores automatic 4x cap).
+    pub fn set_hard_log_limit(&self, bytes: u64) {
+        self.hard_log_limit.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Change the maximum encoded size accepted for a single transaction.
+    pub fn set_max_tx_bytes(&self, bytes: u64) {
+        self.max_tx_bytes
+            .store(bytes.max(1024 * 1024), Ordering::Relaxed);
+    }
+
+    /// Maximum encoded size accepted for a single transaction.
+    pub fn max_tx_bytes(&self) -> u64 {
+        self.max_tx_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Snapshot of Raft and WAL operational telemetry.
+    pub fn telemetry(&self) -> (RaftTelemetry, LogTelemetry) {
+        use openraft::async_runtime::WatchReceiver;
+        let mut r = self.metrics.snapshot();
+        {
+            let m = self.raft.metrics();
+            let m = m.borrow_watched();
+            r.term = m.current_term;
+            r.proposed_index = m.last_log_index.unwrap_or(0);
+            r.committed_index = m.local_committed.map_or(0, |id| id.index);
+            r.applied_index = m.last_applied.map_or(0, |id| id.index);
+            r.checkpoint_index = m.snapshot.map_or(0, |id| id.index);
+            r.purged_index = m.purged.map_or(0, |id| id.index);
+        }
+        let (retained, uncheckpointed) = self.log_store.entry_bytes_split(r.checkpoint_index);
+        r.retained_bytes = retained;
+        r.uncheckpointed_bytes = uncheckpointed;
+        (r, self.log_store.telemetry())
+    }
+
+    /// Operational Raft and WAL counters formatted for `SHOW STATUS`.
+    pub fn status_metrics(&self) -> Vec<(&'static str, u64)> {
+        let (r, w) = self.telemetry();
+        vec![
+            ("Roodb_raft_applied_index", r.applied_index),
+            ("Roodb_raft_apply_batches", r.apply_batches),
+            ("Roodb_raft_apply_entries", r.apply_entries),
+            ("Roodb_raft_apply_storage_us_total", r.apply_storage_us),
+            ("Roodb_raft_apply_us_max", r.apply_total.max_us),
+            ("Roodb_raft_apply_us_total", r.apply_total.total_us),
+            ("Roodb_raft_apply_validate_us_total", r.apply_validate_us),
+            ("Roodb_raft_checkpoint_index", r.checkpoint_index),
+            ("Roodb_raft_checkpoints_completed", r.checkpoints_completed),
+            ("Roodb_raft_committed_index", r.committed_index),
+            ("Roodb_raft_leader_changes", r.leader_changes),
+            ("Roodb_raft_leader_ready_us_last", r.leader_ready_us_last),
+            (
+                "Roodb_raft_pending_proposal_bytes",
+                r.pending_proposal_bytes,
+            ),
+            ("Roodb_raft_proposals_rejected", r.proposals_rejected),
+            ("Roodb_raft_proposed_index", r.proposed_index),
+            ("Roodb_raft_purged_index", r.purged_index),
+            ("Roodb_raft_purges_completed", r.purges_completed),
+            ("Roodb_raft_repl_bytes", r.repl_bytes),
+            ("Roodb_raft_repl_inflight_bytes", r.repl_inflight_bytes),
+            ("Roodb_raft_repl_retries", r.repl_retries),
+            ("Roodb_raft_repl_rpcs", r.repl_rpcs),
+            ("Roodb_raft_repl_rtt_us_max", r.repl_rtt.max_us),
+            ("Roodb_raft_repl_rtt_us_total", r.repl_rtt.total_us),
+            ("Roodb_raft_repl_timeouts", r.repl_timeouts),
+            ("Roodb_raft_retained_bytes", r.retained_bytes),
+            ("Roodb_raft_snapshot_recv_bytes", r.snapshot_recv_bytes),
+            ("Roodb_raft_snapshot_recv_count", r.snapshot_recv_count),
+            ("Roodb_raft_snapshot_sent_bytes", r.snapshot_sent_bytes),
+            ("Roodb_raft_snapshot_sent_count", r.snapshot_sent_count),
+            ("Roodb_raft_snapshot_stalls", r.snapshot_stalls),
+            ("Roodb_raft_snapshot_us_total", r.snapshot_us_total),
+            ("Roodb_raft_term", r.term),
+            ("Roodb_raft_uncheckpointed_bytes", r.uncheckpointed_bytes),
+            ("Roodb_wal_batch_bytes_max", w.batch_bytes_max),
+            ("Roodb_wal_batch_entries_max", w.batch_entries_max),
+            ("Roodb_wal_batch_wait_us_max", w.batch_wait_us_max),
+            ("Roodb_wal_batch_wait_us_total", w.batch_wait_us_total),
+            ("Roodb_wal_bytes_written", w.stats.bytes),
+            ("Roodb_wal_cache_bytes", w.cache_bytes),
+            ("Roodb_wal_disk_bytes", w.disk_bytes),
+            ("Roodb_wal_entries", w.stats.entries),
+            ("Roodb_wal_queue_bytes", w.queue_bytes),
+            ("Roodb_wal_recovery_bytes", w.recovery_bytes),
+            ("Roodb_wal_recovery_entries", w.recovery_entries),
+            ("Roodb_wal_recovery_us", w.recovery_us),
+            ("Roodb_wal_segments_started", w.stats.segments),
+            ("Roodb_wal_sync_us_max", w.sync_us_max),
+            ("Roodb_wal_sync_us_total", w.sync_us_total),
+            ("Roodb_wal_syncs", w.stats.syncs),
+            ("Roodb_wal_write_us_max", w.write_us_max),
+            ("Roodb_wal_write_us_total", w.write_us_total),
+            ("Roodb_wal_writes", w.stats.writes),
+        ]
     }
 
     /// Get the node ID
@@ -665,43 +912,61 @@ impl RaftNode {
         self.raft.is_leader()
     }
 
+    /// Current leadership lifecycle state published by the coordinator.
+    pub fn leadership_state(&self) -> LeadershipState {
+        *self.leadership_rx.borrow()
+    }
+
+    /// Subscribe to leadership lifecycle updates published by the single
+    /// leadership coordinator.
+    pub fn subscribe_leadership(&self) -> watch::Receiver<LeadershipState> {
+        self.leadership_rx.clone()
+    }
+
+    /// Number of terms for which primary initialization completed on this node.
+    pub fn leadership_init_count(&self) -> u64 {
+        self.leadership_init_count.load(Ordering::Relaxed)
+    }
+
     /// Call `changed(leads)` now and every time this node starts or stops
-    /// leading its cluster, from a task of its own.
+    /// leading its cluster, consuming the published [`LeadershipState`] from
+    /// the single coordinator without triggering duplicate initialization.
+    ///
+    /// If leadership moves directly from one primary term to a newer primary
+    /// term (when intermediate demotion states were coalesced), `changed(false)`
+    /// is invoked before `changed(true)` so subscribers always fence old-term
+    /// transactions and locks.
     pub fn watch_leadership(self: &Arc<Self>, changed: impl Fn(bool) + Send + 'static) {
-        use openraft::async_runtime::WatchReceiver;
-        let node = Arc::downgrade(self);
-        let mut metrics = self.raft.metrics();
+        let mut rx = self.subscribe_leadership();
         tokio::spawn(async move {
-            let mut led: Option<bool> = None;
+            let mut reported: Option<bool> = None;
+            let mut last_primary_term: Option<u64> = None;
             loop {
-                let leads = metrics.borrow_watched().state.is_leader();
-                if led != Some(leads) {
-                    led = Some(leads);
-                    if leads {
-                        // IDs this node handed out the last time it led may
-                        // have been used: go past everything it reserved,
-                        // and reserve afresh before any is handed out.
-                        let Some(node) = node.upgrade() else { return };
-                        // "Everything reserved" must include what the
-                        // previous leader reserved last: an entry of this
-                        // node's own term is committed and applied first,
-                        // and with it everything before it in the log.
-                        if let Err(e) = node.raft.client_write(Command::Noop).await {
-                            tracing::warn!(error = %e, "Lost the lead before taking it up");
-                            led = None;
-                            if metrics.changed().await.is_err() {
-                                return;
+                let state = *rx.borrow_and_update();
+                match state {
+                    LeadershipState::Primary { term } => {
+                        if let Some(prev) = last_primary_term {
+                            if prev != term && reported == Some(true) {
+                                changed(false);
+                                reported = Some(false);
                             }
-                            continue;
                         }
-                        crate::storage::row_id::generator().skip_reserved();
-                        if let Err(e) = reserve_row_ids(&node.raft, ROW_ID_MIN_BLOCK).await {
-                            tracing::warn!(error = %e, "Could not reserve row IDs on becoming leader");
+                        if reported != Some(true) {
+                            changed(true);
+                            reported = Some(true);
+                        }
+                        last_primary_term = Some(term);
+                    }
+                    LeadershipState::Secondary
+                    | LeadershipState::BecomingPrimary { .. }
+                    | LeadershipState::SteppingDown { .. } => {
+                        if reported != Some(false) {
+                            changed(false);
+                            reported = Some(false);
                         }
                     }
-                    changed(leads);
                 }
-                if metrics.changed().await.is_err() {
+                if rx.changed().await.is_err() {
                     return;
                 }
             }
@@ -1042,12 +1307,17 @@ impl RaftNode {
             .await
             .map_err(|e| RaftNodeError::Raft(format!("recovery did not complete: {e}")))?;
 
-        // Row IDs. Every reservation made before the restart has been
-        // replayed by now; any ID in those ranges may have been used, so
-        // start past them, with a fresh range reserved before serving.
+        // Wait for the single leadership coordinator to commit its leadership
+        // barrier, advance past previously reserved row IDs, and publish
+        // `LeadershipState::Primary`.
         if self.is_alone() {
-            crate::storage::row_id::generator().skip_reserved();
-            reserve_row_ids(&self.raft, ROW_ID_MIN_BLOCK).await?;
+            let mut rx = self.subscribe_leadership();
+            tokio::time::timeout(READY_TIMEOUT, rx.wait_for(|s| s.is_primary()))
+                .await
+                .map_err(|_| {
+                    RaftNodeError::Raft("single node did not finish primary initialization".into())
+                })?
+                .map_err(|_| RaftNodeError::Raft("leadership coordinator stopped".into()))?;
         }
         Ok(())
     }
@@ -1079,7 +1349,7 @@ impl RaftNode {
         self.addr = listener.local_addr()?;
 
         let acceptor = TlsAcceptor::from(self.tls_config.server_config());
-        let handler = Arc::new(RaftRpcHandler::new(
+        let handler = Arc::new(RaftRpcHandler::with_metrics(
             self.id,
             self.raft.clone(),
             self.alone.clone(),
@@ -1087,10 +1357,12 @@ impl RaftNode {
             self.tls_config.clone(),
             self.network.clone(),
             self.storage.clone(),
+            self.metrics.clone(),
         ));
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         *self.shutdown_tx.lock() = Some(shutdown_tx);
+        let max_tx_bytes = self.max_tx_bytes.clone();
 
         tracing::info!(addr = %self.addr, "Raft RPC server listening");
 
@@ -1106,8 +1378,9 @@ impl RaftNode {
                                 let acceptor = acceptor.clone();
                                 let handler = handler.clone();
                                 let conn_shutdown = shutdown_rx.clone();
+                                let max_tx = max_tx_bytes.clone();
                                 conns.spawn(async move {
-                                    if let Err(e) = handle_rpc_connection(stream, acceptor, handler, conn_shutdown).await {
+                                    if let Err(e) = handle_rpc_connection(stream, acceptor, handler, max_tx, conn_shutdown).await {
                                         tracing::warn!(%peer_addr, error = %e, "RPC connection error");
                                     }
                                 });
@@ -1156,8 +1429,17 @@ impl RaftNode {
         if !self.raft.is_leader() {
             return Err(RaftNodeError::Raft(NOT_PRIMARY.to_string()));
         }
-        self.cover_row_ids().await?;
+        self.enforce_wal_disk_limit().await?;
         let cmd = Command::DataChange(changeset);
+        let encoded_bytes = self.check_proposal_size(&cmd)?;
+        let permits = (encoded_bytes as usize).clamp(1, DEFAULT_PROPOSAL_BUDGET_BYTES) as u32;
+        let _proposal_permit = self
+            .proposal_budget
+            .acquire_many(permits)
+            .await
+            .map_err(|_| RaftNodeError::Raft("proposal admission gate closed".into()))?;
+        let _pending = ByteGaugeGuard::new(&self.metrics.pending_proposal_bytes, encoded_bytes);
+        self.cover_row_ids().await?;
         let start = std::time::Instant::now();
         let resp = self
             .raft
@@ -1172,6 +1454,53 @@ impl RaftNode {
             CommandResponse::Ok(_) => Ok(()),
             CommandResponse::Error(msg) => Err(RaftNodeError::Raft(msg)),
         }
+    }
+
+    /// Apply admission control if WAL disk usage exceeds the hard operational
+    /// limit and background reclamation cannot free enough space in time.
+    async fn enforce_wal_disk_limit(&self) -> Result<(), RaftNodeError> {
+        let hard_limit = effective_hard_log_limit(
+            self.log_budget.load(Ordering::Relaxed),
+            self.hard_log_limit.load(Ordering::Relaxed),
+            self.log_store.segment_bytes(),
+        );
+        if self.log_store.disk_bytes() <= hard_limit {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + DISK_ADMISSION_WAIT;
+        while self.log_store.disk_bytes() > hard_limit {
+            if tokio::time::Instant::now() >= deadline {
+                let disk = self.log_store.disk_bytes();
+                self.metrics
+                    .proposals_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(RaftNodeError::Raft(format!(
+                    "WAL disk usage ({disk} bytes) exceeds hard operational limit ({hard_limit} bytes)"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
+    }
+
+    /// Enforce representable WAL framing and configured max transaction size
+    /// before entering consensus.
+    fn check_proposal_size(&self, cmd: &Command) -> Result<u64, RaftNodeError> {
+        let encoded = bincode::serialized_size(cmd)
+            .map_err(|e| RaftNodeError::Raft(format!("cannot measure proposal size: {e}")))?;
+        let limit = self
+            .max_tx_bytes
+            .load(Ordering::Relaxed)
+            .min(u32::MAX as u64);
+        if encoded > limit {
+            self.metrics
+                .proposals_rejected
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(RaftNodeError::Raft(format!(
+                "transaction encoded size ({encoded} bytes) exceeds maximum ({limit} bytes)"
+            )));
+        }
+        Ok(encoded)
     }
 
     /// Make sure every row ID handed out so far is covered by a recorded
@@ -1195,6 +1524,8 @@ impl RaftNode {
         if !self.raft.is_leader() {
             return Err(RaftNodeError::Raft(NOT_PRIMARY.to_string()));
         }
+        let encoded_bytes = self.check_proposal_size(&cmd)?;
+        let _pending = ByteGaugeGuard::new(&self.metrics.pending_proposal_bytes, encoded_bytes);
         self.cover_row_ids().await?;
         let start = std::time::Instant::now();
         let resp = self
@@ -1248,6 +1579,7 @@ impl RaftNode {
     pub async fn shutdown(&self) -> Result<(), RaftNodeError> {
         self.checkpointer.abort();
         self.addr_syncer.abort();
+        self.leadership_coordinator.abort();
         if let Some(reserver) = self.row_id_reserver.lock().take() {
             reserver.abort();
         }
@@ -1271,6 +1603,7 @@ async fn handle_rpc_connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     handler: Arc<RaftRpcHandler>,
+    max_tx_bytes: Arc<AtomicU64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     // Requests and answers are small and each is waited for: they must go
@@ -1296,6 +1629,21 @@ async fn handle_rpc_connection(
         };
         let expected_target = tls_stream.read_u64().await?;
         let len = tls_stream.read_u32().await? as usize;
+        let max_frame = max_tx_bytes
+            .load(Ordering::Relaxed)
+            .saturating_add(RPC_FRAME_HEADROOM_BYTES)
+            .min(u32::MAX as u64) as usize;
+        if len > max_frame {
+            let err = format!("RPC frame size ({len} bytes) exceeds limit ({max_frame} bytes)");
+            let _ = write_rpc_reply(
+                &mut tls_stream,
+                node_id,
+                crate::raft::network::RPC_STATUS_ERR,
+                err.as_bytes(),
+            )
+            .await;
+            return Err(err.into());
+        }
 
         let mut body = vec![0u8; len];
         tls_stream.read_exact(&mut body).await?;
@@ -1378,6 +1726,7 @@ impl Drop for RaftNode {
         // These tasks hold a handle to Raft and would keep it alive.
         self.checkpointer.abort();
         self.addr_syncer.abort();
+        self.leadership_coordinator.abort();
         if let Some(reserver) = self.row_id_reserver.lock().take() {
             reserver.abort();
         }
@@ -1388,6 +1737,149 @@ impl Drop for RaftNode {
             handle.abort();
         }
     }
+}
+
+/// Single coordinator driving leadership transitions for one [`RaftNode`].
+///
+/// On promotion to leader in a new term, commits a `Command::Noop` barrier so
+/// prior reservations are applied, advances past previously reserved row IDs,
+/// reserves a fresh block, and publishes [`LeadershipState::Primary`]. On
+/// demotion, transitions through [`LeadershipState::SteppingDown`] to
+/// [`LeadershipState::Secondary`] so subscribers fence stale writes and locks.
+async fn leadership_coordinator_task(
+    raft: Raft,
+    tx: watch::Sender<LeadershipState>,
+    init_count: Arc<AtomicU64>,
+    raft_metrics: Arc<RaftMetrics>,
+) {
+    use openraft::async_runtime::WatchReceiver;
+
+    let mut metrics = raft.metrics();
+    let mut published = LeadershipState::Secondary;
+    let mut initialized_term: Option<u64> = None;
+
+    loop {
+        let (is_leader, term) = {
+            let m = metrics.borrow_watched();
+            (m.state.is_leader(), m.current_term)
+        };
+
+        if is_leader {
+            if published != (LeadershipState::Primary { term }) {
+                if let LeadershipState::Primary { term: old_term } = published {
+                    publish_state(
+                        &tx,
+                        &mut published,
+                        LeadershipState::SteppingDown { term: old_term },
+                    );
+                    raft_metrics.leader_changes.fetch_add(1, Ordering::Relaxed);
+                    publish_state(&tx, &mut published, LeadershipState::Secondary);
+                }
+
+                publish_state(
+                    &tx,
+                    &mut published,
+                    LeadershipState::BecomingPrimary { term },
+                );
+                let started = std::time::Instant::now();
+                match initialize_primary_term(&raft, term, initialized_term).await {
+                    InitOutcome::Ready => {
+                        initialized_term = Some(term);
+                        init_count.fetch_add(1, Ordering::Relaxed);
+                        raft_metrics.leader_changes.fetch_add(1, Ordering::Relaxed);
+                        let ready_us =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        raft_metrics
+                            .leader_ready_us_last
+                            .store(ready_us, Ordering::Relaxed);
+                        publish_state(&tx, &mut published, LeadershipState::Primary { term });
+                    }
+                    InitOutcome::Stopped => {
+                        publish_state(&tx, &mut published, LeadershipState::Secondary);
+                        return;
+                    }
+                    InitOutcome::Retry => {
+                        publish_state(&tx, &mut published, LeadershipState::Secondary);
+                        // Avoid a tight retry spin if OpenRaft still reports
+                        // Leader while transferring leadership or stepping down.
+                        let still_same_term = {
+                            let m = metrics.borrow_watched();
+                            m.state.is_leader() && m.current_term == term
+                        };
+                        if still_same_term {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        continue;
+                    }
+                }
+            }
+        } else if let Some(old_term) = published.term() {
+            publish_state(
+                &tx,
+                &mut published,
+                LeadershipState::SteppingDown { term: old_term },
+            );
+            raft_metrics.leader_changes.fetch_add(1, Ordering::Relaxed);
+            publish_state(&tx, &mut published, LeadershipState::Secondary);
+        }
+
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn publish_state(
+    tx: &watch::Sender<LeadershipState>,
+    published: &mut LeadershipState,
+    state: LeadershipState,
+) {
+    if *published != state {
+        *published = state;
+        let _ = tx.send(state);
+    }
+}
+
+enum InitOutcome {
+    Ready,
+    Retry,
+    Stopped,
+}
+
+/// Commit a leadership barrier and initialize row-ID reservations once for `term`.
+async fn initialize_primary_term(
+    raft: &Raft,
+    term: u64,
+    initialized_term: Option<u64>,
+) -> InitOutcome {
+    use openraft::async_runtime::WatchReceiver;
+
+    if let Err(e) = raft.client_write(Command::Noop).await {
+        if matches!(e, openraft::error::RaftError::Fatal(_)) {
+            return InitOutcome::Stopped;
+        }
+        tracing::debug!(term, error = %e, "Leadership promotion barrier deferred");
+        return InitOutcome::Retry;
+    }
+    let still_same_term = || {
+        let m = raft.metrics();
+        let m = m.borrow_watched();
+        m.state.is_leader() && m.current_term == term
+    };
+    if !still_same_term() {
+        return InitOutcome::Retry;
+    }
+    if initialized_term != Some(term) {
+        crate::storage::row_id::generator().skip_reserved();
+        if let Err(e) = reserve_row_ids(raft, ROW_ID_MIN_BLOCK).await {
+            tracing::warn!(term, error = %e, "Could not reserve row IDs on becoming primary");
+            return InitOutcome::Retry;
+        }
+        if !still_same_term() {
+            return InitOutcome::Retry;
+        }
+    }
+    InitOutcome::Ready
 }
 
 /// Keep `network`'s live peer address table synchronized with Raft's effective

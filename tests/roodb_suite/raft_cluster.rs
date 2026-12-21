@@ -1822,3 +1822,477 @@ async fn member_can_change_advertised_address_in_cluster() {
     node2.shutdown().await.unwrap();
     node1.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_central_leadership_coordinator_initializes_once_per_term() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tls = test_raft_tls_config();
+    let (storage1, log1) = test_storage("leadership_coord_n1").await;
+    let (storage2, log2) = test_storage("leadership_coord_n2").await;
+    let (storage3, log3) = test_storage("leadership_coord_n3").await;
+
+    let addr1: SocketAddr = format!("127.0.0.1:{}", test_port(29101)).parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", test_port(29102)).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", test_port(29103)).parse().unwrap();
+
+    let mut node1 = RaftNode::new(1, addr1, tls.clone(), storage1, test_catalog(), log1, false)
+        .await
+        .unwrap();
+    let mut node2 = RaftNode::new(2, addr2, tls.clone(), storage2, test_catalog(), log2, false)
+        .await
+        .unwrap();
+    let mut node3 = RaftNode::new(3, addr3, tls, storage3, test_catalog(), log3, false)
+        .await
+        .unwrap();
+
+    node1.start_rpc_server().await.unwrap();
+    node2.start_rpc_server().await.unwrap();
+    node3.start_rpc_server().await.unwrap();
+
+    let members = vec![(1, addr1), (2, addr2), (3, addr3)];
+    node1.bootstrap_cluster(members).await.unwrap();
+
+    let node1 = Arc::new(node1);
+    let node2 = Arc::new(node2);
+    let node3 = Arc::new(node3);
+    let nodes = [node1.as_ref(), node2.as_ref(), node3.as_ref()];
+
+    let initial_leader_id = wait_for_leader(&nodes, 15_000)
+        .await
+        .expect("cluster must elect a leader")
+        .id();
+    let leader_arc = match initial_leader_id {
+        1 => node1.clone(),
+        2 => node2.clone(),
+        _ => node3.clone(),
+    };
+    let target_id = if initial_leader_id == 1 { 2 } else { 1 };
+    let target_arc = if target_id == 1 {
+        node1.clone()
+    } else {
+        node2.clone()
+    };
+
+    // Wait for coordinator to reach Primary on the initial leader.
+    let mut rx = leader_arc.subscribe_leadership();
+    tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|s| s.is_primary()))
+        .await
+        .expect("initial leader should publish Primary")
+        .unwrap();
+    let init_before = leader_arc.leadership_init_count();
+    assert_eq!(
+        init_before, 1,
+        "must initialize exactly once for first term"
+    );
+
+    // Register 4 separate subscribers; none may trigger extra initializations.
+    let mut promote_counts = Vec::new();
+    let mut demote_counts = Vec::new();
+    for _ in 0..4 {
+        let p = Arc::new(AtomicUsize::new(0));
+        let d = Arc::new(AtomicUsize::new(0));
+        let p2 = p.clone();
+        let d2 = d.clone();
+        leader_arc.watch_leadership(move |leads| {
+            if leads {
+                p2.fetch_add(1, Ordering::SeqCst);
+            } else {
+                d2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        promote_counts.push(p);
+        demote_counts.push(d);
+    }
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for p in &promote_counts {
+        assert_eq!(
+            p.load(Ordering::SeqCst),
+            1,
+            "each subscriber must see initial Primary state"
+        );
+    }
+    assert_eq!(
+        leader_arc.leadership_init_count(),
+        1,
+        "adding subscribers must not re-run leadership initialization"
+    );
+
+    // Transfer leadership to target, then back to original leader.
+    leader_arc.transfer_primary(target_id).await.unwrap();
+    let mut target_rx = target_arc.subscribe_leadership();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        target_rx.wait_for(|s| s.is_primary()),
+    )
+    .await
+    .expect("target should become Primary")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|s| !s.is_primary()))
+        .await
+        .expect("old leader should step down")
+        .unwrap();
+
+    // Give subscriber tasks a moment to observe demotion.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while demote_counts.iter().any(|d| d.load(Ordering::SeqCst) < 1) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "subscribers did not observe demotion"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    target_arc
+        .transfer_primary(initial_leader_id)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|s| s.is_primary()))
+        .await
+        .expect("original leader should regain Primary")
+        .unwrap();
+    assert_eq!(
+        leader_arc.leadership_init_count(),
+        2,
+        "regaining leadership in a new term must initialize exactly once"
+    );
+    let (raft_tel, _) = leader_arc.telemetry();
+    assert!(
+        raft_tel.leader_changes >= 3,
+        "expected >= 3 leadership transitions, got {}",
+        raft_tel.leader_changes
+    );
+
+    node1.shutdown().await.unwrap();
+    node2.shutdown().await.unwrap();
+    node3.shutdown().await.unwrap();
+}
+
+async fn test_storage_fsync(name: &str) -> (Arc<dyn StorageEngine>, LogStore) {
+    let path = crate::test_utils::cleanup::scratch_dir(name);
+    let factory = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+    let log = LogStore::open(
+        factory.clone(),
+        LogStoreConfig {
+            segment_bytes: 32 * 1024 * 1024,
+            ..LogStoreConfig::for_data_dir(&path, Durability::Fsync)
+        },
+    )
+    .await
+    .unwrap();
+    let config = LsmConfig {
+        dir: path,
+        total_cache_bytes: 32 * 1024 * 1024,
+        ..Default::default()
+    };
+    let storage: Arc<dyn StorageEngine> = Arc::new(LsmEngine::open(factory, config).await.unwrap());
+    (storage, log)
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_large_transaction_replication_without_timeouts() {
+    let tls = test_raft_tls_config();
+    let (storage1, log1) = test_storage_fsync("large_tx_repl_n1").await;
+    let (storage2, log2) = test_storage_fsync("large_tx_repl_n2").await;
+    let (storage3, log3) = test_storage_fsync("large_tx_repl_n3").await;
+
+    let addr1: SocketAddr = format!("127.0.0.1:{}", test_port(29111)).parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", test_port(29112)).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", test_port(29113)).parse().unwrap();
+
+    let mut node1 = RaftNode::new(
+        1,
+        addr1,
+        tls.clone(),
+        storage1.clone(),
+        test_catalog(),
+        log1,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut node2 = RaftNode::new(
+        2,
+        addr2,
+        tls.clone(),
+        storage2.clone(),
+        test_catalog(),
+        log2,
+        false,
+    )
+    .await
+    .unwrap();
+    let mut node3 = RaftNode::new(3, addr3, tls, storage3.clone(), test_catalog(), log3, false)
+        .await
+        .unwrap();
+
+    node1.start_rpc_server().await.unwrap();
+    node2.start_rpc_server().await.unwrap();
+    node3.start_rpc_server().await.unwrap();
+
+    node1
+        .bootstrap_cluster(vec![(1, addr1), (2, addr2), (3, addr3)])
+        .await
+        .unwrap();
+
+    let nodes = [&node1, &node2, &node3];
+    let leader = wait_for_leader(&nodes, 15_000)
+        .await
+        .expect("cluster must elect a leader");
+    let leader_id = leader.id();
+    let term_before = leader.telemetry().0.term;
+
+    for (label, size) in [
+        ("1MiB", 1024 * 1024usize),
+        ("4MiB", 4 * 1024 * 1024usize),
+        ("8MiB", 8 * 1024 * 1024usize),
+        ("16MiB", 16 * 1024 * 1024usize),
+    ] {
+        let key = format!("large_{label}").into_bytes();
+        let val = vec![b'X'; size];
+        let started = std::time::Instant::now();
+        leader
+            .propose_changes(insert_change(&key, &val))
+            .await
+            .unwrap_or_else(|e| panic!("{label} proposal failed: {e}"));
+        let elapsed_ms = started.elapsed().as_millis();
+        let (r, _w) = leader.telemetry();
+        eprintln!(
+            "[large_tx_repl] {label}: elapsed={elapsed_ms}ms timeouts={} retries={} rtt_max_us={}",
+            r.repl_timeouts, r.repl_retries, r.repl_rtt.max_us
+        );
+    }
+
+    // Verify all 3 replicas applied the 16 MiB entry and leadership stayed stable.
+    let expected_key = b"large_16MiB";
+    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+    for (nid, storage) in [(1, &storage1), (2, &storage2), (3, &storage3)] {
+        loop {
+            if let Ok(Some(v)) = storage.get(expected_key).await {
+                assert_eq!(
+                    v.len(),
+                    16 * 1024 * 1024,
+                    "node {nid} value length mismatch"
+                );
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "node {nid} did not apply 16MiB entry"
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
+    let (r, _w) = leader.telemetry();
+    assert_eq!(leader.id(), leader_id);
+    assert_eq!(
+        r.term, term_before,
+        "large transactions must not trigger elections (term {} -> {})",
+        term_before, r.term
+    );
+    assert_eq!(
+        r.repl_timeouts, 0,
+        "large transactions must replicate with zero timeouts (got {}, retries={})",
+        r.repl_timeouts, r.repl_retries
+    );
+
+    // Admission control must cleanly reject an oversized proposal.
+    leader.set_max_tx_bytes(2 * 1024 * 1024);
+    let oversized_err = leader
+        .propose_changes(insert_change(b"too_big", &vec![b'Z'; 3 * 1024 * 1024]))
+        .await
+        .expect_err("oversized proposal must be rejected");
+    assert!(
+        oversized_err.to_string().contains("exceeds maximum"),
+        "unexpected error: {oversized_err}"
+    );
+    assert!(leader.telemetry().0.proposals_rejected >= 1);
+
+    node1.shutdown().await.unwrap();
+    node2.shutdown().await.unwrap();
+    node3.shutdown().await.unwrap();
+}
+
+/// Byte-aware retention purges large entries as soon as retained history
+/// exceeds the byte budget (even with far fewer than 1,000 entries), allowing
+/// a lagging follower to catch up via snapshot while bounding disk usage.
+#[tokio::test]
+#[serial_test::serial]
+async fn byte_aware_retention_purges_large_entries_and_enforces_hard_cap() {
+    use openraft::async_runtime::WatchReceiver;
+    use openraft::storage::RaftLogStorage;
+    use roodb::io::PAGE_SIZE;
+
+    let (tls1, tls2, tls3, _certs) = generate_cluster_tls_configs();
+    let base_port = test_port(15620);
+    let addr1: SocketAddr = format!("127.0.0.1:{base_port}").parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", base_port + 1).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", base_port + 2).parse().unwrap();
+
+    let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+    let segment_bytes = 64 * PAGE_SIZE as u64; // 256 KiB
+    let budget = 2 * segment_bytes; // 512 KiB
+
+    let path1 = crate::test_utils::cleanup::scratch_dir("byte_ret_n1");
+    let path2 = crate::test_utils::cleanup::scratch_dir("byte_ret_n2");
+    let path3 = crate::test_utils::cleanup::scratch_dir("byte_ret_n3");
+
+    let open_node_stores = |io: IoEngine, path: &std::path::PathBuf| {
+        let path = path.clone();
+        async move {
+            let log = LogStore::open(
+                io.clone(),
+                LogStoreConfig {
+                    segment_bytes,
+                    ..LogStoreConfig::for_data_dir(&path, Durability::Os)
+                },
+            )
+            .await
+            .unwrap();
+            let storage: Arc<dyn StorageEngine> = Arc::new(
+                LsmEngine::open(
+                    io,
+                    LsmConfig {
+                        dir: path,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            (storage, log)
+        }
+    };
+
+    let (storage1, mut log1) = open_node_stores(io.clone(), &path1).await;
+    let mut node1 = RaftNode::new(
+        1,
+        addr1,
+        tls1,
+        storage1,
+        test_catalog(),
+        log1.clone(),
+        false,
+    )
+    .await
+    .unwrap();
+    node1.set_log_budget(budget);
+    node1.set_retention_budget(budget);
+
+    let (storage2, log2) = open_node_stores(io.clone(), &path2).await;
+    let mut node2 = RaftNode::new(2, addr2, tls2, storage2, test_catalog(), log2, false)
+        .await
+        .unwrap();
+    node2.set_log_budget(budget);
+    node2.set_retention_budget(budget);
+
+    let (storage3, log3) = open_node_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        3,
+        addr3,
+        tls3.clone(),
+        storage3,
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+
+    node1.start_rpc_server().await.unwrap();
+    node2.start_rpc_server().await.unwrap();
+    node3.start_rpc_server().await.unwrap();
+
+    node1
+        .bootstrap_cluster(vec![(1, addr1), (2, addr2), (3, addr3)])
+        .await
+        .unwrap();
+    assert!(wait_for_leader(&[&node1, &node2, &node3], 15_000)
+        .await
+        .is_some());
+
+    // Take node 3 offline, then write ONLY 25 large (~128 KiB) entries (~3.2 MiB).
+    // With entry-count retention (1,000 entries), none of these would ever purge.
+    node3.shutdown().await.unwrap();
+    drop(node3);
+
+    let before_idx = node1
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map_or(0, |id| id.index);
+
+    let payload = vec![0xCDu8; 128 * 1024];
+    for i in 0..25u64 {
+        let key = format!("big_ret_{i:04}").into_bytes();
+        propose_on_leader(&[&node1, &node2], insert_change(&key, &payload), 30_000)
+            .await
+            .unwrap();
+    }
+
+    // Wait for byte-aware retention to checkpoint AND purge past `before_idx`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let state = log1.get_log_state().await.unwrap();
+        let purged = state.last_purged_log_id.map_or(0, |id| id.index);
+        if purged > before_idx {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "byte-aware retention did not purge 25 large entries (purged={purged}, before={before_idx}, disk={})",
+            log1.disk_bytes()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Bring node 3 back: it must catch up via snapshot transfer and hold all 25 rows.
+    let (storage3, log3) = open_node_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        3,
+        addr3,
+        tls3,
+        storage3.clone(),
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+    node3.start_rpc_server().await.unwrap();
+    node3.wait_until_ready().await.unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while stored_row(&storage3, b"big_ret_0024").await.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 3 did not catch up via snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(stored_row(&storage3, b"big_ret_0000").await, Some(payload));
+
+    // Verify hard disk-capacity admission control rejects writes when over cap.
+    let leader = wait_for_leader(&[&node1, &node2, &node3], 10_000)
+        .await
+        .unwrap();
+    leader.set_hard_log_limit(1);
+    let err = leader
+        .propose_changes(insert_change(b"over_cap", b"v"))
+        .await
+        .expect_err("write over hard WAL limit must be rejected");
+    assert!(
+        err.to_string().contains("hard operational limit"),
+        "unexpected error: {err}"
+    );
+    leader.set_hard_log_limit(0);
+
+    node3.shutdown().await.unwrap();
+    node2.shutdown().await.unwrap();
+    node1.shutdown().await.unwrap();
+}

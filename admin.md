@@ -30,7 +30,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--tds-port` | `ROODB_TDS_PORT` | (off) | Also accept SQL Server protocol (TDS) clients on this port |
 | `--data-dir` | `ROODB_DATA_DIR` | ./data | Data directory path |
 | `--io-backend` | `ROODB_IO_BACKEND` | auto | File I/O backend: `auto`, `uring` or `posix` (see I/O Backend) |
-| `--durability` | `ROODB_DURABILITY` | os | When a commit is acknowledged: `os` or `fsync` (see Durability) |
+| `--durability` | `ROODB_DURABILITY` | fsync | When a commit is acknowledged: `fsync` or `os` (see Durability) |
 | `--cert-path` | `ROODB_CERT_PATH` | ./certs/server.crt | TLS certificate |
 | `--key-path` | `ROODB_KEY_PATH` | ./certs/server.key | TLS private key |
 | `--raft-ca-cert-path` | `ROODB_CA_CERT_PATH` | ./certs/ca.crt | CA certificate for Raft mTLS |
@@ -41,6 +41,7 @@ mysql -h 127.0.0.1 -P 3307 -u root -p --ssl-mode=REQUIRED app
 | `--worker-threads` | `ROODB_WORKER_THREADS` | 0 | Async runtime worker threads; 0 means one per core |
 | `--cache-mb` | `ROODB_CACHE_MB` | 128 | Unified LSM memory budget in MiB shared between the block cache and memtables (minimum 8 MiB) |
 | `--log-segment-mb` | `ROODB_LOG_SEGMENT_MB` | 64 | Size of the files the log is kept in; the log is shortened a whole file at a time. Applies to files created from then on |
+| `--max-tx-mb` | `ROODB_MAX_TX_MB` | 64 | Maximum encoded size (in MiB) accepted for a single transaction proposal (1–1024 MiB) |
 | `--join` | `ROODB_JOIN` | (none) | `host:raft-port` of a member of the cluster to join (several, comma-separated). For a node starting on an empty data directory |
 | `--config` | `ROODB_CONFIG` | (none) | Config file (see Config File) |
 | `--service` | | off | Windows only: run under the service control manager, as the installed `RooDB` service does. Needs `--config`; not for a console |
@@ -154,7 +155,7 @@ A node with a certificate signed by a different CA will be rejected by the clust
 | `ROODB_CERT_PATH`, `ROODB_KEY_PATH`, `ROODB_CA_CERT_PATH` | Same as `--cert-path`, `--key-path`, `--raft-ca-cert-path` |
 | `ROODB_TDS_PORT` | Enable the TDS listener on this port (same as `--tds-port`) |
 | `ROODB_IO_BACKEND` | File I/O backend: `auto` (default), `uring` or `posix` (same as `--io-backend`) |
-| `ROODB_DURABILITY` | When a commit is acknowledged: `os` (default) or `fsync` (same as `--durability`) |
+| `ROODB_DURABILITY` | When a commit is acknowledged: `fsync` (default) or `os` (same as `--durability`) |
 | `ROODB_CONFIG` | Config file (same as `--config`) |
 | `ROODB_NO_MIGRATE` | Refuse automatic format migration on startup (same as `--no-migrate`) |
 
@@ -180,8 +181,8 @@ Every commit is appended to the Raft log before it is acknowledged. `--durabilit
 
 | `--durability` | A commit is acknowledged when... | Survives |
 |----------------|----------------------------------|----------|
-| `os` (default) | its log write has completed | the server crashing or being killed |
-| `fsync` | its log write has been flushed to stable storage | that, and power loss or a kernel crash |
+| `fsync` (default) | its log write has been flushed to stable storage | the server crashing, power loss, or a kernel crash |
+| `os` | its log write has completed | the server crashing or being killed |
 
 With `os`, a power failure can lose the last commits that were still in the drive's volatile cache. With `fsync`, commits that arrive together share one flush, so the cost per commit falls as load rises. Raft votes are flushed in both modes.
 
@@ -892,7 +893,9 @@ SELECT @@version;                    -- 8.0.0-RooDB
 SELECT @@max_allowed_packet;         -- 16777216
 SELECT @@transaction_isolation;      -- REPEATABLE-READ
 SELECT @@autocommit;                 -- 1
-SHOW STATUS LIKE 'Roodb_%';          -- lock, snapshot, history, and tombstone counters
+SHOW STATUS LIKE 'Roodb_%';          -- lock, storage, Raft, and WAL counters
+SHOW STATUS LIKE 'Roodb_raft_%';     -- consensus, replication, apply, snapshot counters
+SHOW STATUS LIKE 'Roodb_wal_%';      -- WAL queue, group commit, latency, recovery counters
 SHOW SESSION STATUS LIKE 'Sort_%';   -- per-session sort counters (plus Questions)
 ```
 
@@ -920,6 +923,17 @@ Query system tables for metadata (read-only, managed by SQL commands):
 **History monitoring:** a statement reads the database as it was when it began, and a `REPEATABLE READ` transaction (the default level) as it was at its first read, so storage keeps the old versions of rows for as long as the oldest running statement or open transaction may read them. `Roodb_snapshots` reports how many snapshots are open, `Roodb_history_length` how many commits' worth of history the oldest of them holds back (0 when none is open); a long-running statement, or a transaction left open after it has read (an idle `BEGIN` session, or one with autocommit off), makes it grow, and the history is reclaimed by flushes and compactions once it ends. Deleted rows leave tombstones until compaction can drop them; `Roodb_tombstones` counts those in tables, and `Roodb_tombstone_compactions` the compactions run because a table was mostly tombstones. A session that holds others up can be ended with `KILL id`, which rolls back its transaction and releases its locks (`id` from `SHOW PROCESSLIST`, which lists every connection with what it runs and waits for, e.g. `Waiting for table metadata lock`; or from that session's `CONNECTION_ID()` or `@@SPID` over TDS).
 
 **Session counters:** `SHOW STATUS` also reports per-session `Questions` (client statements executed, excluding inner statements inside stored routines/triggers), `Sort_scan`, `Sort_rows`, `Sort_range`, `Sort_merge_passes`, and global `Threads_connected`. `FLUSH STATUS` resets the current session's `Questions` and `Sort_*` counters.
+
+**Raft and WAL monitoring:** `SHOW STATUS LIKE 'Roodb_raft_%'` and
+`SHOW STATUS LIKE 'Roodb_wal_%'` (also visible in
+`performance_schema.global_status`) expose per-stage consensus and WAL
+telemetry: log positions (`Roodb_raft_proposed_index`, `committed_index`,
+`applied_index`, `checkpoint_index`, `purged_index`), uncheckpointed and
+retained bytes, pending proposal bytes, replication RPC counts/bytes/in-flight
+bytes/retries/timeouts/RTT, state-machine apply validation and storage times,
+snapshot transfer counters and stalls, leadership transitions, WAL queue and
+cache depth, group-commit batch maxes and wait times, write/fsync latency
+totals and peaks, and startup recovery stats.
 
 ## Backup and Recovery
 
