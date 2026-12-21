@@ -39,6 +39,35 @@ pub enum RaftNodeError {
     NotLeader,
 }
 
+/// Published leadership lifecycle state driven by a single coordinator task
+/// per [`RaftNode`]. Subscribers consume this state instead of running
+/// independent promotion barriers or row-ID reservations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeadershipState {
+    Secondary,
+    BecomingPrimary { term: u64 },
+    Primary { term: u64 },
+    SteppingDown { term: u64 },
+}
+
+impl LeadershipState {
+    /// Whether this node has completed promotion initialization and is ready
+    /// to serve primary writes.
+    pub fn is_primary(self) -> bool {
+        matches!(self, Self::Primary { .. })
+    }
+
+    /// The Raft term associated with a primary/transitioning state, if any.
+    pub fn term(self) -> Option<u64> {
+        match self {
+            Self::Secondary => None,
+            Self::BecomingPrimary { term }
+            | Self::Primary { term }
+            | Self::SteppingDown { term } => Some(term),
+        }
+    }
+}
+
 /// A Raft node in the cluster
 ///
 /// Wraps OpenRaft and provides methods for:
@@ -80,6 +109,12 @@ pub struct RaftNode {
     /// Held while a commit makes a reservation of its own, so that a burst
     /// of commits makes one reservation rather than one each.
     row_id_gate: tokio::sync::Mutex<()>,
+    /// Published leadership state from the single leadership coordinator.
+    leadership_rx: watch::Receiver<LeadershipState>,
+    /// Single task driving promotion barriers and demotion transitions.
+    leadership_coordinator: tokio::task::JoinHandle<()>,
+    /// Number of terms for which primary initialization completed.
+    leadership_init_count: Arc<AtomicU64>,
     /// Shared operational metrics for consensus, replication, apply, and snapshots.
     metrics: Arc<RaftMetrics>,
 }
@@ -424,6 +459,15 @@ impl RaftNode {
         // follower that becomes leader needs them at once.
         let row_id_reserver = tokio::spawn(row_id_task(raft.clone()));
 
+        let (leadership_tx, leadership_rx) = watch::channel(LeadershipState::Secondary);
+        let leadership_init_count = Arc::new(AtomicU64::new(0));
+        let leadership_coordinator = tokio::spawn(leadership_coordinator_task(
+            raft.clone(),
+            leadership_tx,
+            leadership_init_count.clone(),
+            metrics.clone(),
+        ));
+
         Ok(Self {
             id,
             addr,
@@ -445,6 +489,9 @@ impl RaftNode {
             addr_syncer,
             row_id_reserver: parking_lot::Mutex::new(Some(row_id_reserver)),
             row_id_gate: tokio::sync::Mutex::new(()),
+            leadership_rx,
+            leadership_coordinator,
+            leadership_init_count,
             metrics,
         })
     }
@@ -761,43 +808,61 @@ impl RaftNode {
         self.raft.is_leader()
     }
 
+    /// Current leadership lifecycle state published by the coordinator.
+    pub fn leadership_state(&self) -> LeadershipState {
+        *self.leadership_rx.borrow()
+    }
+
+    /// Subscribe to leadership lifecycle updates published by the single
+    /// leadership coordinator.
+    pub fn subscribe_leadership(&self) -> watch::Receiver<LeadershipState> {
+        self.leadership_rx.clone()
+    }
+
+    /// Number of terms for which primary initialization completed on this node.
+    pub fn leadership_init_count(&self) -> u64 {
+        self.leadership_init_count.load(Ordering::Relaxed)
+    }
+
     /// Call `changed(leads)` now and every time this node starts or stops
-    /// leading its cluster, from a task of its own.
+    /// leading its cluster, consuming the published [`LeadershipState`] from
+    /// the single coordinator without triggering duplicate initialization.
+    ///
+    /// If leadership moves directly from one primary term to a newer primary
+    /// term (when intermediate demotion states were coalesced), `changed(false)`
+    /// is invoked before `changed(true)` so subscribers always fence old-term
+    /// transactions and locks.
     pub fn watch_leadership(self: &Arc<Self>, changed: impl Fn(bool) + Send + 'static) {
-        use openraft::async_runtime::WatchReceiver;
-        let node = Arc::downgrade(self);
-        let mut metrics = self.raft.metrics();
+        let mut rx = self.subscribe_leadership();
         tokio::spawn(async move {
-            let mut led: Option<bool> = None;
+            let mut reported: Option<bool> = None;
+            let mut last_primary_term: Option<u64> = None;
             loop {
-                let leads = metrics.borrow_watched().state.is_leader();
-                if led != Some(leads) {
-                    led = Some(leads);
-                    if leads {
-                        // IDs this node handed out the last time it led may
-                        // have been used: go past everything it reserved,
-                        // and reserve afresh before any is handed out.
-                        let Some(node) = node.upgrade() else { return };
-                        // "Everything reserved" must include what the
-                        // previous leader reserved last: an entry of this
-                        // node's own term is committed and applied first,
-                        // and with it everything before it in the log.
-                        if let Err(e) = node.raft.client_write(Command::Noop).await {
-                            tracing::warn!(error = %e, "Lost the lead before taking it up");
-                            led = None;
-                            if metrics.changed().await.is_err() {
-                                return;
+                let state = *rx.borrow_and_update();
+                match state {
+                    LeadershipState::Primary { term } => {
+                        if let Some(prev) = last_primary_term {
+                            if prev != term && reported == Some(true) {
+                                changed(false);
+                                reported = Some(false);
                             }
-                            continue;
                         }
-                        crate::storage::row_id::generator().skip_reserved();
-                        if let Err(e) = reserve_row_ids(&node.raft, ROW_ID_MIN_BLOCK).await {
-                            tracing::warn!(error = %e, "Could not reserve row IDs on becoming leader");
+                        if reported != Some(true) {
+                            changed(true);
+                            reported = Some(true);
+                        }
+                        last_primary_term = Some(term);
+                    }
+                    LeadershipState::Secondary
+                    | LeadershipState::BecomingPrimary { .. }
+                    | LeadershipState::SteppingDown { .. } => {
+                        if reported != Some(false) {
+                            changed(false);
+                            reported = Some(false);
                         }
                     }
-                    changed(leads);
                 }
-                if metrics.changed().await.is_err() {
+                if rx.changed().await.is_err() {
                     return;
                 }
             }
@@ -1138,12 +1203,17 @@ impl RaftNode {
             .await
             .map_err(|e| RaftNodeError::Raft(format!("recovery did not complete: {e}")))?;
 
-        // Row IDs. Every reservation made before the restart has been
-        // replayed by now; any ID in those ranges may have been used, so
-        // start past them, with a fresh range reserved before serving.
+        // Wait for the single leadership coordinator to commit its leadership
+        // barrier, advance past previously reserved row IDs, and publish
+        // `LeadershipState::Primary`.
         if self.is_alone() {
-            crate::storage::row_id::generator().skip_reserved();
-            reserve_row_ids(&self.raft, ROW_ID_MIN_BLOCK).await?;
+            let mut rx = self.subscribe_leadership();
+            tokio::time::timeout(READY_TIMEOUT, rx.wait_for(|s| s.is_primary()))
+                .await
+                .map_err(|_| {
+                    RaftNodeError::Raft("single node did not finish primary initialization".into())
+                })?
+                .map_err(|_| RaftNodeError::Raft("leadership coordinator stopped".into()))?;
         }
         Ok(())
     }
@@ -1348,6 +1418,7 @@ impl RaftNode {
     pub async fn shutdown(&self) -> Result<(), RaftNodeError> {
         self.checkpointer.abort();
         self.addr_syncer.abort();
+        self.leadership_coordinator.abort();
         if let Some(reserver) = self.row_id_reserver.lock().take() {
             reserver.abort();
         }
@@ -1478,6 +1549,7 @@ impl Drop for RaftNode {
         // These tasks hold a handle to Raft and would keep it alive.
         self.checkpointer.abort();
         self.addr_syncer.abort();
+        self.leadership_coordinator.abort();
         if let Some(reserver) = self.row_id_reserver.lock().take() {
             reserver.abort();
         }
@@ -1488,6 +1560,123 @@ impl Drop for RaftNode {
             handle.abort();
         }
     }
+}
+
+/// Single coordinator driving leadership transitions for one [`RaftNode`].
+///
+/// On promotion to leader in a new term, commits a `Command::Noop` barrier so
+/// prior reservations are applied, advances past previously reserved row IDs,
+/// reserves a fresh block, and publishes [`LeadershipState::Primary`]. On
+/// demotion, transitions through [`LeadershipState::SteppingDown`] to
+/// [`LeadershipState::Secondary`] so subscribers fence stale writes and locks.
+async fn leadership_coordinator_task(
+    raft: Raft,
+    tx: watch::Sender<LeadershipState>,
+    init_count: Arc<AtomicU64>,
+    raft_metrics: Arc<RaftMetrics>,
+) {
+    use openraft::async_runtime::WatchReceiver;
+
+    let mut metrics = raft.metrics();
+    let mut published = LeadershipState::Secondary;
+    let mut initialized_term: Option<u64> = None;
+
+    loop {
+        let (is_leader, term) = {
+            let m = metrics.borrow_watched();
+            (m.state.is_leader(), m.current_term)
+        };
+
+        if is_leader {
+            if published != (LeadershipState::Primary { term }) {
+                if let LeadershipState::Primary { term: old_term } = published {
+                    publish_state(
+                        &tx,
+                        &mut published,
+                        LeadershipState::SteppingDown { term: old_term },
+                    );
+                    raft_metrics.leader_changes.fetch_add(1, Ordering::Relaxed);
+                    publish_state(&tx, &mut published, LeadershipState::Secondary);
+                }
+
+                publish_state(
+                    &tx,
+                    &mut published,
+                    LeadershipState::BecomingPrimary { term },
+                );
+                let started = std::time::Instant::now();
+                let ready = initialize_primary_term(&raft, term, initialized_term).await;
+                if ready {
+                    initialized_term = Some(term);
+                    init_count.fetch_add(1, Ordering::Relaxed);
+                    raft_metrics.leader_changes.fetch_add(1, Ordering::Relaxed);
+                    let ready_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    raft_metrics
+                        .leader_ready_us_last
+                        .store(ready_us, Ordering::Relaxed);
+                    publish_state(&tx, &mut published, LeadershipState::Primary { term });
+                } else {
+                    publish_state(&tx, &mut published, LeadershipState::Secondary);
+                    if metrics.changed().await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+            }
+        } else if let Some(old_term) = published.term() {
+            publish_state(
+                &tx,
+                &mut published,
+                LeadershipState::SteppingDown { term: old_term },
+            );
+            raft_metrics.leader_changes.fetch_add(1, Ordering::Relaxed);
+            publish_state(&tx, &mut published, LeadershipState::Secondary);
+        }
+
+        if metrics.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+fn publish_state(
+    tx: &watch::Sender<LeadershipState>,
+    published: &mut LeadershipState,
+    state: LeadershipState,
+) {
+    if *published != state {
+        *published = state;
+        let _ = tx.send(state);
+    }
+}
+
+/// Commit a leadership barrier and initialize row-ID reservations once for `term`.
+async fn initialize_primary_term(raft: &Raft, term: u64, initialized_term: Option<u64>) -> bool {
+    use openraft::async_runtime::WatchReceiver;
+
+    if let Err(e) = raft.client_write(Command::Noop).await {
+        tracing::warn!(term, error = %e, "Lost the lead before completing promotion barrier");
+        return false;
+    }
+    let still_same_term = || {
+        let m = raft.metrics();
+        let m = m.borrow_watched();
+        m.state.is_leader() && m.current_term == term
+    };
+    if !still_same_term() {
+        return false;
+    }
+    if initialized_term != Some(term) {
+        crate::storage::row_id::generator().skip_reserved();
+        if let Err(e) = reserve_row_ids(raft, ROW_ID_MIN_BLOCK).await {
+            tracing::warn!(term, error = %e, "Could not reserve row IDs on becoming primary");
+            return false;
+        }
+        if !still_same_term() {
+            return false;
+        }
+    }
+    true
 }
 
 /// Keep `network`'s live peer address table synchronized with Raft's effective

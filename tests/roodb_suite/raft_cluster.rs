@@ -1822,3 +1822,150 @@ async fn member_can_change_advertised_address_in_cluster() {
     node2.shutdown().await.unwrap();
     node1.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+#[serial_test::serial]
+async fn test_central_leadership_coordinator_initializes_once_per_term() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let tls = test_raft_tls_config();
+    let (storage1, log1) = test_storage("leadership_coord_n1").await;
+    let (storage2, log2) = test_storage("leadership_coord_n2").await;
+    let (storage3, log3) = test_storage("leadership_coord_n3").await;
+
+    let addr1: SocketAddr = format!("127.0.0.1:{}", test_port(29101)).parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", test_port(29102)).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", test_port(29103)).parse().unwrap();
+
+    let mut node1 = RaftNode::new(1, addr1, tls.clone(), storage1, test_catalog(), log1, false)
+        .await
+        .unwrap();
+    let mut node2 = RaftNode::new(2, addr2, tls.clone(), storage2, test_catalog(), log2, false)
+        .await
+        .unwrap();
+    let mut node3 = RaftNode::new(3, addr3, tls, storage3, test_catalog(), log3, false)
+        .await
+        .unwrap();
+
+    node1.start_rpc_server().await.unwrap();
+    node2.start_rpc_server().await.unwrap();
+    node3.start_rpc_server().await.unwrap();
+
+    let members = vec![(1, addr1), (2, addr2), (3, addr3)];
+    node1.bootstrap_cluster(members).await.unwrap();
+
+    let node1 = Arc::new(node1);
+    let node2 = Arc::new(node2);
+    let node3 = Arc::new(node3);
+    let nodes = [node1.as_ref(), node2.as_ref(), node3.as_ref()];
+
+    let initial_leader_id = wait_for_leader(&nodes, 15_000)
+        .await
+        .expect("cluster must elect a leader")
+        .id();
+    let leader_arc = match initial_leader_id {
+        1 => node1.clone(),
+        2 => node2.clone(),
+        _ => node3.clone(),
+    };
+    let target_id = if initial_leader_id == 1 { 2 } else { 1 };
+    let target_arc = if target_id == 1 {
+        node1.clone()
+    } else {
+        node2.clone()
+    };
+
+    // Wait for coordinator to reach Primary on the initial leader.
+    let mut rx = leader_arc.subscribe_leadership();
+    tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|s| s.is_primary()))
+        .await
+        .expect("initial leader should publish Primary")
+        .unwrap();
+    let init_before = leader_arc.leadership_init_count();
+    assert_eq!(
+        init_before, 1,
+        "must initialize exactly once for first term"
+    );
+
+    // Register 4 separate subscribers; none may trigger extra initializations.
+    let mut promote_counts = Vec::new();
+    let mut demote_counts = Vec::new();
+    for _ in 0..4 {
+        let p = Arc::new(AtomicUsize::new(0));
+        let d = Arc::new(AtomicUsize::new(0));
+        let p2 = p.clone();
+        let d2 = d.clone();
+        leader_arc.watch_leadership(move |leads| {
+            if leads {
+                p2.fetch_add(1, Ordering::SeqCst);
+            } else {
+                d2.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        promote_counts.push(p);
+        demote_counts.push(d);
+    }
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    for p in &promote_counts {
+        assert_eq!(
+            p.load(Ordering::SeqCst),
+            1,
+            "each subscriber must see initial Primary state"
+        );
+    }
+    assert_eq!(
+        leader_arc.leadership_init_count(),
+        1,
+        "adding subscribers must not re-run leadership initialization"
+    );
+
+    // Transfer leadership to target, then back to original leader.
+    leader_arc.transfer_primary(target_id).await.unwrap();
+    let mut target_rx = target_arc.subscribe_leadership();
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        target_rx.wait_for(|s| s.is_primary()),
+    )
+    .await
+    .expect("target should become Primary")
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|s| !s.is_primary()))
+        .await
+        .expect("old leader should step down")
+        .unwrap();
+
+    // Give subscriber tasks a moment to observe demotion.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while demote_counts.iter().any(|d| d.load(Ordering::SeqCst) < 1) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "subscribers did not observe demotion"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    target_arc
+        .transfer_primary(initial_leader_id)
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), rx.wait_for(|s| s.is_primary()))
+        .await
+        .expect("original leader should regain Primary")
+        .unwrap();
+    assert_eq!(
+        leader_arc.leadership_init_count(),
+        2,
+        "regaining leadership in a new term must initialize exactly once"
+    );
+    let (raft_tel, _) = leader_arc.telemetry();
+    assert!(
+        raft_tel.leader_changes >= 3,
+        "expected >= 3 leadership transitions, got {}",
+        raft_tel.leader_changes
+    );
+
+    node1.shutdown().await.unwrap();
+    node2.shutdown().await.unwrap();
+    node3.shutdown().await.unwrap();
+}
