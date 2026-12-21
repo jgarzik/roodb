@@ -1782,22 +1782,35 @@ async fn leadership_coordinator_task(
                     LeadershipState::BecomingPrimary { term },
                 );
                 let started = std::time::Instant::now();
-                let ready = initialize_primary_term(&raft, term, initialized_term).await;
-                if ready {
-                    initialized_term = Some(term);
-                    init_count.fetch_add(1, Ordering::Relaxed);
-                    raft_metrics.leader_changes.fetch_add(1, Ordering::Relaxed);
-                    let ready_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    raft_metrics
-                        .leader_ready_us_last
-                        .store(ready_us, Ordering::Relaxed);
-                    publish_state(&tx, &mut published, LeadershipState::Primary { term });
-                } else {
-                    publish_state(&tx, &mut published, LeadershipState::Secondary);
-                    if metrics.changed().await.is_err() {
+                match initialize_primary_term(&raft, term, initialized_term).await {
+                    InitOutcome::Ready => {
+                        initialized_term = Some(term);
+                        init_count.fetch_add(1, Ordering::Relaxed);
+                        raft_metrics.leader_changes.fetch_add(1, Ordering::Relaxed);
+                        let ready_us =
+                            u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                        raft_metrics
+                            .leader_ready_us_last
+                            .store(ready_us, Ordering::Relaxed);
+                        publish_state(&tx, &mut published, LeadershipState::Primary { term });
+                    }
+                    InitOutcome::Stopped => {
+                        publish_state(&tx, &mut published, LeadershipState::Secondary);
                         return;
                     }
-                    continue;
+                    InitOutcome::Retry => {
+                        publish_state(&tx, &mut published, LeadershipState::Secondary);
+                        // Avoid a tight retry spin if OpenRaft still reports
+                        // Leader while transferring leadership or stepping down.
+                        let still_same_term = {
+                            let m = metrics.borrow_watched();
+                            m.state.is_leader() && m.current_term == term
+                        };
+                        if still_same_term {
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        continue;
+                    }
                 }
             }
         } else if let Some(old_term) = published.term() {
@@ -1827,13 +1840,26 @@ fn publish_state(
     }
 }
 
+enum InitOutcome {
+    Ready,
+    Retry,
+    Stopped,
+}
+
 /// Commit a leadership barrier and initialize row-ID reservations once for `term`.
-async fn initialize_primary_term(raft: &Raft, term: u64, initialized_term: Option<u64>) -> bool {
+async fn initialize_primary_term(
+    raft: &Raft,
+    term: u64,
+    initialized_term: Option<u64>,
+) -> InitOutcome {
     use openraft::async_runtime::WatchReceiver;
 
     if let Err(e) = raft.client_write(Command::Noop).await {
-        tracing::warn!(term, error = %e, "Lost the lead before completing promotion barrier");
-        return false;
+        if matches!(e, openraft::error::RaftError::Fatal(_)) {
+            return InitOutcome::Stopped;
+        }
+        tracing::debug!(term, error = %e, "Leadership promotion barrier deferred");
+        return InitOutcome::Retry;
     }
     let still_same_term = || {
         let m = raft.metrics();
@@ -1841,19 +1867,19 @@ async fn initialize_primary_term(raft: &Raft, term: u64, initialized_term: Optio
         m.state.is_leader() && m.current_term == term
     };
     if !still_same_term() {
-        return false;
+        return InitOutcome::Retry;
     }
     if initialized_term != Some(term) {
         crate::storage::row_id::generator().skip_reserved();
         if let Err(e) = reserve_row_ids(raft, ROW_ID_MIN_BLOCK).await {
             tracing::warn!(term, error = %e, "Could not reserve row IDs on becoming primary");
-            return false;
+            return InitOutcome::Retry;
         }
         if !still_same_term() {
-            return false;
+            return InitOutcome::Retry;
         }
     }
-    true
+    InitOutcome::Ready
 }
 
 /// Keep `network`'s live peer address table synchronized with Raft's effective
