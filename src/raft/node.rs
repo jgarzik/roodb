@@ -339,11 +339,11 @@ async fn checkpoint_task(
             )
         };
         let disk_bytes = log.disk_bytes();
-        let (_retained_bytes, uncheckpointed_bytes) = log.entry_bytes_split(snap_idx);
+        let uncheckpointed_bytes = log.uncheckpointed_disk_bytes(snap_idx);
         let over_hard_limit = disk_bytes > hard_limit;
         let is_alone = alone.load(Ordering::SeqCst);
 
-        // Policy 1: Checkpoint trigger (uncheckpointed bytes, time, or hard cap).
+        // Policy 1: Checkpoint trigger (uncheckpointed disk footprint, time, or hard cap).
         let uncheckpointed_exceeds =
             uncheckpointed_bytes > log_budget || (is_alone && disk_bytes > log_budget);
         let time_due = last_checkpoint.elapsed() >= CHECKPOINT_MAX_INTERVAL

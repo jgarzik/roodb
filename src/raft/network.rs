@@ -126,7 +126,7 @@ impl PeerRto {
         };
         let conservative_rate = (self.rate_bytes_per_sec * 0.25).max(MIN_THROUGHPUT_BYTES_PER_SEC);
         let transfer_secs = frame_bytes as f64 / conservative_rate;
-        let min_floor = (soft_ttl * 8).max(DATA_REPLY_MIN_TIMEOUT);
+        let min_floor = (soft_ttl * 8).clamp(DATA_REPLY_MIN_TIMEOUT, DATA_REPLY_MAX_TIMEOUT);
         Duration::from_secs_f64(rto_secs + transfer_secs).clamp(min_floor, DATA_REPLY_MAX_TIMEOUT)
     }
 
@@ -897,6 +897,20 @@ impl RaftNetworkV2<TypeConfig> for RaftNetworkConnection {
 }
 
 impl RaftNetworkConnection {
+    /// Open a connection to the peer, enforcing `limit` across TCP connect and
+    /// TLS handshake so blackholed or stalled peers fail promptly.
+    async fn connect_timeout(
+        &self,
+        addr: &str,
+        limit: Duration,
+    ) -> Result<PeerStream, (String, bool)> {
+        match tokio::time::timeout(limit, self.connect(addr)).await {
+            Ok(Ok(stream)) => Ok(stream),
+            Ok(Err(e)) => Err((e, false)),
+            Err(_) => Err((format!("connect timed out after {limit:?}"), true)),
+        }
+    }
+
     /// Send a single data `AppendEntries` request using chunked progress-aware
     /// writes and an adaptive RFC 6298 reply deadline.
     async fn send_data_append(
@@ -930,7 +944,18 @@ impl RaftNetworkConnection {
         let reused = kept.is_some();
         let mut tls_stream = match kept {
             Some(stream) => stream,
-            None => self.connect(addr).await.map_err(|e| fail(&e))?,
+            None => match self.connect_timeout(addr, chunk_stall).await {
+                Ok(stream) => stream,
+                Err((e, timed_out)) => {
+                    if let Some(ref m) = self.metrics {
+                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                        if timed_out {
+                            m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    return Err(fail(&e));
+                }
+            },
         };
 
         let (responder_id, status, resp_buf) =
@@ -940,7 +965,17 @@ impl RaftNetworkConnection {
                     if let Some(ref m) = self.metrics {
                         m.repl_retries.fetch_add(1, Ordering::Relaxed);
                     }
-                    tls_stream = self.connect(addr).await.map_err(|e| fail(&e))?;
+                    tls_stream = match self.connect_timeout(addr, chunk_stall).await {
+                        Ok(stream) => stream,
+                        Err((e, timed_out)) => {
+                            if let Some(ref m) = self.metrics {
+                                if timed_out {
+                                    m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            return Err(fail(&e));
+                        }
+                    };
                     match Self::data_round_trip(&mut tls_stream, &frame, chunk_stall, reply_limit)
                         .await
                     {
@@ -1044,7 +1079,18 @@ impl RaftNetworkConnection {
         let reused = kept.is_some();
         let mut tls_stream = match kept {
             Some(stream) => stream,
-            None => self.connect(&addr).await.map_err(|e| fail(&e))?,
+            None => match self.connect_timeout(&addr, chunk_stall).await {
+                Ok(stream) => stream,
+                Err((e, timed_out)) => {
+                    if let Some(ref m) = self.metrics {
+                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                        if timed_out {
+                            m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    return Err(fail(&e));
+                }
+            },
         };
 
         let sem = Arc::new(Semaphore::new(MAX_REPL_INFLIGHT_BYTES));
@@ -1063,7 +1109,17 @@ impl RaftNetworkConnection {
                 if let Some(ref m) = self.metrics {
                     m.repl_retries.fetch_add(1, Ordering::Relaxed);
                 }
-                tls_stream = self.connect(&addr).await.map_err(|e| fail(&e))?;
+                tls_stream = match self.connect_timeout(&addr, chunk_stall).await {
+                    Ok(stream) => stream,
+                    Err((e, timed_out)) => {
+                        if let Some(ref m) = self.metrics {
+                            if timed_out {
+                                m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        return Err(fail(&e));
+                    }
+                };
                 write_frame_chunked(&mut tls_stream, &head_frame, chunk_stall)
                     .await
                     .map_err(|e| fail(&e))?;
@@ -1987,5 +2043,8 @@ mod tests {
         let adapted = rto.reply_deadline(16 * 1024 * 1024, soft);
         assert!(adapted >= DATA_REPLY_MIN_TIMEOUT);
         assert!(adapted <= DATA_REPLY_MAX_TIMEOUT);
+        // Large soft_ttl (> 3.75s) must never panic in clamp.
+        let huge = rto.reply_deadline(4096, Duration::from_secs(10));
+        assert_eq!(huge, DATA_REPLY_MAX_TIMEOUT);
     }
 }

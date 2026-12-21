@@ -181,8 +181,8 @@ Every commit is appended to the Raft log before it is acknowledged. `--durabilit
 
 | `--durability` | A commit is acknowledged when... | Survives |
 |----------------|----------------------------------|----------|
-| `os` (default) | its log write has completed | the server crashing or being killed |
-| `fsync` | its log write has been flushed to stable storage | that, and power loss or a kernel crash |
+| `fsync` (default) | its log write has been flushed to stable storage | the server crashing, power loss, or a kernel crash |
+| `os` | its log write has completed | the server crashing or being killed |
 
 With `os`, a power failure can lose the last commits that were still in the drive's volatile cache. With `fsync`, commits that arrive together share one flush, so the cost per commit falls as load rises. Raft votes are flushed in both modes.
 

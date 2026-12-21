@@ -615,7 +615,7 @@ async fn sync_dir(io: &IoEngine, dir: &Path, durability: Durability) -> io::Resu
         match io.open(dir, options).await {
             Ok(file) => {
                 if let Err(e) = file.sync_all(Urgency::Critical).await {
-                    let err = io::Error::other(e);
+                    let err = io::Error::from(e);
                     if durability == Durability::Fsync && !is_dir_sync_unsupported(&err) {
                         return Err(err);
                     }
@@ -623,7 +623,7 @@ async fn sync_dir(io: &IoEngine, dir: &Path, durability: Durability) -> io::Resu
                 }
             }
             Err(e) => {
-                let err = io::Error::other(e);
+                let err = io::Error::from(e);
                 if durability == Durability::Fsync && !is_dir_sync_unsupported(&err) {
                     return Err(err);
                 }
@@ -1043,19 +1043,58 @@ async fn read_segment_header(
     Ok(base)
 }
 
-/// Zero `[from .. to)` in bounded `RECOVERY_WINDOW_BYTES` page-aligned writes.
+/// Zero `[from .. to)` in bounded `RECOVERY_WINDOW_BYTES` page-aligned writes
+/// followed by a single `sync_data` barrier.
 async fn zero_tail_range(file: &File, mut from: u64, to: u64) -> io::Result<()> {
+    let mut wrote = false;
     while from < to {
         let span = ((to - from) as usize).min(RECOVERY_WINDOW_BYTES);
         let aligned = AlignedBuffer::round_up(span);
         let mut buf = AlignedBuffer::new(aligned)?;
         buf.zero();
         buf.set_len(aligned);
-        file.write_at_sync(buf, from, Urgency::Critical)
+        file.write_at(buf, from, Urgency::Critical)
             .await
             .map_err(io::Error::other)?;
         from += aligned as u64;
+        wrote = true;
     }
+    if wrote {
+        file.sync_data(Urgency::Critical)
+            .await
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// Append a legacy `KIND_END` record at `end` in a legacy unblocked v1 segment
+/// and flush it to disk before rolling to a new sealed-block segment, so future
+/// restarts see the legacy segment cleanly closed.
+async fn close_legacy_segment(file: &File, seq: u64, end: u64, size: u64) -> io::Result<()> {
+    if end.saturating_add(RECORD_HEADER as u64) > size {
+        return Err(corrupt(format!(
+            "legacy Raft log segment {seq} has no room for closing End record at offset {end}"
+        )));
+    }
+    let page_offset = end - end % PAGE_SIZE as u64;
+    let prefix_len = (end - page_offset) as usize;
+    let prefix = if prefix_len > 0 {
+        read_exact(file, page_offset, prefix_len).await?
+    } else {
+        Vec::new()
+    };
+    let mut rec = Vec::with_capacity(RECORD_HEADER);
+    frame(seq, KIND_END, &[], &mut rec)?;
+    let total = prefix_len + rec.len();
+    let aligned = AlignedBuffer::round_up(total);
+    let mut buf = AlignedBuffer::new(aligned)?;
+    buf.zero();
+    buf.as_mut_slice()[..prefix_len].copy_from_slice(&prefix);
+    buf.as_mut_slice()[prefix_len..total].copy_from_slice(&rec);
+    buf.set_len(aligned);
+    file.write_at_sync(buf, page_offset, Urgency::Critical)
+        .await
+        .map_err(io::Error::other)?;
     Ok(())
 }
 
@@ -1211,20 +1250,27 @@ impl LogStore {
             mem.reserved_offset = scan.end;
             mem.size = size;
             mem.segment_written.insert(seq, scan.end);
-            if last && !scan.ended && !scan.legacy {
-                let page_offset = scan.end;
-                debug_assert!(page_offset.is_multiple_of(PAGE_SIZE as u64));
-                // Zero any non-zero torn-tail pages from `page_offset` onward
-                // in bounded chunks without ever touching sealed pages `< page_offset`.
-                if let Some(dirty_end) = scan.dirty_end {
-                    zero_tail_range(&file, page_offset, dirty_end).await?;
+            if last && !scan.ended {
+                if scan.legacy {
+                    // Close the legacy unblocked v1 segment with a durable End
+                    // record before rolling a fresh sealed-block segment, so
+                    // subsequent restarts see this earlier segment cleanly ended.
+                    close_legacy_segment(&file, seq, scan.end, size).await?;
+                } else {
+                    let page_offset = scan.end;
+                    debug_assert!(page_offset.is_multiple_of(PAGE_SIZE as u64));
+                    // Zero any non-zero torn-tail pages from `page_offset` onward
+                    // in bounded chunks without ever touching sealed pages `< page_offset`.
+                    if let Some(dirty_end) = scan.dirty_end {
+                        zero_tail_range(&file, page_offset, dirty_end).await?;
+                    }
+                    tail = Some(WriterTail {
+                        file,
+                        seq,
+                        page_offset,
+                        next_block_seq: scan.next_block_seq,
+                    });
                 }
-                tail = Some(WriterTail {
-                    file,
-                    seq,
-                    page_offset,
-                    next_block_seq: scan.next_block_seq,
-                });
             }
         }
 
@@ -1941,6 +1987,42 @@ impl LogStore {
     /// Configured target size of each standard WAL segment file.
     pub fn segment_bytes(&self) -> u64 {
         self.shared.writer.config.segment_bytes
+    }
+
+    /// Uncheckpointed WAL bytes on disk above `checkpoint_index`, accounting
+    /// for 4 KiB page-aligned sealed blocks so low-concurrency small writes in
+    /// clustered mode trigger checkpoints before reaching the hard disk cap.
+    pub fn uncheckpointed_disk_bytes(&self, checkpoint_index: u64) -> u64 {
+        let mem = self.shared.mem.lock();
+        let mut payload_uncheckpointed: u64 = 0;
+        let mut first_uncheckpointed_seq: Option<u64> = None;
+        for slot in &mem.slots {
+            if slot.log_id.index() > checkpoint_index {
+                payload_uncheckpointed = payload_uncheckpointed
+                    .saturating_add(RECORD_HEADER as u64 + u64::from(slot.len));
+                first_uncheckpointed_seq.get_or_insert(slot.seq);
+            }
+        }
+        let Some(first_seq) = first_uncheckpointed_seq else {
+            return 0;
+        };
+        let mut disk_uncheckpointed: u64 = 0;
+        for (&seq, &size) in &mem.segment_sizes {
+            if seq < first_seq {
+                continue;
+            }
+            if seq == mem.seq {
+                let written = mem
+                    .segment_written
+                    .get(&seq)
+                    .copied()
+                    .unwrap_or(HEADER_SIZE as u64);
+                disk_uncheckpointed = disk_uncheckpointed.saturating_add(written);
+            } else {
+                disk_uncheckpointed = disk_uncheckpointed.saturating_add(size);
+            }
+        }
+        disk_uncheckpointed.max(payload_uncheckpointed)
     }
 
     /// Partition framed entry bytes across a checkpoint index: returns

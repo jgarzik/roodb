@@ -1123,3 +1123,55 @@ async fn streaming_recovery_bounds_cache_and_coalesces_replay_reads() {
     );
     reopened.close().await;
 }
+
+/// Opening a legacy unblocked format-v1 segment (without trailing KIND_END)
+/// closes it with a durable KIND_END before rolling to a sealed-block segment,
+/// so subsequent restarts reopen cleanly.
+#[tokio::test]
+async fn legacy_unblocked_v1_segment_closes_cleanly_and_reopens_twice() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = config(dir.path(), Durability::Fsync);
+
+    // First create a valid segment header by opening & closing an empty store,
+    // then hand-write a legacy unblocked v1 record directly at offset PAGE_SIZE.
+    {
+        let store = LogStore::open(io(), cfg.clone()).await.unwrap();
+        store.close().await;
+    }
+    let seg_path = dir.path().join(&segment_files(dir.path())[0]);
+    let mut raw = std::fs::read(&seg_path).unwrap();
+    let e0 = entry_sized(0, 128);
+    let payload = bincode::serialize(&e0).unwrap();
+    let seq = 1u64;
+    let kind = 1u8; // KIND_ENTRY
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&seq.to_le_bytes());
+    hasher.update(&[kind]);
+    hasher.update(&payload);
+    let crc = hasher.finalize();
+
+    let mut pos = PAGE_SIZE;
+    raw[pos..pos + 4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    raw[pos + 4..pos + 8].copy_from_slice(&crc.to_le_bytes());
+    raw[pos + 8] = kind;
+    pos += 9;
+    raw[pos..pos + payload.len()].copy_from_slice(&payload);
+    std::fs::write(&seg_path, &raw).unwrap();
+
+    // First open upgrades by closing legacy segment 1 and rolling segment 2.
+    {
+        let mut store = LogStore::open(io(), cfg.clone()).await.unwrap();
+        assert_eq!(read(&mut store, 0..10).await, vec![e0.clone()]);
+        append(&mut store, vec![entry_sized(1, 128)]).await;
+        store.close().await;
+    }
+    assert_eq!(segment_files(dir.path()).len(), 2);
+
+    // Second open MUST succeed with both segment 1 (legacy, now closed) and
+    // segment 2 (sealed-block) replaying intact.
+    {
+        let mut store = LogStore::open(io(), cfg).await.unwrap();
+        assert_eq!(read(&mut store, 0..10).await, vec![e0, entry_sized(1, 128)]);
+        store.close().await;
+    }
+}
