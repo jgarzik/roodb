@@ -100,6 +100,12 @@ pub struct RaftNode {
     xa_registry: Arc<crate::txn::XaRegistry>,
     /// Log size, in bytes, above which a checkpoint is requested.
     log_budget: Arc<AtomicU64>,
+    /// Optional explicit byte budget for clustered replication history behind
+    /// the checkpoint (`0` derives `log_budget.max(2 * segment_bytes)`).
+    retention_budget: Arc<AtomicU64>,
+    /// Optional explicit hard WAL disk-capacity cap (`0` derives
+    /// `4 * max(log_budget, segment_bytes)`).
+    hard_log_limit: Arc<AtomicU64>,
     /// Maximum encoded size of a single transaction proposal.
     max_tx_bytes: Arc<AtomicU64>,
     /// Byte-bounded admission semaphore for in-flight client data proposals.
@@ -189,17 +195,23 @@ fn client_write_error(
     RaftNodeError::Raft(error.to_string())
 }
 
-/// How often the log size is looked at.
+/// How often the checkpoint/retention controller evaluates WAL pressure.
 const CHECKPOINT_POLL: Duration = Duration::from_millis(250);
 
-/// How long to wait for a requested checkpoint to shrink the log before
-/// asking again.
+/// How long to wait for a requested checkpoint to advance before retrying.
 const CHECKPOINT_RETRY: Duration = Duration::from_secs(5);
 
-/// How many applied log entries to retain behind a snapshot once other
-/// nodes have joined the cluster, so a secondary that is briefly offline
-/// catches up via incremental log replication instead of a full snapshot.
-const CLUSTER_LOG_TAIL_ENTRIES: u64 = 1000;
+/// Maximum time between periodic checkpoints when uncheckpointed WAL exceeds
+/// `CHECKPOINT_MIN_TIME_BYTES`, bounding restart replay duration even under
+/// slow write rates.
+const CHECKPOINT_MAX_INTERVAL: Duration = Duration::from_secs(60);
+
+/// Minimum uncheckpointed WAL bytes before time-based checkpointing fires.
+const CHECKPOINT_MIN_TIME_BYTES: u64 = 1024 * 1024;
+
+/// How long `propose_changes` waits for emergency WAL reclamation when disk
+/// usage exceeds the hard operational limit before rejecting data writes.
+const DISK_ADMISSION_WAIT: Duration = Duration::from_secs(2);
 
 /// Smallest range of row IDs reserved at a time.
 const ROW_ID_MIN_BLOCK: u64 = 1 << 16;
@@ -258,29 +270,65 @@ async fn row_id_task(raft: Raft) {
     }
 }
 
-/// Ask for a checkpoint whenever the log outgrows its budget.
+fn effective_retention_budget(log_budget: u64, retention_override: u64, segment_bytes: u64) -> u64 {
+    if retention_override > 0 {
+        retention_override
+    } else {
+        log_budget.max(segment_bytes.saturating_mul(2))
+    }
+}
+
+fn effective_hard_log_limit(log_budget: u64, hard_override: u64, segment_bytes: u64) -> u64 {
+    if hard_override > 0 {
+        hard_override
+    } else {
+        log_budget.max(segment_bytes).saturating_mul(4)
+    }
+}
+
+/// Separate checkpoint, replication-retention, and disk-protection controller.
 ///
-/// A checkpoint flushes the state machine and tells openraft the position
-/// that is now on disk; openraft then purges the log according to
-/// `CLUSTER_LOG_TAIL_ENTRIES`. While this node is alone (`alone == true`)
-/// there are no followers to catch up, so the task also purges all the way
-/// to the snapshot to keep single-node disk usage within the budget. Once
-/// other nodes join (`alone == false`), only the snapshot is triggered so
-/// openraft retains up to `CLUSTER_LOG_TAIL_ENTRIES` behind it.
+/// 1. **Checkpoint policy:** triggers an LSM flush / OpenRaft snapshot when
+///    uncheckpointed WAL bytes exceed `log_budget`, when elapsed time exceeds
+///    `CHECKPOINT_MAX_INTERVAL` with at least `CHECKPOINT_MIN_TIME_BYTES`
+///    uncheckpointed, or when total WAL disk bytes exceed the hard limit.
+///    Retained replication history behind the checkpoint never triggers
+///    redundant checkpoints.
+/// 2. **Retention policy:** while `alone`, purges all the way to the durable
+///    checkpoint. In a cluster, retains up to `retention_budget` bytes behind
+///    the checkpoint (permitting incremental catch-up for briefly offline
+///    followers regardless of entry size) and purges older history so large
+///    entries cannot blow past the disk budget.
+/// 3. **Disk protection:** if total WAL disk bytes exceed `hard_log_limit`,
+///    purges up to the durable checkpoint so lagging followers catch up via
+///    snapshot transfer instead of exhausting disk space.
 async fn checkpoint_task(
     raft: Raft,
     log: LogStore,
     budget: Arc<AtomicU64>,
+    retention_budget: Arc<AtomicU64>,
+    hard_log_limit: Arc<AtomicU64>,
     alone: Arc<AtomicBool>,
     metrics: Arc<RaftMetrics>,
 ) {
     use openraft::async_runtime::WatchReceiver;
 
+    let mut last_checkpoint = tokio::time::Instant::now();
     loop {
         tokio::time::sleep(CHECKPOINT_POLL).await;
-        if log.disk_bytes() <= budget.load(Ordering::Relaxed) {
-            continue;
-        }
+        let log_budget = budget.load(Ordering::Relaxed);
+        let segment_bytes = log.segment_bytes();
+        let ret_budget = effective_retention_budget(
+            log_budget,
+            retention_budget.load(Ordering::Relaxed),
+            segment_bytes,
+        );
+        let hard_limit = effective_hard_log_limit(
+            log_budget,
+            hard_log_limit.load(Ordering::Relaxed),
+            segment_bytes,
+        );
+
         let (applied_idx, snap_idx, purged_idx) = {
             let m = raft.metrics();
             let m = m.borrow_watched();
@@ -290,16 +338,21 @@ async fn checkpoint_task(
                 m.purged.map_or(0, |id| id.index),
             )
         };
+        let disk_bytes = log.disk_bytes();
+        let (_retained_bytes, uncheckpointed_bytes) = log.entry_bytes_split(snap_idx);
+        let over_hard_limit = disk_bytes > hard_limit;
         let is_alone = alone.load(Ordering::SeqCst);
-        let need_snapshot = applied_idx > snap_idx;
-        let need_solo_purge = is_alone && applied_idx.max(snap_idx) > purged_idx;
-        if !need_snapshot && !need_solo_purge {
-            continue;
-        }
+
+        // Policy 1: Checkpoint trigger (uncheckpointed bytes, time, or hard cap).
+        let uncheckpointed_exceeds =
+            uncheckpointed_bytes > log_budget || (is_alone && disk_bytes > log_budget);
+        let time_due = last_checkpoint.elapsed() >= CHECKPOINT_MAX_INTERVAL
+            && uncheckpointed_bytes >= CHECKPOINT_MIN_TIME_BYTES;
+        let need_snapshot =
+            applied_idx > snap_idx && (uncheckpointed_exceeds || time_due || over_hard_limit);
 
         if need_snapshot {
             if raft.trigger().snapshot().await.is_err() {
-                // Raft has shut down.
                 return;
             }
             let deadline = tokio::time::Instant::now() + CHECKPOINT_RETRY;
@@ -313,36 +366,40 @@ async fn checkpoint_task(
                     metrics
                         .checkpoints_completed
                         .fetch_add(1, Ordering::Relaxed);
+                    last_checkpoint = tokio::time::Instant::now();
                     break;
                 }
                 tokio::time::sleep(CHECKPOINT_POLL).await;
             }
         }
 
-        if alone.load(Ordering::SeqCst) {
-            let (cur_snap, cur_purged) = {
-                let m = raft.metrics();
-                let m = m.borrow_watched();
-                (
-                    m.snapshot.map_or(0, |id| id.index),
-                    m.purged.map_or(0, |id| id.index),
-                )
-            };
-            if cur_snap > cur_purged {
-                if raft.trigger().purge_log(cur_snap).await.is_err() {
+        // Policy 2 & 3: Byte-aware replication retention & hard disk cap.
+        let (cur_snap, cur_purged) = {
+            let m = raft.metrics();
+            let m = m.borrow_watched();
+            (
+                m.snapshot.map_or(0, |id| id.index),
+                m.purged.map_or(0, |id| id.index),
+            )
+        };
+        let purge_target = if cur_snap == 0 {
+            None
+        } else if alone.load(Ordering::SeqCst) || log.disk_bytes() > hard_limit {
+            Some(cur_snap)
+        } else {
+            log.purge_index_for_byte_budget(cur_snap, ret_budget)
+        };
+
+        if let Some(target) = purge_target {
+            if target > cur_purged {
+                if raft.trigger().purge_log(target).await.is_err() {
                     return;
                 }
                 metrics.purges_completed.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        // Give the checkpoint and the purge that follows time to take effect.
-        let deadline = tokio::time::Instant::now() + CHECKPOINT_RETRY;
-        while log.disk_bytes() > budget.load(Ordering::Relaxed)
-            && tokio::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(CHECKPOINT_POLL).await;
-        }
+        let _ = purged_idx;
     }
 }
 
@@ -377,13 +434,11 @@ impl RaftNode {
                 // leave the log over its budget whenever entries are large:
                 // few of them fill the budget, and too few to purge.
                 purge_batch_size: 1,
-                // Checkpoints are requested by log size (see `checkpoint_task`),
-                // not by entry count. Retain `CLUSTER_LOG_TAIL_ENTRIES` by
-                // default so that once secondaries join, node 1 does not keep
-                // purging its entire log on every checkpoint; while alone,
-                // `checkpoint_task` explicitly purges up to the snapshot.
+                // Checkpoints and retention are driven by byte budgets in
+                // `checkpoint_task` via `trigger().snapshot()` and
+                // `trigger().purge_log(index)`, not by OpenRaft's entry count.
                 snapshot_policy: SnapshotPolicy::Never,
-                max_in_snapshot_log_to_keep: CLUSTER_LOG_TAIL_ENTRIES,
+                max_in_snapshot_log_to_keep: u64::MAX,
                 ..Default::default()
             }
         } else {
@@ -394,7 +449,7 @@ impl RaftNode {
                 heartbeat_interval: 50,
                 purge_batch_size: 1,
                 snapshot_policy: SnapshotPolicy::Never,
-                max_in_snapshot_log_to_keep: CLUSTER_LOG_TAIL_ENTRIES,
+                max_in_snapshot_log_to_keep: u64::MAX,
                 ..Default::default()
             }
         };
@@ -462,12 +517,16 @@ impl RaftNode {
         let alone = Arc::new(AtomicBool::new(alone));
 
         let log_budget = Arc::new(AtomicU64::new(DEFAULT_LOG_BUDGET_BYTES));
+        let retention_budget = Arc::new(AtomicU64::new(0));
+        let hard_log_limit = Arc::new(AtomicU64::new(0));
         let max_tx_bytes = Arc::new(AtomicU64::new(DEFAULT_MAX_TX_BYTES));
         let proposal_budget = Arc::new(tokio::sync::Semaphore::new(DEFAULT_PROPOSAL_BUDGET_BYTES));
         let checkpointer = tokio::spawn(checkpoint_task(
             raft.clone(),
             log_store.clone(),
             log_budget.clone(),
+            retention_budget.clone(),
+            hard_log_limit.clone(),
             alone.clone(),
             metrics.clone(),
         ));
@@ -503,6 +562,8 @@ impl RaftNode {
             acl_store,
             xa_registry,
             log_budget,
+            retention_budget,
+            hard_log_limit,
             max_tx_bytes,
             proposal_budget,
             checkpointer,
@@ -532,9 +593,21 @@ impl RaftNode {
         self.xa_registry.clone()
     }
 
-    /// Change how much log may accumulate before a checkpoint is requested.
+    /// Change how much uncheckpointed log may accumulate before a checkpoint
+    /// is requested.
     pub fn set_log_budget(&self, bytes: u64) {
         self.log_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Override the clustered replication-history retention byte budget
+    /// (`0` restores automatic derivation from `log_budget` and segment size).
+    pub fn set_retention_budget(&self, bytes: u64) {
+        self.retention_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Override the hard WAL disk-capacity cap (`0` restores automatic 4x cap).
+    pub fn set_hard_log_limit(&self, bytes: u64) {
+        self.hard_log_limit.store(bytes, Ordering::Relaxed);
     }
 
     /// Change the maximum encoded size accepted for a single transaction.
@@ -1356,6 +1429,7 @@ impl RaftNode {
         if !self.raft.is_leader() {
             return Err(RaftNodeError::Raft(NOT_PRIMARY.to_string()));
         }
+        self.enforce_wal_disk_limit().await?;
         let cmd = Command::DataChange(changeset);
         let encoded_bytes = self.check_proposal_size(&cmd)?;
         let permits = (encoded_bytes as usize).clamp(1, DEFAULT_PROPOSAL_BUDGET_BYTES) as u32;
@@ -1380,6 +1454,33 @@ impl RaftNode {
             CommandResponse::Ok(_) => Ok(()),
             CommandResponse::Error(msg) => Err(RaftNodeError::Raft(msg)),
         }
+    }
+
+    /// Apply admission control if WAL disk usage exceeds the hard operational
+    /// limit and background reclamation cannot free enough space in time.
+    async fn enforce_wal_disk_limit(&self) -> Result<(), RaftNodeError> {
+        let hard_limit = effective_hard_log_limit(
+            self.log_budget.load(Ordering::Relaxed),
+            self.hard_log_limit.load(Ordering::Relaxed),
+            self.log_store.segment_bytes(),
+        );
+        if self.log_store.disk_bytes() <= hard_limit {
+            return Ok(());
+        }
+        let deadline = tokio::time::Instant::now() + DISK_ADMISSION_WAIT;
+        while self.log_store.disk_bytes() > hard_limit {
+            if tokio::time::Instant::now() >= deadline {
+                let disk = self.log_store.disk_bytes();
+                self.metrics
+                    .proposals_rejected
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(RaftNodeError::Raft(format!(
+                    "WAL disk usage ({disk} bytes) exceeds hard operational limit ({hard_limit} bytes)"
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        Ok(())
     }
 
     /// Enforce representable WAL framing and configured max transaction size

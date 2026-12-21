@@ -2116,3 +2116,183 @@ async fn test_large_transaction_replication_without_timeouts() {
     node2.shutdown().await.unwrap();
     node3.shutdown().await.unwrap();
 }
+
+/// Byte-aware retention purges large entries as soon as retained history
+/// exceeds the byte budget (even with far fewer than 1,000 entries), allowing
+/// a lagging follower to catch up via snapshot while bounding disk usage.
+#[tokio::test]
+#[serial_test::serial]
+async fn byte_aware_retention_purges_large_entries_and_enforces_hard_cap() {
+    use openraft::async_runtime::WatchReceiver;
+    use openraft::storage::RaftLogStorage;
+    use roodb::io::PAGE_SIZE;
+
+    let (tls1, tls2, tls3, _certs) = generate_cluster_tls_configs();
+    let base_port = test_port(15620);
+    let addr1: SocketAddr = format!("127.0.0.1:{base_port}").parse().unwrap();
+    let addr2: SocketAddr = format!("127.0.0.1:{}", base_port + 1).parse().unwrap();
+    let addr3: SocketAddr = format!("127.0.0.1:{}", base_port + 2).parse().unwrap();
+
+    let io = IoEngine::new(IoBackend::from_env().unwrap()).unwrap();
+    let segment_bytes = 64 * PAGE_SIZE as u64; // 256 KiB
+    let budget = 2 * segment_bytes; // 512 KiB
+
+    let path1 = crate::test_utils::cleanup::scratch_dir("byte_ret_n1");
+    let path2 = crate::test_utils::cleanup::scratch_dir("byte_ret_n2");
+    let path3 = crate::test_utils::cleanup::scratch_dir("byte_ret_n3");
+
+    let open_node_stores = |io: IoEngine, path: &std::path::PathBuf| {
+        let path = path.clone();
+        async move {
+            let log = LogStore::open(
+                io.clone(),
+                LogStoreConfig {
+                    segment_bytes,
+                    ..LogStoreConfig::for_data_dir(&path, Durability::Os)
+                },
+            )
+            .await
+            .unwrap();
+            let storage: Arc<dyn StorageEngine> = Arc::new(
+                LsmEngine::open(
+                    io,
+                    LsmConfig {
+                        dir: path,
+                        ..Default::default()
+                    },
+                )
+                .await
+                .unwrap(),
+            );
+            (storage, log)
+        }
+    };
+
+    let (storage1, mut log1) = open_node_stores(io.clone(), &path1).await;
+    let mut node1 = RaftNode::new(
+        1,
+        addr1,
+        tls1,
+        storage1,
+        test_catalog(),
+        log1.clone(),
+        false,
+    )
+    .await
+    .unwrap();
+    node1.set_log_budget(budget);
+    node1.set_retention_budget(budget);
+
+    let (storage2, log2) = open_node_stores(io.clone(), &path2).await;
+    let mut node2 = RaftNode::new(2, addr2, tls2, storage2, test_catalog(), log2, false)
+        .await
+        .unwrap();
+    node2.set_log_budget(budget);
+    node2.set_retention_budget(budget);
+
+    let (storage3, log3) = open_node_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        3,
+        addr3,
+        tls3.clone(),
+        storage3,
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+
+    node1.start_rpc_server().await.unwrap();
+    node2.start_rpc_server().await.unwrap();
+    node3.start_rpc_server().await.unwrap();
+
+    node1
+        .bootstrap_cluster(vec![(1, addr1), (2, addr2), (3, addr3)])
+        .await
+        .unwrap();
+    assert!(wait_for_leader(&[&node1, &node2, &node3], 15_000)
+        .await
+        .is_some());
+
+    // Take node 3 offline, then write ONLY 25 large (~128 KiB) entries (~3.2 MiB).
+    // With entry-count retention (1,000 entries), none of these would ever purge.
+    node3.shutdown().await.unwrap();
+    drop(node3);
+
+    let before_idx = node1
+        .raft()
+        .metrics()
+        .borrow_watched()
+        .last_applied
+        .map_or(0, |id| id.index);
+
+    let payload = vec![0xCDu8; 128 * 1024];
+    for i in 0..25u64 {
+        let key = format!("big_ret_{i:04}").into_bytes();
+        propose_on_leader(&[&node1, &node2], insert_change(&key, &payload), 30_000)
+            .await
+            .unwrap();
+    }
+
+    // Wait for byte-aware retention to checkpoint AND purge past `before_idx`.
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let state = log1.get_log_state().await.unwrap();
+        let purged = state.last_purged_log_id.map_or(0, |id| id.index);
+        if purged > before_idx {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "byte-aware retention did not purge 25 large entries (purged={purged}, before={before_idx}, disk={})",
+            log1.disk_bytes()
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    // Bring node 3 back: it must catch up via snapshot transfer and hold all 25 rows.
+    let (storage3, log3) = open_node_stores(io.clone(), &path3).await;
+    let mut node3 = RaftNode::new(
+        3,
+        addr3,
+        tls3,
+        storage3.clone(),
+        test_catalog(),
+        log3,
+        false,
+    )
+    .await
+    .unwrap();
+    node3.start_rpc_server().await.unwrap();
+    node3.wait_until_ready().await.unwrap();
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while stored_row(&storage3, b"big_ret_0024").await.is_none() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "node 3 did not catch up via snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(stored_row(&storage3, b"big_ret_0000").await, Some(payload));
+
+    // Verify hard disk-capacity admission control rejects writes when over cap.
+    let leader = wait_for_leader(&[&node1, &node2, &node3], 10_000)
+        .await
+        .unwrap();
+    leader.set_hard_log_limit(1);
+    let err = leader
+        .propose_changes(insert_change(b"over_cap", b"v"))
+        .await
+        .expect_err("write over hard WAL limit must be rejected");
+    assert!(
+        err.to_string().contains("hard operational limit"),
+        "unexpected error: {err}"
+    );
+    leader.set_hard_log_limit(0);
+
+    node3.shutdown().await.unwrap();
+    node2.shutdown().await.unwrap();
+    node1.shutdown().await.unwrap();
+}

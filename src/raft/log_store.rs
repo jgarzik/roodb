@@ -1687,6 +1687,11 @@ impl LogStore {
         }
     }
 
+    /// Configured target size of each standard WAL segment file.
+    pub fn segment_bytes(&self) -> u64 {
+        self.shared.writer.config.segment_bytes
+    }
+
     /// Partition framed entry bytes across a checkpoint index: returns
     /// `(retained_upto_index, uncheckpointed_after_index)`.
     pub fn entry_bytes_split(&self, checkpoint_index: u64) -> (u64, u64) {
@@ -1702,6 +1707,62 @@ impl LogStore {
             }
         }
         (retained, uncheckpointed)
+    }
+
+    /// Compute the highest log index `<= snap_index` eligible to purge so that
+    /// replication history behind `snap_index` stays within `retention_budget`
+    /// bytes (accounting for both framed entry payloads and closed segment
+    /// disk footprints). Returns `None` when the retained tail fits within the
+    /// budget.
+    pub fn purge_index_for_byte_budget(
+        &self,
+        snap_index: u64,
+        retention_budget: u64,
+    ) -> Option<u64> {
+        let mem = self.shared.mem.lock();
+        let mut kept_payload: u64 = 0;
+        let mut payload_purge: Option<u64> = None;
+        for slot in mem.slots.iter().rev() {
+            let idx = slot.log_id.index();
+            if idx > snap_index {
+                continue;
+            }
+            let framed = RECORD_HEADER as u64 + u64::from(slot.len);
+            kept_payload = kept_payload.saturating_add(framed);
+            if kept_payload > retention_budget {
+                payload_purge = Some(idx);
+                break;
+            }
+        }
+
+        // Also account for closed segments whose page-aligned disk footprint
+        // exceeds the retention budget even when individual payloads are small.
+        let mut kept_disk: u64 = 0;
+        let mut disk_purge: Option<u64> = None;
+        for (&seq, &last_idx) in mem.segment_last_index.iter().rev() {
+            if seq >= mem.seq {
+                continue;
+            }
+            let Some(last_idx) = last_idx else {
+                continue;
+            };
+            if last_idx > snap_index {
+                continue;
+            }
+            let seg_size = mem.segment_sizes.get(&seq).copied().unwrap_or(0);
+            kept_disk = kept_disk.saturating_add(seg_size);
+            if kept_disk > retention_budget {
+                disk_purge = Some(last_idx);
+                break;
+            }
+        }
+
+        match (payload_purge, disk_purge) {
+            (Some(a), Some(b)) => Some(a.max(b).min(snap_index)),
+            (Some(a), None) => Some(a.min(snap_index)),
+            (None, Some(b)) => Some(b.min(snap_index)),
+            (None, None) => None,
+        }
     }
 
     fn disk_bytes_locked(mem: &Mem) -> u64 {
