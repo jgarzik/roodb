@@ -14,7 +14,7 @@ use super::binary::encode_binary_row_with_charset;
 use super::handshake::status_flags;
 use super::packet::MAX_PACKET_SIZE;
 use super::resultset::{
-    encode_column_count, encode_eof_ok_packet, encode_eof_packet, encode_err_packet,
+    encode_column_count, encode_eof_ok_packet, encode_eof_packet, encode_err_packet_with_charset,
     encode_ok_packet_with_info, encode_text_row, encode_text_row_with_columns_and_charset,
     ColumnDefinition41,
 };
@@ -213,13 +213,38 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
             let tbl = tables.get(i).map(String::as_str).unwrap_or("");
             let mut def = ColumnDefinition41::from_output_column(col, tbl, schema);
             if def.character_set != crate::collation::CollationId::Binary.id() {
-                if let Some(cs) = self.result_charset {
-                    if col.collation.charset() != cs {
-                        def.character_set = cs.default_collation().id();
+                // Only advertise a charset in ColumnDefinition41 when the wire bytes
+                // are actually encoded in that charset (`cp932`, `latin1`, or UTF-8
+                // compatible). For unsupported `character_set_results` (e.g. cp1251,
+                // utf16), row bytes are UTF-8, so keep a UTF-8 collation in metadata.
+                match self.result_charset {
+                    Some(
+                        cs @ (crate::collation::CharsetId::Cp932
+                        | crate::collation::CharsetId::Latin1
+                        | crate::collation::CharsetId::Utf8mb4
+                        | crate::collation::CharsetId::Utf8mb3
+                        | crate::collation::CharsetId::Ascii),
+                    ) => {
+                        if col.collation.charset() != cs {
+                            def.character_set = cs.default_collation().id();
+                        }
                     }
+                    Some(_)
+                        if !matches!(
+                            col.collation.charset(),
+                            crate::collation::CharsetId::Utf8mb4
+                                | crate::collation::CharsetId::Utf8mb3
+                                | crate::collation::CharsetId::Ascii
+                        ) =>
+                    {
+                        def.character_set = crate::collation::CharsetId::Utf8mb4
+                            .default_collation()
+                            .id();
+                    }
+                    _ => {}
                 }
             }
-            self.packet(&def.encode());
+            self.packet(&def.encode_with_charset(self.result_charset));
         }
         if !self.deprecate_eof {
             let eof = encode_eof_packet(0, Self::status_bits(Status::AUTOCOMMIT, false));
@@ -289,10 +314,11 @@ impl<W: AsyncWrite + Unpin + Send + Sync + 'static> ResponseSink for RooDbSink<W
 
     fn error(&mut self, error: &QueryError) {
         self.emit_pending(true);
-        self.packet(&encode_err_packet(
+        self.packet(&encode_err_packet_with_charset(
             error.code,
             &error.sqlstate,
             &error.message,
+            self.result_charset,
         ));
     }
 
@@ -335,5 +361,29 @@ mod tests {
             RooDbSink::<tokio::io::Sink>::status_bits(Status::AUTOCOMMIT, false),
             status_flags::SERVER_STATUS_AUTOCOMMIT
         );
+    }
+
+    #[test]
+    fn unsupported_result_charset_does_not_mislabel_utf8_metadata() {
+        use crate::catalog::DataType;
+        use crate::collation::{CharsetId, CollationId};
+        let mut sink = RooDbSink::new(tokio::io::sink());
+        sink.set_result_charset(Some(CharsetId::Cp1251));
+        let col = OutputColumn {
+            id: 0,
+            name: "c".to_string(),
+            data_type: DataType::Varchar(20),
+            nullable: true,
+            collation: CollationId::Utf8mb40900AiCi,
+            type_meta: Default::default(),
+        };
+        sink.begin_result_set(&[col], "test");
+        // Verify cp1251_general_ci (51) is NOT advertised for UTF-8 bytes.
+        let cp1251_id = CollationId::Cp1251GeneralCi.id().to_le_bytes();
+        let utf8mb4_id = CollationId::Utf8mb40900AiCi.id().to_le_bytes();
+        // ColumnDefinition41 packet sits after the 5-byte column count packet.
+        let col_pkt = &sink.buf[9..];
+        assert!(col_pkt.windows(2).any(|w| w == utf8mb4_id));
+        assert!(!col_pkt.windows(2).any(|w| w == cp1251_id));
     }
 }

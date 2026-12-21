@@ -7919,6 +7919,7 @@ impl<'a> Resolver<'a> {
                         | crate::collation::CharsetId::Utf16
                         | crate::collation::CharsetId::Utf16le
                         | crate::collation::CharsetId::Utf32
+                        | crate::collation::CharsetId::Cp932
                 ) {
                     if let ResolvedExpr::Literal(Literal::Blob(ref b)) = inner {
                         let s = match cs {
@@ -7968,6 +7969,10 @@ impl<'a> Resolver<'a> {
                                 }
                                 out
                             }
+                            crate::collation::CharsetId::Cp932 => encoding_rs::SHIFT_JIS
+                                .decode_without_bom_handling(b)
+                                .0
+                                .into_owned(),
                             _ => unreachable!(),
                         };
                         ResolvedExpr::Literal(Literal::String(s))

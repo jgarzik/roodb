@@ -1629,6 +1629,12 @@ fn coerce_string(
         Datum::Bytes(b) if is_single_byte_charset(collation.charset()) => {
             b.into_iter().map(char::from).collect()
         }
+        Datum::Bytes(b) if collation.charset() == crate::collation::CharsetId::Cp932 => {
+            encoding_rs::SHIFT_JIS
+                .decode_without_bom_handling(&b)
+                .0
+                .into_owned()
+        }
         Datum::Bytes(b) => String::from_utf8_lossy(&b).into_owned(),
         Datum::Bool(b) => if b { "1" } else { "0" }.to_string(),
         other => other.to_display_string(),
@@ -3370,5 +3376,13 @@ mod tests {
         let res_byte =
             coerce_for_column_def(Datum::Bytes(vec![0x80]), &char_col, strict_ctx()).unwrap();
         assert_eq!(res_byte.value, Datum::String("\u{0080}".into()));
+
+        // CP932 hex/binary bytes (0x82A0 = 'あ') decode via Shift-JIS instead of U+FFFD.
+        let cp932_col =
+            ColumnDef::new("c_jp", DataType::Varchar(10)).collation(CollationId::Cp932JapaneseCi);
+        let res_jp =
+            coerce_for_column_def(Datum::Bytes(vec![0x82, 0xA0]), &cp932_col, strict_ctx())
+                .unwrap();
+        assert_eq!(res_jp.value, Datum::String("あ".into()));
     }
 }

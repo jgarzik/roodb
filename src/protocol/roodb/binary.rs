@@ -50,25 +50,41 @@ pub fn encode_binary_row_with_charset(
             buf[bitmap_start + byte_idx] |= 1 << bit_idx;
         } else {
             let col = columns.get(i);
-            if let Datum::String(s) = datum {
-                let is_binary_col =
-                    col.is_some_and(|c| c.collation == crate::collation::CollationId::Binary);
-                if !is_binary_col {
-                    let effective_cs = match result_charset {
-                        Some(cs) => Some(cs),
-                        None => col.map(|c| c.collation.charset()),
-                    };
+            match datum {
+                Datum::String(s) => {
+                    let is_binary_col =
+                        col.is_some_and(|c| c.collation == crate::collation::CollationId::Binary);
+                    if !is_binary_col {
+                        let effective_cs = match result_charset {
+                            Some(cs) => Some(cs),
+                            None => col.map(|c| c.collation.charset()),
+                        };
+                        if let Some(
+                            cs @ (crate::collation::CharsetId::Cp932
+                            | crate::collation::CharsetId::Latin1),
+                        ) = effective_cs
+                        {
+                            let encoded = cs.encode_wire_str(s);
+                            buf.extend_from_slice(&encode_length_encoded_int(encoded.len() as u64));
+                            buf.extend_from_slice(&encoded);
+                            continue;
+                        }
+                    }
+                }
+                Datum::Json(v) => {
                     if let Some(
                         cs @ (crate::collation::CharsetId::Cp932
                         | crate::collation::CharsetId::Latin1),
-                    ) = effective_cs
+                    ) = result_charset
                     {
-                        let encoded = cs.encode_wire_str(s);
+                        let json_text = crate::executor::json::format_mysql_json(v);
+                        let encoded = cs.encode_wire_str(&json_text);
                         buf.extend_from_slice(&encode_length_encoded_int(encoded.len() as u64));
                         buf.extend_from_slice(&encoded);
                         continue;
                     }
                 }
+                _ => {}
             }
             let dt = col.map(|c| &c.data_type).unwrap_or(&DataType::Varchar(255));
             buf.extend_from_slice(&datum_to_binary(datum, dt));

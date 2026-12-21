@@ -80,22 +80,47 @@ impl ColumnDefinition41 {
         }
     }
 
-    /// Encode the column definition packet
+    /// Encode the column definition packet (UTF-8 metadata strings).
     pub fn encode(&self) -> Vec<u8> {
+        self.encode_with_charset(None)
+    }
+
+    /// Encode the column definition packet, transcoding metadata strings
+    /// (`catalog`, `schema`, `table`, `org_table`, `name`, `org_name`) when
+    /// `result_charset` is an actively transcoded wire charset (`cp932` / `latin1`).
+    pub fn encode_with_charset(
+        &self,
+        result_charset: Option<crate::collation::CharsetId>,
+    ) -> Vec<u8> {
+        let transcode_cs = result_charset.filter(|cs| {
+            matches!(
+                cs,
+                crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1
+            )
+        });
+        let enc_str = |s: &str| -> Vec<u8> {
+            match transcode_cs {
+                Some(cs) => {
+                    let bytes = cs.encode_wire_str(s);
+                    super::packet::encode_length_encoded_bytes(&bytes)
+                }
+                None => encode_length_encoded_string(s),
+            }
+        };
         let mut buf = Vec::with_capacity(128);
 
         // catalog
-        buf.extend_from_slice(&encode_length_encoded_string(&self.catalog));
+        buf.extend_from_slice(&enc_str(&self.catalog));
         // schema
-        buf.extend_from_slice(&encode_length_encoded_string(&self.schema));
+        buf.extend_from_slice(&enc_str(&self.schema));
         // table
-        buf.extend_from_slice(&encode_length_encoded_string(&self.table));
+        buf.extend_from_slice(&enc_str(&self.table));
         // org_table
-        buf.extend_from_slice(&encode_length_encoded_string(&self.org_table));
+        buf.extend_from_slice(&enc_str(&self.org_table));
         // name
-        buf.extend_from_slice(&encode_length_encoded_string(&self.name));
+        buf.extend_from_slice(&enc_str(&self.name));
         // org_name
-        buf.extend_from_slice(&encode_length_encoded_string(&self.org_name));
+        buf.extend_from_slice(&enc_str(&self.org_name));
 
         // Length of fixed-length fields (0x0c = 12)
         buf.push(0x0c);
@@ -194,9 +219,26 @@ pub fn encode_eof_ok_packet(status: u16, warnings: u16) -> Vec<u8> {
     buf
 }
 
-/// Encode an ERR packet
+/// Encode an ERR packet (UTF-8 message).
 pub fn encode_err_packet(error_code: u16, sql_state: &str, message: &str) -> Vec<u8> {
-    let mut buf = Vec::with_capacity(32 + message.len());
+    encode_err_packet_with_charset(error_code, sql_state, message, None)
+}
+
+/// Encode an ERR packet, transcoding the error message text when
+/// `result_charset` is an actively transcoded wire charset (`cp932` / `latin1`).
+pub fn encode_err_packet_with_charset(
+    error_code: u16,
+    sql_state: &str,
+    message: &str,
+    result_charset: Option<crate::collation::CharsetId>,
+) -> Vec<u8> {
+    let msg_bytes = match result_charset {
+        Some(cs @ (crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1)) => {
+            cs.encode_wire_str(message)
+        }
+        _ => std::borrow::Cow::Borrowed(message.as_bytes()),
+    };
+    let mut buf = Vec::with_capacity(32 + msg_bytes.len());
 
     // Header (0xff = ERR)
     buf.push(0xff);
@@ -219,7 +261,7 @@ pub fn encode_err_packet(error_code: u16, sql_state: &str, message: &str) -> Vec
     }
 
     // error_message (string<EOF>)
-    buf.extend_from_slice(message.as_bytes());
+    buf.extend_from_slice(&msg_bytes);
 
     buf
 }
@@ -415,23 +457,40 @@ pub fn encode_text_row_with_columns_and_charset(
     let mut buf = Vec::new();
     for (idx, datum) in row.iter().enumerate() {
         let col = columns.get(idx);
-        if let Datum::String(s) = datum {
-            let is_binary_col =
-                col.is_some_and(|c| c.collation == crate::collation::CollationId::Binary);
-            if !is_binary_col {
-                let effective_cs = match result_charset {
-                    Some(cs) => Some(cs),
-                    None => col.map(|c| c.collation.charset()),
-                };
+        match datum {
+            Datum::String(s) => {
+                let is_binary_col =
+                    col.is_some_and(|c| c.collation == crate::collation::CollationId::Binary);
+                if !is_binary_col {
+                    let effective_cs = match result_charset {
+                        Some(cs) => Some(cs),
+                        None => col.map(|c| c.collation.charset()),
+                    };
+                    if let Some(
+                        cs @ (crate::collation::CharsetId::Cp932
+                        | crate::collation::CharsetId::Latin1),
+                    ) = effective_cs
+                    {
+                        let encoded = cs.encode_wire_str(s);
+                        buf.extend_from_slice(&super::packet::encode_length_encoded_bytes(
+                            &encoded,
+                        ));
+                        continue;
+                    }
+                }
+            }
+            Datum::Json(v) => {
                 if let Some(
                     cs @ (crate::collation::CharsetId::Cp932 | crate::collation::CharsetId::Latin1),
-                ) = effective_cs
+                ) = result_charset
                 {
-                    let encoded = cs.encode_wire_str(s);
+                    let json_text = crate::executor::json::format_mysql_json(v);
+                    let encoded = cs.encode_wire_str(&json_text);
                     buf.extend_from_slice(&super::packet::encode_length_encoded_bytes(&encoded));
                     continue;
                 }
             }
+            _ => {}
         }
         match format_datum_raw_bytes(datum, col) {
             None => buf.push(0xfb),
@@ -533,5 +592,41 @@ mod tests {
 
         // Should contain length-encoded "42", length-encoded "hello", and NULL marker
         assert!(encoded.contains(&0xfb)); // NULL marker
+    }
+
+    #[test]
+    fn test_cp932_wire_transcoding_metadata_json_and_err() {
+        use crate::collation::{CharsetId, CollationId};
+        let col = OutputColumn {
+            id: 0,
+            name: "名前".to_string(),
+            data_type: DataType::Json,
+            nullable: true,
+            collation: CollationId::Binary,
+            type_meta: Default::default(),
+        };
+        let def = ColumnDefinition41::from_output_column(&col, "表", "db");
+        let encoded_def = def.encode_with_charset(Some(CharsetId::Cp932));
+        let jp_name = CharsetId::Cp932.encode_wire_str("名前");
+        let jp_tbl = CharsetId::Cp932.encode_wire_str("表");
+        assert!(encoded_def
+            .windows(jp_name.len())
+            .any(|w| w == jp_name.as_ref()));
+        assert!(encoded_def
+            .windows(jp_tbl.len())
+            .any(|w| w == jp_tbl.as_ref()));
+
+        let row = Row::new(vec![Datum::Json(serde_json::json!({"k": "日本"}))]);
+        let encoded_row =
+            encode_text_row_with_columns_and_charset(&row, &[col], Some(CharsetId::Cp932));
+        let jp_val = CharsetId::Cp932.encode_wire_str("日本");
+        assert!(encoded_row
+            .windows(jp_val.len())
+            .any(|w| w == jp_val.as_ref()));
+
+        let err_pkt =
+            encode_err_packet_with_charset(1064, "42000", "エラー", Some(CharsetId::Cp932));
+        let jp_err = CharsetId::Cp932.encode_wire_str("エラー");
+        assert_eq!(&err_pkt[9..], jp_err.as_ref());
     }
 }
