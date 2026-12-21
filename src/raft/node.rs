@@ -20,8 +20,9 @@ use tokio::sync::watch;
 use tokio_rustls::TlsAcceptor;
 
 use crate::catalog::Catalog;
-use crate::raft::log_store::LogStore;
+use crate::raft::log_store::{LogStore, LogTelemetry};
 use crate::raft::lsm_storage::LsmRaftStorage;
+use crate::raft::metrics::{ByteGaugeGuard, RaftMetrics, RaftTelemetry};
 use crate::raft::network::{RaftNetworkFactoryImpl, RaftRpcHandler};
 use crate::raft::types::{Command, CommandResponse, Node, NodeId, Raft};
 use crate::raft::ChangeSet;
@@ -79,6 +80,8 @@ pub struct RaftNode {
     /// Held while a commit makes a reservation of its own, so that a burst
     /// of commits makes one reservation rather than one each.
     row_id_gate: tokio::sync::Mutex<()>,
+    /// Shared operational metrics for consensus, replication, apply, and snapshots.
+    metrics: Arc<RaftMetrics>,
 }
 
 /// What a write is refused with on a node that is not the leader of its
@@ -218,6 +221,7 @@ async fn checkpoint_task(
     log: LogStore,
     budget: Arc<AtomicU64>,
     alone: Arc<AtomicBool>,
+    metrics: Arc<RaftMetrics>,
 ) {
     use openraft::async_runtime::WatchReceiver;
 
@@ -255,6 +259,9 @@ async fn checkpoint_task(
                     .snapshot
                     .map_or(0, |id| id.index);
                 if cur_snap >= applied_idx {
+                    metrics
+                        .checkpoints_completed
+                        .fetch_add(1, Ordering::Relaxed);
                     break;
                 }
                 tokio::time::sleep(CHECKPOINT_POLL).await;
@@ -270,8 +277,11 @@ async fn checkpoint_task(
                     m.purged.map_or(0, |id| id.index),
                 )
             };
-            if cur_snap > cur_purged && raft.trigger().purge_log(cur_snap).await.is_err() {
-                return;
+            if cur_snap > cur_purged {
+                if raft.trigger().purge_log(cur_snap).await.is_err() {
+                    return;
+                }
+                metrics.purges_completed.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -339,9 +349,11 @@ impl RaftNode {
         };
         let config = Arc::new(config);
 
+        let metrics = Arc::new(RaftMetrics::default());
+
         // The state machine applies committed entries to the LSM; the log
         // store holds the entries themselves.
-        let state_machine = LsmRaftStorage::new(storage.clone(), catalog)
+        let state_machine = LsmRaftStorage::with_metrics(storage.clone(), catalog, metrics.clone())
             .await
             .map_err(|e| RaftNodeError::Raft(e.to_string()))?;
         let stored_members = state_machine.member_count();
@@ -349,7 +361,7 @@ impl RaftNode {
         let acl_store = state_machine.acl_store();
         let xa_registry = state_machine.xa_registry();
 
-        let network = RaftNetworkFactoryImpl::new(tls_config.clone());
+        let network = RaftNetworkFactoryImpl::with_metrics(tls_config.clone(), metrics.clone());
 
         let raft = Raft::new(
             id,
@@ -404,6 +416,7 @@ impl RaftNode {
             log_store.clone(),
             log_budget.clone(),
             alone.clone(),
+            metrics.clone(),
         ));
         let addr_syncer = tokio::spawn(membership_addr_sync_task(raft.clone(), network.clone()));
 
@@ -432,6 +445,7 @@ impl RaftNode {
             addr_syncer,
             row_id_reserver: parking_lot::Mutex::new(Some(row_id_reserver)),
             row_id_gate: tokio::sync::Mutex::new(()),
+            metrics,
         })
     }
 
@@ -454,6 +468,88 @@ impl RaftNode {
     /// Change how much log may accumulate before a checkpoint is requested.
     pub fn set_log_budget(&self, bytes: u64) {
         self.log_budget.store(bytes, Ordering::Relaxed);
+    }
+
+    /// Snapshot of Raft and WAL operational telemetry.
+    pub fn telemetry(&self) -> (RaftTelemetry, LogTelemetry) {
+        use openraft::async_runtime::WatchReceiver;
+        let mut r = self.metrics.snapshot();
+        {
+            let m = self.raft.metrics();
+            let m = m.borrow_watched();
+            r.term = m.current_term;
+            r.proposed_index = m.last_log_index.unwrap_or(0);
+            r.committed_index = m.local_committed.map_or(0, |id| id.index);
+            r.applied_index = m.last_applied.map_or(0, |id| id.index);
+            r.checkpoint_index = m.snapshot.map_or(0, |id| id.index);
+            r.purged_index = m.purged.map_or(0, |id| id.index);
+        }
+        let (retained, uncheckpointed) = self.log_store.entry_bytes_split(r.checkpoint_index);
+        r.retained_bytes = retained;
+        r.uncheckpointed_bytes = uncheckpointed;
+        (r, self.log_store.telemetry())
+    }
+
+    /// Operational Raft and WAL counters formatted for `SHOW STATUS`.
+    pub fn status_metrics(&self) -> Vec<(&'static str, u64)> {
+        let (r, w) = self.telemetry();
+        vec![
+            ("Roodb_raft_applied_index", r.applied_index),
+            ("Roodb_raft_apply_batches", r.apply_batches),
+            ("Roodb_raft_apply_entries", r.apply_entries),
+            ("Roodb_raft_apply_storage_us_total", r.apply_storage_us),
+            ("Roodb_raft_apply_us_max", r.apply_total.max_us),
+            ("Roodb_raft_apply_us_total", r.apply_total.total_us),
+            ("Roodb_raft_apply_validate_us_total", r.apply_validate_us),
+            ("Roodb_raft_checkpoint_index", r.checkpoint_index),
+            ("Roodb_raft_checkpoints_completed", r.checkpoints_completed),
+            ("Roodb_raft_committed_index", r.committed_index),
+            ("Roodb_raft_leader_changes", r.leader_changes),
+            ("Roodb_raft_leader_ready_us_last", r.leader_ready_us_last),
+            (
+                "Roodb_raft_pending_proposal_bytes",
+                r.pending_proposal_bytes,
+            ),
+            ("Roodb_raft_proposals_rejected", r.proposals_rejected),
+            ("Roodb_raft_proposed_index", r.proposed_index),
+            ("Roodb_raft_purged_index", r.purged_index),
+            ("Roodb_raft_purges_completed", r.purges_completed),
+            ("Roodb_raft_repl_bytes", r.repl_bytes),
+            ("Roodb_raft_repl_inflight_bytes", r.repl_inflight_bytes),
+            ("Roodb_raft_repl_retries", r.repl_retries),
+            ("Roodb_raft_repl_rpcs", r.repl_rpcs),
+            ("Roodb_raft_repl_rtt_us_max", r.repl_rtt.max_us),
+            ("Roodb_raft_repl_rtt_us_total", r.repl_rtt.total_us),
+            ("Roodb_raft_repl_timeouts", r.repl_timeouts),
+            ("Roodb_raft_retained_bytes", r.retained_bytes),
+            ("Roodb_raft_snapshot_recv_bytes", r.snapshot_recv_bytes),
+            ("Roodb_raft_snapshot_recv_count", r.snapshot_recv_count),
+            ("Roodb_raft_snapshot_sent_bytes", r.snapshot_sent_bytes),
+            ("Roodb_raft_snapshot_sent_count", r.snapshot_sent_count),
+            ("Roodb_raft_snapshot_stalls", r.snapshot_stalls),
+            ("Roodb_raft_snapshot_us_total", r.snapshot_us_total),
+            ("Roodb_raft_term", r.term),
+            ("Roodb_raft_uncheckpointed_bytes", r.uncheckpointed_bytes),
+            ("Roodb_wal_batch_bytes_max", w.batch_bytes_max),
+            ("Roodb_wal_batch_entries_max", w.batch_entries_max),
+            ("Roodb_wal_batch_wait_us_max", w.batch_wait_us_max),
+            ("Roodb_wal_batch_wait_us_total", w.batch_wait_us_total),
+            ("Roodb_wal_bytes_written", w.stats.bytes),
+            ("Roodb_wal_cache_bytes", w.cache_bytes),
+            ("Roodb_wal_disk_bytes", w.disk_bytes),
+            ("Roodb_wal_entries", w.stats.entries),
+            ("Roodb_wal_queue_bytes", w.queue_bytes),
+            ("Roodb_wal_recovery_bytes", w.recovery_bytes),
+            ("Roodb_wal_recovery_entries", w.recovery_entries),
+            ("Roodb_wal_recovery_us", w.recovery_us),
+            ("Roodb_wal_segments_started", w.stats.segments),
+            ("Roodb_wal_sync_us_max", w.sync_us_max),
+            ("Roodb_wal_sync_us_total", w.sync_us_total),
+            ("Roodb_wal_syncs", w.stats.syncs),
+            ("Roodb_wal_write_us_max", w.write_us_max),
+            ("Roodb_wal_write_us_total", w.write_us_total),
+            ("Roodb_wal_writes", w.stats.writes),
+        ]
     }
 
     /// Get the node ID
@@ -1079,7 +1175,7 @@ impl RaftNode {
         self.addr = listener.local_addr()?;
 
         let acceptor = TlsAcceptor::from(self.tls_config.server_config());
-        let handler = Arc::new(RaftRpcHandler::new(
+        let handler = Arc::new(RaftRpcHandler::with_metrics(
             self.id,
             self.raft.clone(),
             self.alone.clone(),
@@ -1087,6 +1183,7 @@ impl RaftNode {
             self.tls_config.clone(),
             self.network.clone(),
             self.storage.clone(),
+            self.metrics.clone(),
         ));
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
@@ -1145,10 +1242,12 @@ impl RaftNode {
         }
         // Refuse what storage cannot hold before it is committed to the log.
         // (The state machine rejects it too; this saves the round trip.)
+        let mut est_bytes: u64 = 0;
         for change in &changeset.changes {
             let value_len = change.value.as_ref().map_or(0, Vec::len);
             crate::storage::lsm::block::check_entry_size(change.key.len(), value_len)
                 .map_err(|e| RaftNodeError::Raft(e.to_string()))?;
+            est_bytes = est_bytes.saturating_add((change.key.len() + value_len) as u64);
         }
 
         // Only the leader writes. Said here, before anything is tried, in
@@ -1156,6 +1255,7 @@ impl RaftNode {
         if !self.raft.is_leader() {
             return Err(RaftNodeError::Raft(NOT_PRIMARY.to_string()));
         }
+        let _pending = ByteGaugeGuard::new(&self.metrics.pending_proposal_bytes, est_bytes);
         self.cover_row_ids().await?;
         let cmd = Command::DataChange(changeset);
         let start = std::time::Instant::now();

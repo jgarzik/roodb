@@ -3,7 +3,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Instant;
 
 use bytes::{BufMut, Bytes, BytesMut};
 use openraft::errors::{RPCError, ReplicationClosed, StreamingError, Unreachable};
@@ -17,6 +19,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
+use crate::raft::metrics::{ByteGaugeGuard, RaftMetrics};
 use crate::raft::types::{
     AppendEntriesRequest, AppendEntriesResponse, Node, NodeId, Snapshot, SnapshotData,
     SnapshotMeta, SnapshotResponse, TypeConfig, Vote, VoteRequest, VoteResponse,
@@ -265,14 +268,20 @@ pub struct RaftNetworkFactoryImpl {
     /// membership so already-running replication and heartbeat streams pick up
     /// address changes (`ChangeMembers::SetNodes`) without rebuilding streams.
     live_addrs: Arc<RwLock<HashMap<NodeId, String>>>,
+    metrics: Arc<RaftMetrics>,
 }
 
 impl RaftNetworkFactoryImpl {
     pub fn new(tls_config: RaftTlsConfig) -> Self {
+        Self::with_metrics(tls_config, Arc::new(RaftMetrics::default()))
+    }
+
+    pub fn with_metrics(tls_config: RaftTlsConfig, metrics: Arc<RaftMetrics>) -> Self {
         Self {
             tls_config,
             nodes: Arc::new(RwLock::new(HashMap::new())),
             live_addrs: Arc::new(RwLock::new(HashMap::new())),
+            metrics,
         }
     }
 
@@ -322,6 +331,7 @@ impl RaftNetworkFactory<TypeConfig> for RaftNetworkFactoryImpl {
             live_addrs: Some(self.live_addrs.clone()),
             tls_config: self.tls_config.clone(),
             stream: tokio::sync::Mutex::new(None),
+            metrics: Some(self.metrics.clone()),
         }
     }
 }
@@ -340,6 +350,7 @@ pub struct RaftNetworkConnection {
     /// if a request fails / is abandoned half way.
     stream: tokio::sync::Mutex<Option<(String, PeerStream)>>,
     tls_config: RaftTlsConfig,
+    metrics: Option<Arc<RaftMetrics>>,
 }
 
 impl RaftNetworkConnection {
@@ -350,6 +361,7 @@ impl RaftNetworkConnection {
             live_addrs: None,
             stream: tokio::sync::Mutex::new(None),
             tls_config: tls_config.clone(),
+            metrics: None,
         }
     }
 
@@ -434,13 +446,28 @@ impl RaftNetworkConnection {
         Resp: serde::de::DeserializeOwned,
     {
         match tokio::time::timeout(limit, self.exchange(msg_type, request)).await {
-            Ok(result) => result,
-            Err(_) => Err(describe(
-                self.target,
-                self.addr.as_deref(),
-                &format!("{msg_type:?}"),
-                format_args!("no reply within {limit:?}"),
-            )),
+            Ok(result) => {
+                if msg_type == MessageType::AppendEntries && result.is_err() {
+                    if let Some(ref m) = self.metrics {
+                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                result
+            }
+            Err(_) => {
+                if msg_type == MessageType::AppendEntries {
+                    if let Some(ref m) = self.metrics {
+                        m.repl_timeouts.fetch_add(1, Ordering::Relaxed);
+                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                Err(describe(
+                    self.target,
+                    self.addr.as_deref(),
+                    &format!("{msg_type:?}"),
+                    format_args!("no reply within {limit:?}"),
+                ))
+            }
         }
     }
 
@@ -475,6 +502,18 @@ impl RaftNetworkConnection {
         buf.put_u32(len);
         buf.put_slice(&body);
 
+        let is_repl = msg_type == MessageType::AppendEntries;
+        let _inflight = if is_repl {
+            self.metrics.as_ref().map(|m| {
+                m.repl_rpcs.fetch_add(1, Ordering::Relaxed);
+                m.repl_bytes.fetch_add(buf.len() as u64, Ordering::Relaxed);
+                ByteGaugeGuard::new(&m.repl_inflight_bytes, buf.len() as u64)
+            })
+        } else {
+            None
+        };
+        let started = Instant::now();
+
         let kept = self
             .stream
             .lock()
@@ -490,6 +529,11 @@ impl RaftNetworkConnection {
         let (responder_id, status, resp_buf) = match Self::round_trip(&mut tls_stream, &buf).await {
             Ok(resp) => resp,
             Err(_) if reused => {
+                if is_repl {
+                    if let Some(ref m) = self.metrics {
+                        m.repl_retries.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 tls_stream = self.connect(addr).await.map_err(|e| fail(&e))?;
                 Self::round_trip(&mut tls_stream, &buf)
                     .await
@@ -497,6 +541,11 @@ impl RaftNetworkConnection {
             }
             Err(e) => return Err(fail(&e)),
         };
+        if is_repl {
+            if let Some(ref m) = self.metrics {
+                m.repl_rtt.record(started.elapsed());
+            }
+        }
         self.verify_reply(responder_id, status, &resp_buf, fail)?;
         *self.stream.lock().await = Some((addr.to_string(), tls_stream));
         bincode::deserialize(&resp_buf).map_err(|e| fail(&e))
@@ -603,12 +652,18 @@ impl RaftNetworkConnection {
                 )
             }
         };
+        let started = Instant::now();
         let addr = resolved_addr
             .as_deref()
             .ok_or_else(|| fail(&"address not configured"))?;
         let stream = tokio::time::timeout(SNAPSHOT_STALL, TcpStream::connect(addr))
             .await
-            .map_err(step("connecting"))?
+            .map_err(|elapsed| {
+                if let Some(ref m) = self.metrics {
+                    m.snapshot_stalls.fetch_add(1, Ordering::Relaxed);
+                }
+                step("connecting")(elapsed)
+            })?
             .map_err(|e| fail(&e))?;
         let connector = TlsConnector::from(self.tls_config.client_config());
         let server_name =
@@ -626,6 +681,7 @@ impl RaftNetworkConnection {
         frame.put_slice(&body);
         stream.write_all(&frame).await.map_err(|e| fail(&e))?;
 
+        let mut sent_bytes = frame.len() as u64;
         let mut after: Option<Vec<u8>> = None;
         let mut write_failed: Option<String> = None;
         loop {
@@ -645,12 +701,19 @@ impl RaftNetworkConnection {
                     stream.write_all(&body).await
                 };
                 match tokio::time::timeout(SNAPSHOT_STALL, write).await {
-                    Ok(Ok(())) => {}
+                    Ok(Ok(())) => {
+                        sent_bytes += 4 + body.len() as u64;
+                    }
                     Ok(Err(e)) => {
                         write_failed = Some(fail(&e));
                         break;
                     }
-                    Err(elapsed) => return Err(step("sending")(elapsed)),
+                    Err(elapsed) => {
+                        if let Some(ref m) = self.metrics {
+                            m.snapshot_stalls.fetch_add(1, Ordering::Relaxed);
+                        }
+                        return Err(step("sending")(elapsed));
+                    }
                 }
             }
             if done {
@@ -679,10 +742,22 @@ impl RaftNetworkConnection {
                 if let Some(err) = write_failed {
                     return Err(err);
                 }
+                if let Some(ref m) = self.metrics {
+                    m.snapshot_sent_bytes
+                        .fetch_add(sent_bytes, Ordering::Relaxed);
+                    m.snapshot_sent_count.fetch_add(1, Ordering::Relaxed);
+                    let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+                    m.snapshot_us_total.fetch_add(us, Ordering::Relaxed);
+                }
                 bincode::deserialize(&body).map_err(|e| fail(&e))
             }
             Ok(Err(e)) => Err(write_failed.unwrap_or_else(|| fail(&e))),
             Err(elapsed) => {
+                if write_failed.is_none() {
+                    if let Some(ref m) = self.metrics {
+                        m.snapshot_stalls.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 Err(write_failed.unwrap_or_else(|| step("waiting for the answer")(elapsed)))
             }
         }
@@ -715,6 +790,7 @@ pub struct RaftRpcHandler {
     /// Nodes admitted by this process: address, the instance that asked,
     /// and the ID it was given.
     admitted: parking_lot::Mutex<Vec<(String, u64, NodeId)>>,
+    metrics: Arc<RaftMetrics>,
 }
 
 impl RaftRpcHandler {
@@ -727,6 +803,29 @@ impl RaftRpcHandler {
         network: RaftNetworkFactoryImpl,
         storage: Arc<dyn crate::storage::StorageEngine>,
     ) -> Self {
+        Self::with_metrics(
+            node_id,
+            raft,
+            alone,
+            removed,
+            tls_config,
+            network,
+            storage,
+            Arc::new(RaftMetrics::default()),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_metrics(
+        node_id: NodeId,
+        raft: crate::raft::types::Raft,
+        alone: Arc<std::sync::atomic::AtomicBool>,
+        removed: Arc<tokio::sync::Notify>,
+        tls_config: RaftTlsConfig,
+        network: RaftNetworkFactoryImpl,
+        storage: Arc<dyn crate::storage::StorageEngine>,
+        metrics: Arc<RaftMetrics>,
+    ) -> Self {
         Self {
             node_id,
             raft,
@@ -738,6 +837,7 @@ impl RaftRpcHandler {
             receiving_snapshot: tokio::sync::Mutex::new(()),
             admitting: Arc::new(tokio::sync::Mutex::new(())),
             admitted: parking_lot::Mutex::new(Vec::new()),
+            metrics,
         }
     }
 
@@ -762,6 +862,7 @@ impl RaftRpcHandler {
     {
         use openraft::async_runtime::WatchReceiver;
         use tokio::io::AsyncReadExt;
+        let header_len = header.len() as u64;
         let header: SnapshotHeader = bincode::deserialize(header).map_err(|e| e.to_string())?;
         // A snapshot from a leader this node has already moved on from
         // would be refused in the end; refuse it before any of it is
@@ -781,6 +882,8 @@ impl RaftRpcHandler {
             .last_log_id
             .as_ref()
             .map_or(self.storage.visible_seq() + 1, |log_id| log_id.index);
+        let started = Instant::now();
+        let mut recv_bytes = header_len;
         let mut ingest = self
             .storage
             .clone()
@@ -801,11 +904,15 @@ impl RaftRpcHandler {
             };
             let body = tokio::time::timeout(SNAPSHOT_STALL, frame)
                 .await
-                .map_err(|_| "the snapshot stopped arriving".to_string())?
+                .map_err(|_| {
+                    self.metrics.snapshot_stalls.fetch_add(1, Ordering::Relaxed);
+                    "the snapshot stopped arriving".to_string()
+                })?
                 .map_err(|e| e.to_string())?;
             if body.is_empty() {
                 break;
             }
+            recv_bytes += 4 + body.len() as u64;
             let entries: Vec<crate::storage::traits::SeqKeyValue> =
                 bincode::deserialize(&body).map_err(|e| e.to_string())?;
             ingest.add(entries).await.map_err(|e| e.to_string())?;
@@ -819,6 +926,16 @@ impl RaftRpcHandler {
             .install_full_snapshot(header.vote, snapshot)
             .await
             .map_err(|e| e.to_string())?;
+        self.metrics
+            .snapshot_recv_bytes
+            .fetch_add(recv_bytes, Ordering::Relaxed);
+        self.metrics
+            .snapshot_recv_count
+            .fetch_add(1, Ordering::Relaxed);
+        let us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+        self.metrics
+            .snapshot_us_total
+            .fetch_add(us, Ordering::Relaxed);
         let encoded = bincode::serialize(&response).map_err(|e| e.to_string())?;
         Ok(Bytes::from(encoded))
     }

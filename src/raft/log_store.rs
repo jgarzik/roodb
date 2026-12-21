@@ -45,6 +45,7 @@ use std::ops::{Bound, RangeBounds};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use openraft::entry::RaftEntry;
 use openraft::storage::{IOFlushed, RaftLogReader, RaftLogStorage};
@@ -54,6 +55,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::io::{AlignedBuffer, File, IoEngine, OpenOptions, Urgency, PAGE_SIZE};
+use crate::raft::metrics::{record_max, LatencyMetric};
 use crate::raft::types::{Entry, LogId, LogState, TypeConfig, Vote};
 
 /// Directory, under the data directory, that holds the log.
@@ -166,6 +168,26 @@ pub struct LogStats {
     pub segments: u64,
 }
 
+/// Extended WAL telemetry for operational monitoring (`SHOW STATUS`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LogTelemetry {
+    pub stats: LogStats,
+    pub disk_bytes: u64,
+    pub queue_bytes: u64,
+    pub cache_bytes: u64,
+    pub batch_entries_max: u64,
+    pub batch_bytes_max: u64,
+    pub batch_wait_us_total: u64,
+    pub batch_wait_us_max: u64,
+    pub write_us_total: u64,
+    pub write_us_max: u64,
+    pub sync_us_total: u64,
+    pub sync_us_max: u64,
+    pub recovery_bytes: u64,
+    pub recovery_entries: u64,
+    pub recovery_us: u64,
+}
+
 #[derive(Default)]
 struct Counters {
     entries: AtomicU64,
@@ -173,6 +195,15 @@ struct Counters {
     syncs: AtomicU64,
     bytes: AtomicU64,
     segments: AtomicU64,
+    queue_bytes: AtomicU64,
+    batch_entries_max: AtomicU64,
+    batch_bytes_max: AtomicU64,
+    batch_wait: LatencyMetric,
+    write_latency: LatencyMetric,
+    sync_latency: LatencyMetric,
+    recovery_bytes: AtomicU64,
+    recovery_entries: AtomicU64,
+    recovery_us: AtomicU64,
 }
 
 /// The values a segment starts from: enough to rebuild the log's state when
@@ -342,6 +373,10 @@ enum Cmd {
         force_sync: bool,
         /// Where these bytes end: segment and offset.
         end: (u64, u64),
+        /// Number of Raft log entries in this chunk (0 for metadata records).
+        entry_count: u64,
+        /// When the chunk entered the writer queue.
+        enqueued_at: Instant,
     },
     /// Start a new segment.
     Roll {
@@ -562,26 +597,41 @@ async fn writer_task(
         let mut waiting: Vec<Done> = Vec::new();
         let mut sync = false;
         let mut end: Option<(u64, u64)> = None;
+        let mut batch_entries: u64 = 0;
+        let mut oldest_enqueue: Option<Instant> = None;
         while let Some(Cmd::Data { .. }) = queue.front() {
             let Some(Cmd::Data {
                 bytes: more,
                 done,
                 force_sync,
                 end: this_end,
+                entry_count,
+                enqueued_at,
             }) = queue.pop_front()
             else {
                 unreachable!("front was checked to be data");
             };
+            shared
+                .counters
+                .queue_bytes
+                .fetch_sub(more.len() as u64, Ordering::Relaxed);
             if matches!(done, Done::Flushed(_)) && shared.config.durability == Durability::Fsync {
                 sync = true;
             }
             sync |= force_sync;
+            batch_entries += entry_count;
+            oldest_enqueue.get_or_insert(enqueued_at);
             bytes.extend_from_slice(&more);
             waiting.push(done);
             end = Some(this_end);
         }
 
         if !waiting.is_empty() {
+            if let Some(first) = oldest_enqueue {
+                shared.counters.batch_wait.record(first.elapsed());
+            }
+            record_max(&shared.counters.batch_entries_max, batch_entries);
+            record_max(&shared.counters.batch_bytes_max, bytes.len() as u64);
             let result = match shared.check() {
                 Ok(()) => write_run(&shared, &mut tail, &bytes, sync).await,
                 Err(e) => Err(e),
@@ -647,17 +697,22 @@ async fn write_run(
     buf.set_len(total);
 
     let padded = AlignedBuffer::round_up(total) as u64;
+    let started = Instant::now();
     if sync {
         tail.file
             .write_at_sync(buf, tail.page_offset, Urgency::Critical)
             .await
             .map_err(io::Error::other)?;
+        let elapsed = started.elapsed();
         shared.counters.syncs.fetch_add(1, Ordering::Relaxed);
+        shared.counters.sync_latency.record(elapsed);
+        shared.counters.write_latency.record(elapsed);
     } else {
         tail.file
             .write_at(buf, tail.page_offset, Urgency::Critical)
             .await
             .map_err(io::Error::other)?;
+        shared.counters.write_latency.record(started.elapsed());
     }
     shared.counters.writes.fetch_add(1, Ordering::Relaxed);
     shared.counters.bytes.fetch_add(padded, Ordering::Relaxed);
@@ -843,6 +898,8 @@ impl LogStore {
             segment_sizes: BTreeMap::new(),
         };
 
+        let recovery_start = Instant::now();
+        let mut recovery_bytes: u64 = 0;
         let mut tail: Option<WriterTail> = None;
         let count = seqs.len();
         for (position, seq) in seqs.iter().copied().enumerate() {
@@ -858,6 +915,7 @@ impl LogStore {
             } else {
                 Vec::new()
             };
+            recovery_bytes += contents.len() as u64;
             let header = decode_header(&contents).and_then(|(found, base)| {
                 if found == seq {
                     Ok(base)
@@ -923,6 +981,19 @@ impl LogStore {
         }
 
         // Everything recovered is on disk.
+        let recovery_us = u64::try_from(recovery_start.elapsed().as_micros()).unwrap_or(u64::MAX);
+        writer
+            .counters
+            .recovery_bytes
+            .store(recovery_bytes, Ordering::Relaxed);
+        writer
+            .counters
+            .recovery_entries
+            .store(mem.slots.len() as u64, Ordering::Relaxed);
+        writer
+            .counters
+            .recovery_us
+            .store(recovery_us, Ordering::Relaxed);
         *writer.written.lock() = (mem.seq, mem.offset);
         Self::evict(&mut mem, &writer);
 
@@ -1130,6 +1201,8 @@ impl LogStore {
                 done: Done::None,
                 force_sync: false,
                 end: (mem.seq, mem.offset),
+                entry_count: 0,
+                enqueued_at: Instant::now(),
             })?;
 
             // A batch larger than a standard segment gets one made to fit.
@@ -1158,20 +1231,44 @@ impl LogStore {
         if let Some(index) = last_index {
             mem.segment_last_index.insert(mem.seq, Some(index));
         }
+        let entry_count = records
+            .iter()
+            .filter(|(kind, _)| *kind == KIND_ENTRY)
+            .count() as u64;
         self.send(Cmd::Data {
             bytes,
             done,
             force_sync,
             end: (mem.seq, mem.offset),
+            entry_count,
+            enqueued_at: Instant::now(),
         })?;
         Ok(offsets)
     }
 
     fn send(&self, cmd: Cmd) -> io::Result<()> {
-        self.shared
-            .tx
-            .send(cmd)
-            .map_err(|_| io::Error::other("the Raft log writer has stopped"))
+        let queued = match &cmd {
+            Cmd::Data { bytes, .. } => bytes.len() as u64,
+            _ => 0,
+        };
+        if queued > 0 {
+            self.shared
+                .writer
+                .counters
+                .queue_bytes
+                .fetch_add(queued, Ordering::Relaxed);
+        }
+        if self.shared.tx.send(cmd).is_err() {
+            if queued > 0 {
+                self.shared
+                    .writer
+                    .counters
+                    .queue_bytes
+                    .fetch_sub(queued, Ordering::Relaxed);
+            }
+            return Err(io::Error::other("the Raft log writer has stopped"));
+        }
+        Ok(())
     }
 
     /// Counters since the store was opened.
@@ -1184,6 +1281,58 @@ impl LogStore {
             bytes: c.bytes.load(Ordering::Relaxed),
             segments: c.segments.load(Ordering::Relaxed),
         }
+    }
+
+    /// Extended WAL telemetry for operational monitoring.
+    pub fn telemetry(&self) -> LogTelemetry {
+        let c = &self.shared.writer.counters;
+        let (disk_bytes, cache_bytes) = {
+            let mem = self.shared.mem.lock();
+            let earlier: u64 = mem
+                .segment_sizes
+                .iter()
+                .filter(|(seq, _)| **seq != mem.seq)
+                .map(|(_, size)| *size)
+                .sum();
+            (earlier + mem.offset, mem.cached_bytes as u64)
+        };
+        let batch_wait = c.batch_wait.snapshot();
+        let write_lat = c.write_latency.snapshot();
+        let sync_lat = c.sync_latency.snapshot();
+        LogTelemetry {
+            stats: self.stats(),
+            disk_bytes,
+            queue_bytes: c.queue_bytes.load(Ordering::Relaxed),
+            cache_bytes,
+            batch_entries_max: c.batch_entries_max.load(Ordering::Relaxed),
+            batch_bytes_max: c.batch_bytes_max.load(Ordering::Relaxed),
+            batch_wait_us_total: batch_wait.total_us,
+            batch_wait_us_max: batch_wait.max_us,
+            write_us_total: write_lat.total_us,
+            write_us_max: write_lat.max_us,
+            sync_us_total: sync_lat.total_us,
+            sync_us_max: sync_lat.max_us,
+            recovery_bytes: c.recovery_bytes.load(Ordering::Relaxed),
+            recovery_entries: c.recovery_entries.load(Ordering::Relaxed),
+            recovery_us: c.recovery_us.load(Ordering::Relaxed),
+        }
+    }
+
+    /// Partition framed entry bytes across a checkpoint index: returns
+    /// `(retained_upto_index, uncheckpointed_after_index)`.
+    pub fn entry_bytes_split(&self, checkpoint_index: u64) -> (u64, u64) {
+        let mem = self.shared.mem.lock();
+        let mut retained: u64 = 0;
+        let mut uncheckpointed: u64 = 0;
+        for slot in &mem.slots {
+            let framed = RECORD_HEADER as u64 + u64::from(slot.len);
+            if slot.log_id.index() <= checkpoint_index {
+                retained += framed;
+            } else {
+                uncheckpointed += framed;
+            }
+        }
+        (retained, uncheckpointed)
     }
 
     /// Bytes of log on disk: every earlier segment in full, plus what has

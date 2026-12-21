@@ -117,6 +117,7 @@ pub struct LsmRaftStorage {
     /// Defaults to `DATA_FORMAT_VERSION`; overridden only when replaying an
     /// older format's Raft log prior to migration.
     expected_format: u32,
+    metrics: Arc<crate::raft::metrics::RaftMetrics>,
 }
 
 /// A change to a system table, noted so the catalog can follow once the
@@ -200,10 +201,25 @@ impl LsmRaftStorage {
         storage: Arc<dyn StorageEngine>,
         catalog: Arc<RwLock<Catalog>>,
     ) -> Result<Self, StorageError> {
-        Self::new_with_expected_format(
+        Self::with_metrics(
+            storage,
+            catalog,
+            Arc::new(crate::raft::metrics::RaftMetrics::default()),
+        )
+        .await
+    }
+
+    /// Create the state machine sharing `metrics` with the owning `RaftNode`.
+    pub async fn with_metrics(
+        storage: Arc<dyn StorageEngine>,
+        catalog: Arc<RwLock<Catalog>>,
+        metrics: Arc<crate::raft::metrics::RaftMetrics>,
+    ) -> Result<Self, StorageError> {
+        Self::new_with_expected_format_and_metrics(
             storage,
             catalog,
             crate::storage::schema_version::DATA_FORMAT_VERSION,
+            metrics,
         )
         .await
     }
@@ -212,6 +228,21 @@ impl LsmRaftStorage {
         storage: Arc<dyn StorageEngine>,
         catalog: Arc<RwLock<Catalog>>,
         expected_format: u32,
+    ) -> Result<Self, StorageError> {
+        Self::new_with_expected_format_and_metrics(
+            storage,
+            catalog,
+            expected_format,
+            Arc::new(crate::raft::metrics::RaftMetrics::default()),
+        )
+        .await
+    }
+
+    async fn new_with_expected_format_and_metrics(
+        storage: Arc<dyn StorageEngine>,
+        catalog: Arc<RwLock<Catalog>>,
+        expected_format: u32,
+        metrics: Arc<crate::raft::metrics::RaftMetrics>,
     ) -> Result<Self, StorageError> {
         let this = Self {
             storage,
@@ -223,6 +254,7 @@ impl LsmRaftStorage {
             xa_registry: Arc::new(crate::txn::XaRegistry::new()),
             table_versions: Default::default(),
             expected_format,
+            metrics,
         };
 
         // Load existing state from LSM into caches
@@ -1618,9 +1650,12 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
 
         let start = std::time::Instant::now();
         let mut results = Vec::new();
+        let mut validate_us_batch: u64 = 0;
+        let mut storage_us_batch: u64 = 0;
 
         for entry in entries {
             let log_id = entry.log_id();
+            let validate_start = std::time::Instant::now();
 
             // Everything an entry changes goes to storage as one batch,
             // together with the entry's position. Storage keeps a batch whole,
@@ -1769,13 +1804,20 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
                 }
             };
 
+            validate_us_batch = validate_us_batch.saturating_add(
+                u64::try_from(validate_start.elapsed().as_micros()).unwrap_or(u64::MAX),
+            );
             let position = bincode::serialize(&log_id).map_err(write_err)?;
             batch.push(WriteOp::Put(LAST_APPLIED_KEY.to_vec(), position));
             // At the entry's log index: the same sequence on every node.
+            let storage_start = std::time::Instant::now();
             self.storage
                 .write_batch_at(log_id.index, batch)
                 .await
                 .map_err(write_err)?;
+            storage_us_batch = storage_us_batch.saturating_add(
+                u64::try_from(storage_start.elapsed().as_micros()).unwrap_or(u64::MAX),
+            );
             for op in auto_inc_ops {
                 match op {
                     AutoIncOp::Forget(table) => self.auto_increment.forget(table),
@@ -1858,7 +1900,22 @@ impl RaftStateMachine<TypeConfig> for LsmRaftStorage {
             results.push(response);
         }
 
-        tracing::debug!(target: "roodb::perf", elapsed_us = start.elapsed().as_micros() as u64, entries = results.len(), "raft_apply");
+        let elapsed = start.elapsed();
+        if !results.is_empty() {
+            use std::sync::atomic::Ordering;
+            self.metrics
+                .apply_entries
+                .fetch_add(results.len() as u64, Ordering::Relaxed);
+            self.metrics.apply_batches.fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .apply_validate_us
+                .fetch_add(validate_us_batch, Ordering::Relaxed);
+            self.metrics
+                .apply_storage_us
+                .fetch_add(storage_us_batch, Ordering::Relaxed);
+            self.metrics.apply_total.record(elapsed);
+        }
+        tracing::debug!(target: "roodb::perf", elapsed_us = elapsed.as_micros() as u64, entries = results.len(), "raft_apply");
 
         for (response, responder) in results.into_iter().zip(responders) {
             if let Some(responder) = responder {

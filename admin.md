@@ -892,7 +892,9 @@ SELECT @@version;                    -- 8.0.0-RooDB
 SELECT @@max_allowed_packet;         -- 16777216
 SELECT @@transaction_isolation;      -- REPEATABLE-READ
 SELECT @@autocommit;                 -- 1
-SHOW STATUS LIKE 'Roodb_%';          -- lock, snapshot, history, and tombstone counters
+SHOW STATUS LIKE 'Roodb_%';          -- lock, storage, Raft, and WAL counters
+SHOW STATUS LIKE 'Roodb_raft_%';     -- consensus, replication, apply, snapshot counters
+SHOW STATUS LIKE 'Roodb_wal_%';      -- WAL queue, group commit, latency, recovery counters
 SHOW SESSION STATUS LIKE 'Sort_%';   -- per-session sort counters (plus Questions)
 ```
 
@@ -920,6 +922,17 @@ Query system tables for metadata (read-only, managed by SQL commands):
 **History monitoring:** a statement reads the database as it was when it began, and a `REPEATABLE READ` transaction (the default level) as it was at its first read, so storage keeps the old versions of rows for as long as the oldest running statement or open transaction may read them. `Roodb_snapshots` reports how many snapshots are open, `Roodb_history_length` how many commits' worth of history the oldest of them holds back (0 when none is open); a long-running statement, or a transaction left open after it has read (an idle `BEGIN` session, or one with autocommit off), makes it grow, and the history is reclaimed by flushes and compactions once it ends. Deleted rows leave tombstones until compaction can drop them; `Roodb_tombstones` counts those in tables, and `Roodb_tombstone_compactions` the compactions run because a table was mostly tombstones. A session that holds others up can be ended with `KILL id`, which rolls back its transaction and releases its locks (`id` from `SHOW PROCESSLIST`, which lists every connection with what it runs and waits for, e.g. `Waiting for table metadata lock`; or from that session's `CONNECTION_ID()` or `@@SPID` over TDS).
 
 **Session counters:** `SHOW STATUS` also reports per-session `Questions` (client statements executed, excluding inner statements inside stored routines/triggers), `Sort_scan`, `Sort_rows`, `Sort_range`, `Sort_merge_passes`, and global `Threads_connected`. `FLUSH STATUS` resets the current session's `Questions` and `Sort_*` counters.
+
+**Raft and WAL monitoring:** `SHOW STATUS LIKE 'Roodb_raft_%'` and
+`SHOW STATUS LIKE 'Roodb_wal_%'` (also visible in
+`performance_schema.global_status`) expose per-stage consensus and WAL
+telemetry: log positions (`Roodb_raft_proposed_index`, `committed_index`,
+`applied_index`, `checkpoint_index`, `purged_index`), uncheckpointed and
+retained bytes, pending proposal bytes, replication RPC counts/bytes/in-flight
+bytes/retries/timeouts/RTT, state-machine apply validation and storage times,
+snapshot transfer counters and stalls, leadership transitions, WAL queue and
+cache depth, group-commit batch maxes and wait times, write/fsync latency
+totals and peaks, and startup recovery stats.
 
 ## Backup and Recovery
 

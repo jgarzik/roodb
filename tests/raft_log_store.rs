@@ -887,3 +887,40 @@ async fn newer_segment_format_version_is_refused_without_touching_dir() {
     assert_eq!(std::fs::read(&spare_tmp).unwrap(), b"untouched");
     assert_eq!(std::fs::read(&seg_path).unwrap(), seg_bytes);
 }
+
+#[tokio::test]
+async fn telemetry_tracks_writes_syncs_and_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut store = LogStore::open(io(), config(dir.path(), Durability::Fsync))
+            .await
+            .unwrap();
+        append(&mut store, vec![entry(0), entry(1)]).await;
+        append(&mut store, vec![entry(2)]).await;
+
+        let tel = store.telemetry();
+        assert_eq!(tel.stats.entries, 3);
+        assert!(tel.stats.writes >= 2);
+        assert!(tel.stats.syncs >= 2);
+        assert_eq!(tel.queue_bytes, 0);
+        assert!(tel.disk_bytes > 0);
+        assert!(tel.cache_bytes > 0);
+        assert!(tel.batch_entries_max >= 2);
+        assert!(tel.batch_bytes_max > 0);
+        assert!(tel.write_us_total >= tel.write_us_max);
+        assert!(tel.sync_us_total >= tel.sync_us_max);
+
+        let (retained, uncheckpointed) = store.entry_bytes_split(1);
+        assert!(retained > 0);
+        assert!(uncheckpointed > 0);
+        store.close().await;
+    }
+
+    let reopened = LogStore::open(io(), config(dir.path(), Durability::Fsync))
+        .await
+        .unwrap();
+    let tel = reopened.telemetry();
+    assert_eq!(tel.recovery_entries, 3);
+    assert!(tel.recovery_bytes > 0);
+    reopened.close().await;
+}
